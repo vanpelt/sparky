@@ -1,0 +1,13 @@
+word,gender,family,english,equivalence,register,origin,valence,arousal,adjective,verb,variants,concept
+želja,f,desire,"desire; wish",exact,neutral,Slavic,6.5,6.0,željan,želeti,,"Desire or wish."
+žudnja,f,desire,"craving; yearning",close,literary,Slavic,5.5,7.2,žudan,žudeti,,"Intense craving or yearning for something one does not have."
+čežnja,f,desire,"longing; yearning",close,neutral,Slavic,4.8,5.5,čežnjiv,čeznuti,,"Wistful longing for someone or something absent or out of reach; sweeter and sadder than žudnja."
+nostalgija,f,desire,"nostalgia; homesickness",exact,neutral,Greek,5.0,3.5,nostalgičan,,,"Nostalgia; bittersweet longing for the past or for home."
+strast,f,desire,"passion",exact,neutral,Slavic,7.0,8.5,strastan,,,"Passion; intense, consuming feeling, whether romantic, sexual or for a pursuit."
+požuda,f,desire,"lust; covetousness",close,literary,Slavic,4.5,8.0,požudan,,,"Lust or covetous desire, with a morally disapproving tone."
+pohota,f,desire,"lechery; lust",close,literary,Slavic,3.8,7.8,pohotan,,,"Lechery; base sexual desire. More pejorative than požuda."
+napaljenost,f,desire,"horniness; being fired up",close,slang,Slavic,5.8,8.0,napaljen,napaliti se,,"Slang: sexual arousal, or more broadly being hyped up and raring to go (literally 'set alight')."
+privlačnost,f,desire,"attraction",exact,neutral,Slavic,7.6,6.0,privlačan,privlačiti,,"Attraction; the pull toward someone or something."
+prohtev,m,desire,"craving; whim; appetite",close,neutral,Slavic,6.0,5.5,,prohteti se,,"A sudden craving or wish ('prohtelo mi se' = I suddenly felt like it)."
+hir,m,desire,"whim; caprice",exact,neutral,unclear,5.8,5.0,hirovit,,,"A whim; a capricious, passing desire."
+žar,m,desire,"ardor; fervor; zeal",close,literary,Slavic,7.0,7.8,žarki,,,"Ardor; burning fervor (literally 'embers, glow'), for a cause, a person or a task."

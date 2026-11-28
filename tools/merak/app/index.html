@@ -1,0 +1,782 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Merak Emotion Explorer</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=Source+Sans+3:ital,wght@0,400;0,600;0,700;1,400&display=swap" rel="stylesheet">
+<style>
+/* VOICE everyday: a learning tool, warm and a little playful
+   IDEA a Pirot ćilim (woven kilim): madder red field, indigo and saffron motifs, a woven border
+   PICTURE the valence × arousal map of all 254 words, clickable, as the first thing under the title
+   COLOUR white ground, madder red band, indigo and saffron working colours, eight family hues for marks
+   TYPE Archivo (wide, heavy) for display + Source Sans 3 for text; both carry č ć š ž đ
+   LAYOUT laptop: red band with title left and word of the day right, then map 2/3 + word panel 1/3; phone: title, map, panel stacked */
+:root{color-scheme:light dark;
+--bg:light-dark(#ffffff,#121116);
+--ink:light-dark(#1b1714,#f2ede6);
+--muted:light-dark(#625b54,#aaa299);
+--line:light-dark(#e7e1d9,#2e2c34);
+--panel:light-dark(#f7f3ee,#1c1b22);
+--band:light-dark(#a51f19,#6f1611);
+--on-band:#fff6ec;
+--accent:light-dark(#a51f19,#f0675c);
+--good:light-dark(#1f7a5c,#4cc39d);
+--bad:light-dark(#b3241c,#ef6a5e);
+--c-sun:light-dark(#c3850a,#f0b93a);
+--c-rose:light-dark(#cc4d66,#ec7f93);
+--c-green:light-dark(#1f7f63,#4cc39d);
+--c-indigo:light-dark(#2c4aa8,#8aa4f2);
+--c-violet:light-dark(#7d49b0,#b893e3);
+--c-red:light-dark(#b3241c,#ef5a4e);
+--c-ochre:light-dark(#a95a23,#e08c55);
+--c-stone:light-dark(#8a8580,#8f8a85);
+--display:'Archivo',system-ui,sans-serif;
+--text:'Source Sans 3',system-ui,sans-serif}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth;scroll-padding-top:56px}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.55 var(--text);overflow-x:clip}
+h1,h2,h3{font-family:var(--display);font-stretch:112%;letter-spacing:-.02em;line-height:1.05;margin:0}
+h2{font-size:clamp(30px,4vw,44px);font-weight:800}
+h3{font-size:22px;font-weight:750}
+p{margin:0}
+button{font:inherit;color:inherit;cursor:pointer}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--c-sun);outline-offset:2px}
+.band{padding-block:clamp(28px,4vw,56px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1240px;margin:0 auto}
+.muted{color:var(--muted)}
+.hero{background:var(--band);color:var(--on-band);padding:clamp(28px,4vw,56px) 0 0}
+.hero .wrap{padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px));box-sizing:content-box}
+.hero .wrap{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:clamp(20px,4vw,56px);align-items:end;padding-bottom:28px}
+.hero h1{font-size:clamp(64px,11vw,128px);font-weight:900;font-stretch:125%;letter-spacing:-.04em;line-height:.9}
+.hero .lede{font-size:clamp(18px,2vw,21px);max-width:34ch;margin-top:14px}
+.figs{display:flex;flex-wrap:wrap;gap:12px 32px;margin-top:22px}
+.figs div{display:flex;flex-direction:column}
+.figs b{font:900 clamp(30px,4vw,40px)/1 var(--display);font-stretch:112%}
+.figs span{font-size:15px;opacity:.85}
+.wotd{background:var(--on-band);color:#1b1714;border-radius:6px;padding:20px 22px;cursor:pointer;border:0;text-align:left;display:block;width:100%}
+.wotd:hover{transform:translateY(-2px)}
+.wotd small{display:block;font-size:14px;color:#8a1a14;font-weight:700}
+.wotd{container-type:inline-size}
+.wotd strong{display:block;font:850 40px/1 var(--display);font-size:min(40px,calc(100cqi / var(--len,4.5)));font-stretch:118%;margin:6px 0 4px;white-space:nowrap}
+.wotd em{font-style:normal;color:#5c544d;font-size:15px}
+.wotd p{font-size:15px;margin-top:8px;color:#2a2420}
+.kilim{display:block;width:100%;height:30px}
+nav{position:sticky;top:0;z-index:20;background:var(--bg);border-bottom:1px solid var(--line)}
+nav .wrap{display:flex;gap:4px;overflow-x:auto;padding:8px max(5vw,16px);scrollbar-width:none}
+nav a{flex:none;color:var(--ink);text-decoration:none;font-weight:600;font-size:16px;padding:8px 12px;border-radius:4px;white-space:nowrap}
+nav a:hover{background:var(--panel)}
+nav a span{color:var(--muted);font-weight:400}
+.sec-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:end;gap:12px 24px;margin-bottom:20px}
+.sec-head p{max-width:62ch;color:var(--muted)}
+.explore{display:grid;grid-template-columns:minmax(0,2fr) minmax(330px,1fr);gap:24px;align-items:start}
+.controls{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;margin-bottom:12px}
+.controls label{font-size:15px;color:var(--muted);display:flex;align-items:center;gap:8px}
+input[type=search]{font:inherit;font-size:16px;padding:9px 12px;border:1px solid var(--line);border-radius:4px;background:var(--bg);color:var(--ink);width:min(260px,100%)}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:4px;overflow:hidden}
+.seg button{border:0;background:none;padding:8px 12px;font-size:15px;min-height:40px}
+.seg button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.toggle{display:inline-flex;align-items:center;gap:8px;font-size:15px;border:1px solid var(--line);border-radius:4px;padding:8px 12px;background:none;min-height:40px}
+.toggle[aria-pressed=true]{border-color:var(--ink);font-weight:600}
+.toggle i{width:12px;height:12px;border-radius:50%;border:2px solid var(--ink);display:inline-block}
+.toggle[aria-pressed=true] i{background:var(--ink)}
+.fig{position:relative;min-height:340px}
+.fig>svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+#mapfig{height:clamp(420px,66vh,660px)}
+svg text{paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round}
+.dot{cursor:pointer;transition:opacity .2s}
+.legend{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.legend button{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--line);background:none;border-radius:20px;padding:5px 12px 5px 9px;font-size:14px}
+.legend button i{width:11px;height:11px;border-radius:50%;background:var(--c)}
+.legend button[aria-pressed=false]{opacity:.4;text-decoration:line-through}
+.tip{position:absolute;pointer-events:none;background:var(--ink);color:var(--bg);padding:6px 10px;border-radius:4px;font-size:14px;white-space:nowrap;transform:translate(-50%,calc(-100% - 12px));opacity:0;transition:opacity .1s;z-index:5}
+.tip b{font-size:15px}
+.panel{background:var(--panel);border-radius:6px;padding:22px;position:sticky;top:64px}
+.wc-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.wc-head{container-type:inline-size}
+.wc-word{font-size:min(clamp(36px,4vw,48px),calc(100cqi / var(--len,4.5)));font-weight:850;font-stretch:118%;white-space:nowrap}
+.speak{border:1px solid var(--line);background:var(--bg);border-radius:50%;width:40px;height:40px;flex:none;display:grid;place-items:center}
+.speak svg{width:20px;height:20px}
+.tags{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:10px 0 14px}
+.tag{font-size:14px;padding:3px 9px;border-radius:3px;background:var(--bg);border:1px solid var(--line)}
+.tag.c{border-color:var(--c);color:var(--ink);box-shadow:inset 3px 0 0 var(--c)}
+.eq{display:inline-block;font-size:14px;font-weight:700;padding:3px 9px;border-radius:3px;background:var(--accent);color:var(--bg)}
+.eq.close,.eq.exact{background:none;color:var(--muted);padding:0;font-weight:600}
+.en{font-size:19px;font-weight:600;margin:8px 0 10px}
+.en .approx{color:var(--accent);font-weight:700;margin-right:4px}
+.concept{font-size:16px}
+.meter{display:grid;grid-template-columns:72px minmax(0,1fr) 34px;gap:10px;align-items:center;font-size:14px;margin-top:8px}
+.meter .track{height:8px;border-radius:4px;position:relative;background:linear-gradient(90deg,var(--c-indigo),var(--line) 50%,var(--c-sun))}
+.meter .track.ar{background:linear-gradient(90deg,var(--line),var(--c-red))}
+.meter .track i{position:absolute;top:50%;width:16px;height:16px;border-radius:50%;background:var(--ink);border:3px solid var(--panel);transform:translate(-50%,-50%)}
+.meter b{text-align:right;font-variant-numeric:tabular-nums}
+.meters{margin:16px 0}
+.facts{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 14px;font-size:15px;margin:0}
+.facts dt{color:var(--muted)}
+.facts dd{margin:0;font-weight:600}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.chip{border:1px solid var(--line);background:var(--bg);border-radius:20px;padding:5px 12px;font-size:15px}
+.chip:hover{border-color:var(--ink)}
+.chip small{color:var(--muted)}
+.near-list{list-style:none;margin:12px 0 0;padding:0}
+.near-list li{border-top:1px solid var(--line)}
+.near-list button{display:flex;justify-content:space-between;gap:12px;width:100%;background:none;border:0;padding:10px 0;text-align:left}
+.near-list b{font-family:var(--display);font-stretch:112%;font-size:19px}
+.near-list span{color:var(--muted);font-size:15px;text-align:right}
+.hint{font-size:14px;color:var(--muted);margin-top:14px}
+.untr{background:var(--panel)}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:14px}
+.card{background:var(--bg);border-radius:6px;padding:18px 18px 16px;display:flex;flex-direction:column;gap:8px;border-top:4px solid var(--c)}
+.card{container-type:inline-size}
+.card h3{font-size:min(28px,calc(100cqi / var(--len,4.5)));font-stretch:118%;white-space:nowrap}
+.card .en{font-size:16px;margin:0}
+.card .concept{font-size:15px;flex:1}
+.card .go{align-self:flex-start;background:none;border:0;padding:6px 0;color:var(--accent);font-weight:700;font-size:15px}
+.card .head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
+.note{border-left:4px solid var(--c-sun);padding:10px 14px;background:var(--panel);font-size:15px;max-width:80ch;margin-bottom:24px}
+.pgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}
+.pfig{border:1px solid var(--line);border-radius:6px;padding:20px}
+.pfig h3{font-size:22px;margin-bottom:6px}
+.pfig .sub{font-size:15px;color:var(--muted);margin-bottom:12px}
+.pfig .stat{font-size:15px;margin-top:10px}
+.pfig .fig{min-height:0}
+.rows{display:grid;grid-template-columns:max-content minmax(0,1fr) max-content;gap:7px 12px;align-items:center;font-size:15px}
+.rows .bar{height:16px;border-radius:2px;background:var(--c)}
+.rows .bar.split{background:linear-gradient(90deg,var(--c) var(--p),color-mix(in srgb,var(--c) 30%,transparent) var(--p))}
+.rows .v{font-variant-numeric:tabular-nums;white-space:nowrap;color:var(--muted)}
+.rows .l small{color:var(--muted)}
+.filters{display:flex;flex-wrap:wrap;gap:6px}
+.icards{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}
+.icard{border:1px solid var(--line);border-radius:6px;padding:14px 16px;border-left:4px solid var(--c)}
+.icard b{font:800 20px/1.15 var(--display);font-stretch:110%;display:block}
+.icard .lit{margin-top:6px;font-size:15px}
+.icard .lit i{color:var(--muted);font-style:normal}
+.icard .mean{font-size:15px;font-weight:600;margin-top:4px}
+.icard .eq{margin-top:8px;font-size:12.5px}
+.game{background:var(--panel)}
+.tabs{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px}
+.tabs button{border:1px solid var(--line);background:var(--bg);border-radius:4px;padding:10px 16px;text-align:left;min-height:44px}
+.tabs button b{font-family:var(--display);font-stretch:112%;font-size:18px;display:block}
+.tabs button span{font-size:14px;color:var(--muted)}
+.tabs button[aria-selected=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.tabs button[aria-selected=true] span{color:inherit;opacity:.75}
+.stage{background:var(--bg);border-radius:6px;padding:clamp(18px,3vw,32px);display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px;align-items:center;min-height:420px}
+.prompt small{display:block;font-size:15px;color:var(--muted)}
+.prompt{container-type:inline-size}
+.prompt .big{font:900 clamp(44px,7vw,76px)/1 var(--display);font-size:min(clamp(44px,7vw,76px),calc(100cqi / var(--len,4.5)));font-stretch:120%;letter-spacing:-.03em;margin:10px 0;overflow-wrap:anywhere}
+.prompt .gloss{font-size:18px}
+.answers{display:grid;gap:10px}
+.answers button{border:2px solid var(--line);background:var(--bg);border-radius:6px;padding:14px 18px;font-size:18px;text-align:left;min-height:56px;display:flex;justify-content:space-between;align-items:center;gap:12px}
+.answers button:hover:not(:disabled){border-color:var(--ink)}
+.answers button kbd{font:600 14px var(--text);color:var(--muted);border:1px solid var(--line);border-radius:3px;padding:1px 7px}
+.answers button.right{border-color:var(--good);background:color-mix(in srgb,var(--good) 14%,var(--bg))}
+.answers button.wrong{border-color:var(--bad);background:color-mix(in srgb,var(--bad) 12%,var(--bg))}
+.answers button:disabled{cursor:default}
+.feedback{font-size:16px;min-height:3em;margin-top:12px}
+.feedback b.ok{color:var(--good)}
+.feedback b.no{color:var(--bad)}
+.next{margin-top:10px;background:var(--ink);color:var(--bg);border:0;border-radius:4px;padding:10px 18px;font-weight:700;min-height:44px}
+.score{display:flex;gap:20px;font-size:15px;color:var(--muted);margin-top:16px;flex-wrap:wrap}
+.score b{color:var(--ink);font-variant-numeric:tabular-nums}
+#placefig{height:380px;cursor:crosshair}
+.clue{font-size:18px;line-height:1.5;margin-top:10px}
+.clue mark{background:var(--c-sun);color:#1b1714;padding:0 6px;border-radius:2px}
+footer{font-size:14px;color:var(--muted);border-top:1px solid var(--line)}
+@media(max-width:900px){.explore{grid-template-columns:minmax(0,1fr)}.panel{position:static}.pgrid{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:720px){.hero .wrap{grid-template-columns:minmax(0,1fr)}.stage{grid-template-columns:minmax(0,1fr)}#mapfig{height:440px}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}.dot{transition:none}.wotd:hover{transform:none}}
+</style>
+</head>
+<body>
+<header class="hero band">
+  <div class="wrap">
+    <div>
+      <h1>merak</h1>
+      <p class="lede">Serbian words for feelings, mapped by how pleasant and how intense they are. Some of them have no English word at all.</p>
+      <div class="figs" id="figs"></div>
+    </div>
+    <button class="wotd" id="wotd" type="button"></button>
+  </div>
+  <svg class="kilim" aria-hidden="true" preserveAspectRatio="none">
+    <defs>
+      <pattern id="kp" width="56" height="30" patternUnits="userSpaceOnUse">
+        <rect width="56" height="30" fill="#1f2d5c"/>
+        <polygon points="28,2 50,15 28,28 6,15" fill="#e2a52b"/>
+        <polygon points="28,8 40,15 28,22 16,15" fill="#a51f19"/>
+        <rect x="25" y="12" width="6" height="6" fill="#fff6ec"/>
+        <polygon points="0,0 6,0 0,8" fill="#fff6ec"/><polygon points="56,0 50,0 56,8" fill="#fff6ec"/>
+        <polygon points="0,30 6,30 0,22" fill="#fff6ec"/><polygon points="56,30 50,30 56,22" fill="#fff6ec"/>
+      </pattern>
+    </defs>
+    <rect width="100%" height="100%" fill="url(#kp)"/>
+  </svg>
+</header>
+
+<nav aria-label="Sections"><div class="wrap">
+  <a href="#mapa">Mapa <span>map</span></a>
+  <a href="#bez">Bez prevoda <span>untranslatable</span></a>
+  <a href="#obrasci">Obrasci <span>patterns</span></a>
+  <a href="#doslovno">Doslovno <span>literally</span></a>
+  <a href="#vezbaj">Vežbaj <span>practice</span></a>
+</div></nav>
+
+<main>
+<section id="mapa" class="band"><div class="wrap">
+  <div class="sec-head">
+    <h2>Kako si? <span class="muted" style="font-weight:600">How are you?</span></h2>
+    <p>Every dot is a word. Left to right runs from unpleasant to pleasant, bottom to top from calm to intense. Click a dot to read it, or click empty space to find the words for that feeling.</p>
+  </div>
+  <div class="explore">
+    <div>
+      <div class="controls">
+        <input type="search" id="q" placeholder="Search Serbian or English" aria-label="Search words">
+        <label>Colour by <span class="seg" id="mode"></span></label>
+        <button class="toggle" id="onlyUntr" type="button" aria-pressed="false"><i></i>Only untranslatable</button>
+      </div>
+      <div class="fig" id="mapfig"><svg id="mapsvg" role="img" aria-label="Valence and arousal map of Serbian emotion words"></svg><div class="tip" id="tip"></div></div>
+      <div class="legend" id="legend"></div>
+    </div>
+    <aside class="panel" id="panel" aria-live="polite"></aside>
+  </div>
+</div></section>
+
+<section id="bez" class="band untr"><div class="wrap">
+  <div class="sec-head">
+    <h2>Bez prevoda <span class="muted" style="font-weight:600">Lost in translation</span></h2>
+    <p id="untr-sub"></p>
+  </div>
+  <div class="cards" id="untr-cards"></div>
+</div></section>
+
+<section id="obrasci" class="band"><div class="wrap">
+  <div class="sec-head">
+    <h2>Obrasci <span class="muted" style="font-weight:600">Patterns</span></h2>
+    <p>Each finding below is recomputed from the data when the page loads, with a permutation test where a difference is claimed.</p>
+  </div>
+  <p class="note">Valence and arousal were rated by Claude (one rater, 1–9 scale), and the word list was chosen by Claude too. Treat these patterns as good hypotheses to check against human-rated Serbian norms, not as settled facts.</p>
+  <div class="pgrid" id="pgrid"></div>
+</div></section>
+
+<section id="doslovno" class="band untr"><div class="wrap">
+  <div class="sec-head">
+    <h2>Doslovno <span class="muted" style="font-weight:600">Literally</span></h2>
+    <p>Serbian often puts feelings in idioms and in “it is X to me” sentences, where the person feeling sits in the dative: <i>žao mi je</i>, literally “(it is) pity to me”.</p>
+  </div>
+  <div class="filters" id="ifilters" style="margin-bottom:16px"></div>
+  <div class="icards" id="icards"></div>
+</div></section>
+
+<section id="vezbaj" class="band"><div class="wrap">
+  <div class="sec-head">
+    <h2>Vežbaj <span class="muted" style="font-weight:600">Practice</span></h2>
+    <p>Three small games. Scores are kept in this browser only.</p>
+  </div>
+  <div class="tabs" role="tablist" id="gtabs">
+    <button role="tab" data-g="rod" aria-selected="true"><b>Rod</b><span>Guess the gender</span></button>
+    <button role="tab" data-g="gde" aria-selected="false"><b>Gde je?</b><span>Place it on the map</span></button>
+    <button role="tab" data-g="koja" aria-selected="false"><b>Koja reč?</b><span>Which word is it?</span></button>
+  </div>
+  <div id="gstage"></div>
+</div></section>
+</main>
+
+<footer class="band"><div class="wrap">
+  <p>merak · a hand-curated lexicon of <span id="fcount"></span> Serbian emotion nouns and <span id="fexpr"></span> expressions, ekavian, Latin script. Source: <code>tools/merak/data</code>, built with <code>uv run build.py</code>.</p>
+</div></footer>
+
+<script src="data.js"></script>
+<script>
+{
+const D = window.MERAK;
+const WORDS = D.words, EXPR = D.expressions;
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const mean = a => a.reduce((x, y) => x + y, 0) / (a.length || 1);
+const fmt = (x, d = 1) => Number(x).toFixed(d);
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('merak.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('merak.' + k, JSON.stringify(v)); } catch {} }
+};
+const norm = s => String(s).toLowerCase().replace(/đ/g, 'dj').normalize('NFD').replace(/[̀-ͯ]/g, '');
+const pick = a => a[Math.floor(Math.random() * a.length)];
+// Display-face width of a word in ems (Archivo 850 at 118%, measured per letter), +4% margin,
+// so big headings can shrink to fit their box instead of wrapping mid-word.
+const EM = {m:1.11, w:1.11, i:.31, j:.31, l:.31, f:.45, r:.46, t:.48, ' ':.25, s:.68, 'š':.68, v:.68, z:.62, 'ž':.62};
+const ems = w => ([...w].reduce((a, c) => a + (EM[c] ?? .74), 0) * 1.04).toFixed(2);
+const shuffle = a => { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+
+const GROUPS = [
+  {k:'bright', name:'joy & calm', fams:['joy','contentment'], c:'--c-sun'},
+  {k:'warm', name:'love & longing', fams:['love','desire','compassion'], c:'--c-rose'},
+  {k:'curious', name:'interest, surprise & pride', fams:['interest','anticipation','surprise','pride'], c:'--c-green'},
+  {k:'sad', name:'sadness', fams:['sadness'], c:'--c-indigo'},
+  {k:'fear', name:'fear', fams:['fear'], c:'--c-violet'},
+  {k:'anger', name:'anger & disgust', fams:['anger','hostility','disgust'], c:'--c-red'},
+  {k:'shame', name:'shame & guilt', fams:['shame'], c:'--c-ochre'},
+  {k:'low', name:'boredom & mood', fams:['boredom','mood'], c:'--c-stone'},
+];
+const FAM_SR = {joy:'radost', contentment:'zadovoljstvo', love:'ljubav', desire:'želja', compassion:'saosećanje', interest:'radoznalost', anticipation:'iščekivanje', surprise:'iznenađenje', pride:'ponos', sadness:'tuga', fear:'strah', anger:'ljutnja', hostility:'mržnja', disgust:'gađenje', shame:'stid', boredom:'dosada', mood:'raspoloženje'};
+const FAM2G = {}; GROUPS.forEach(g => g.fams.forEach(f => FAM2G[f] = g));
+const GENDER = {f:{name:'feminine', sr:'ženski rod', c:'--c-sun'}, m:{name:'masculine', sr:'muški rod', c:'--c-indigo'}, n:{name:'neuter', sr:'srednji rod', c:'--c-green'}, 'm/f':{name:'masculine (feminine in poetry)', sr:'muški / ženski', c:'--c-indigo'}};
+const ORIGIN_C = {Slavic:'--c-stone', Turkish:'--c-red', Greek:'--c-indigo', Latin:'--c-violet', French:'--c-green', Italian:'--c-sun', German:'--c-ochre', English:'--c-rose', unclear:'--muted'};
+const EQ = {none:'No English equivalent', partial:'Only partly translatable', close:'Close English match', exact:'Direct English equivalent'};
+
+const MODES = {
+  family: {label:'Family', key: w => FAM2G[w.family].k, cats: GROUPS.map(g => ({k:g.k, name:g.name, c:g.c}))},
+  gender: {label:'Gender', key: w => w.gender === 'm/f' ? 'm' : w.gender, cats: ['f','m','n'].map(k => ({k, name:GENDER[k].name, c:GENDER[k].c}))},
+  origin: {label:'Origin', key: w => w.origin, cats: Object.keys(ORIGIN_C).filter(o => WORDS.some(w => w.origin === o)).map(o => ({k:o, name:o, c:ORIGIN_C[o]}))},
+};
+const colorOf = (w, mode) => 'var(' + MODES[mode].cats.find(c => c.k === MODES[mode].key(w)).c + ')';
+const groupColor = fam => 'var(' + FAM2G[fam].c + ')';
+
+// Stable jitter so words sharing a score don't sit on top of each other.
+const hash = s => { let h = 2166136261; for (const ch of s) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619); } return h >>> 0; };
+WORDS.forEach(w => {
+  w.jv = Math.min(9, Math.max(1, w.valence + ((hash(w.word) % 1000) / 1000 - .5) * .3));
+  w.ja = Math.min(9, Math.max(1, w.arousal + ((hash(w.word + '~') % 1000) / 1000 - .5) * .3));
+  w.forms = [w.word, ...String(w.variants || '').split(';').map(s => s.trim()).filter(Boolean)];
+  w.search = norm([...w.forms, w.english].join(' '));
+});
+const byWord = new Map(WORDS.map(w => [w.word, w]));
+const UNTR = WORDS.filter(w => w.no_english_equivalent).sort((a, b) => (a.equivalence === 'none' ? 0 : 1) - (b.equivalence === 'none' ? 0 : 1));
+const dist = (w, v, a) => Math.hypot(w.valence - v, w.arousal - a);
+const nearest = (v, a, n, skip) => WORDS.filter(w => w !== skip).sort((x, y) => dist(x, v, a) - dist(y, v, a)).slice(0, n);
+
+// Permutation test: two-sided p for a difference in means.
+function perm(a, b, n = 5000) {
+  const obs = Math.abs(mean(a) - mean(b)), pool = a.concat(b), k = a.length;
+  let hits = 0;
+  for (let i = 0; i < n; i++) {
+    for (let j = pool.length - 1; j > 0; j--) { const r = Math.floor(Math.random() * (j + 1)); [pool[j], pool[r]] = [pool[r], pool[j]]; }
+    let s = 0; for (let j = 0; j < k; j++) s += pool[j];
+    const d = Math.abs(s / k - (pool.reduce((x, y) => x + y, 0) - s) / (pool.length - k));
+    if (d >= obs - 1e-9) hits++;
+  }
+  return (hits + 1) / (n + 1);
+}
+const pText = p => p < .001 ? 'p < 0.001' : 'p ≈ ' + (p < .01 ? p.toFixed(3) : p.toFixed(2));
+
+// ---------- voice ----------
+let voice = null;
+const findVoice = () => { try { voice = speechSynthesis.getVoices().find(v => /^(sr|hr|bs)/i.test(v.lang)) || null; } catch { voice = null; } };
+const speak = t => { if (!voice) return; const u = new SpeechSynthesisUtterance(t); u.voice = voice; u.lang = voice.lang; u.rate = .85; speechSynthesis.cancel(); speechSynthesis.speak(u); };
+const SPEAKER = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor"/><path d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/></svg>';
+const speakBtn = t => voice ? `<button class="speak" type="button" data-say="${esc(t)}" aria-label="Hear ${esc(t)}">${SPEAKER}</button>` : '';
+
+// ---------- header ----------
+const wotd = UNTR[Math.floor(Date.now() / 864e5) % UNTR.length];
+$('#figs').innerHTML = [[WORDS.length, 'emotion nouns'], [EXPR.length, 'idioms & verbs'], [UNTR.length, 'with no English word'], [D.families.length, 'families']]
+  .map(([n, l]) => `<div><b>${n}</b><span>${esc(l)}</span></div>`).join('');
+$('#wotd').innerHTML = `<small>Reč dana · word of the day</small><strong style="--len:${ems(wotd.word)}">${esc(wotd.word)}</strong><em>≈ ${esc(wotd.english.split(';').slice(0, 3).join(','))}</em><p>${esc(wotd.concept.split('. ')[0])}.</p>`;
+$('#wotd').onclick = () => { select(wotd.word); $('#mapa').scrollIntoView(); };
+$('#fcount').textContent = WORDS.length;
+$('#fexpr').textContent = EXPR.length;
+
+// ---------- map ----------
+const S = {mode:'family', hidden:new Set(), onlyUntr:false, q:'', sel:'merak', point:null};
+const mapsvg = $('#mapsvg'), tip = $('#tip');
+let geo = null;
+
+$('#mode').innerHTML = Object.entries(MODES).map(([k, m]) => `<button type="button" data-mode="${k}" aria-pressed="${k === S.mode}">${m.label}</button>`).join('');
+$('#mode').onclick = e => { const b = e.target.closest('[data-mode]'); if (!b) return; S.mode = b.dataset.mode; S.hidden.clear(); document.querySelectorAll('#mode button').forEach(x => x.setAttribute('aria-pressed', x === b)); renderLegend(); drawMap(); };
+$('#onlyUntr').onclick = e => { S.onlyUntr = !S.onlyUntr; e.currentTarget.setAttribute('aria-pressed', S.onlyUntr); drawMap(); };
+$('#q').addEventListener('input', e => { S.q = norm(e.target.value.trim()); drawMap(); });
+$('#q').addEventListener('keydown', e => { if (e.key === 'Enter') { const m = WORDS.filter(visible); if (m.length) select(m[0].word); } });
+
+function renderLegend() {
+  const m = MODES[S.mode];
+  $('#legend').innerHTML = m.cats.map(c => `<button type="button" data-k="${esc(c.k)}" aria-pressed="${!S.hidden.has(c.k)}" style="--c:var(${c.c})"><i></i>${esc(c.name)} <span class="muted">${WORDS.filter(w => m.key(w) === c.k).length}</span></button>`).join('');
+}
+$('#legend').onclick = e => { const b = e.target.closest('[data-k]'); if (!b) return; const k = b.dataset.k; S.hidden.has(k) ? S.hidden.delete(k) : S.hidden.add(k); renderLegend(); drawMap(); };
+
+const matches = w => !S.q || w.search.includes(S.q);
+const visible = w => !S.hidden.has(MODES[S.mode].key(w)) && (!S.onlyUntr || w.no_english_equivalent) && matches(w);
+
+// Shared frame for every valence × arousal plot: grid, 1–9 ticks, axis titles, quadrant names.
+function mapFrame(W, H) {
+  const m = {l: W < 520 ? 30 : 40, r: 12, t: 12, b: 44};
+  const X = v => m.l + (v - 1) / 8 * (W - m.l - m.r), Y = a => m.t + (9 - a) / 8 * (H - m.t - m.b);
+  const inv = (px, py) => ({v: 1 + (px - m.l) / (W - m.l - m.r) * 8, a: 9 - (py - m.t) / (H - m.t - m.b) * 8});
+  let g = '';
+  for (let i = 1; i <= 9; i++) {
+    const strong = i === 5;
+    g += `<line x1="${X(i)}" x2="${X(i)}" y1="${m.t}" y2="${H - m.b}" style="stroke:var(${strong ? '--muted' : '--line'})" stroke-width="${strong ? 1.2 : 1}"/>`;
+    g += `<line y1="${Y(i)}" y2="${Y(i)}" x1="${m.l}" x2="${W - m.r}" style="stroke:var(${strong ? '--muted' : '--line'})" stroke-width="${strong ? 1.2 : 1}"/>`;
+    if (W >= 520 || i % 2) {
+      g += `<text x="${X(i)}" y="${H - m.b + 18}" text-anchor="middle" font-size="13" style="fill:var(--muted)">${i}</text>`;
+      g += `<text x="${m.l - 8}" y="${Y(i) + 4}" text-anchor="end" font-size="13" style="fill:var(--muted)">${i}</text>`;
+    }
+  }
+  g += `<text x="${(m.l + W - m.r) / 2}" y="${H - 6}" text-anchor="middle" font-size="14" style="fill:var(--muted)">unpleasant  ←  valence  →  pleasant</text>`;
+  g += `<text transform="translate(12 ${(m.t + H - m.b) / 2}) rotate(-90)" text-anchor="middle" font-size="14" style="fill:var(--muted)">calm  ←  arousal  →  intense</text>`;
+  const q = [[m.l + 10, m.t + 20, 'start', 'tense, upset'], [W - m.r - 10, m.t + 20, 'end', 'excited, elated'], [m.l + 10, H - m.b - 12, 'start', 'low, sad'], [W - m.r - 10, H - m.b - 12, 'end', 'calm, content']];
+  q.forEach(([x, y, a, t]) => g += `<text x="${x}" y="${y}" text-anchor="${a}" font-size="14" font-weight="700" style="fill:var(--muted);opacity:.7">${t}</text>`);
+  return {m, X, Y, inv, g};
+}
+
+function drawMap() {
+  const W = mapsvg.clientWidth, H = mapsvg.clientHeight;
+  if (!W) return;
+  const {m, X, Y, g: frameSvg} = mapFrame(W, H);
+  geo = {m, W, H};
+  let g = frameSvg;
+
+  const sel = S.sel && byWord.get(S.sel);
+  if (S.point) {
+    const px = X(S.point.v), py = Y(S.point.a);
+    nearest(S.point.v, S.point.a, 6).forEach(w => g += `<line x1="${px}" y1="${py}" x2="${X(w.jv)}" y2="${Y(w.ja)}" style="stroke:var(--accent)" stroke-width="1.5" stroke-dasharray="3 3"/>`);
+    g += `<circle cx="${px}" cy="${py}" r="11" fill="none" style="stroke:var(--accent)" stroke-width="3"/><circle cx="${px}" cy="${py}" r="3" style="fill:var(--accent)"/>`;
+  }
+  const order = WORDS.slice().sort((a, b) => (visible(a) - visible(b)) || (a.no_english_equivalent - b.no_english_equivalent) || ((a === sel) - (b === sel)));
+  const nMatch = S.q ? WORDS.filter(visible).length : 0;
+  let labels = '';
+  for (const w of order) {
+    const vis = visible(w), u = w.no_english_equivalent, isSel = w === sel;
+    const x = X(w.jv), y = Y(w.ja), r = isSel ? 9 : u ? 7 : 4.5;
+    g += `<circle class="dot" data-w="${esc(w.word)}" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${r}" style="fill:${colorOf(w, S.mode)};${u || isSel ? 'stroke:var(--ink)' : ''}" stroke-width="${isSel ? 3 : 1.5}" opacity="${vis ? .9 : .1}"/>`;
+    if (vis && (u || isSel || (S.q && nMatch <= 40))) {
+      const right = x < W - 90;
+      labels += `<text x="${x + (right ? r + 4 : -r - 4)}" y="${y + 4.5}" text-anchor="${right ? 'start' : 'end'}" font-size="${isSel ? 16 : 14}" font-weight="${isSel || u ? 700 : 400}" style="fill:var(--ink);pointer-events:none">${esc(w.word)}</text>`;
+    }
+  }
+  mapsvg.innerHTML = g + labels;
+}
+const mapRO = new ResizeObserver(drawMap); mapRO.observe(mapsvg);
+
+mapsvg.addEventListener('mousemove', e => {
+  const d = e.target.closest('[data-w]');
+  if (!d) { tip.style.opacity = 0; return; }
+  const w = byWord.get(d.dataset.w), r = $('#mapfig').getBoundingClientRect();
+  tip.innerHTML = `<b>${esc(w.word)}</b> · ${esc(w.english.split(';')[0])}`;
+  tip.style.left = Math.min(Math.max(e.clientX - r.left, 80), r.width - 80) + 'px';
+  tip.style.top = (e.clientY - r.top) + 'px';
+  tip.style.opacity = 1;
+});
+mapsvg.addEventListener('mouseleave', () => tip.style.opacity = 0);
+mapsvg.addEventListener('click', e => {
+  const d = e.target.closest('[data-w]');
+  if (d) return select(d.dataset.w);
+  const r = mapsvg.getBoundingClientRect(), {m, W, H} = geo;
+  const v = 1 + (e.clientX - r.left - m.l) / (W - m.l - m.r) * 8, a = 9 - (e.clientY - r.top - m.t) / (H - m.t - m.b) * 8;
+  if (v < 1 || v > 9 || a < 1 || a > 9) return;
+  S.point = {v, a}; S.sel = null; drawMap(); renderPanel();
+});
+
+function select(word) { S.sel = word; S.point = null; drawMap(); renderPanel(); }
+window.addEventListener('click', e => {
+  const g = e.target.closest('[data-goto]');
+  if (g) { select(g.dataset.goto); $('#mapa').scrollIntoView(); return; }
+  const s = e.target.closest('[data-say]');
+  if (s) speak(s.dataset.say);
+});
+
+function meter(label, val, cls) {
+  return `<div class="meter"><span>${label}</span><div class="track ${cls}"><i style="left:${(val - 1) / 8 * 100}%"></i></div><b>${fmt(val)}</b></div>`;
+}
+function renderPanel() {
+  const p = $('#panel');
+  if (S.point) {
+    const near = nearest(S.point.v, S.point.a, 6);
+    const feel = (S.point.v >= 5 ? 'pleasant' : 'unpleasant') + ', ' + (S.point.a >= 6.5 ? 'intense' : S.point.a >= 3.5 ? 'moderate' : 'calm');
+    p.innerHTML = `<h3>Words for feeling ${feel}</h3><p class="muted" style="font-size:15px;margin-top:4px">Valence ${fmt(S.point.v)}, arousal ${fmt(S.point.a)}. The six closest words:</p>
+      <ul class="near-list">${near.map(w => `<li><button type="button" data-goto="${esc(w.word)}"><b>${esc(w.word)}</b><span>${esc(w.english.split(';').slice(0, 2).join(','))}</span></button></li>`).join('')}</ul>
+      <p class="hint">Click another spot to try a different feeling, or a word to read about it.</p>`;
+    return;
+  }
+  const w = byWord.get(S.sel);
+  if (!w) { p.innerHTML = '<p class="muted">Pick a word on the map.</p>'; return; }
+  const gd = GENDER[w.gender], fam = FAM2G[w.family];
+  const facts = [['Adjective', w.adjective], ['Verb', w.verb], ['Also', (w.variants || '').replace(/;/g, ',')], ['Register', w.register], ['Origin', w.origin]].filter(f => f[1]);
+  const near = nearest(w.valence, w.arousal, 5, w);
+  p.innerHTML = `<div class="wc-head"><h3 class="wc-word" style="--len:${ems(w.word)}">${esc(w.word)}</h3></div>
+    <div class="tags">${speakBtn(w.word)}<span class="tag c" style="--c:var(${gd.c})">${esc(gd.sr)} · ${esc(gd.name)}</span><span class="tag c" style="--c:var(${fam.c})">${esc(w.family)} · ${esc(FAM_SR[w.family])}</span></div>
+    <span class="eq ${w.equivalence}">${EQ[w.equivalence]}</span>
+    <p class="en"><span class="approx">≈</span>${esc(w.english.split(';').map(s => s.trim()).join(', '))}</p>
+    <p class="concept">${esc(w.concept)}</p>
+    <div class="meters">${meter('Valence', w.valence, '')}${meter('Arousal', w.arousal, 'ar')}</div>
+    <dl class="facts">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
+    <p class="hint" style="margin-top:16px">Nearby on the map</p>
+    <div class="chips">${near.map(n => `<button class="chip" type="button" data-goto="${esc(n.word)}">${esc(n.word)} <small>${esc(n.english.split(';')[0])}</small></button>`).join('')}</div>`;
+}
+
+// ---------- untranslatable ----------
+$('#untr-sub').textContent = `${UNTR.filter(w => w.equivalence === 'none').length} words have no English counterpart at all, and ${UNTR.filter(w => w.equivalence === 'partial').length} more only partly fit any English word. ${UNTR.filter(w => w.origin === 'Turkish').length} of them came from Ottoman Turkish.`;
+$('#untr-cards').innerHTML = UNTR.map(w => `<article class="card" style="--c:${groupColor(w.family)}">
+  <div class="head"><h3 style="--len:${ems(w.word)}">${esc(w.word)}</h3><span class="eq ${w.equivalence}">${w.equivalence === 'none' ? 'no equivalent' : 'partial'}</span></div>
+  <p class="en"><span class="approx">≈</span>${esc(w.english.split(';').map(s => s.trim()).join(', '))}</p>
+  <p class="concept">${esc(w.concept)}</p>
+  <button class="go" type="button" data-goto="${esc(w.word)}">See it on the map →</button></article>`).join('');
+
+// ---------- patterns ----------
+function strips(svg, rows, axis) {
+  const draw = () => {
+    const W = svg.clientWidth, H = svg.clientHeight; if (!W) return;
+    const lw = Math.min(150, W * .32), m = {l: lw, r: 64, t: 6, b: 30};
+    const X = v => m.l + (v - 1) / 8 * (W - m.l - m.r), rh = (H - m.t - m.b) / rows.length;
+    let g = '';
+    for (const i of [1, 3, 5, 7, 9]) g += `<line x1="${X(i)}" x2="${X(i)}" y1="${m.t}" y2="${H - m.b}" style="stroke:var(${i === 5 ? '--muted' : '--line'})"/><text x="${X(i)}" y="${H - m.b + 16}" text-anchor="middle" font-size="13" style="fill:var(--muted)">${i}</text>`;
+    g += `<text x="${(m.l + W - m.r) / 2}" y="${H - 1}" text-anchor="middle" font-size="13" style="fill:var(--muted)">${axis}</text>`;
+    rows.forEach((r, i) => {
+      const cy = m.t + rh * i + rh / 2;
+      g += `<text x="0" y="${cy + 5}" font-size="14" font-weight="600" style="fill:var(--ink)">${esc(r.label)}</text>`;
+      r.items.forEach(w => {
+        const jy = ((hash(w.word + r.label) % 1000) / 1000 - .5) * rh * .7;
+        g += `<circle cx="${X(r.val(w)).toFixed(1)}" cy="${(cy + jy).toFixed(1)}" r="3.6" style="fill:var(${r.c})" opacity=".55"><title>${esc(w.word)}</title></circle>`;
+      });
+      const mu = mean(r.items.map(r.val));
+      g += `<line x1="${X(mu)}" x2="${X(mu)}" y1="${cy - rh * .42}" y2="${cy + rh * .42}" style="stroke:var(--ink)" stroke-width="3"/>`;
+      g += `<text x="${W - m.r + 8}" y="${cy + 5}" font-size="14" style="fill:var(--ink)">${fmt(mu)}<tspan style="fill:var(--muted)" font-size="12"> n=${r.items.length}</tspan></text>`;
+    });
+    svg.innerHTML = g;
+  };
+  new ResizeObserver(draw).observe(svg);
+}
+const ending = w => {
+  const h = w.word.split(' ')[0];
+  if (h.endsWith('ost')) return '-ost';
+  if (h.endsWith('nja')) return '-nja';
+  if (h.endsWith('ija')) return '-ija';
+  if (h.endsWith('a')) return 'other -a';
+  if (/[oe]$/.test(h)) return '-nje, -će, -stvo';
+  return w.gender === 'm' ? 'consonant (m)' : 'consonant (f)';
+};
+const pct = x => Math.round(x * 100) + '%';
+const vals = (arr, k) => arr.map(w => w[k]);
+const pfigs = [];
+
+{ // families
+  const fams = D.families.map(f => ({f, items: WORDS.filter(w => w.family === f)})).sort((a, b) => b.items.length - a.items.length);
+  const max = fams[0].items.length, top = fams[0];
+  pfigs.push(`<div class="pfig"><h3>${esc(top.f[0].toUpperCase() + top.f.slice(1))} has the most words, ${top.items.length} of ${WORDS.length}</h3>
+  <p class="sub">Words per family. The solid part of each bar is the share with a negative valence.</p>
+  <div class="rows">${fams.map(({f, items}) => {
+    const neg = items.filter(w => w.valence < 5).length;
+    return `<span class="l">${esc(f)} <small>${esc(FAM_SR[f])}</small></span><div class="bar split" style="width:${items.length / max * 100}%;--c:${groupColor(f)};--p:${neg / items.length * 100}%"></div><span class="v">${items.length}</span>`;
+  }).join('')}</div>
+  <p class="stat">${pct(WORDS.filter(w => w.valence < 5).length / WORDS.length)} of all the nouns are unpleasant. Emotion vocabularies in most languages show this negativity bias.</p></div>`);
+}
+{ // gender
+  const by = g => WORDS.filter(w => w.gender === g);
+  const F = by('f'), M = by('m'), N = by('n');
+  const rest = g => WORDS.filter(w => w.gender !== g);
+  const pN = perm(vals(N, 'valence'), vals(rest('n'), 'valence')), pF = perm(vals(F, 'valence'), vals(rest('f'), 'valence'));
+  const bright = N.filter(w => /nje$|će$/.test(w.word)).sort((a, b) => b.valence - a.valence).slice(0, 4).map(w => w.word);
+  const ranked = [['feminine', F], ['masculine', M], ['neuter', N]].sort((a, b) => mean(vals(b[1], 'valence')) - mean(vals(a[1], 'valence')));
+  pfigs.push(`<div class="pfig"><h3>${ranked[0][0][0].toUpperCase() + ranked[0][0].slice(1)} nouns are the brightest; ${ranked[2][0]} ones lean darkest</h3>
+  <p class="sub">Valence of every noun by grammatical gender. The black tick is the mean.</p>
+  <div class="fig" style="height:300px"><svg id="pf-gender"></svg></div>
+  <p class="stat">Neuter vs the rest: ${fmt(mean(vals(N, 'valence')) - mean(vals(rest('n'), 'valence')), 2)} points, ${pText(pN)}. Feminine vs the rest: ${fmt(mean(vals(F, 'valence')) - mean(vals(rest('f'), 'valence')), 2)}, ${pText(pF)}. ${pct(F.filter(w => w.valence < 5).length / F.length)} of feminine nouns are negative, against ${pct(N.filter(w => w.valence < 5).length / N.length)} of neuter ones. Neuter's lead comes from verbal nouns in -nje such as ${bright.map(esc).join(', ')}: they name feelings as activities you do.</p></div>`);
+  pfigs.after = (pfigs.after || []).concat(() => strips($('#pf-gender'), [
+    {label:'feminine', items:F, val:w => w.valence, c:'--c-sun'},
+    {label:'masculine', items:M, val:w => w.valence, c:'--c-indigo'},
+    {label:'neuter', items:N, val:w => w.valence, c:'--c-green'}], 'valence'));
+}
+{ // endings
+  const keys = ['-ost', 'other -a', '-nja', '-ija', 'consonant (f)', 'consonant (m)', '-nje, -će, -stvo'];
+  const rows = keys.map(k => ({k, items: WORDS.filter(w => ending(w) === k)})).filter(r => r.items.length);
+  rows.forEach(r => r.mu = mean(vals(r.items, 'valence')));
+  const sorted = rows.slice().sort((a, b) => a.mu - b.mu), dark = sorted.slice(0, 2), ost = rows.find(r => r.k === '-ost');
+  const darkItems = dark.flatMap(r => r.items);
+  const p = perm(vals(darkItems, 'valence'), vals(WORDS.filter(w => !darkItems.includes(w)), 'valence'));
+  const ex = darkItems.slice().sort((a, b) => a.valence - b.valence).slice(0, 6).map(w => w.word);
+  pfigs.push(`<div class="pfig"><h3>The darkness sits in ${dark.map(r => esc(r.k)).join(' and ')} nouns, not in -ost</h3>
+  <p class="sub">Valence by word ending. Every feminine noun ends in -a or -ost, or is one of a few consonant-final exceptions, so gender is really a story about endings.</p>
+  <div class="fig" style="height:${rows.length * 34 + 40}px"><svg id="pf-end"></svg></div>
+  <p class="stat">${dark.map(r => esc(r.k)).join(' and ')} average ${fmt(mean(vals(darkItems, 'valence')))} against ${fmt(mean(vals(WORDS.filter(w => !darkItems.includes(w)), 'valence')))} for everything else (${pText(p)}): old, everyday words like ${ex.map(esc).join(', ')}. The ${ost.items.length} abstract -ost nouns sit near neutral at ${fmt(ost.mu)}.</p></div>`);
+  pfigs.after.push(() => strips($('#pf-end'), rows.map(r => ({label:r.k, items:r.items, val:w => w.valence, c:'--c-red'})), 'valence'));
+}
+{ // origin
+  const origins = Object.keys(ORIGIN_C).map(o => ({o, items: WORDS.filter(w => w.origin === o)})).filter(r => r.items.length >= 2).sort((a, b) => b.items.length - a.items.length);
+  origins.forEach(r => { r.u = r.items.filter(w => w.no_english_equivalent).length; });
+  const top = origins.filter(r => r.items.length >= 3).sort((a, b) => b.u / b.items.length - a.u / a.items.length)[0];
+  const sl = origins.find(r => r.o === 'Slavic');
+  const p = perm(top.items.map(w => +w.no_english_equivalent), sl.items.map(w => +w.no_english_equivalent));
+  pfigs.push(`<div class="pfig"><h3>${top.u} of ${top.items.length} ${esc(top.o)} loanwords have no English equivalent</h3>
+  <p class="sub">Share of each origin's words that English can't translate.</p>
+  <div class="rows">${origins.map(r => `<span class="l">${esc(r.o)}</span><div class="bar" style="width:${Math.max(r.u / r.items.length * 100, .5)}%;--c:var(${ORIGIN_C[r.o]})"></div><span class="v">${r.u} / ${r.items.length}</span>`).join('')}</div>
+  <p class="stat">Against ${pct(sl.u / sl.items.length)} of native Slavic words (${pText(p)}, small sample). The Ottoman loans name ways of living rather than raw emotions: savoring (merak, ćef), carrying sorrow (dert), love-longing (sevdah), defiance (inat). Greek and Latin words came into Serbian together with English, so they translate cleanly.</p></div>`);
+}
+{ // register
+  const regs = ['slang', 'colloquial', 'formal', 'neutral', 'literary', 'archaic'].map(r => ({r, items: WORDS.filter(w => w.register === r)})).filter(x => x.items.length);
+  regs.forEach(x => x.neg = x.items.filter(w => w.valence < 5).length / x.items.length);
+  const sl = regs.find(x => x.r === 'slang');
+  pfigs.push(`<div class="pfig"><h3>${pct(sl.neg)} of slang emotion words are bad news</h3>
+  <p class="sub">Share of unpleasant words in each register.</p>
+  <div class="rows">${regs.map(x => `<span class="l">${esc(x.r)}</span><div class="bar" style="width:${x.neg * 100}%;--c:var(--c-red)"></div><span class="v">${pct(x.neg)} <small>of ${x.items.length}</small></span>`).join('')}</div>
+  <p class="stat">Slang coins words for the bummers: bedak, smor, depra, blam, frka, fras. Only ${sl.items.filter(w => w.valence >= 5).map(w => esc(w.word)).join(', ') || 'none'} is cheerful. The sample is tiny, so this is a lead rather than a result.</p></div>`);
+}
+{ // untranslatable arousal
+  const U = WORDS.filter(w => w.no_english_equivalent), T = WORDS.filter(w => !w.no_english_equivalent);
+  const p = perm(vals(U, 'arousal'), vals(T, 'arousal'));
+  const quiet = mean(vals(U, 'arousal')) < mean(vals(T, 'arousal'));
+  pfigs.push(`<div class="pfig"><h3>Untranslatable feelings run ${quiet ? 'quieter' : 'louder'}</h3>
+  <p class="sub">Arousal of words with and without an English equivalent.</p>
+  <div class="fig" style="height:150px"><svg id="pf-untr"></svg></div>
+  <p class="stat">Mean arousal ${fmt(mean(vals(U, 'arousal')))} against ${fmt(mean(vals(T, 'arousal')))} (${pText(p)}). Panic, rage and terror translate everywhere. The words English lacks are slow, lingering states: seta, žal, čama, dert, merak.</p></div>`);
+  pfigs.after.push(() => strips($('#pf-untr'), [
+    {label:'no English word', items:U, val:w => w.arousal, c:'--c-red'},
+    {label:'translatable', items:T, val:w => w.arousal, c:'--c-stone'}], 'arousal'));
+}
+$('#pgrid').innerHTML = pfigs.join('');
+pfigs.after.forEach(f => f());
+
+// ---------- idioms ----------
+const ITYPES = [['all', 'All'], ['predicative', '“It is X to me”'], ['idiom', 'Idioms'], ['verb', 'Verbs']];
+let itype = 'all';
+function renderIdioms() {
+  $('#ifilters').innerHTML = ITYPES.map(([k, l]) => `<button class="chip" type="button" data-it="${k}" style="${k === itype ? 'background:var(--ink);color:var(--bg);border-color:var(--ink)' : ''}">${l} <small style="color:inherit;opacity:.7">${k === 'all' ? EXPR.length : EXPR.filter(e => e.type === k).length}</small></button>`).join('');
+  $('#icards').innerHTML = EXPR.filter(e => itype === 'all' || e.type === itype).map(e => `<div class="icard" style="--c:${groupColor(e.family)}">
+    <b>${esc(e.expression)}</b>
+    <p class="lit"><i>literally</i> “${esc(e.literal)}”</p>
+    <p class="mean">${esc(e.english)}</p>
+    ${e.equivalence === 'none' || e.equivalence === 'partial' ? `<span class="eq">${e.equivalence === 'none' ? 'no English equivalent' : 'partly translatable'}</span>` : ''}
+  </div>`).join('');
+}
+$('#ifilters').onclick = e => { const b = e.target.closest('[data-it]'); if (b) { itype = b.dataset.it; renderIdioms(); } };
+renderIdioms();
+
+// ---------- games ----------
+const best = store.get('best', {rod:0, gde:0, koja:0});
+const saveBest = (k, v) => { if (v > best[k]) { best[k] = v; store.set('best', best); } };
+let game = 'rod', keyHandler = null;
+$('#gtabs').onclick = e => { const b = e.target.closest('[data-g]'); if (!b) return; game = b.dataset.g; document.querySelectorAll('#gtabs button').forEach(x => x.setAttribute('aria-selected', x === b)); startGame(); };
+document.addEventListener('keydown', e => { if (keyHandler && !e.target.closest('input')) keyHandler(e); });
+
+const RULE_EXC = ['ljubav', 'zavist', 'strast', 'slast', 'bojazan', 'prepast', 'kuraž'];
+function genderRule(w) {
+  const h = w.word.split(' ')[0];
+  if (h === 'bol') return 'Bol is masculine in standard Serbian, but poets and dialects make it feminine. Both count.';
+  if (RULE_EXC.includes(h)) return `Exception: ${h} ends in a consonant but is feminine. It belongs to the old i-declension, like ljubav, zavist and strast.`;
+  if (h.endsWith('ost')) return 'Nouns ending in -ost are always feminine.';
+  if (h.endsWith('a')) return 'Nouns ending in -a are feminine.';
+  if (/[oe]$/.test(h)) return 'Nouns ending in -o or -e are neuter, including every verbal noun in -nje.';
+  return 'Nouns ending in a consonant are masculine.';
+}
+
+const R = {streak:0, w:null, done:false};
+function rodNext() {
+  const pool = Math.random() < .2 ? WORDS.filter(w => RULE_EXC.includes(w.word)) : WORDS;
+  R.w = pick(pool); R.done = false; rodRender();
+}
+function rodRender(choice) {
+  const w = R.w, opts = [['m', 'muški', 'masculine', 'M'], ['f', 'ženski', 'feminine', 'Ž'], ['n', 'srednji', 'neuter', 'S']];
+  const ok = choice && (w.gender === choice || (w.gender === 'm/f' && choice !== 'n'));
+  $('#gstage').innerHTML = `<div class="stage"><div class="prompt"><small>What gender is this noun?</small><div class="big" style="--len:${ems(w.word)}">${esc(w.word)}</div><p class="gloss muted">${esc(w.english.split(';')[0])}</p>
+    <div class="score"><span>Streak <b>${R.streak}</b></span><span>Best <b>${best.rod}</b></span></div></div>
+    <div><div class="answers">${opts.map(([k, sr, en, key]) => {
+      const cls = R.done ? (w.gender === k || (w.gender === 'm/f' && k !== 'n') ? 'right' : k === choice ? 'wrong' : '') : '';
+      return `<button type="button" data-ans="${k}" class="${cls}" ${R.done ? 'disabled' : ''}><span><b>${sr}</b> <span class="muted">${en}</span></span><kbd>${key}</kbd></button>`;
+    }).join('')}</div>
+    <div class="feedback">${R.done ? `<b class="${ok ? 'ok' : 'no'}">${ok ? 'Tačno!' : 'Netačno.'}</b> ${esc(genderRule(w))}<br><button class="next" type="button" data-next>Next word ↵</button>` : '<span class="muted">Keys: M, Ž or Z, S.</span>'}</div></div></div>`;
+}
+function rodAnswer(k) {
+  if (R.done) return;
+  R.done = true;
+  const ok = R.w.gender === k || (R.w.gender === 'm/f' && k !== 'n');
+  R.streak = ok ? R.streak + 1 : 0; saveBest('rod', R.streak);
+  rodRender(k);
+}
+
+const G = {round:0, total:0, w:null, guess:null, words:[]};
+function gdeStart() { G.round = 0; G.total = 0; G.words = shuffle(UNTR).slice(0, 2).concat(shuffle(WORDS.filter(w => !w.no_english_equivalent)).slice(0, 3)); G.words = shuffle(G.words); gdeNext(); }
+function gdeNext() { G.w = G.words[G.round]; G.guess = null; gdeRender(); }
+function gdeRender() {
+  const w = G.w, finished = G.round >= 5;
+  if (finished) {
+    saveBest('gde', G.total);
+    $('#gstage').innerHTML = `<div class="stage"><div class="prompt"><small>Round over</small><div class="big">${G.total}<span class="muted" style="font-size:.4em"> / 500</span></div><p class="gloss">${G.total >= 400 ? 'You feel Serbian.' : G.total >= 250 ? 'Solid instincts.' : 'The map has surprises. Try again.'}</p><div class="score"><span>Best <b>${best.gde}</b></span></div><button class="next" type="button" data-again>Play again</button></div><div></div></div>`;
+    return;
+  }
+  const sc = G.guess ? Math.max(0, Math.round(100 - Math.hypot(G.guess.v - w.valence, G.guess.a - w.arousal) * 22)) : null;
+  $('#gstage').innerHTML = `<div class="stage"><div class="prompt"><small>Round ${G.round + 1} of 5 · where does this feeling sit?</small><div class="big" style="--len:${ems(w.word)}">${esc(w.word)}</div><p class="gloss">${esc(w.english.split(';').slice(0, 2).join(','))}</p>
+    <p class="muted" style="margin-top:10px;font-size:15px">${G.guess ? esc(w.concept) : 'Click the map: left is unpleasant, right pleasant, top intense, bottom calm.'}</p>
+    <div class="feedback">${G.guess ? `<b class="${sc >= 60 ? 'ok' : 'no'}">+${sc}</b> Its spot is valence ${fmt(w.valence)}, arousal ${fmt(w.arousal)}.<br><button class="next" type="button" data-next>${G.round === 4 ? 'See score' : 'Next word'} ↵</button>` : ''}</div>
+    <div class="score"><span>Score <b>${G.total}</b></span><span>Best <b>${best.gde}</b></span></div></div>
+    <div class="fig" id="placefig"><svg id="placesvg" aria-label="Click to place the word"></svg></div></div>`;
+  const svg = $('#placesvg');
+  const draw = () => {
+    const W = svg.clientWidth, H = svg.clientHeight; if (!W) return;
+    const {X, Y, inv, g: frameSvg} = mapFrame(W, H);
+    let g = frameSvg;
+    if (G.guess) {
+      g += `<line x1="${X(G.guess.v)}" y1="${Y(G.guess.a)}" x2="${X(w.valence)}" y2="${Y(w.arousal)}" style="stroke:var(--ink)" stroke-dasharray="4 3"/>`;
+      g += `<circle cx="${X(G.guess.v)}" cy="${Y(G.guess.a)}" r="8" fill="none" style="stroke:var(--ink)" stroke-width="3"/>`;
+      g += `<circle cx="${X(w.valence)}" cy="${Y(w.arousal)}" r="9" style="fill:${groupColor(w.family)};stroke:var(--ink)" stroke-width="2"/><text x="${X(w.valence) + 13}" y="${Y(w.arousal) + 5}" font-size="15" font-weight="700" style="fill:var(--ink)">${esc(w.word)}</text>`;
+    }
+    svg.innerHTML = g;
+    svg.onclick = e => {
+      if (G.guess) return;
+      const r = svg.getBoundingClientRect();
+      const p = inv(e.clientX - r.left, e.clientY - r.top), clamp = x => Math.min(9, Math.max(1, x));
+      const v = clamp(p.v), a = clamp(p.a);
+      G.guess = {v, a};
+      G.total += Math.max(0, Math.round(100 - Math.hypot(v - w.valence, a - w.arousal) * 22));
+      gdeRender();
+    };
+  };
+  new ResizeObserver(draw).observe(svg);
+}
+
+const K = {w:null, opts:[], done:false, right:0, asked:0, streak:0};
+function maskConcept(w) {
+  const forms = [...w.forms, w.adjective, ...String(w.verb).split(';')].map(s => String(s || '').trim()).filter(s => s.length > 2);
+  let t = esc(w.concept);
+  for (const f of forms.sort((a, b) => b.length - a.length)) t = t.replace(new RegExp(`(?<!\\p{L})${f.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?!\\p{L})`, 'giu'), '<mark>?</mark>');
+  return t;
+}
+function kojaNext() {
+  K.w = pick(WORDS.filter(w => w.concept.length > 40)); K.done = false;
+  const same = shuffle(WORDS.filter(w => w !== K.w && FAM2G[w.family] === FAM2G[K.w.family]));
+  const other = shuffle(WORDS.filter(w => w !== K.w && !same.includes(w)));
+  K.opts = shuffle([K.w, ...same.concat(other).slice(0, 3)]);
+  kojaRender();
+}
+function kojaRender(choice) {
+  const w = K.w;
+  $('#gstage').innerHTML = `<div class="stage"><div class="prompt"><small>Which Serbian word is described here?</small>
+    <p class="clue">${maskConcept(w)}</p>
+    <div class="score"><span>Correct <b>${K.right} / ${K.asked}</b></span><span>Streak <b>${K.streak}</b></span><span>Best <b>${best.koja}</b></span></div></div>
+    <div><div class="answers">${K.opts.map((o, i) => `<button type="button" data-ans="${esc(o.word)}" class="${K.done ? (o === w ? 'right' : o.word === choice ? 'wrong' : '') : ''}" ${K.done ? 'disabled' : ''}><span><b>${esc(o.word)}</b>${K.done ? ` <span class="muted">${esc(o.english.split(';')[0])}</span>` : ''}</span><kbd>${i + 1}</kbd></button>`).join('')}</div>
+    <div class="feedback">${K.done ? `<b class="${choice === w.word ? 'ok' : 'no'}">${choice === w.word ? 'Tačno!' : 'Netačno.'}</b> It was <b>${esc(w.word)}</b>, ${esc(w.english.split(';').slice(0, 2).join(','))}.<br><button class="next" type="button" data-next>Next ↵</button>` : '<span class="muted">Keys 1–4.</span>'}</div></div></div>`;
+}
+function kojaAnswer(word) {
+  if (K.done) return;
+  K.done = true; K.asked++;
+  if (word === K.w.word) { K.right++; K.streak++; saveBest('koja', K.streak); } else K.streak = 0;
+  kojaRender(word);
+}
+
+$('#gstage').addEventListener('click', e => {
+  const a = e.target.closest('[data-ans]'), n = e.target.closest('[data-next]'), again = e.target.closest('[data-again]');
+  if (game === 'rod') { if (a) rodAnswer(a.dataset.ans); if (n) rodNext(); }
+  if (game === 'gde') { if (n) { G.round++; G.round >= 5 ? gdeRender() : gdeNext(); } if (again) gdeStart(); }
+  if (game === 'koja') { if (a) kojaAnswer(a.dataset.ans); if (n) kojaNext(); }
+});
+function startGame() {
+  if (game === 'rod') {
+    R.streak = 0; rodNext();
+    keyHandler = e => { const k = e.key.toLowerCase(); const map = {m:'m', 'ž':'f', z:'f', s:'n'}; if (map[k] && !R.done && inView()) rodAnswer(map[k]); else if (e.key === 'Enter' && R.done && inView()) rodNext(); };
+  } else if (game === 'gde') {
+    gdeStart();
+    keyHandler = e => { if (e.key === 'Enter' && G.guess && inView()) { G.round++; G.round >= 5 ? gdeRender() : gdeNext(); } };
+  } else {
+    kojaNext();
+    keyHandler = e => { const i = +e.key; if (i >= 1 && i <= 4 && !K.done && inView()) kojaAnswer(K.opts[i - 1].word); else if (e.key === 'Enter' && K.done && inView()) kojaNext(); };
+  }
+}
+const inView = () => { const r = $('#gstage').getBoundingClientRect(); return r.top < innerHeight && r.bottom > 0; };
+
+// ---------- boot ----------
+findVoice();
+try { speechSynthesis.addEventListener('voiceschanged', () => { findVoice(); renderPanel(); }); } catch {}
+renderLegend();
+renderPanel();
+startGame();
+}
+</script>
+</body>
+</html>

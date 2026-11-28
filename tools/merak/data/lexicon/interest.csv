@@ -1,0 +1,8 @@
+word,gender,family,english,equivalence,register,origin,valence,arousal,adjective,verb,variants,concept
+radoznalost,f,interest,"curiosity",exact,neutral,Slavic,7.0,6.0,radoznao,,ljubopitljivost,"Curiosity (literally 'glad-to-know-ness')."
+znatiželja,f,interest,"curiosity; inquisitiveness",exact,neutral,Slavic,6.8,6.0,znatiželjan,,,"Curiosity; the wish to know."
+zainteresovanost,f,interest,"interest",exact,neutral,Latin,6.8,5.0,zainteresovan,zainteresovati se,,"Interest; engagement with something."
+fascinacija,f,interest,"fascination",exact,neutral,Latin,7.5,6.5,fasciniran,,,"Fascination."
+opčinjenost,f,interest,"enchantment; spellbound fascination",close,neutral,Slavic,7.5,6.0,opčinjen,,,"Being spellbound (literally 'bewitched')."
+očaranost,f,interest,"enchantment; being charmed",close,neutral,Slavic,8.0,5.8,očaran,,,"Being charmed and enchanted."
+zadivljenost,f,interest,"amazement; awed admiration",close,neutral,Slavic,7.8,6.5,zadivljen,,,"Amazed admiration."
