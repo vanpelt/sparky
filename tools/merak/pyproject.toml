@@ -1,5 +1,5 @@
 [project]
-name = "serbian-emotions"
+name = "merak"
 version = "0.1.0"
 description = "A hand-curated lexicon of Serbian emotion words with English glosses, valence, arousal and gender"
 requires-python = ">=3.11"

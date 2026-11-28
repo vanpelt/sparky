@@ -1,4 +1,4 @@
-# Serbian emotion lexicon
+# merak — a Serbian emotion lexicon
 
 A hand-curated dataset of Serbian emotion words (Latin script, ekavian standard)
 with English glosses, an explanation of each concept, whether English has a real
@@ -9,11 +9,28 @@ equivalent, valence, arousal, grammatical gender, register and etymological orig
 - **`data/expressions.csv`**: 56 verbs, idioms and dative "it is X to me" constructions
   (`žao mi je`, `mrsko mi je`, `pala mi je roletna`). Much Serbian emotion talk happens in these forms and not in nouns. They have no gender.
 - **`va-map.png`**: valence × arousal scatter of the nouns.
+- **`app/`**: an interactive explorer and learning tool (`index.html` + generated `data.js`).
+
+The tool is named after *merak*, the untranslatable pleasure of savoring something fully.
 
 ```bash
-uv run build.py                    # validate sources, write emotions.csv, print report
-uv run build.py --plot va-map.png  # also redraw the map
+uv run build.py                    # validate sources, write emotions.csv + app/data.js, print report
+uv run build.py --plot va-map.png  # also redraw the static map
+python3 -m http.server 8766 --directory app   # then open http://localhost:8766
 ```
+
+## The explorer (`app/`)
+
+- **Mapa (Kako si?)**: all nouns on a valence × arousal map, coloured by family, gender or origin.
+  Click a word to read it (with Serbian text-to-speech where the browser has a Serbian, Croatian or Bosnian voice), or click empty space to get the words nearest that feeling.
+- **Bez prevoda**: cards for every word without an English equivalent.
+- **Obrasci**: six findings computed from the data when the page loads, with permutation tests:
+  family sizes, gender and valence, word endings and valence, origin and translatability, register, and arousal of untranslatables.
+- **Doslovno**: the idioms and dative constructions, with literal translations.
+- **Vežbaj**: three games. *Rod* (guess the gender, and learn the ending rule and its exceptions),
+  *Gde je?* (place a word on the map, scored by distance), and *Koja reč?* (pick the word from its masked description). Best scores are stored in `localStorage`.
+
+It is a single static page with no build step. `data.js` is loaded with a plain script tag, so the page also works when opened straight from disk.
 
 ## Columns (`emotions.csv`)
 
@@ -76,4 +93,7 @@ surprise, pride, sadness, fear, anger, hostility, disgust, shame, boredom, mood.
   unpleasant/activated quadrant is the largest (92). That is the usual negativity bias in emotion vocabularies.
 - **Sadness is the richest family** (35 words), and it holds the most untranslatables
   (seta, žal, čemer, dert, muka). Most of them are low-arousal, savored or "carried" sorrows.
-- **Gender:** 64% feminine, mostly because of the productive abstract suffix `-ost`.
+- **Gender:** 64% feminine, mostly because of the productive abstract suffix `-ost`. Neuter nouns
+  are the most positive (mean valence 5.3 against 4.3, permutation p ≈ 0.01), thanks to verbal nouns
+  in `-nje` (uživanje, oduševljenje). Feminine nouns lean negative (66% unpleasant, p ≈ 0.06), but
+  the darkness sits in plain `-a` and `-nja` nouns (tuga, muka, mržnja, patnja), not in `-ost`.
