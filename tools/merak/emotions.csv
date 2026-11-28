@@ -24,6 +24,7 @@ elan,m,joy,élan; verve; vigor,false,close,7.6,6.8,neutral,French,,,,Spirited en
 entuzijazam,m,joy,enthusiasm,false,exact,7.9,7.0,neutral,Greek,entuzijastičan,,,Enthusiasm.
 nadahnuće,n,joy,inspiration,false,exact,8.0,6.5,neutral,Slavic,nadahnut,nadahnuti,inspiracija,"Inspiration; the uplifted, creative feeling of being 'breathed into' (from dah, breath)."
 zabava,f,joy,fun; amusement,false,close,7.9,6.3,neutral,Slavic,zabavan,zabavljati se,,"Fun, amusement; also the word for a party."
+motivisanost,f,joy,motivation; being motivated,false,exact,7.4,6.5,neutral,Latin,motivisan,motivisati se,motivacija,"Being motivated: an energizing urge to act toward a goal, whether it comes from within or from the people around one."
 zadovoljstvo,n,contentment,satisfaction; contentment; pleasure,false,exact,7.9,4.2,neutral,Slavic,zadovoljan,,,Satisfaction or contentment; also 'pleasure' ('sa zadovoljstvom' = with pleasure).
 ispunjenost,f,contentment,fulfillment,false,exact,8.0,3.8,neutral,Slavic,ispunjen,,,A sense of fulfillment; of a life or task feeling whole and meaningful.
 spokoj,m,contentment,serenity; tranquility; peace of mind,false,close,7.9,1.8,literary,Slavic,spokojan,,spokojstvo,Deep serenity; untroubled inner calm.
@@ -51,6 +52,7 @@ divljenje,n,love,admiration,false,exact,7.9,5.5,neutral,Slavic,,diviti se,,Admir
 poštovanje,n,love,respect; esteem,false,exact,7.3,3.5,neutral,Slavic,,poštovati,,Respect and esteem.
 zahvalnost,f,love,gratitude,false,exact,8.1,4.2,neutral,Slavic,zahvalan,zahvaliti,,Gratitude.
 poverenje,n,love,trust,false,exact,7.6,3.5,neutral,Slavic,,verovati,,Trust; confidence in someone.
+uvažavanje,n,love,appreciation; esteem; regard,false,close,7.3,3.5,formal,Slavic,,uvažavati,,"Appreciative regard: valuing someone or what they do, and showing it. Warmer than poštovanje (respect) and often used for recognizing someone's effort."
 rodoljublje,n,love,patriotism; love of country,false,close,6.8,5.5,formal,Slavic,rodoljubiv,,patriotizam,"Love of one's homeland (rod 'kin, nation' + ljubav 'love')."
 želja,f,desire,desire; wish,false,exact,6.5,6.0,neutral,Slavic,željan,želeti,,Desire or wish.
 žudnja,f,desire,craving; yearning,false,close,5.5,7.2,literary,Slavic,žudan,žudeti,,Intense craving or yearning for something one does not have.
@@ -177,6 +179,10 @@ frka,f,fear,panic; flap; scare; fuss,false,close,2.8,7.2,slang,unclear,,,,A pani
 fras,m,fear,fright; shock; freak-out,false,close,2.2,8.3,slang,German,,,,A fit of fright or shock ('uhvatio me fras' = I freaked out). Originally a word for a convulsive fit.
 zazor,m,fear,qualms; wary aversion; diffidence,true,partial,3.2,4.2,literary,Slavic,,zazirati,,"Wary reluctance; shrinking from someone or something out of fear, distaste or shame ('zazirati od nečega'). English splits this between qualms, wariness and diffidence."
 paranoja,f,fear,paranoia,false,exact,2.0,6.8,neutral,Greek,paranoičan,,,"Paranoia; colloquially, a suspicious, irrational fear of being targeted."
+preopterećenost,f,fear,overwhelm; overload,false,close,2.3,7.0,neutral,Slavic,preopterećen,,,"Being overloaded: more demands than one can cope with, to the point of not functioning well. The everyday word for feeling overwhelmed by work or obligations."
+preplavljenost,f,fear,being overwhelmed; being flooded,false,close,3.2,7.2,neutral,Slavic,preplavljen,preplaviti,,"Being flooded by a feeling or by too much at once ('preplavila me je tuga' = sadness flooded me). Usually unpleasant, but joy can flood too."
+oklevanje,n,fear,hesitation; hesitancy,false,exact,4.0,4.0,neutral,Slavic,,oklevati,,"Hesitation: slowing down or holding back from speaking, acting or deciding because it is not yet clear what to do."
+neodlučnost,f,fear,indecision; irresolution,false,close,3.5,4.5,neutral,Slavic,neodlučan,,,Indecision; wavering between options and being unable to commit to one.
 bes,m,anger,rage; fury; anger,false,close,2.0,8.5,neutral,Slavic,besan,besneti,,"Rage, fury; intense anger. The adjective besan also means rabid."
 besnilo,n,anger,fury; frenzy,false,close,1.8,8.8,neutral,Slavic,,,,Raging fury. Also the literal word for rabies.
 gnev,m,anger,wrath; ire,false,close,2.0,8.0,literary,Slavic,gnevan,gneviti se,,"Wrath; solemn, often righteous anger ('božji gnev' = the wrath of God)."
@@ -246,6 +252,8 @@ letargija,f,boredom,lethargy,false,exact,3.2,1.3,neutral,Greek,letargičan,,,Let
 bezvoljnost,f,boredom,listlessness; lack of motivation,false,close,2.8,1.8,neutral,Slavic,bezvoljan,,,Listlessness; having no will or desire to do anything.
 otupelost,f,boredom,numbness; emotional dullness,false,close,3.0,1.5,neutral,Slavic,otupeo,otupeti,,Emotional numbness; dulled feeling.
 obamrlost,f,boredom,torpor; numbness,false,close,2.8,1.4,literary,Slavic,obamro,obamreti,,"Numb torpor, as if one's feelings had died away."
+iscrpljenost,f,boredom,exhaustion; depletion,false,close,2.5,1.8,neutral,Slavic,iscrpljen,iscrpeti se,,"Exhaustion, physical or emotional; being drained to the bottom of one's reserves."
+izgorelost,f,boredom,burnout,false,close,2.0,2.2,neutral,Slavic,izgoreo,izgoreti,sagorevanje,"Burnout: lasting exhaustion, cynicism and detachment after prolonged stress, especially at work (literally 'burnt-out-ness'). In psychology it is 'sindrom sagorevanja'."
 rezignacija,f,boredom,resignation,false,exact,3.2,2.0,neutral,Latin,rezigniran,,,Resignation; having given up.
 presićenost,f,boredom,jadedness; satiety; being fed up,false,close,3.0,2.5,neutral,Slavic,presit,presititi se,zasićenost,Being sated to the point of distaste; jaded from overexposure ('presitio sam se toga' = I've had my fill of it).
 raspoloženje,n,mood,mood; good mood; spirits,false,close,6.5,4.5,neutral,Slavic,raspoložen,,,Mood. Used without a qualifier it implies a good mood ('raspoložen sam' = I'm in good spirits).
