@@ -1,0 +1,6 @@
+word,gender,family,english,equivalence,register,origin,valence,arousal,adjective,verb,variants,concept
+raspoloženje,n,mood,"mood; good mood; spirits",close,neutral,Slavic,6.5,4.5,raspoložen,,,"Mood. Used without a qualifier it implies a good mood ('raspoložen sam' = I'm in good spirits)."
+neraspoloženje,n,mood,"bad mood; low spirits",close,neutral,Slavic,3.2,3.8,neraspoložen,,,"Bad mood; being out of sorts."
+mrzovolja,f,mood,"grumpiness; peevishness; sullenness",close,neutral,Slavic,3.0,4.5,mrzovoljan,,,"Grumpy, sullen ill humor; literally 'hate-will'. A disinclination to do anything combined with irritability."
+zlovolja,f,mood,"ill humor; peevishness",close,literary,Slavic,2.8,4.6,zlovoljan,,,"A sour bad mood; literally 'evil-will'."
+volja,f,mood,"will; inclination; being in the mood",partial,neutral,Slavic,6.3,4.5,voljan,,,"Will, but in emotional use the inner inclination or being in the mood for something ('nemam volje' = I don't feel like it; 'dobre volje' = in good spirits). English needs 'will', 'mood' and 'inclination' to cover it."

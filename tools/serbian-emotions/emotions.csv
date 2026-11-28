@@ -1,0 +1,255 @@
+word,gender,family,english,no_english_equivalent,equivalence,valence,arousal,register,origin,adjective,verb,variants,concept
+radost,f,joy,joy; gladness,false,exact,8.5,6.0,neutral,Slavic,radostan,radovati se,,"Joy; a warm, buoyant gladness in response to good news or a good event. The general-purpose word for joy."
+sreća,f,joy,happiness; luck,false,exact,8.6,5.5,neutral,Slavic,srećan,,,"Happiness. The same word means luck or fortune ('imati sreće' = to be lucky), so feeling happy and being fortunate share one word."
+veselje,n,joy,merriment; cheerfulness; gaiety,false,close,8.2,6.8,neutral,Slavic,veseo,veseliti se,veselost,"Lively, outward cheerfulness, often social and festive. Also names a celebration or party, such as a wedding feast."
+vedrina,f,joy,cheerfulness; serenity; sunniness,false,close,7.6,4.0,literary,Slavic,vedar,razvedriti se,,"Clear, sunny lightness of spirit; literally the clearness of a cloudless sky. Cheerful but calm rather than excited."
+razdraganost,f,joy,glee; exhilaration; elation,false,close,8.3,7.3,neutral,Slavic,razdragan,,,"Exuberant, bubbly delight that shows on the face and in behavior; giddy joy."
+ushićenje,n,joy,elation; rapture; exhilaration,false,close,8.5,8.0,neutral,Slavic,ushićen,ushititi se,ushićenost; ushit,"Soaring, almost breathless elation or enthusiasm."
+oduševljenje,n,joy,enthusiasm; delight,false,close,8.4,7.6,neutral,Slavic,oduševljen,oduševiti se,,"Enthusiastic delight at something impressive; built on duša (soul), so roughly 'being filled with spirit'."
+zanos,m,joy,rapture; transport; elation,false,close,8.0,7.5,literary,Slavic,zanesen,zaneti se,zanesenost,"Being carried away by feeling: a rapt, absorbed state of inspiration or passion in which one loses oneself."
+ekstaza,f,joy,ecstasy,false,exact,8.6,8.8,neutral,Greek,ekstatičan,,,Ecstasy; overwhelming peak joy or rapture.
+euforija,f,joy,euphoria,false,exact,8.4,8.5,neutral,Greek,euforičan,,,"Euphoria; intense, heady elation, sometimes excessive."
+blaženstvo,n,joy,bliss; beatitude,false,exact,8.8,3.2,literary,Slavic,blažen,,,"Bliss; deep, serene happiness with religious overtones (blažen = blessed)."
+milina,f,joy,delight; sweetness; loveliness,false,close,8.3,4.0,neutral,Slavic,mio,,,"A soft, sweet feeling of delight evoked by something lovely ('milina ga je slušati' = it is a delight to listen to him)."
+uživanje,n,joy,enjoyment; pleasure,false,exact,8.3,5.0,neutral,Slavic,,uživati,,Enjoyment; savoring something pleasant.
+slast,f,joy,relish; sweetness; delight,false,close,7.8,5.0,literary,Slavic,slastan,,,The sweetness of pleasure; delicious relish ('jesti sa slašću' = to eat with relish).
+naslada,f,joy,delight; voluptuous pleasure; gloating relish,false,close,6.5,5.5,literary,Slavic,,naslađivati se,,"Savoring, indulgent delight. Sensual relish, but the verb is also used for gloating ('naslađivati se tuđom nesrećom' = to relish another's misfortune)."
+gušt,m,joy,relish; gusto; pleasure,false,close,8.2,5.8,colloquial,Italian,,guštirati,,"Zestful pleasure taken in food, music, company or simply in doing something ('to mi je gušt' = that is my kind of pleasure). From Italian gusto."
+merak,m,joy,pleasure; delight; relish; contentment,true,none,8.3,4.2,colloquial,Turkish,,,,"Deep, unhurried pleasure in life's small things (a good meal, wine, music, company) savored with full attention and a sense of being at one with the moment. Also a passionate fondness for a pastime ('imati merak za ...'). From Ottoman Turkish merak (originally 'curiosity, longing'); widely cited as a quintessential Serbian concept."
+ćef,m,joy,whim; fancy; pleasure; good mood,true,partial,7.5,4.5,colloquial,Turkish,,,ćeif; ćejf,"The pleasure of doing exactly as one fancies; a self-indulgent mood of enjoyment ('po svom ćefu' = just as one pleases). From Turkish keyif (pleasure, good mood)."
+zaigranost,f,joy,playfulness,false,close,7.8,6.2,neutral,Slavic,zaigran,,razigranost,"Playful, frisky high spirits."
+uzbuđenje,n,joy,excitement; thrill; agitation,false,close,6.8,8.0,neutral,Slavic,uzbuđen,uzbuditi se,,"Excitement: heightened arousal that can be pleasant (anticipation, thrill) or tense (agitation)."
+polet,m,joy,zest; verve; drive,false,close,7.8,6.8,neutral,Slavic,poletan,,,"Buoyant, energized zest for action; literally 'take-off, flight'."
+elan,m,joy,élan; verve; vigor,false,close,7.6,6.8,neutral,French,,,,Spirited energy and enthusiasm in tackling something.
+entuzijazam,m,joy,enthusiasm,false,exact,7.9,7.0,neutral,Greek,entuzijastičan,,,Enthusiasm.
+nadahnuće,n,joy,inspiration,false,exact,8.0,6.5,neutral,Slavic,nadahnut,nadahnuti,inspiracija,"Inspiration; the uplifted, creative feeling of being 'breathed into' (from dah, breath)."
+zabava,f,joy,fun; amusement,false,close,7.9,6.3,neutral,Slavic,zabavan,zabavljati se,,"Fun, amusement; also the word for a party."
+zadovoljstvo,n,contentment,satisfaction; contentment; pleasure,false,exact,7.9,4.2,neutral,Slavic,zadovoljan,,,Satisfaction or contentment; also 'pleasure' ('sa zadovoljstvom' = with pleasure).
+ispunjenost,f,contentment,fulfillment,false,exact,8.0,3.8,neutral,Slavic,ispunjen,,,A sense of fulfillment; of a life or task feeling whole and meaningful.
+spokoj,m,contentment,serenity; tranquility; peace of mind,false,close,7.9,1.8,literary,Slavic,spokojan,,spokojstvo,Deep serenity; untroubled inner calm.
+mir,m,contentment,peace; calm,false,exact,7.8,1.7,neutral,Slavic,miran,smiriti se,,Peace and inner calm. The same word as political 'peace'.
+smirenost,f,contentment,calmness; composure,false,exact,7.3,1.8,neutral,Slavic,smiren,smiriti se,smirenje,"Calmness and composure, especially after or despite agitation."
+opuštenost,f,contentment,relaxation; ease,false,exact,7.6,2.0,neutral,Slavic,opušten,opustiti se,,Relaxedness; being at ease and unclenched.
+olakšanje,n,contentment,relief,false,exact,7.5,3.5,neutral,Slavic,,laknuti,,Relief; the release of tension when a fear or burden lifts ('laknulo mi je' = I was relieved).
+rahatluk,m,contentment,ease; comfort; leisure,false,close,7.4,1.9,colloquial,Turkish,rahat,,,"Unhurried, comfortable ease; being free of bother and obligation. From Turkish rahat (comfort)."
+lagodnost,f,contentment,comfort; ease; coziness,false,close,7.3,2.2,neutral,Slavic,lagodan,,ugodnost,"A pleasant, cozy feeling of comfort and ease."
+bezbrižnost,f,contentment,carefreeness; insouciance,false,close,7.6,3.5,neutral,Slavic,bezbrižan,,,Carefree lightness; literally 'without-worry-ness' (bez brige).
+pomirenost,f,contentment,acceptance; reconciliation; resignation,false,close,5.0,2.0,neutral,Slavic,pomiren,pomiriti se,,"Having made peace with something (a loss, a fate, a fact), with or without lingering bitterness."
+ljubav,f,love,love,false,exact,8.8,6.5,neutral,Slavic,ljubavni,voleti,,"Love, romantic or otherwise."
+zaljubljenost,f,love,being in love; infatuation,false,close,8.3,7.3,neutral,Slavic,zaljubljen,zaljubiti se,,"The state of being in love, especially its early, infatuated phase."
+sevdah,m,love,love-longing; lovesickness; yearning,true,none,6.2,4.5,literary,Turkish,,,,"A sweet-sorrowful passion of love and longing: yearning for a beloved that mixes delight and ache. Also names the Bosnian and Balkan song tradition (sevdalinka) that expresses it. From Turkish sevda (love, passion), ultimately Arabic sawda' (black bile, melancholy)."
+simpatija,f,love,liking; fondness; crush,false,close,7.6,5.0,neutral,Greek,simpatičan,,,Liking or fondness for someone; colloquially also the person one has a crush on. A false friend: it does not mean English 'sympathy' (pity).
+naklonost,f,love,affection; fondness; goodwill,false,close,7.6,4.0,neutral,Slavic,naklonjen,,,Fond inclination toward someone; goodwill and favor (literally 'leaning toward').
+privrženost,f,love,attachment; devotion,false,close,7.4,4.0,neutral,Slavic,privržen,,,"Affectionate attachment and devotion to a person, place or cause."
+odanost,f,love,loyalty; devotion,false,close,7.3,4.2,neutral,Slavic,odan,,,Loyalty and devotion; the feeling of being given over to someone.
+nežnost,f,love,tenderness,false,exact,8.0,3.5,neutral,Slavic,nežan,,,"Tenderness; gentle, caring affection."
+toplina,f,love,warmth,false,close,8.0,3.5,neutral,Slavic,topao,,,Emotional warmth; heartfelt friendliness.
+bliskost,f,love,closeness; intimacy,false,close,7.9,4.0,neutral,Slavic,blizak,zbližiti se,,Emotional closeness between people.
+prisnost,f,love,intimacy; familiarity,false,close,7.6,4.0,literary,Slavic,prisan,,,"Intimate familiarity; the ease of long, deep acquaintance."
+obožavanje,n,love,adoration; worship,false,exact,8.2,6.8,neutral,Slavic,,obožavati,,Adoration; idolizing love (also religious worship).
+divljenje,n,love,admiration,false,exact,7.9,5.5,neutral,Slavic,,diviti se,,Admiration.
+poštovanje,n,love,respect; esteem,false,exact,7.3,3.5,neutral,Slavic,,poštovati,,Respect and esteem.
+zahvalnost,f,love,gratitude,false,exact,8.1,4.2,neutral,Slavic,zahvalan,zahvaliti,,Gratitude.
+poverenje,n,love,trust,false,exact,7.6,3.5,neutral,Slavic,,verovati,,Trust; confidence in someone.
+rodoljublje,n,love,patriotism; love of country,false,close,6.8,5.5,formal,Slavic,rodoljubiv,,patriotizam,"Love of one's homeland (rod 'kin, nation' + ljubav 'love')."
+želja,f,desire,desire; wish,false,exact,6.5,6.0,neutral,Slavic,željan,želeti,,Desire or wish.
+žudnja,f,desire,craving; yearning,false,close,5.5,7.2,literary,Slavic,žudan,žudeti,,Intense craving or yearning for something one does not have.
+čežnja,f,desire,longing; yearning,false,close,4.8,5.5,neutral,Slavic,čežnjiv,čeznuti,,Wistful longing for someone or something absent or out of reach; sweeter and sadder than žudnja.
+nostalgija,f,desire,nostalgia; homesickness,false,exact,5.0,3.5,neutral,Greek,nostalgičan,,,Nostalgia; bittersweet longing for the past or for home.
+strast,f,desire,passion,false,exact,7.0,8.5,neutral,Slavic,strastan,,,"Passion; intense, consuming feeling, whether romantic, sexual or for a pursuit."
+požuda,f,desire,lust; covetousness,false,close,4.5,8.0,literary,Slavic,požudan,,,"Lust or covetous desire, with a morally disapproving tone."
+pohota,f,desire,lechery; lust,false,close,3.8,7.8,literary,Slavic,pohotan,,,Lechery; base sexual desire. More pejorative than požuda.
+napaljenost,f,desire,horniness; being fired up,false,close,5.8,8.0,slang,Slavic,napaljen,napaliti se,,"Slang: sexual arousal, or more broadly being hyped up and raring to go (literally 'set alight')."
+privlačnost,f,desire,attraction,false,exact,7.6,6.0,neutral,Slavic,privlačan,privlačiti,,Attraction; the pull toward someone or something.
+prohtev,m,desire,craving; whim; appetite,false,close,6.0,5.5,neutral,Slavic,,prohteti se,,A sudden craving or wish ('prohtelo mi se' = I suddenly felt like it).
+hir,m,desire,whim; caprice,false,exact,5.8,5.0,neutral,unclear,hirovit,,,"A whim; a capricious, passing desire."
+žar,m,desire,ardor; fervor; zeal,false,close,7.0,7.8,literary,Slavic,žarki,,,"Ardor; burning fervor (literally 'embers, glow'), for a cause, a person or a task."
+saosećanje,n,compassion,compassion; sympathy,false,exact,6.8,4.2,neutral,Slavic,saosećajan,saosećati,,"Compassion; literally 'co-feeling', feeling together with someone."
+samilost,f,compassion,compassion; pity; mercy,false,close,6.5,3.8,literary,Slavic,samilostan,,,Compassionate pity; warm mercy toward someone who is suffering.
+sažaljenje,n,compassion,pity,false,exact,4.5,3.5,neutral,Slavic,,sažaljevati,,Pity; can carry condescension.
+milosrđe,n,compassion,mercy; charity,false,close,7.0,3.5,formal,Slavic,milosrdan,,,Mercy and charitable compassion (literally 'dear-heartedness').
+empatija,f,compassion,empathy,false,exact,7.0,4.0,neutral,Greek,empatičan,,,Empathy.
+saučešće,n,compassion,condolence; sympathy,false,exact,4.8,3.2,formal,Slavic,,,,Sympathy for the bereaved; the word used in offering condolences ('primite moje saučešće').
+ganuće,n,compassion,being moved; being touched,false,close,7.2,5.5,literary,Slavic,ganut,ganuti se,ganutost; dirnutost,"The feeling of being deeply moved or touched, often to tears."
+raznežnost,f,compassion,tenderheartedness; being moved to tenderness,true,partial,7.3,4.0,neutral,Slavic,raznežen,raznežiti se,,"Being melted into tenderness: a soft, sentimental, slightly teary affection (at a baby, an old song, a reunion). English needs a phrase."
+radoznalost,f,interest,curiosity,false,exact,7.0,6.0,neutral,Slavic,radoznao,,ljubopitljivost,Curiosity (literally 'glad-to-know-ness').
+znatiželja,f,interest,curiosity; inquisitiveness,false,exact,6.8,6.0,neutral,Slavic,znatiželjan,,,Curiosity; the wish to know.
+zainteresovanost,f,interest,interest,false,exact,6.8,5.0,neutral,Latin,zainteresovan,zainteresovati se,,Interest; engagement with something.
+fascinacija,f,interest,fascination,false,exact,7.5,6.5,neutral,Latin,fasciniran,,,Fascination.
+opčinjenost,f,interest,enchantment; spellbound fascination,false,close,7.5,6.0,neutral,Slavic,opčinjen,,,Being spellbound (literally 'bewitched').
+očaranost,f,interest,enchantment; being charmed,false,close,8.0,5.8,neutral,Slavic,očaran,,,Being charmed and enchanted.
+zadivljenost,f,interest,amazement; awed admiration,false,close,7.8,6.5,neutral,Slavic,zadivljen,,,Amazed admiration.
+nada,f,anticipation,hope,false,exact,7.5,5.0,neutral,Slavic,,nadati se,,Hope.
+optimizam,m,anticipation,optimism,false,exact,7.6,5.0,neutral,Latin,optimističan,,,Optimism.
+pesimizam,m,anticipation,pessimism,false,exact,3.0,3.5,neutral,Latin,pesimističan,,,Pessimism.
+iščekivanje,n,anticipation,anticipation; expectancy,false,exact,6.0,6.5,neutral,Slavic,,iščekivati,,Anticipation; expectant waiting.
+radovanje,n,anticipation,joyful anticipation; looking forward,true,partial,8.0,6.0,neutral,Slavic,,radovati se,,"Joy taken in something ahead. 'Radujem se' covers both 'I'm glad' and 'I'm looking forward to it', with no single English equivalent."
+nestrpljenje,n,anticipation,impatience,false,exact,3.8,7.0,neutral,Slavic,nestrpljiv,,nestrpljivost,Impatience.
+iznenađenje,n,surprise,surprise,false,exact,6.5,7.0,neutral,Slavic,iznenađen,iznenaditi se,,Surprise.
+čuđenje,n,surprise,wonder; astonishment; puzzlement,false,close,5.5,5.5,neutral,Slavic,začuđen,čuditi se,začuđenost,Wondering astonishment; marveling or puzzling at something.
+zapanjenost,f,surprise,astonishment; amazement,false,close,5.0,7.0,neutral,Slavic,zapanjen,zapanjiti se,,Stunned astonishment.
+zaprepašćenje,n,surprise,dismay; consternation,false,close,3.0,7.5,neutral,Slavic,zaprepašćen,zaprepastiti se,,Shocked dismay.
+šok,m,surprise,shock,false,exact,2.8,8.2,neutral,French,šokiran,,,Shock.
+neverica,f,surprise,disbelief; incredulity,false,exact,4.0,5.5,neutral,Slavic,,,,Disbelief ('gledati u neverici' = to stare in disbelief).
+zatečenost,f,surprise,being taken aback; being caught off guard,true,partial,4.2,6.0,neutral,Slavic,zatečen,,,Being caught off guard: flustered by something unexpected and not knowing how to react. English has only phrases ('taken aback') or the narrower 'nonplussed'.
+zabezeknutost,f,surprise,flabbergastedness; being dumbstruck,false,close,4.5,6.8,colloquial,Slavic,zabezeknut,,,Being flabbergasted; gaping in dumbfounded surprise.
+zgranutost,f,surprise,startled astonishment; dismay,false,close,3.8,7.0,neutral,Slavic,zgranut,zgranuti se,,"Startled, dismayed astonishment."
+strahopoštovanje,n,surprise,awe; reverence,false,exact,6.8,6.0,literary,Slavic,,,,Awe; reverence tinged with fear (literally 'fear-respect').
+zbunjenost,f,surprise,confusion; bewilderment,false,exact,4.0,5.0,neutral,Slavic,zbunjen,zbuniti se,,Confusion; bewilderment.
+smetenost,f,surprise,flusteredness; befuddlement,false,close,4.0,5.0,neutral,Slavic,smeten,,,Flustered befuddlement; scatterbrained confusion.
+pometenost,f,surprise,disorientation; confusion,false,close,3.5,5.0,neutral,Slavic,pometen,,,"Disoriented, scrambled confusion."
+pogubljenost,f,surprise,disorientation; feeling lost,false,close,3.3,4.5,colloquial,Slavic,pogubljen,,,"Colloquial for feeling lost, scattered and out of it ('skroz sam pogubljen' = I'm totally all over the place)."
+ponos,m,pride,pride,false,exact,7.5,6.0,neutral,Slavic,ponosan,ponositi se,,"Pride, in the positive sense."
+gordost,f,pride,pride; haughtiness,false,close,5.5,5.5,literary,Slavic,gord,,,"Proud dignity, shading into haughtiness."
+oholost,f,pride,arrogance; hubris,false,close,3.5,5.5,neutral,Slavic,ohol,,,Arrogant pride; hubris.
+taština,f,pride,vanity,false,exact,4.0,4.5,neutral,Slavic,tašt,,,Vanity.
+trijumf,m,pride,triumph,false,exact,8.2,8.0,neutral,Latin,trijumfalan,trijumfovati,,Triumph.
+likovanje,n,pride,gloating; exultation,false,close,5.5,7.0,neutral,Slavic,,likovati,,Gloating exultation over a victory or an enemy's fall.
+zadovoljština,f,pride,satisfaction; redress; vindication,true,partial,6.5,5.5,neutral,Slavic,,,,The satisfaction of having a wrong redressed or avenged. English 'satisfaction' had this sense (as in demanding satisfaction in a duel) but it is now archaic.
+samopouzdanje,n,pride,self-confidence,false,exact,7.5,5.5,neutral,Slavic,samopouzdan,,,Self-confidence.
+sigurnost,f,pride,security; confidence; certainty,false,close,7.3,3.5,neutral,Slavic,siguran,,,Feeling secure and sure of oneself.
+hrabrost,f,pride,courage; bravery,false,exact,7.5,6.5,neutral,Slavic,hrabar,ohrabriti se,,Courage.
+smelost,f,pride,boldness; daring,false,close,7.0,7.0,neutral,Slavic,smeo,,,"Boldness, daring."
+odvažnost,f,pride,daring; audacity,false,close,7.0,7.0,literary,Slavic,odvažan,odvažiti se,,Daring resolve to take a risk.
+kuraž,f,pride,courage; nerve; pluck,false,close,7.2,6.8,colloquial,French,kuražan,,,"Courage, nerve, pluck. From French courage."
+srčanost,f,pride,spiritedness; gallantry,false,close,7.3,7.0,literary,Slavic,srčan,,,"Spirited, wholehearted courage (from srce, heart)."
+tuga,f,sadness,sadness; sorrow,false,exact,2.0,3.3,neutral,Slavic,tužan,tugovati,,Sadness or sorrow; the general word.
+žalost,f,sadness,grief; sorrow,false,close,1.8,3.5,neutral,Slavic,žalostan,žaliti,,"Grief and sorrow, especially over a loss or death. Also in set phrases ('na žalost' = unfortunately)."
+seta,f,sadness,wistfulness; gentle melancholy,true,partial,4.0,2.3,literary,Slavic,setan,,sjeta,"A quiet, gentle melancholy: a soft, almost pleasant sadness tinged with longing or memory, evoked by autumn, dusk or music. Gentler and more aesthetic than tuga. 'Wistfulness' is the nearest English word but misses its tender, savored quality."
+melanholija,f,sadness,melancholy,false,exact,3.3,2.5,neutral,Greek,melanholičan,,,"Melancholy; pensive, lingering sadness."
+potištenost,f,sadness,dejection; despondency,false,close,2.2,2.2,neutral,Slavic,potišten,,,Dejection; being pressed down by sadness.
+utučenost,f,sadness,despondency; dejection,false,close,2.0,2.4,neutral,Slavic,utučen,,,Despondency; being crushed down in spirit.
+snuždenost,f,sadness,glumness; downheartedness,false,close,3.0,2.5,colloquial,Slavic,snužden,,,"Mopey, visibly low spirits; gloomy downheartedness."
+pokunjenost,f,sadness,crestfallenness,false,close,2.8,2.3,neutral,Slavic,pokunjen,,,Being crestfallen; head hanging after a disappointment or a scolding.
+klonulost,f,sadness,dispiritedness; despondent weariness,false,close,2.4,1.9,literary,Slavic,klonuo,klonuti,,Despondent exhaustion; having one's spirit droop and give way.
+malodušnost,f,sadness,faintheartedness; discouragement,false,close,2.6,2.6,literary,Slavic,malodušan,,,Loss of heart; discouraged faintheartedness (literally 'small-souledness').
+depresija,f,sadness,depression,false,exact,1.6,2.3,neutral,Latin,depresivan,,,"Depression, clinical or loosely a deep low mood."
+depra,f,sadness,the blues; a funk,false,close,2.5,2.4,slang,Latin,,,,"Slang clipping of depresija: feeling down, in a funk ('uhvatila me depra')."
+bedak,m,sadness,bummer; downer; the blues,false,close,2.6,3.0,slang,English,,,bed,Slang for a bummed-out feeling or a depressing situation ('kakav bedak' = what a bummer; 'u bedu sam' = I'm down). From English 'bad'.
+očaj,m,sadness,despair,false,exact,1.3,6.5,neutral,Slavic,očajan,očajavati,očajanje,"Despair; utter loss of hope, often agitated and desperate."
+beznađe,n,sadness,hopelessness,false,exact,1.4,2.8,neutral,Slavic,beznadežan,,,Hopelessness (literally 'without hope').
+jad,m,sadness,misery; woe,false,close,1.8,4.2,neutral,Slavic,jadan,jadikovati,,"Misery and woe; a wretched, aching sorrow ('jad i čemer'). The adjective jadan also means 'poor, pitiful'."
+čemer,m,sadness,bitter sorrow; bitterness; gall,true,partial,1.8,4.0,literary,Slavic,čemeran,,,"Bitter, poisonous sorrow; grief experienced as bitterness in the mouth and heart (the word originally meant poison or gall)."
+dert,m,sadness,sorrow; heartache; burden; trouble,true,none,2.3,4.0,colloquial,Turkish,,,,"A deep, long-carried sorrow or heartache; a burden of trouble that one nurses, sings about in kafana songs and drowns in drink. It is sorrow treated as something one owns and lives with. From Turkish dert (pain, trouble)."
+kahar,m,sadness,grief; anguish,false,close,1.9,4.2,archaic,Turkish,,,,"Heavy grief and anguish, mostly in folk songs and older writing. From Turkish kahır (oppression, grief)."
+patnja,f,sadness,suffering,false,exact,1.5,5.0,neutral,Slavic,,patiti,,"Suffering, emotional or physical. The verb also means pining ('patiti za nekim')."
+bol,m/f,sadness,pain; ache; heartache,false,close,1.6,5.5,neutral,Slavic,bolan,boleti,,"Pain; in emotional use, heartache ('bol u duši'). Masculine in standard Serbian, feminine in poetic and dialect use."
+muka,f,sadness,anguish; torment; nausea,true,partial,1.8,5.5,neutral,Slavic,mučan,mučiti se,,"Torment, anguish and hardship, but also nausea ('muka mi je' = I feel sick, or I am sick of it). Spans physical and emotional distress in a way no single English word does."
+žal,m,sadness,wistful regret; lament for what is lost,true,partial,3.0,3.2,literary,Slavic,,žaliti,,"An aching, wistful regret and longing for something gone: youth, a lost love, past times ('žal za mladost'). Sorrow and nostalgia fused into one word."
+povređenost,f,sadness,hurt; feeling hurt,false,close,2.0,4.5,neutral,Slavic,povređen,,,Emotional hurt from someone's words or actions.
+napuštenost,f,sadness,abandonment; forsakenness,false,close,1.8,3.5,neutral,Slavic,napušten,,,Feeling abandoned or forsaken.
+odbačenost,f,sadness,rejection,false,close,1.8,4.0,neutral,Slavic,odbačen,,,Feeling rejected and cast aside.
+usamljenost,f,sadness,loneliness,false,exact,2.0,2.8,neutral,Slavic,usamljen,,,Loneliness.
+razočaranje,n,sadness,disappointment; disillusionment,false,exact,2.3,4.5,neutral,Slavic,razočaran,razočarati se,razočaranost,Disappointment; also disillusionment (literally 'dis-enchantment').
+ožalošćenost,f,sadness,bereavement; grief,false,close,1.6,3.2,formal,Slavic,ožalošćen,,,The state of grieving; being bereaved.
+žalovanje,n,sadness,mourning,false,exact,1.8,3.0,neutral,Slavic,,žaliti,,Mourning; the period and practice of grief after a death.
+neutešnost,f,sadness,inconsolability,false,exact,1.4,5.0,literary,Slavic,neutešan,,,Inconsolable grief.
+skrhanost,f,sadness,heartbrokenness; being crushed,false,close,1.5,3.8,neutral,Slavic,skrhan,,,Being crushed or broken by grief or disappointment ('skrhan bolom').
+shrvanost,f,sadness,devastation; being overwhelmed,false,close,1.4,4.0,neutral,Slavic,shrvan,shrvati,,"Being devastated; felled by grief, illness or misfortune."
+slomljenost,f,sadness,brokenness,false,close,1.6,3.0,neutral,Slavic,slomljen,,,Feeling broken; emotionally shattered.
+samosažaljenje,n,sadness,self-pity,false,exact,2.8,3.5,neutral,Slavic,,,,Self-pity.
+strah,m,fear,fear,false,exact,1.9,7.5,neutral,Slavic,,plašiti se; bojati se,,Fear; the general word.
+bojazan,f,fear,apprehension; misgiving,false,close,3.0,5.0,formal,Slavic,,bojati se,,Apprehension; a fear that something bad may happen ('postoji bojazan da ...').
+strepnja,f,fear,apprehension; anxious dread,false,close,2.5,6.0,neutral,Slavic,,strepeti,,"Anxious apprehension, typically on someone else's behalf ('strepeti za dete' = to fear for one's child)."
+zebnja,f,fear,dread; foreboding; trepidation,false,close,2.4,5.5,literary,Slavic,,,,"A cold, nagging foreboding; dread. Related to zepsti (to feel cold)."
+teskoba,f,fear,anguish; angst; oppressive anxiety,true,partial,2.0,5.0,literary,Slavic,teskoban,,,"Oppressive anxiety felt as tightness or cramping in the chest (from tesno, 'tight, cramped'); existential angst. English 'anxiety' loses the bodily narrowness."
+anksioznost,f,fear,anxiety,false,exact,2.2,6.5,neutral,Latin,anksiozan,,,Anxiety; a psychological term now in common use.
+nespokoj,m,fear,disquiet; unease,false,close,2.8,5.0,literary,Slavic,nespokojan,,,Disquiet; a lack of peace of mind.
+nemir,m,fear,restlessness; unease; agitation,false,close,3.0,6.2,neutral,Slavic,nemiran,,,Restlessness; inner agitation and unease.
+uznemirenost,f,fear,agitation; distress; being upset,false,close,2.5,6.5,neutral,Slavic,uznemiren,uznemiriti se,,Agitation; having one's peace of mind disturbed.
+briga,f,fear,worry; care,false,close,3.0,5.0,neutral,Slavic,brižan,brinuti se,,"Worry; also 'care' for someone ('brinuti o' = to take care of, 'brinuti se' = to worry). 'Baš me briga' = I couldn't care less."
+zabrinutost,f,fear,concern; worry,false,exact,2.8,5.2,neutral,Slavic,zabrinut,zabrinuti se,,Worried concern.
+sekiracija,f,fear,fretting; worry; stress,false,close,2.8,5.8,colloquial,Italian,,sekirati se,sekiranje,"Fretting and getting worked up over problems; anxious, irritated worrying ('ne sekiraj se' = don't fret). From Italian seccare (to bother)."
+nervoza,f,fear,nervousness; edginess; irritability,false,close,2.8,6.8,neutral,Latin,nervozan,nervirati se,,Nervousness and edginess. In Serbian it leans toward irritation as much as toward anxiety.
+stres,m,fear,stress,false,exact,2.5,7.0,neutral,English,stresan,,,Stress.
+napetost,f,fear,tension; suspense,false,close,3.2,7.0,neutral,Slavic,napet,,,Tension; also suspense ('napet film' = a suspenseful film).
+neizvesnost,f,fear,uncertainty; suspense,false,close,3.0,5.5,neutral,Slavic,neizvestan,,,The anxious feeling of not knowing how things will turn out.
+nesigurnost,f,fear,insecurity; uncertainty; self-doubt,false,close,3.0,5.0,neutral,Slavic,nesiguran,,,Insecurity and self-doubt; feeling unsure of oneself or one's footing.
+panika,f,fear,panic,false,exact,1.8,8.8,neutral,Greek,paničan,paničiti,,Panic.
+užas,m,fear,horror; terror,false,exact,1.4,8.4,neutral,Slavic,užasan,užasnuti se,,Horror; also an exclamation ('užas!' = how awful!).
+groza,f,fear,dread; horror,false,close,1.5,8.0,neutral,Slavic,grozan,zgroziti se,,Horror and dread that make one shudder.
+strava,f,fear,terror; horror,false,close,1.4,8.6,neutral,Slavic,stravičan,,,Sheer terror; horror films are 'filmovi strave'.
+jeza,f,fear,shiver; chill; the creeps,false,close,2.8,6.5,neutral,Slavic,jezovit,naježiti se,,A shiver of fear or eeriness down the spine; the creeps. Also the goosebumps one gets from music or cold.
+prepast,f,fear,fright; terror,false,close,1.8,8.0,literary,Slavic,,prepasti se,,Sudden fright or terror.
+uplašenost,f,fear,fright; being scared,false,exact,2.2,6.8,neutral,Slavic,uplašen,uplašiti se,preplašenost,The state of being frightened.
+trema,f,fear,stage fright; jitters,false,close,3.0,6.8,neutral,Italian,,,,"Nervous jitters before a performance, exam or important moment."
+frka,f,fear,panic; flap; scare; fuss,false,close,2.8,7.2,slang,unclear,,,,A panicky fuss or scare and the rush around it ('frka me je' = I'm scared; 'bila je frka' = it was chaos).
+fras,m,fear,fright; shock; freak-out,false,close,2.2,8.3,slang,German,,,,A fit of fright or shock ('uhvatio me fras' = I freaked out). Originally a word for a convulsive fit.
+zazor,m,fear,qualms; wary aversion; diffidence,true,partial,3.2,4.2,literary,Slavic,,zazirati,,"Wary reluctance; shrinking from someone or something out of fear, distaste or shame ('zazirati od nečega'). English splits this between qualms, wariness and diffidence."
+paranoja,f,fear,paranoia,false,exact,2.0,6.8,neutral,Greek,paranoičan,,,"Paranoia; colloquially, a suspicious, irrational fear of being targeted."
+bes,m,anger,rage; fury; anger,false,close,2.0,8.5,neutral,Slavic,besan,besneti,,"Rage, fury; intense anger. The adjective besan also means rabid."
+besnilo,n,anger,fury; frenzy,false,close,1.8,8.8,neutral,Slavic,,,,Raging fury. Also the literal word for rabies.
+gnev,m,anger,wrath; ire,false,close,2.0,8.0,literary,Slavic,gnevan,gneviti se,,"Wrath; solemn, often righteous anger ('božji gnev' = the wrath of God)."
+srdžba,f,anger,anger; wrath,false,close,2.2,7.6,literary,Slavic,srdit,srditi se,,"Anger, wrath. Etymologically linked to srce (heart)."
+jarost,f,anger,fury; rage,false,close,1.8,8.8,literary,Slavic,,,,"Furious, seething rage."
+pomama,f,anger,frenzy; craze; mania,false,close,4.0,9.0,neutral,Slavic,pomaman,,,"A wild frenzy of rage, but also of enthusiasm ('pomama za kartama' = a frenzy for tickets)."
+ljutnja,f,anger,anger; annoyance,false,close,2.5,6.8,neutral,Slavic,ljut,ljutiti se,,Anger in the everyday sense. The adjective ljut also means hot or spicy.
+iznerviranost,f,anger,irritation; exasperation,false,close,2.6,6.6,colloquial,Latin,iznerviran,iznervirati se,,Being exasperated: fed up and irritated.
+razdraženost,f,anger,irritation; vexation,false,close,2.8,6.5,neutral,Slavic,razdražen,,,Irritation; being riled or provoked.
+frustracija,f,anger,frustration,false,exact,2.5,6.5,neutral,Latin,frustriran,,,Frustration.
+ogorčenje,n,anger,indignation; outrage,false,close,2.2,7.0,neutral,Slavic,ogorčen,,,Indignation; bitter outrage at an injustice.
+ogorčenost,f,anger,bitterness; embitterment,false,close,2.2,5.0,neutral,Slavic,ogorčen,,,Lasting embitterment built up from grievances.
+gorčina,f,anger,bitterness,false,exact,2.4,4.5,neutral,Slavic,gorak,,,"Bitterness, of taste and of feeling."
+ozlojeđenost,f,anger,resentment; exasperation,false,close,2.4,5.8,neutral,Slavic,ozlojeđen,,,"Resentful, wounded irritation; being galled."
+kivnost,f,anger,grudge; resentment,false,close,2.4,5.2,neutral,Slavic,kivan,,,Holding a grudge; resentful anger toward someone ('biti kivan na nekoga').
+negodovanje,n,anger,disapproval; indignation; displeasure,false,close,3.0,5.5,formal,Slavic,,negodovati,,Voiced displeasure or indignant disapproval.
+nezadovoljstvo,n,anger,dissatisfaction; discontent,false,exact,3.0,4.8,neutral,Slavic,nezadovoljan,,,"Dissatisfaction, discontent."
+revolt,m,anger,revolt; outrage,false,close,2.8,7.5,neutral,French,revoltiran,,,Indignant revolt; outrage that makes one want to rebel.
+jed,m,anger,bile; vexation; galled spite,true,partial,2.2,6.5,literary,Slavic,,jediti se,,"Galling anger, literally 'bile'; the bitter, stewing vexation of being provoked. 'Jediti se' = to fume, to eat oneself up with spite."
+uvređenost,f,anger,offense; feeling insulted,false,close,2.5,5.5,neutral,Slavic,uvređen,uvrediti se,,Feeling offended or insulted.
+nadurenost,f,anger,sulkiness; pouting,false,close,3.2,4.0,colloquial,Slavic,naduren,duriti se,durenje,"Sulky, pouting offense; the silent treatment."
+prkos,m,anger,defiance,false,close,4.5,6.5,neutral,Slavic,prkosan,prkositi,,"Defiance; stubborn, proud refusal to submit."
+mržnja,f,hostility,hatred; hate,false,exact,1.5,7.5,neutral,Slavic,,mrzeti,,Hatred.
+omraza,f,hostility,enmity; animosity,false,close,1.8,6.0,literary,Slavic,omražen,omrznuti,,Enmity; ill will between people.
+prezir,m,hostility,contempt; scorn,false,exact,2.2,5.5,neutral,Slavic,,prezirati,,Contempt; looking down on someone.
+netrpeljivost,f,hostility,intolerance; animosity,false,close,2.4,5.5,neutral,Slavic,netrpeljiv,,,Intolerant animosity; being unable to stand someone.
+antipatija,f,hostility,antipathy; dislike,false,exact,2.8,4.5,neutral,Greek,antipatičan,,,Antipathy; dislike.
+zavist,f,hostility,envy,false,exact,2.4,5.8,neutral,Slavic,zavidan,zavideti,,Envy.
+jal,m,hostility,begrudging envy; malicious envy,true,partial,1.9,5.8,colloquial,unclear,,,,"Corrosive, begrudging envy: resenting another's good fortune and wishing it gone, rather than wanting it for oneself. Captured by the proverbial wish not for a cow of one's own but for the neighbor's cow to die."
+ljubomora,f,hostility,jealousy,false,exact,2.2,7.0,neutral,Slavic,ljubomoran,,,"Jealousy, especially in love (literally 'love-torment')."
+zluradost,f,hostility,schadenfreude; gloating,false,close,4.0,5.5,neutral,Slavic,zlurad,,,"Pleasure at another's misfortune (literally 'evil-gladness'); the native counterpart of German Schadenfreude, which English borrowed."
+pakost,f,hostility,spite; malice,false,close,2.2,5.8,neutral,Slavic,pakostan,pakostiti,,Spiteful malice; a petty urge to make trouble for someone.
+zloba,f,hostility,malice; ill will,false,exact,1.8,6.0,neutral,Slavic,zloban,,,Malice; ill will.
+pizma,f,hostility,grudge; rancor,false,close,2.2,5.5,colloquial,Greek,,,,"A long-nursed grudge or rancor against someone ('imati pizmu na nekoga'). From Greek peisma (obstinacy), probably via Turkish."
+osvetoljubivost,f,hostility,vindictiveness; vengefulness,false,exact,2.0,7.0,neutral,Slavic,osvetoljubiv,,,Vindictiveness; the desire for revenge.
+inat,m,hostility,spite; defiance; stubbornness,true,none,4.0,6.5,colloquial,Turkish,inatljiv,inatiti se,,"Proud, stubborn defiance: doing (or refusing to do) something precisely to spite someone, even at one's own cost. Treated as a national trait, sometimes a vice and sometimes a source of resilience. From Turkish inat (obstinacy), Arabic 'inad."
+gađenje,n,disgust,disgust; revulsion,false,exact,1.8,5.8,neutral,Slavic,gadan,gaditi se,,"Disgust, revulsion ('gadi mi se' = it disgusts me)."
+gnušanje,n,disgust,abhorrence; loathing,false,close,1.8,6.0,literary,Slavic,gnusan,gnušati se,,"Abhorrence; loathing disgust, often moral."
+zgražavanje,n,disgust,moral outrage; being appalled,false,close,2.0,6.5,neutral,Slavic,zgrožen,zgražavati se,zgroženost,Being appalled; outraged moral disgust at something shocking.
+odvratnost,f,disgust,repulsion; revulsion,false,close,1.8,5.5,neutral,Slavic,odvratan,,,Repulsiveness and the revulsion it causes.
+odbojnost,f,disgust,aversion; repulsion,false,close,2.6,4.5,neutral,Slavic,odbojan,,,Repelled aversion toward someone or something.
+averzija,f,disgust,aversion,false,exact,2.6,4.8,neutral,Latin,,,,Aversion.
+mučnina,f,disgust,nausea; queasiness,false,close,2.0,4.5,neutral,Slavic,mučan,,,"Nausea, physical or emotional; a sickened feeling."
+stid,m,shame,shame,false,exact,2.3,5.0,neutral,Slavic,stidljiv,stideti se,,Shame; the inner feeling of being exposed.
+sramota,f,shame,shame; disgrace,false,close,2.0,5.8,neutral,Slavic,sramotan,sramotiti,,Shame as both feeling and disgrace ('sramota me je' = I'm ashamed or embarrassed; 'sramota!' = shame on you).
+posramljenost,f,shame,embarrassment; abashment,false,close,2.5,5.2,neutral,Slavic,posramljen,,,Being abashed or put to shame.
+postiđenost,f,shame,sheepishness; abashment,false,close,2.6,4.8,neutral,Slavic,postiđen,postideti se,,"Abashed, sheepish shame."
+osramoćenost,f,shame,disgrace; humiliation,false,close,1.8,5.5,neutral,Slavic,osramoćen,osramotiti se,,Having been publicly disgraced.
+poniženje,n,shame,humiliation,false,exact,1.6,6.0,neutral,Slavic,ponižen,,poniženost,Humiliation.
+blam,m,shame,embarrassment; cringe,false,close,2.8,5.8,slang,German,blamiran,blamirati se,,"An embarrassing, cringe-worthy moment ('kakav blam' = how embarrassing). From German Blamage."
+bruka,f,shame,disgrace; scandal; public shame,false,close,2.0,6.0,colloquial,unclear,,obrukati se,,Public disgrace or scandal that brings shame ('bruka i sramota').
+nelagoda,f,shame,unease; discomfort; awkwardness,false,close,3.0,4.5,neutral,Slavic,,,nelagodnost,"Unease; an uncomfortable, awkward feeling."
+neprijatnost,f,shame,awkwardness; embarrassment,false,close,3.0,4.5,neutral,Slavic,neprijatan,,,Awkward discomfort ('neprijatno mi je' = I feel awkward).
+snebivanje,n,shame,bashful demurring; coy hesitation,true,none,4.5,4.0,neutral,Slavic,,snebivati se,,"Shy, polite hesitation: demurring out of modesty, bashfulness or wonder, typically when offered something one actually wants (a gift, a second helping) or faced with something astonishing."
+krivica,f,shame,guilt,false,exact,2.0,5.2,neutral,Slavic,kriv,,,"Guilt; also 'fault, blame'."
+griža savesti,f,shame,pangs of conscience; remorse,false,close,2.2,5.5,neutral,Slavic,,,,Pangs of conscience; literally 'the gnawing of the conscience'.
+kajanje,n,shame,remorse; regret,false,exact,2.4,4.8,neutral,Slavic,,kajati se,,Remorse; regret over one's own act.
+žaljenje,n,shame,regret,false,exact,2.8,3.8,neutral,Slavic,,žaliti,,Regret.
+pokajanje,n,shame,repentance; penitence,false,close,4.0,4.0,formal,Slavic,pokajnički,pokajati se,,Repentance; a religious or moral turning away from wrongdoing.
+skrušenost,f,shame,contrition,false,exact,3.5,3.0,literary,Slavic,skrušen,,,"Contrition; humbled, penitent sorrow."
+dosada,f,boredom,boredom,false,exact,3.0,2.0,neutral,Slavic,dosadan,dosađivati se,,Boredom.
+smor,m,boredom,drag; bore; boredom,false,close,3.0,2.0,slang,Slavic,smoren,smarati,,"Slang for a boring, draining thing or feeling ('kakav smor' = what a drag; 'smoren sam' = I'm bored or worn out)."
+čama,f,boredom,stagnant ennui; dreary torpor,true,partial,2.5,1.6,literary,Slavic,,čamiti,čamotinja,"The heavy, stagnant tedium of a life going nowhere; languishing in a dull provincial place where nothing happens. A recurring theme in Serbian literature. 'Ennui' captures the boredom but not the sense of being stuck and wasting away."
+apatija,f,boredom,apathy,false,exact,3.0,1.5,neutral,Greek,apatičan,,,Apathy.
+ravnodušnost,f,boredom,indifference,false,exact,4.2,1.5,neutral,Slavic,ravnodušan,,nezainteresovanost,Indifference (literally 'even-souledness').
+letargija,f,boredom,lethargy,false,exact,3.2,1.3,neutral,Greek,letargičan,,,Lethargy.
+bezvoljnost,f,boredom,listlessness; lack of motivation,false,close,2.8,1.8,neutral,Slavic,bezvoljan,,,Listlessness; having no will or desire to do anything.
+otupelost,f,boredom,numbness; emotional dullness,false,close,3.0,1.5,neutral,Slavic,otupeo,otupeti,,Emotional numbness; dulled feeling.
+obamrlost,f,boredom,torpor; numbness,false,close,2.8,1.4,literary,Slavic,obamro,obamreti,,"Numb torpor, as if one's feelings had died away."
+rezignacija,f,boredom,resignation,false,exact,3.2,2.0,neutral,Latin,rezigniran,,,Resignation; having given up.
+presićenost,f,boredom,jadedness; satiety; being fed up,false,close,3.0,2.5,neutral,Slavic,presit,presititi se,zasićenost,Being sated to the point of distaste; jaded from overexposure ('presitio sam se toga' = I've had my fill of it).
+raspoloženje,n,mood,mood; good mood; spirits,false,close,6.5,4.5,neutral,Slavic,raspoložen,,,Mood. Used without a qualifier it implies a good mood ('raspoložen sam' = I'm in good spirits).
+neraspoloženje,n,mood,bad mood; low spirits,false,close,3.2,3.8,neutral,Slavic,neraspoložen,,,Bad mood; being out of sorts.
+mrzovolja,f,mood,grumpiness; peevishness; sullenness,false,close,3.0,4.5,neutral,Slavic,mrzovoljan,,,"Grumpy, sullen ill humor; literally 'hate-will'. A disinclination to do anything combined with irritability."
+zlovolja,f,mood,ill humor; peevishness,false,close,2.8,4.6,literary,Slavic,zlovoljan,,,A sour bad mood; literally 'evil-will'.
+volja,f,mood,will; inclination; being in the mood,true,partial,6.3,4.5,neutral,Slavic,voljan,,,"Will, but in emotional use the inner inclination or being in the mood for something ('nemam volje' = I don't feel like it; 'dobre volje' = in good spirits). English needs 'will', 'mood' and 'inclination' to cover it."

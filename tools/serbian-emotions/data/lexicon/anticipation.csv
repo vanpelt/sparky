@@ -1,0 +1,7 @@
+word,gender,family,english,equivalence,register,origin,valence,arousal,adjective,verb,variants,concept
+nada,f,anticipation,"hope",exact,neutral,Slavic,7.5,5.0,,nadati se,,"Hope."
+optimizam,m,anticipation,"optimism",exact,neutral,Latin,7.6,5.0,optimističan,,,"Optimism."
+pesimizam,m,anticipation,"pessimism",exact,neutral,Latin,3.0,3.5,pesimističan,,,"Pessimism."
+iščekivanje,n,anticipation,"anticipation; expectancy",exact,neutral,Slavic,6.0,6.5,,iščekivati,,"Anticipation; expectant waiting."
+radovanje,n,anticipation,"joyful anticipation; looking forward",partial,neutral,Slavic,8.0,6.0,,radovati se,,"Joy taken in something ahead. 'Radujem se' covers both 'I'm glad' and 'I'm looking forward to it', with no single English equivalent."
+nestrpljenje,n,anticipation,"impatience",exact,neutral,Slavic,3.8,7.0,nestrpljiv,,nestrpljivost,"Impatience."
