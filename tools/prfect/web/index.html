@@ -27,6 +27,14 @@
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 18px; }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px 22px; }
   .card.wide { grid-column: 1 / -1; }
+  .grid.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  @media (max-width: 780px) { .grid.two { grid-template-columns: minmax(0, 1fr); } }
+  /* list rows: dot | name over details | actions, so long details wrap under the name */
+  ul.list li.item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 2px 10px; align-items: center; }
+  li.item .meta { color: var(--muted); font-size: 13px; }
+  li.item .acts { display: flex; gap: 6px; align-items: center; }
+  li.item button.x { margin-left: 0; }
+  #login-cmd { white-space: pre; word-break: normal; overflow-x: auto; }
   h2 { font-size: 15px; margin: 0 0 4px; }
   .sub { color: var(--muted); font-size: 13.5px; margin: 0 0 14px; }
   .muted { color: var(--muted); font-size: 13.5px; }
@@ -191,7 +199,7 @@ ingest CLI / browser ──seal(account PUBLIC key)──▶ server ◀── ac
 
   <!-- ============ signed in ============ -->
   <section id="signed-in" hidden>
-    <div class="grid">
+    <div class="grid two">
       <div class="card wide pair" id="pair-card" hidden></div>
       <div class="card wide">
         <h2>Vault</h2>
@@ -203,7 +211,7 @@ ingest CLI / browser ──seal(account PUBLIC key)──▶ server ◀── ac
 
       <div class="card">
         <h2>Ways to unlock</h2>
-        <p class="sub">Each passkey holds its own wrapped copy of the same master key, like LUKS key slots. Removing one doesn't touch your data.</p>
+        <p class="sub">Each passkey wraps the same master key. Removing one never touches your data.</p>
         <div id="recovery-check"></div>
         <ul class="list" id="creds"></ul>
         <form id="form-addkey">
@@ -218,12 +226,12 @@ ingest CLI / browser ──seal(account PUBLIC key)──▶ server ◀── ac
 
       <div class="card">
         <h2>Trusted devices</h2>
-        <p class="sub">A trusted device signs in with its own key, kept in the Secure Enclave where there is one. It can upload, and it can ask this tab to open files (<code>prfect open</code>), which you approve here. Add one from a terminal in <code>tools/prfect</code>:</p>
+        <p class="sub">Devices sign in with their own key (in the Secure Enclave when there is one) and can ask this tab to open files. Add one from <code>tools/prfect</code>:</p>
         <pre id="login-cmd"></pre>
         <ul class="list" id="devices" style="margin-top:12px"></ul>
         <details>
           <summary>Automation tokens (upload only)</summary>
-          <p class="sub">For scripts and servers that can't enroll: a token can fetch your <em>public</em> key and upload sealed boxes, nothing else. A stolen token can add junk to your vault but can't read it.</p>
+          <p class="sub">For scripts that can't enroll. A token can upload sealed files but never read them.</p>
           <ul class="list" id="tokens"></ul>
           <form id="form-token">
             <input id="token-label" placeholder="label, e.g. backup-cron">
@@ -234,10 +242,10 @@ ingest CLI / browser ──seal(account PUBLIC key)──▶ server ◀── ac
             <pre id="token-cmd"></pre>
           </div>
         </details>
-        <p class="muted" style="margin-top:12px">Account key fingerprint <code id="fp"></code>. Devices pin it when they're enrolled and refuse to work if the server ever swaps it.</p>
+        <p class="muted" style="margin-top:12px">Account key <code id="fp"></code>, pinned by every device.</p>
       </div>
 
-      <div class="card">
+      <div class="card wide">
         <h2>What just happened</h2>
         <p class="sub">The crypto, step by step. Blue lines are where key material moved.</p>
         <ul id="trace"></ul>

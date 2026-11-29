@@ -78,6 +78,7 @@ ok(true, "unlocked after setup");
 console.log((await trace()).split("\n").map((l) => "     " + l).join("\n"));
 
 ok((await js(`document.querySelector('#recovery-check').textContent`)).includes("Add a backup passkey"), "recovery check nudges toward a backup passkey from another provider");
+ok(!(await js(`document.querySelector('#toast').className`)).includes("bad"), "no error toast after creating an account");
 await shot("recovery-check", "#recovery-check");
 console.log("2. upload from browser + ingest from CLI");
 await js(`(async()=>{const dt=new DataTransfer(); dt.items.add(new File(['secret browser note'],'note.txt',{type:'text/plain'}));
@@ -145,6 +146,7 @@ console.log("3b. trusted device: prfect login, then prfect open through this tab
   ok((await login.exited) === 0 && login.stdout.includes("enrolled"), "approving with a passkey enrolled the device: " + login.stdout.split("\n")[0]);
   await waitFor(`document.querySelector('#devices').textContent.includes('software key')`, "device listed");
   ok(true, "device listed under Trusted devices");
+  await shot("devices", "#devices");
 
   // Open: no token, no link. The tab is listening and the device connects itself.
   const outDir = join(tmp, "opened");

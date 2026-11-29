@@ -119,7 +119,9 @@ async function startAutofill() {
     await finishUnlock(res);
   } catch (e) {
     if (state.autofill === ac) state.autofill = null;
-    if (ac.signal.aborted || e.name === "AbortError") return;
+    // Aborted by us, superseded by another passkey prompt (Chrome reports that
+    // as NotAllowedError), or dismissed: none of these are worth a toast.
+    if (ac.signal.aborted || e.name === "AbortError" || e.name === "NotAllowedError") return;
     if (/ceremony/.test(e.message)) return startAutofill(); // the server-side challenge expired; offer a fresh one
     toast(e.message, true);
   }
@@ -269,6 +271,12 @@ function confirmThen(btn, fn) {
   setTimeout(() => { delete btn.dataset.armed; btn.textContent = prev; btn.classList.remove("armed"); }, 3000);
 }
 
+/** A list row: dot, name with details under it, then actions on the right. */
+const item = (dot, name, meta, ...acts) => h("li", { class: "item" },
+  h("span", { class: "dot " + dot }),
+  h("div", {}, h("strong", {}, name), meta && h("div", { class: "meta" }, meta)),
+  h("div", { class: "acts" }, ...acts));
+
 const fmtBytes = (n) => n < 1024 ? `${n} B` : n < 1 << 20 ? `${(n / 1024).toFixed(1)} KB` : `${(n / (1 << 20)).toFixed(1)} MB`;
 const ago = (t) => {
   const s = Date.now() / 1000 - t;
@@ -404,12 +412,10 @@ function renderDevices() {
   $("#devices").replaceChildren(...devs.map((d) => {
     const until = trustedUntil(d.id);
     const live = [...state.pairs.values()].some((p) => p.device.id === d.id);
-    return h("li", {},
-      h("span", { class: "dot " + (live ? "ok" : "") }),
-      h("strong", {}, d.label),
-      h("span", { class: "muted" }, ` ${d.storage === "secure-enclave" ? "Secure Enclave" : "software key ⚠"} · ${d.info.os || "?"} · seen ${d.lastSeen ? ago(d.lastSeen) : "never"}${d.lastIP ? ` from ${d.lastIP}` : ""}`),
+    return item(live ? "ok" : "", d.label,
+      `${d.storage === "secure-enclave" ? "Secure Enclave" : "software key ⚠"} · ${d.info.os || "?"} · ${live ? "connected" : `seen ${d.lastSeen ? ago(d.lastSeen) : "never"}`}`,
       until > Date.now() && h("button", { class: "small ghost", title: "Stop auto-approving", onclick: () => { localStorage.removeItem(trustKey(d.id)); renderDevices(); } },
-        `auto-approve until ${new Date(until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} ✕`),
+        `trusted until ${new Date(until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} ✕`),
       h("button", { class: "x", title: "Remove device (click twice)", onclick: (e) => confirmThen(e.target, async () => {
         await send("DELETE", `/api/devices/${d.id}`);
         localStorage.removeItem(trustKey(d.id));
@@ -571,10 +577,8 @@ async function refresh() {
   $("#btn-unlock").hidden = !!state.priv;
   $("#fp").textContent = me.fingerprint || "(no key yet)";
 
-  $("#creds").replaceChildren(...me.credentials.map((c) => h("li", {},
-    h("span", { class: "dot " + (c.hasSlot ? "ok" : "warn") }),
-    h("strong", {}, c.label),
-    h("span", { class: "muted" }, ` ${provider(c).name} · ${c.synced ? "synced" : "device-bound"} · ${c.hasSlot ? "holds a key slot" : "no key slot"} · ${ago(c.createdAt)}`),
+  $("#creds").replaceChildren(...me.credentials.map((c) => item(c.hasSlot ? "ok" : "warn", c.label,
+    `${provider(c).name} · ${c.synced ? "synced" : "device-bound"} · ${c.hasSlot ? "holds a key slot" : "no key slot"} · ${ago(c.createdAt)}`,
     h("button", { class: "x", title: "Remove passkey (click twice)", onclick: (e) => confirmThen(e.target, async () => {
       await send("DELETE", `/api/credentials/${c.id}`);
       W.signalGone(c.id);
@@ -584,8 +588,7 @@ async function refresh() {
   $("#recovery-state").textContent = me.hasRecovery ? "Recovery code is set." : "No recovery code!";
   renderRecoveryCheck(me);
 
-  $("#tokens").replaceChildren(...me.tokens.map((t) => h("li", {},
-    h("strong", {}, t.label), h("span", { class: "muted" }, ` ${t.id.toLowerCase()} · ${ago(t.createdAt)}`),
+  $("#tokens").replaceChildren(...me.tokens.map((t) => item("", t.label, `${t.id.toLowerCase()} · ${ago(t.createdAt)}`,
     h("button", { class: "x", title: "Revoke (click twice)", onclick: (e) => confirmThen(e.target, async () => { await send("DELETE", `/api/tokens/${t.id}`); refresh(); }) }, "×"))));
 
   renderDevices();
@@ -610,15 +613,16 @@ function renderRecoveryCheck(me) {
     : `All your passkeys are in ${names[0] || "one provider"}.`;
   const lose = device ? "If you lose it" : "If you lose access to that account";
   const box = (good, ...kids) => h("div", { class: "check " + (good ? "good" : "warn") }, h("span", { class: "ico" }, good ? "✓" : "⚠"), h("div", {}, ...kids));
-  $("#recovery-check").replaceChildren(
+  $("#recovery-check").replaceChildren(...[
     n >= 2
-      ? box(true, h("p", {}, h("strong", {}, `Passkeys with ${n} independent providers`), ` (${names.join(", ")}). Losing access to one of them won't lock you out.`))
+      ? box(true, h("p", {}, h("strong", {}, `${n} independent providers`), ` (${names.join(", ")}): losing one won't lock you out.`))
       : box(false,
           h("p", {}, h("strong", {}, where),
-            ` ${lose}, ${me.hasRecovery ? "your recovery code is the only way back in" : "nothing can get you back in"}.`),
-          h("p", {}, "Add a backup passkey with a different provider: Google Password Manager, 1Password, Bitwarden, or a hardware security key. Your current provider will decline (it already has one for this account), so pick the other option in the browser's prompt."),
+            ` ${lose}, ${me.hasRecovery ? "only your recovery code gets you back in" : "nothing gets you back in"}.`),
+          h("p", {}, "Add a backup passkey with another provider: Google, 1Password, Bitwarden, or a security key."),
           h("button", { class: "small", onclick: (e) => guard(e.target, () => addPasskey("backup passkey")) }, "Add a backup passkey")),
-    !me.hasRecovery && box(false, h("p", {}, h("strong", {}, "No recovery code."), " Make one below; it's the last resort if every passkey is lost.")));
+    !me.hasRecovery && box(false, h("p", {}, h("strong", {}, "No recovery code."), " Make one below as a last resort.")),
+  ].filter(Boolean)); // replaceChildren would print a literal "false"
 }
 
 // What the server holds, field by field. kind: public | sealed | hash | random | meta;
