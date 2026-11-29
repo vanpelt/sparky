@@ -1,5 +1,5 @@
 """merak: validate the Serbian emotion lexicon, merge it into one CSV (plus
-app/data.js for the explorer), and report on it.
+data.js for the explorer), and report on it.
 
     uv run build.py                 # validate + write emotions.csv + print report
     uv run build.py --plot map.png  # also draw the valence/arousal map
@@ -19,7 +19,7 @@ ROOT = Path(__file__).parent
 LEXICON_DIR = ROOT / "data" / "lexicon"
 EXPRESSIONS = ROOT / "data" / "expressions.csv"
 OUT = ROOT / "emotions.csv"
-APP_DATA = ROOT / "app" / "data.js"
+APP_DATA = ROOT / "data.js"
 
 # Order is the order families appear in the merged file and the report.
 FAMILIES = [
@@ -171,7 +171,7 @@ def load_expressions(errors: list[str]) -> list[dict]:
 
 
 def write_app_data(rows: list[dict], expressions: list[dict]) -> None:
-    """app/data.js, loaded with a plain <script> so the app also works from file://."""
+    """data.js, loaded with a plain <script> so the app also works from file://."""
     words = []
     for row in rows:
         w = {k: row[k] for k in OUT_COLUMNS if k in row}

@@ -9,17 +9,18 @@ equivalent, valence, arousal, grammatical gender, register and etymological orig
 - **`data/expressions.csv`**: 57 verbs, idioms and dative "it is X to me" constructions
   (`žao mi je`, `mrsko mi je`, `pala mi je roletna`). Much Serbian emotion talk happens in these forms and not in nouns. They have no gender.
 - **`va-map.png`**: valence × arousal scatter of the nouns.
-- **`app/`**: an interactive explorer and learning tool (`index.html` + generated `data.js`).
+- **`index.html`** + generated **`data.js`**: an interactive explorer and learning tool, live at
+  <https://vanpelt.github.io/sparky/tools/merak/>.
 
 The tool is named after *merak*, the untranslatable pleasure of savoring something fully.
 
 ```bash
-uv run build.py                    # validate sources, write emotions.csv + app/data.js, print report
+uv run build.py                    # validate sources, write emotions.csv + data.js, print report
 uv run build.py --plot va-map.png  # also redraw the static map
-python3 -m http.server 8766 --directory app   # then open http://localhost:8766
+python3 -m http.server 8766        # then open http://localhost:8766
 ```
 
-## The explorer (`app/`)
+## The explorer (`index.html`)
 
 - **Mapa (Kako si?)**: all nouns on a valence × arousal map, coloured by family, gender or origin.
   Click a word to read it (with Serbian text-to-speech where the browser has a Serbian, Croatian or Bosnian voice), or click empty space to get the words nearest that feeling.
@@ -31,6 +32,8 @@ python3 -m http.server 8766 --directory app   # then open http://localhost:8766
   *Gde je?* (place a word on the map, scored by distance), and *Koja reč?* (pick the word from its masked description). Best scores are stored in `localStorage`.
 
 It is a single static page with no build step. `data.js` is loaded with a plain script tag, so the page also works when opened straight from disk.
+GitHub Pages publishes it with the rest of the repo (`.github/workflows/pages.yml`), so after
+editing the lexicon, run `uv run build.py` and commit `data.js` along with the CSVs.
 
 ## Columns (`emotions.csv`)
 

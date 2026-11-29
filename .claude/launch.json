@@ -16,9 +16,9 @@
       "port": 8765
     },
     {
-      "name": "merak",
+      "name": "sparky-site",
       "runtimeExecutable": "python3",
-      "runtimeArgs": ["-m", "http.server", "8766", "--directory", "tools/merak/app"],
+      "runtimeArgs": ["-m", "http.server", "8766", "--directory", "."],
       "port": 8766
     }
   ]

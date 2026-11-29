@@ -4,13 +4,22 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Merak Emotion Explorer</title>
+<meta name="description" content="Explore 262 Serbian emotion words on a valence × arousal map: the ones English has no word for, patterns in gender and origin, idioms translated literally, and games to learn them.">
+<meta name="color-scheme" content="light dark">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Merak — a map of Serbian feelings">
+<meta property="og:description" content="262 Serbian emotion words on a valence × arousal map, the untranslatable ones called out, the patterns tested, and games to learn them.">
+<meta property="og:url" content="https://vanpelt.github.io/sparky/tools/merak/">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="Merak — a map of Serbian feelings">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><path d='M50 4 96 50 50 96 4 50Z' fill='%23a51f19'/><path d='M50 28 72 50 50 72 28 50Z' fill='%23f0b93a'/><path d='M50 42 58 50 50 58 42 50Z' fill='%232c4aa8'/></svg>">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=Source+Sans+3:ital,wght@0,400;0,600;0,700;1,400&display=swap" rel="stylesheet">
 <style>
 /* VOICE everyday: a learning tool, warm and a little playful
    IDEA a Pirot ćilim (woven kilim): madder red field, indigo and saffron motifs, a woven border
-   PICTURE the valence × arousal map of all 254 words, clickable, as the first thing under the title
+   PICTURE the valence × arousal map of all the words, clickable, as the first thing under the title
    COLOUR white ground, madder red band, indigo and saffron working colours, eight family hues for marks
    TYPE Archivo (wide, heavy) for display + Source Sans 3 for text; both carry č ć š ž đ
    LAYOUT laptop: red band with title left and word of the day right, then map 2/3 + word panel 1/3; phone: title, map, panel stacked */
@@ -285,7 +294,8 @@ footer{font-size:14px;color:var(--muted);border-top:1px solid var(--line)}
 </main>
 
 <footer class="band"><div class="wrap">
-  <p>merak · a hand-curated lexicon of <span id="fcount"></span> Serbian emotion nouns and <span id="fexpr"></span> expressions, ekavian, Latin script. Source: <code>tools/merak/data</code>, built with <code>uv run build.py</code>.</p>
+  <p>merak · a hand-curated lexicon of <span id="fcount"></span> Serbian emotion nouns and <span id="fexpr"></span> expressions, ekavian, Latin script. Source: <a href="https://github.com/vanpelt/sparky/tree/main/tools/merak">tools/merak</a>, built with <code>uv run build.py</code>.</p>
+  <p>Part of <a href="../../">Sparky</a>. See also <a href="../slovo/">Slovo</a>, a family tree of the Slavic languages.</p>
 </div></footer>
 
 <script src="data.js"></script>
