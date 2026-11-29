@@ -1,0 +1,413 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/go-webauthn/webauthn/webauthn"
+	_ "modernc.org/sqlite"
+)
+
+// The server only ever stores public keys, wrapped (encrypted) keys, and
+// ciphertext. Nothing in this schema can decrypt anything on its own.
+const schema = `
+CREATE TABLE IF NOT EXISTS users (
+	id            INTEGER PRIMARY KEY,
+	handle        BLOB NOT NULL UNIQUE,      -- WebAuthn user handle (random)
+	name          TEXT NOT NULL UNIQUE,
+	account_pub   BLOB,                      -- P-256 public key, uncompressed (65 bytes). Anyone may encrypt to it.
+	wrapped_priv  BLOB,                      -- account private key (pkcs8), AES-GCM under the AMK: iv || ct
+	recovery_slot BLOB,                      -- AMK wrapped (AES-KW) by a KEK derived from the recovery code
+	recovery_auth BLOB,                      -- sha256 of an auth secret derived from the recovery code
+	created_at    INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS credentials (
+	id          BLOB PRIMARY KEY,            -- WebAuthn credential id
+	user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	label       TEXT NOT NULL,
+	data        TEXT NOT NULL,               -- webauthn.Credential JSON (public key, flags, counters)
+	slot        BLOB,                        -- AMK wrapped (AES-KW) by HKDF(PRF output)
+	created_at  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS blobs (
+	id          INTEGER PRIMARY KEY,
+	user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	source      TEXT NOT NULL,               -- "web" or the ingest token's label
+	object_key  TEXT NOT NULL UNIQUE,        -- where the sealed box lives in the BlobStore (random)
+	size        INTEGER NOT NULL,
+	created_at  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ingest_tokens (
+	hash        BLOB PRIMARY KEY,            -- sha256(token)
+	user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	label       TEXT NOT NULL,
+	created_at  INTEGER NOT NULL
+);
+`
+
+type Store struct{ db *sql.DB }
+
+func OpenStore(path string) (*Store, error) {
+	db, err := sql.Open("sqlite", path+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if err := migrateInlineBlobs(db); err != nil {
+		return nil, err
+	}
+	if _, err := db.Exec(schema); err != nil {
+		return nil, err
+	}
+	return &Store{db}, nil
+}
+
+// migrateInlineBlobs parks the first prototype's blobs table, which kept the
+// bytes inline, as blobs_v1. MigrateV1Blobs then moves those bytes into the
+// BlobStore once one is available.
+func migrateInlineBlobs(db *sql.DB) error {
+	var inline int
+	db.QueryRow(`SELECT count(*) FROM pragma_table_info('blobs') WHERE name = 'data'`).Scan(&inline)
+	if inline == 0 {
+		return nil
+	}
+	_, err := db.Exec(`ALTER TABLE blobs RENAME TO blobs_v1`)
+	return err
+}
+
+// MigrateV1Blobs copies each inline blob into the BlobStore (bytes unchanged:
+// still the v1 box format, which the browser can still open) and drops the
+// old table when it's empty. Safe to rerun: a crash mid-way at worst leaves an
+// orphaned object.
+func (s *Store) MigrateV1Blobs(ctx context.Context, blobs BlobStore) (int, error) {
+	var exists int
+	s.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'blobs_v1'`).Scan(&exists)
+	if exists == 0 {
+		return 0, nil
+	}
+	moved := 0
+	for {
+		var id, uid, created int64
+		var source string
+		var data []byte
+		err := s.db.QueryRow(`SELECT id, user_id, source, data, created_at FROM blobs_v1 LIMIT 1`).
+			Scan(&id, &uid, &source, &data, &created)
+		if errors.Is(err, sql.ErrNoRows) {
+			break
+		}
+		if err != nil {
+			return moved, err
+		}
+		key := newObjectKey()
+		if err := blobs.Put(ctx, key, bytes.NewReader(data), int64(len(data))); err != nil {
+			return moved, err
+		}
+		tx, err := s.db.Begin()
+		if err != nil {
+			return moved, err
+		}
+		// Keep the id when it's free, so links and the UI's numbering survive.
+		_, err = tx.Exec(`INSERT INTO blobs (id, user_id, source, object_key, size, created_at)
+			VALUES ((SELECT CASE WHEN EXISTS (SELECT 1 FROM blobs WHERE id = ?1) THEN NULL ELSE ?1 END), ?, ?, ?, ?, ?)`,
+			id, uid, source, key, len(data), created)
+		if err == nil {
+			_, err = tx.Exec(`DELETE FROM blobs_v1 WHERE id = ?`, id)
+		}
+		if err == nil {
+			err = tx.Commit()
+		} else {
+			tx.Rollback()
+		}
+		if err != nil {
+			return moved, err
+		}
+		moved++
+	}
+	_, err := s.db.Exec(`DROP TABLE blobs_v1`)
+	return moved, err
+}
+
+type User struct {
+	ID           int64
+	Handle       []byte
+	Name         string
+	AccountPub   []byte
+	WrappedPriv  []byte
+	RecoverySlot []byte
+	RecoveryAuth []byte
+	CreatedAt    int64
+	creds        []webauthn.Credential
+}
+
+func (u *User) WebAuthnID() []byte                         { return u.Handle }
+func (u *User) WebAuthnName() string                       { return u.Name }
+func (u *User) WebAuthnDisplayName() string                { return u.Name }
+func (u *User) WebAuthnCredentials() []webauthn.Credential { return u.creds }
+
+var ErrNotFound = errors.New("not found")
+
+const userCols = `id, handle, name, account_pub, wrapped_priv, recovery_slot, recovery_auth, created_at`
+
+func (s *Store) scanUser(row *sql.Row) (*User, error) {
+	u := &User{}
+	err := row.Scan(&u.ID, &u.Handle, &u.Name, &u.AccountPub, &u.WrappedPriv, &u.RecoverySlot, &u.RecoveryAuth, &u.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	creds, err := s.Credentials(u.ID)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range creds {
+		u.creds = append(u.creds, c.Cred)
+	}
+	return u, nil
+}
+
+func (s *Store) UserByID(id int64) (*User, error) {
+	return s.scanUser(s.db.QueryRow(`SELECT `+userCols+` FROM users WHERE id = ?`, id))
+}
+func (s *Store) UserByHandle(h []byte) (*User, error) {
+	return s.scanUser(s.db.QueryRow(`SELECT `+userCols+` FROM users WHERE handle = ?`, h))
+}
+func (s *Store) UserByName(name string) (*User, error) {
+	return s.scanUser(s.db.QueryRow(`SELECT `+userCols+` FROM users WHERE name = ?`, name))
+}
+
+func (s *Store) CreateUser(u *User) error {
+	res, err := s.db.Exec(`INSERT INTO users (handle, name, created_at) VALUES (?, ?, ?)`, u.Handle, u.Name, time.Now().Unix())
+	if err != nil {
+		return err
+	}
+	u.ID, err = res.LastInsertId()
+	return err
+}
+
+// SetupAccount stores the account keypair and recovery slot exactly once.
+func (s *Store) SetupAccount(userID int64, pub, wrappedPriv, recoverySlot, recoveryAuth []byte) error {
+	res, err := s.db.Exec(`UPDATE users SET account_pub = ?, wrapped_priv = ?, recovery_slot = ?, recovery_auth = ?
+		WHERE id = ? AND account_pub IS NULL`, pub, wrappedPriv, recoverySlot, recoveryAuth, userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errors.New("account already set up")
+	}
+	return nil
+}
+
+func (s *Store) SetRecovery(userID int64, slot, auth []byte) error {
+	_, err := s.db.Exec(`UPDATE users SET recovery_slot = ?, recovery_auth = ? WHERE id = ?`, slot, auth, userID)
+	return err
+}
+
+type CredRow struct {
+	ID        []byte
+	UserID    int64
+	Label     string
+	Cred      webauthn.Credential
+	Slot      []byte
+	CreatedAt int64
+}
+
+func (s *Store) Credentials(userID int64) ([]CredRow, error) {
+	rows, err := s.db.Query(`SELECT id, user_id, label, data, slot, created_at FROM credentials WHERE user_id = ? ORDER BY created_at`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CredRow
+	for rows.Next() {
+		var c CredRow
+		var data string
+		if err := rows.Scan(&c.ID, &c.UserID, &c.Label, &data, &c.Slot, &c.CreatedAt); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(data), &c.Cred); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) Credential(id []byte) (*CredRow, error) {
+	var c CredRow
+	var data string
+	err := s.db.QueryRow(`SELECT id, user_id, label, data, slot, created_at FROM credentials WHERE id = ?`, id).
+		Scan(&c.ID, &c.UserID, &c.Label, &data, &c.Slot, &c.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &c, json.Unmarshal([]byte(data), &c.Cred)
+}
+
+func (s *Store) AddCredential(userID int64, label string, cred *webauthn.Credential) error {
+	data, _ := json.Marshal(cred)
+	_, err := s.db.Exec(`INSERT INTO credentials (id, user_id, label, data, created_at) VALUES (?, ?, ?, ?, ?)`,
+		cred.ID, userID, label, string(data), time.Now().Unix())
+	return err
+}
+
+func (s *Store) UpdateCredential(cred *webauthn.Credential) error {
+	data, _ := json.Marshal(cred)
+	_, err := s.db.Exec(`UPDATE credentials SET data = ? WHERE id = ?`, string(data), cred.ID)
+	return err
+}
+
+func (s *Store) SetSlot(userID int64, credID, slot []byte) error {
+	res, err := s.db.Exec(`UPDATE credentials SET slot = ? WHERE id = ? AND user_id = ?`, slot, credID, userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeleteCredential(userID int64, credID []byte) error {
+	_, err := s.db.Exec(`DELETE FROM credentials WHERE id = ? AND user_id = ?`, credID, userID)
+	return err
+}
+
+type BlobRow struct {
+	ID        int64  `json:"id"`
+	Source    string `json:"source"`
+	Size      int    `json:"size"`
+	CreatedAt int64  `json:"createdAt"`
+}
+
+func (s *Store) AddBlob(userID int64, source, key string, size int64) (int64, error) {
+	res, err := s.db.Exec(`INSERT INTO blobs (user_id, source, object_key, size, created_at) VALUES (?, ?, ?, ?, ?)`,
+		userID, source, key, size, time.Now().Unix())
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (s *Store) Blobs(userID int64) ([]BlobRow, error) {
+	rows, err := s.db.Query(`SELECT id, source, size, created_at FROM blobs WHERE user_id = ? ORDER BY id DESC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []BlobRow{}
+	for rows.Next() {
+		var b BlobRow
+		if err := rows.Scan(&b.ID, &b.Source, &b.Size, &b.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// BlobKey returns the object key and size of one of the user's blobs.
+func (s *Store) BlobKey(userID, id int64) (string, int64, error) {
+	var key string
+	var size int64
+	err := s.db.QueryRow(`SELECT object_key, size FROM blobs WHERE id = ? AND user_id = ?`, id, userID).Scan(&key, &size)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, ErrNotFound
+	}
+	return key, size, err
+}
+
+// DeleteBlob removes the row and returns its object key for the caller to delete.
+func (s *Store) DeleteBlob(userID, id int64) (string, error) {
+	var key string
+	err := s.db.QueryRow(`DELETE FROM blobs WHERE id = ? AND user_id = ? RETURNING object_key`, id, userID).Scan(&key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return key, err
+}
+
+func tokenHash(tok string) []byte { h := sha256.Sum256([]byte(tok)); return h[:] }
+
+func (s *Store) AddToken(userID int64, label, tok string) error {
+	_, err := s.db.Exec(`INSERT INTO ingest_tokens (hash, user_id, label, created_at) VALUES (?, ?, ?, ?)`, tokenHash(tok), userID, label, time.Now().Unix())
+	return err
+}
+
+func (s *Store) TokenUser(tok string) (int64, string, error) {
+	var uid int64
+	var label string
+	err := s.db.QueryRow(`SELECT user_id, label FROM ingest_tokens WHERE hash = ?`, tokenHash(tok)).Scan(&uid, &label)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", ErrNotFound
+	}
+	return uid, label, err
+}
+
+type TokenRow struct {
+	ID        string `json:"id"`
+	Label     string `json:"label"`
+	CreatedAt int64  `json:"createdAt"`
+}
+
+func (s *Store) Tokens(userID int64) ([]TokenRow, error) {
+	rows, err := s.db.Query(`SELECT hex(substr(hash,1,6)), label, created_at FROM ingest_tokens WHERE user_id = ? ORDER BY created_at`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []TokenRow{}
+	for rows.Next() {
+		var t TokenRow
+		if err := rows.Scan(&t.ID, &t.Label, &t.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteToken(userID int64, id string) error {
+	_, err := s.db.Exec(`DELETE FROM ingest_tokens WHERE user_id = ? AND hex(substr(hash,1,6)) = ?`, userID, id)
+	return err
+}
+
+// RawRows returns everything the server holds for a user, for the "server's view" panel.
+func (s *Store) RawRows(userID int64) (map[string]any, error) {
+	u, err := s.UserByID(userID)
+	if err != nil {
+		return nil, err
+	}
+	creds, _ := s.Credentials(userID)
+	cs := []map[string]any{}
+	for _, c := range creds {
+		cs = append(cs, map[string]any{"id": c.ID, "label": c.Label, "publicKey": c.Cred.PublicKey, "slot": c.Slot,
+			"backupEligible": c.Cred.Flags.BackupEligible, "backedUp": c.Cred.Flags.BackupState})
+	}
+	blobs := []map[string]any{}
+	rows, err := s.db.Query(`SELECT id, source, object_key, size FROM blobs WHERE user_id = ? ORDER BY id DESC LIMIT 5`, userID)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var id, n int64
+			var src, key string
+			_ = rows.Scan(&id, &src, &key, &n)
+			blobs = append(blobs, map[string]any{"id": id, "source": src, "object_key": key, "bytes": n})
+		}
+	}
+	return map[string]any{
+		"user": map[string]any{"name": u.Name, "handle": u.Handle, "account_pub": u.AccountPub,
+			"wrapped_priv": u.WrappedPriv, "recovery_slot": u.RecoverySlot, "recovery_auth": u.RecoveryAuth},
+		"credentials": cs,
+		"blobs":       blobs,
+	}, nil
+}

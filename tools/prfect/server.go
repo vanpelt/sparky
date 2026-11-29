@@ -1,0 +1,643 @@
+package main
+
+import (
+	"bufio"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"embed"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"log"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/go-webauthn/webauthn/protocol"
+	"github.com/go-webauthn/webauthn/webauthn"
+)
+
+//go:embed web
+var webFS embed.FS
+
+type b64 = protocol.URLEncodedBase64
+
+// prfSalt is the PRF input every client evaluates. Salts are not secret; they
+// just domain-separate this app's PRF output. Bump the version to rotate
+// (evaluate old+new as first/second in one ceremony, re-wrap, done).
+var prfSalt = func() []byte { h := sha256.Sum256([]byte("prfect/v1/prf-salt")); return h[:] }()
+
+type ceremony struct {
+	data    webauthn.SessionData
+	user    *User // registration: the (possibly not-yet-persisted) user
+	isNew   bool
+	label   string
+	expires time.Time
+}
+
+type Server struct {
+	store *Store
+	blobs BlobStore
+	wa    *webauthn.WebAuthn
+
+	mu         sync.Mutex
+	ceremonies map[string]*ceremony
+	sessions   map[string]int64 // sid -> user id
+}
+
+func NewServer(store *Store, blobs BlobStore, rpID string, origins []string) (*Server, error) {
+	wa, err := webauthn.New(&webauthn.Config{
+		RPID:          rpID,
+		RPDisplayName: "prfect",
+		RPOrigins:     origins,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &Server{store: store, blobs: blobs, wa: wa, ceremonies: map[string]*ceremony{}, sessions: map[string]int64{}}, nil
+}
+
+func randID() string {
+	b := make([]byte, 24)
+	rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func (s *Server) Routes() http.Handler {
+	mux := http.NewServeMux()
+	static, _ := fs.Sub(webFS, "web")
+	mux.Handle("GET /", http.FileServerFS(static))
+
+	mux.HandleFunc("POST /api/register/begin", s.registerBegin)
+	mux.HandleFunc("POST /api/register/finish", s.registerFinish)
+	mux.HandleFunc("POST /api/login/begin", s.loginBegin)
+	mux.HandleFunc("POST /api/login/finish", s.loginFinish)
+	mux.HandleFunc("POST /api/recover", s.recover)
+	mux.HandleFunc("POST /api/logout", s.logout)
+
+	mux.HandleFunc("GET /api/me", s.authed(s.me))
+	mux.HandleFunc("POST /api/setup", s.authed(s.setup))
+	mux.HandleFunc("POST /api/slots", s.authed(s.addSlot))
+	mux.HandleFunc("POST /api/recovery", s.authed(s.rotateRecovery))
+	mux.HandleFunc("DELETE /api/credentials/{id}", s.authed(s.deleteCredential))
+	mux.HandleFunc("GET /api/blobs", s.authed(s.listBlobs))
+	mux.HandleFunc("GET /api/blobs/{id}", s.authed(s.getBlob))
+	mux.HandleFunc("DELETE /api/blobs/{id}", s.authed(s.deleteBlob))
+	mux.HandleFunc("POST /api/tokens", s.authed(s.createToken))
+	mux.HandleFunc("DELETE /api/tokens/{id}", s.authed(s.deleteToken))
+	mux.HandleFunc("GET /api/debug/rows", s.authed(s.rawRows))
+
+	// Session or ingest token: the ingest path only ever needs these two.
+	mux.HandleFunc("GET /api/pubkey", s.pubkey)
+	mux.HandleFunc("POST /api/blobs", s.uploadBlob)
+	return logRequests(mux)
+}
+
+// ---- helpers ----
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}
+
+func fail(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+func readJSON(r *http.Request, v any) error {
+	return json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(v)
+}
+
+func logRequests(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t := time.Now()
+		h.ServeHTTP(w, r)
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			log.Printf("%s %s %s", r.Method, r.URL.Path, time.Since(t).Round(time.Millisecond))
+		}
+	})
+}
+
+func (s *Server) sessionUser(r *http.Request) (int64, bool) {
+	c, err := r.Cookie("prfect_sid")
+	if err != nil {
+		return 0, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	uid, ok := s.sessions[c.Value]
+	return uid, ok
+}
+
+func (s *Server) startSession(w http.ResponseWriter, uid int64) {
+	sid := randID()
+	s.mu.Lock()
+	s.sessions[sid] = uid
+	s.mu.Unlock()
+	http.SetCookie(w, &http.Cookie{Name: "prfect_sid", Value: sid, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+}
+
+func (s *Server) authed(h func(http.ResponseWriter, *http.Request, *User)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, ok := s.sessionUser(r)
+		if !ok {
+			fail(w, 401, "not signed in")
+			return
+		}
+		u, err := s.store.UserByID(uid)
+		if err != nil {
+			fail(w, 401, "unknown user")
+			return
+		}
+		h(w, r, u)
+	}
+}
+
+// tokenOrSession resolves either an ingest bearer token or a browser session.
+func (s *Server) tokenOrSession(r *http.Request) (*User, string, error) {
+	if tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+		uid, label, err := s.store.TokenUser(tok)
+		if err != nil {
+			return nil, "", errors.New("bad token")
+		}
+		u, err := s.store.UserByID(uid)
+		return u, label, err
+	}
+	if uid, ok := s.sessionUser(r); ok {
+		u, err := s.store.UserByID(uid)
+		return u, "web", err
+	}
+	return nil, "", errors.New("not signed in")
+}
+
+func (s *Server) putCeremony(c *ceremony) string {
+	id := randID()
+	c.expires = time.Now().Add(5 * time.Minute)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, v := range s.ceremonies {
+		if time.Now().After(v.expires) {
+			delete(s.ceremonies, k)
+		}
+	}
+	s.ceremonies[id] = c
+	return id
+}
+
+func (s *Server) takeCeremony(r *http.Request) (*ceremony, bool) {
+	id := r.URL.Query().Get("c")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.ceremonies[id]
+	delete(s.ceremonies, id)
+	if !ok || time.Now().After(c.expires) {
+		return nil, false
+	}
+	return c, true
+}
+
+func prfValues() protocol.PRFValues { return protocol.PRFValues{First: prfSalt} }
+
+// ---- WebAuthn ceremonies ----
+
+// registerBegin creates a passkey: for a new account when signed out, or an
+// additional passkey (= additional key slot) when signed in.
+func (s *Server) registerBegin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username string `json:"username"`
+		Label    string `json:"label"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		fail(w, 400, "bad request")
+		return
+	}
+	c := &ceremony{label: strings.TrimSpace(req.Label)}
+	var signedIn *User
+	if uid, ok := s.sessionUser(r); ok {
+		signedIn, _ = s.store.UserByID(uid) // a stale session just means signed out
+	}
+	if signedIn != nil {
+		c.user = signedIn
+	} else {
+		name := strings.TrimSpace(req.Username)
+		if name == "" || len(name) > 64 {
+			fail(w, 400, "pick a username")
+			return
+		}
+		if _, err := s.store.UserByName(name); err == nil {
+			fail(w, 409, "that username is taken")
+			return
+		}
+		handle := make([]byte, 32)
+		rand.Read(handle)
+		c.user, c.isNew = &User{Handle: handle, Name: name}, true
+	}
+	if c.label == "" {
+		c.label = "passkey " + strconv.Itoa(len(c.user.creds)+1)
+	}
+
+	var exclude []protocol.CredentialDescriptor
+	for _, cr := range c.user.creds {
+		exclude = append(exclude, cr.Descriptor())
+	}
+	opts, data, err := s.wa.BeginRegistration(c.user,
+		webauthn.WithResidentKeyRequirement(protocol.ResidentKeyRequirementRequired),
+		webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
+			ResidentKey:      protocol.ResidentKeyRequirementRequired,
+			UserVerification: protocol.VerificationRequired,
+		}),
+		webauthn.WithExclusions(exclude),
+		webauthn.WithExtensions(webauthn.WithExtensionPRF(prfValues())),
+	)
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	c.data = *data
+	writeJSON(w, 200, map[string]any{"ceremony": s.putCeremony(c), "options": opts})
+}
+
+func (s *Server) registerFinish(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.takeCeremony(r)
+	if !ok {
+		fail(w, 400, "ceremony expired")
+		return
+	}
+	cred, err := s.wa.FinishRegistration(c.user, c.data, r)
+	if err != nil {
+		fail(w, 400, "registration failed: "+protocolDetail(err))
+		return
+	}
+	if c.isNew {
+		if err := s.store.CreateUser(c.user); err != nil {
+			fail(w, 409, "could not create user (taken?)")
+			return
+		}
+	}
+	if err := s.store.AddCredential(c.user.ID, c.label, cred); err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	if c.isNew {
+		s.startSession(w, c.user.ID)
+	}
+	writeJSON(w, 200, map[string]any{"credentialId": b64(cred.ID), "isNew": c.isNew})
+}
+
+func (s *Server) loginBegin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		CredentialID b64 `json:"credentialId"` // optional: pin the ceremony to one passkey
+	}
+	_ = readJSON(r, &req)
+	opts := []webauthn.LoginOption{
+		webauthn.WithUserVerification(protocol.VerificationRequired),
+		webauthn.WithAssertionExtensions(webauthn.WithExtensionPRF(prfValues())),
+	}
+	if len(req.CredentialID) > 0 {
+		opts = append(opts, webauthn.WithAllowedCredentials([]protocol.CredentialDescriptor{
+			{Type: protocol.PublicKeyCredentialType, CredentialID: req.CredentialID},
+		}))
+	}
+	assertion, data, err := s.wa.BeginDiscoverableLogin(opts...)
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ceremony": s.putCeremony(&ceremony{data: *data}), "options": assertion})
+}
+
+type accountKeys struct {
+	PublicKey   b64 `json:"publicKey"`
+	WrappedPriv b64 `json:"wrappedPriv"`
+}
+
+func account(u *User) *accountKeys {
+	if u.AccountPub == nil {
+		return nil
+	}
+	return &accountKeys{u.AccountPub, u.WrappedPriv}
+}
+
+func (s *Server) loginFinish(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.takeCeremony(r)
+	if !ok {
+		fail(w, 400, "ceremony expired")
+		return
+	}
+	user, cred, err := s.wa.FinishPasskeyLogin(func(rawID, handle []byte) (webauthn.User, error) {
+		return s.store.UserByHandle(handle)
+	}, c.data, r)
+	if err != nil {
+		fail(w, 400, "sign-in failed: "+protocolDetail(err))
+		return
+	}
+	u := user.(*User)
+	_ = s.store.UpdateCredential(cred)
+	row, err := s.store.Credential(cred.ID)
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	s.startSession(w, u.ID)
+	var slot b64
+	if row.Slot != nil {
+		slot = row.Slot
+	}
+	writeJSON(w, 200, map[string]any{
+		"user": u.Name, "credentialId": b64(cred.ID), "label": row.Label,
+		"slot": slot, "account": account(u),
+	})
+}
+
+func protocolDetail(err error) string {
+	var pe *protocol.Error
+	if errors.As(err, &pe) && pe.DevInfo != "" {
+		return pe.Details + " (" + pe.DevInfo + ")"
+	}
+	return err.Error()
+}
+
+// recover: the recovery code derives both a KEK (client-only) and an auth
+// secret. The server stores sha256(auth) and hands back the wrapped AMK.
+func (s *Server) recover(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username string `json:"username"`
+		Auth     b64    `json:"auth"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		fail(w, 400, "bad request")
+		return
+	}
+	u, err := s.store.UserByName(strings.TrimSpace(req.Username))
+	sum := sha256.Sum256(req.Auth)
+	if err != nil || u.RecoveryAuth == nil || subtle.ConstantTimeCompare(sum[:], u.RecoveryAuth) != 1 {
+		time.Sleep(500 * time.Millisecond)
+		fail(w, 403, "wrong username or recovery code")
+		return
+	}
+	s.startSession(w, u.ID)
+	writeJSON(w, 200, map[string]any{"user": u.Name, "slot": b64(u.RecoverySlot), "account": account(u)})
+}
+
+func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie("prfect_sid"); err == nil {
+		s.mu.Lock()
+		delete(s.sessions, c.Value)
+		s.mu.Unlock()
+	}
+	http.SetCookie(w, &http.Cookie{Name: "prfect_sid", Path: "/", MaxAge: -1})
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+// ---- account / key slots ----
+
+func (s *Server) me(w http.ResponseWriter, r *http.Request, u *User) {
+	creds, _ := s.store.Credentials(u.ID)
+	cs := []map[string]any{}
+	for _, c := range creds {
+		cs = append(cs, map[string]any{
+			"id": b64(c.ID), "label": c.Label, "createdAt": c.CreatedAt, "hasSlot": c.Slot != nil,
+			"synced": c.Cred.Flags.BackupState, "aaguid": b64(c.Cred.Authenticator.AAGUID),
+		})
+	}
+	tokens, _ := s.store.Tokens(u.ID)
+	resp := map[string]any{
+		"user": u.Name, "credentials": cs, "hasRecovery": u.RecoverySlot != nil,
+		"tokens": tokens, "account": account(u),
+	}
+	if u.AccountPub != nil {
+		resp["fingerprint"] = fingerprint(u.AccountPub)
+	}
+	writeJSON(w, 200, resp)
+}
+
+func (s *Server) setup(w http.ResponseWriter, r *http.Request, u *User) {
+	var req struct {
+		PublicKey    b64 `json:"publicKey"`
+		WrappedPriv  b64 `json:"wrappedPriv"`
+		CredentialID b64 `json:"credentialId"`
+		Slot         b64 `json:"slot"`
+		RecoverySlot b64 `json:"recoverySlot"`
+		RecoveryAuth b64 `json:"recoveryAuth"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		fail(w, 400, "bad request")
+		return
+	}
+	if len(req.PublicKey) != 65 || len(req.Slot) != 40 || len(req.RecoverySlot) != 40 || len(req.RecoveryAuth) != 32 {
+		fail(w, 400, "malformed keys")
+		return
+	}
+	auth := sha256.Sum256(req.RecoveryAuth)
+	if err := s.store.SetupAccount(u.ID, req.PublicKey, req.WrappedPriv, req.RecoverySlot, auth[:]); err != nil {
+		fail(w, 409, err.Error())
+		return
+	}
+	if err := s.store.SetSlot(u.ID, req.CredentialID, req.Slot); err != nil {
+		fail(w, 400, "unknown credential")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"fingerprint": fingerprint(req.PublicKey)})
+}
+
+func (s *Server) addSlot(w http.ResponseWriter, r *http.Request, u *User) {
+	var req struct {
+		CredentialID b64 `json:"credentialId"`
+		Slot         b64 `json:"slot"`
+	}
+	if err := readJSON(r, &req); err != nil || len(req.Slot) != 40 {
+		fail(w, 400, "bad request")
+		return
+	}
+	if err := s.store.SetSlot(u.ID, req.CredentialID, req.Slot); err != nil {
+		fail(w, 404, "unknown credential")
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+func (s *Server) rotateRecovery(w http.ResponseWriter, r *http.Request, u *User) {
+	var req struct {
+		Slot b64 `json:"slot"`
+		Auth b64 `json:"auth"`
+	}
+	if err := readJSON(r, &req); err != nil || len(req.Slot) != 40 || len(req.Auth) != 32 {
+		fail(w, 400, "bad request")
+		return
+	}
+	auth := sha256.Sum256(req.Auth)
+	if err := s.store.SetRecovery(u.ID, req.Slot, auth[:]); err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+func (s *Server) deleteCredential(w http.ResponseWriter, r *http.Request, u *User) {
+	id, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(r.PathValue("id"), "="))
+	if err != nil {
+		fail(w, 400, "bad id")
+		return
+	}
+	creds, _ := s.store.Credentials(u.ID)
+	others := 0
+	for _, c := range creds {
+		if c.Slot != nil && string(c.ID) != string(id) {
+			others++
+		}
+	}
+	if u.RecoverySlot != nil {
+		others++
+	}
+	if others == 0 {
+		fail(w, 409, "this is your last way to unlock; add another passkey or a recovery code first")
+		return
+	}
+	if err := s.store.DeleteCredential(u.ID, id); err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+// ---- encrypted blobs ----
+
+func (s *Server) pubkey(w http.ResponseWriter, r *http.Request) {
+	u, _, err := s.tokenOrSession(r)
+	if err != nil {
+		fail(w, 401, err.Error())
+		return
+	}
+	if u.AccountPub == nil {
+		fail(w, 409, "account has no key yet")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"user": u.Name, "publicKey": b64(u.AccountPub), "fingerprint": fingerprint(u.AccountPub)})
+}
+
+const maxBlob = 64 << 20
+
+// uploadBlob streams the request body straight into the BlobStore. The server
+// can't check the contents, only that the envelope has the right shape.
+func (s *Server) uploadBlob(w http.ResponseWriter, r *http.Request) {
+	u, source, err := s.tokenOrSession(r)
+	if err != nil {
+		fail(w, 401, err.Error())
+		return
+	}
+	size := r.ContentLength
+	switch {
+	case size < 0:
+		fail(w, 411, "Content-Length required")
+		return
+	case size > maxBlob:
+		fail(w, 413, "too large")
+		return
+	}
+	body := bufio.NewReader(http.MaxBytesReader(w, r.Body, size))
+	if head, err := body.Peek(1 + 65 + 16); err != nil || head[0] != sealVersion {
+		fail(w, 400, "not a v2 sealed box")
+		return
+	}
+	key := newObjectKey()
+	if err := s.blobs.Put(r.Context(), key, body, size); err != nil {
+		log.Printf("blob put %s: %v", key, err)
+		fail(w, 502, "storing the object failed")
+		return
+	}
+	id, err := s.store.AddBlob(u.ID, source, key, size)
+	if err != nil {
+		s.blobs.Delete(r.Context(), key)
+		fail(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"id": id})
+}
+
+func (s *Server) listBlobs(w http.ResponseWriter, r *http.Request, u *User) {
+	blobs, err := s.store.Blobs(u.ID)
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, blobs)
+}
+
+func (s *Server) getBlob(w http.ResponseWriter, r *http.Request, u *User) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	key, size, err := s.store.BlobKey(u.ID, id)
+	if err != nil {
+		fail(w, 404, "not found")
+		return
+	}
+	obj, err := s.blobs.Get(r.Context(), key)
+	if err != nil {
+		log.Printf("blob get %s: %v", key, err)
+		fail(w, 502, "object missing from the blob store")
+		return
+	}
+	defer obj.Close()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	io.Copy(w, obj)
+}
+
+// deleteBlob drops the row first: if the object delete then fails, the result
+// is an orphaned ciphertext object (harmless; a sweep can collect it), never a
+// row pointing at nothing.
+func (s *Server) deleteBlob(w http.ResponseWriter, r *http.Request, u *User) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	key, err := s.store.DeleteBlob(u.ID, id)
+	if err == nil {
+		if err := s.blobs.Delete(r.Context(), key); err != nil {
+			log.Printf("blob delete %s (orphaned): %v", key, err)
+		}
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+func (s *Server) createToken(w http.ResponseWriter, r *http.Request, u *User) {
+	var req struct {
+		Label string `json:"label"`
+	}
+	_ = readJSON(r, &req)
+	if strings.TrimSpace(req.Label) == "" {
+		req.Label = "ingest"
+	}
+	tok := "prf_" + randID()
+	if err := s.store.AddToken(u.ID, strings.TrimSpace(req.Label), tok); err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]string{"token": tok})
+}
+
+func (s *Server) deleteToken(w http.ResponseWriter, r *http.Request, u *User) {
+	_ = s.store.DeleteToken(u.ID, r.PathValue("id"))
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+func (s *Server) rawRows(w http.ResponseWriter, r *http.Request, u *User) {
+	rows, err := s.store.RawRows(u.ID)
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	// Show the first bytes of each object as the blob store holds them.
+	for _, b := range rows["blobs"].([]map[string]any) {
+		if obj, err := s.blobs.Get(r.Context(), b["object_key"].(string)); err == nil {
+			head := make([]byte, 96)
+			n, _ := io.ReadFull(obj, head)
+			obj.Close()
+			b["head"] = head[:n]
+		}
+	}
+	rows["blobStore"] = s.blobs.String()
+	writeJSON(w, 200, rows)
+}

@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>prfect — the passkey is the key</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🔑</text></svg>">
+<style>
+  :root {
+    --bg: #f6f5f1; --card: #fff; --ink: #1c1b19; --muted: #77736b; --line: #e4e1d9;
+    --accent: #2d5bd7; --ok: #1f8a4c; --warn: #b7791f; --bad: #c0392b; --code: #f1efe9;
+    color-scheme: light dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #151514; --card: #1e1e1c; --ink: #ecebe6; --muted: #9a968d; --line: #33322f; --accent: #7aa2ff; --code: #262623; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif; background: var(--bg); color: var(--ink); }
+  header { display: flex; align-items: center; gap: 16px; padding: 18px 28px; border-bottom: 1px solid var(--line); }
+  .logo { font-weight: 750; font-size: 20px; letter-spacing: -.02em; }
+  .logo span { color: var(--accent); }
+  .tag { color: var(--muted); }
+  #who { margin-left: auto; display: flex; gap: 10px; align-items: center; }
+  main { max-width: 1120px; margin: 0 auto; padding: 28px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 18px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px 22px; }
+  .card.wide { grid-column: 1 / -1; }
+  h2 { font-size: 15px; margin: 0 0 4px; }
+  .sub { color: var(--muted); font-size: 13.5px; margin: 0 0 14px; }
+  .muted { color: var(--muted); font-size: 13.5px; }
+  input[type=text], input:not([type]) { font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); min-width: 0; flex: 1; }
+  form, .row { display: flex; gap: 8px; align-items: center; }
+  button, .btn { font: inherit; font-weight: 550; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; text-decoration: none; white-space: nowrap; }
+  button.ghost { background: transparent; color: var(--accent); }
+  button:disabled { opacity: .5; cursor: progress; }
+  .btn.small, button.small { padding: 3px 10px; font-size: 13px; }
+  button.x { margin-left: auto; background: none; border: none; color: var(--muted); font-size: 18px; padding: 0 6px; }
+  button.x:hover, button.x.armed { color: var(--bad); }
+  button.x.armed { font-size: 13px; font-weight: 650; }
+  .pv-head .btn { margin-left: auto; }
+  button.linkish { background: none; border: none; color: var(--accent); padding: 0; font-weight: 600; }
+  ul.list { list-style: none; padding: 0; margin: 0 0 14px; }
+  ul.list li { display: flex; align-items: center; gap: 6px; padding: 7px 0; border-bottom: 1px solid var(--line); }
+  ul.list li:last-child { border-bottom: none; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+  .dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); }
+  .pill { font-size: 12px; font-weight: 650; padding: 2px 10px; border-radius: 99px; text-transform: uppercase; letter-spacing: .04em; }
+  .pill.ok { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
+  .pill.warn { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+  code, pre, .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px; }
+  pre { background: var(--code); padding: 12px; border-radius: 8px; overflow: auto; max-height: 360px; margin: 0; white-space: pre-wrap; word-break: break-all; }
+  #drop { border: 2px dashed var(--line); border-radius: 10px; padding: 18px; text-align: center; color: var(--muted); margin-bottom: 12px; transition: .15s; }
+  #drop.over { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, transparent); }
+  #drop label { color: var(--accent); cursor: pointer; font-weight: 600; }
+  #preview { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 14px; }
+  #preview img, #preview video { max-width: 100%; max-height: 420px; border-radius: 8px; display: block; margin-top: 10px; }
+  #preview pre { margin-top: 10px; }
+  .pv-head { display: flex; gap: 8px; align-items: baseline; }
+  #trace { list-style: none; padding: 0; margin: 0; max-height: 260px; overflow: auto; font-size: 13px; }
+  #trace li { padding: 4px 0; border-bottom: 1px dashed var(--line); }
+  #trace li.key { color: var(--accent); } #trace li.bad { color: var(--bad); }
+  #trace time { color: var(--muted); font-family: ui-monospace, monospace; font-size: 11.5px; margin-right: 8px; }
+  .hero { max-width: 640px; margin: 10px auto 26px; text-align: center; }
+  .hero h1 { font-size: 30px; letter-spacing: -.03em; margin: 0 0 8px; }
+  .hero p { color: var(--muted); margin: 0; }
+  .flow { font-family: ui-monospace, monospace; font-size: 12.5px; background: var(--code); border-radius: 10px; padding: 14px 16px; white-space: pre; overflow: auto; line-height: 1.6; }
+  details summary { cursor: pointer; color: var(--accent); font-weight: 550; margin: 6px 0 10px; }
+  dialog { border: 1px solid var(--line); border-radius: 14px; padding: 24px; max-width: 460px; background: var(--card); color: var(--ink); }
+  dialog::backdrop { background: rgb(0 0 0 / .45); }
+  #rc-code { font-size: 19px; letter-spacing: .06em; text-align: center; padding: 16px; margin: 14px 0; user-select: all; }
+  #toast { position: fixed; bottom: 20px; left: 50%; transform: translate(-50%, 30px); opacity: 0; background: var(--ink); color: var(--bg); padding: 10px 16px; border-radius: 10px; transition: .2s; max-width: 90vw; pointer-events: none; }
+  #toast.show { opacity: 1; transform: translate(-50%, 0); }
+  #toast.bad { background: var(--bad); color: #fff; }
+  .stack > * + * { margin-top: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">pr<span>f</span>ect</div>
+  <div class="tag">the passkey is the key</div>
+  <div id="who" hidden>
+    <span id="lock-pill" class="pill warn">locked</span>
+    <strong id="who-name"></strong>
+    <button id="btn-unlock" class="small">Unlock</button>
+    <button id="btn-lock" class="small ghost">Lock</button>
+    <button id="btn-signout" class="small ghost">Sign out</button>
+  </div>
+</header>
+
+<main>
+  <!-- ============ signed out ============ -->
+  <section id="signed-out" hidden>
+    <div class="hero">
+      <h1>End-to-end encryption with nothing to remember.</h1>
+      <p>Your passkey's PRF extension derives the key that unwraps your vault. It syncs wherever the passkey syncs, and the server only ever stores ciphertext.</p>
+    </div>
+    <div class="grid">
+      <div class="card stack">
+        <h2>New here</h2>
+        <p class="sub">Creates a passkey, a master key, and an account keypair. You'll get one recovery code to keep somewhere safe.</p>
+        <form id="form-create">
+          <input id="username" placeholder="username" autocomplete="username webauthn" required>
+          <button>Create with passkey</button>
+        </form>
+      </div>
+      <div class="card stack">
+        <h2>Welcome back</h2>
+        <p class="sub">Signing in and unlocking are the same Touch ID.</p>
+        <button id="btn-signin">Sign in &amp; unlock with passkey</button>
+        <details>
+          <summary>Lost every passkey? Use your recovery code</summary>
+          <form id="form-recover" class="stack" style="flex-direction:column; align-items:stretch">
+            <input id="rec-user" placeholder="username" required>
+            <input id="rec-code" class="mono" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" required>
+            <button>Recover</button>
+          </form>
+        </details>
+      </div>
+      <div class="card wide">
+        <h2>How it works</h2>
+        <p class="sub" id="caps">Checking this browser…</p>
+<div class="flow">passkey ──PRF(salt)──▶ 32 secret bytes ──HKDF──▶ KEK ─┐
+recovery code ─────────────────────────────HKDF──▶ KEK ─┼─AES-KW─▶ <b>master key</b> (random, never leaves the client)
+SE / device key (next)  ───────────────────ECDH──▶ KEK ─┘                 │
+                                                                    AES-GCM
+                                                                          ▼
+ingest CLI / browser ──seal(account PUBLIC key)──▶ server ◀── account private key (P-256)
+              (encrypt-only, holds no secret)     stores only: public key, wrapped keys, ciphertext</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ signed in ============ -->
+  <section id="signed-in" hidden>
+    <div class="grid">
+      <div class="card wide">
+        <h2>Vault</h2>
+        <p class="sub" id="blob-hint"></p>
+        <div id="drop">Drop files to seal them, or <label>choose<input id="file" type="file" multiple hidden></label>. Only your public key is used.</div>
+        <ul class="list" id="blobs"></ul>
+        <div id="preview" hidden></div>
+      </div>
+
+      <div class="card">
+        <h2>Ways to unlock</h2>
+        <p class="sub">Each passkey holds its own wrapped copy of the same master key, like LUKS key slots. Removing one doesn't touch your data.</p>
+        <ul class="list" id="creds"></ul>
+        <form id="form-addkey">
+          <input id="addkey-label" placeholder="label, e.g. YubiKey, 1Password">
+          <button>Add passkey</button>
+        </form>
+        <div class="row" style="margin-top:14px">
+          <span class="muted" id="recovery-state"></span>
+          <button id="btn-rotate" class="small ghost" style="margin-left:auto">New recovery code</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Ingest devices</h2>
+        <p class="sub">A token lets a machine fetch your <em>public</em> key and upload sealed boxes. A stolen token can add junk to your vault but can't read it.</p>
+        <ul class="list" id="tokens"></ul>
+        <form id="form-token">
+          <input id="token-label" placeholder="label, e.g. studio-mac">
+          <button>New token</button>
+        </form>
+        <div id="token-out" hidden style="margin-top:12px">
+          <p class="muted">Shown once. From <code>tools/prfect</code>:</p>
+          <pre id="token-cmd"></pre>
+        </div>
+        <p class="muted" style="margin-top:12px">Account key fingerprint <code id="fp"></code>. Ingest pins it on first use and refuses to seal if the server ever swaps it.</p>
+      </div>
+
+      <div class="card">
+        <h2>What just happened</h2>
+        <p class="sub">The crypto, step by step. Blue lines are where key material moved.</p>
+        <ul id="trace"></ul>
+      </div>
+
+      <div class="card">
+        <div class="row"><h2>The server's view</h2><button id="btn-server-view" class="small ghost" style="margin-left:auto">Refresh</button></div>
+        <p class="sub">Everything the server stores for you. Nothing here decrypts anything.</p>
+        <pre id="server-view"></pre>
+      </div>
+    </div>
+  </section>
+</main>
+
+<dialog id="recovery-dialog">
+  <h2 id="rc-title">Save your recovery code</h2>
+  <p class="sub">If you lose every passkey, this is the only way back in. The server can't reset it, because it never had your key.</p>
+  <pre id="rc-code"></pre>
+  <div class="row"><button id="rc-copy" class="ghost small">Copy</button></div>
+  <label class="row" style="margin:16px 0"><input type="checkbox" id="rc-ack"> I saved it somewhere that isn't this computer</label>
+  <button id="rc-done" disabled>Done</button>
+</dialog>
+
+<div id="toast"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

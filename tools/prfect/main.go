@@ -1,0 +1,221 @@
+// prfect: end-to-end encryption where the passkey *is* the key.
+//
+//	prfect serve   [-addr :8787] [-db prfect.db] [-blobs DIR|s3://bucket/prefix] [-rp-id localhost] [-origin http://localhost:8787]
+//	prfect ingest  -server URL -token TOKEN file...   (encrypt-only: never holds a decryption key)
+//	prfect selftest
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"mime"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+	}
+	switch os.Args[1] {
+	case "serve":
+		serve(os.Args[2:])
+	case "ingest":
+		ingest(os.Args[2:])
+	case "selftest":
+		selftest()
+	default:
+		usage()
+	}
+}
+
+func usage() {
+	fmt.Fprintln(os.Stderr, `usage:
+  prfect serve    [-addr :8787] [-db prfect.db] [-blobs DIR|s3://bucket/prefix] [-rp-id localhost] [-origin http://localhost:8787]
+  prfect ingest   -server http://localhost:8787 -token prf_... [-pin FINGERPRINT] file...
+  prfect selftest`)
+	os.Exit(2)
+}
+
+func serve(args []string) {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	addr := fs.String("addr", ":8787", "listen address")
+	dbPath := fs.String("db", "prfect.db", "SQLite database path (metadata only)")
+	blobSpec := fs.String("blobs", "", "where sealed boxes live: a directory (default <db>.blobs) or s3://bucket/prefix (see README)")
+	rpID := fs.String("rp-id", "localhost", "WebAuthn relying party id (the site's domain)")
+	origin := fs.String("origin", "", "allowed origin(s), comma separated (default http://localhost<addr>)")
+	fs.Parse(args)
+	if *origin == "" {
+		*origin = "http://localhost" + *addr
+	}
+
+	store, err := OpenStore(*dbPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if *blobSpec == "" {
+		*blobSpec = strings.TrimSuffix(*dbPath, filepath.Ext(*dbPath)) + ".blobs"
+	}
+	blobs, err := OpenBlobStore(*blobSpec)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if n, err := store.MigrateV1Blobs(context.Background(), blobs); err != nil {
+		log.Fatalf("moving inline blobs to %s: %v", blobs, err)
+	} else if n > 0 {
+		log.Printf("moved %d inline blob(s) from SQLite into %s", n, blobs)
+	}
+	srv, err := NewServer(store, blobs, *rpID, strings.Split(*origin, ","))
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("prfect listening on %s (rp-id %s, origin %s, db %s, blobs %s)", *addr, *rpID, *origin, *dbPath, blobs)
+	log.Fatal(http.ListenAndServe(*addr, srv.Routes()))
+}
+
+// ---- ingest ----
+
+func pinPath() string {
+	dir, _ := os.UserConfigDir()
+	return filepath.Join(dir, "prfect", "pins.json")
+}
+
+func ingest(args []string) {
+	fs := flag.NewFlagSet("ingest", flag.ExitOnError)
+	server := fs.String("server", "http://localhost:8787", "prfect server URL")
+	token := fs.String("token", os.Getenv("PRFECT_TOKEN"), "ingest token (or $PRFECT_TOKEN)")
+	pin := fs.String("pin", "", "expected account key fingerprint (default: trust on first use)")
+	fs.Parse(args)
+	if *token == "" || fs.NArg() == 0 {
+		usage()
+	}
+	*server = strings.TrimRight(*server, "/")
+
+	// 1. Fetch the account public key. This is the only key ingest ever has.
+	req, _ := http.NewRequest("GET", *server+"/api/pubkey", nil)
+	req.Header.Set("Authorization", "Bearer "+*token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		log.Fatal(err)
+	}
+	var pk struct {
+		User        string `json:"user"`
+		PublicKey   string `json:"publicKey"`
+		Fingerprint string `json:"fingerprint"`
+		Error       string `json:"error"`
+	}
+	json.NewDecoder(resp.Body).Decode(&pk)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		log.Fatalf("pubkey: %s", pk.Error)
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(pk.PublicKey, "="))
+	if err != nil {
+		log.Fatal(err)
+	}
+	pub, err := ecdh.P256().NewPublicKey(raw)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fp := fingerprint(raw) // computed locally, never trust the server's claim
+
+	// 2. Pin it. A malicious server could otherwise swap in its own key and
+	//    read everything ingested from then on.
+	pins := map[string]string{}
+	if b, err := os.ReadFile(pinPath()); err == nil {
+		json.Unmarshal(b, &pins)
+	}
+	key := *server + "#" + pk.User
+	switch {
+	case *pin != "" && *pin != fp:
+		log.Fatalf("REFUSING: account key %s does not match -pin %s", fp, *pin)
+	case pins[key] != "" && pins[key] != fp:
+		log.Fatalf("REFUSING: account key changed! pinned %s, server now says %s\n(delete it from %s if you rotated on purpose)", pins[key], fp, pinPath())
+	case pins[key] == "":
+		pins[key] = fp
+		os.MkdirAll(filepath.Dir(pinPath()), 0o700)
+		b, _ := json.MarshalIndent(pins, "", "  ")
+		os.WriteFile(pinPath(), b, 0o600)
+		fmt.Printf("pinned %s's account key %s (trust on first use; compare with the web UI)\n", pk.User, fp)
+	}
+
+	// 3. Seal and upload each file. After this the plaintext only exists on
+	//    this machine and on whichever device holds the passkey.
+	for _, path := range fs.Args() {
+		content, err := os.ReadFile(path)
+		if err != nil {
+			log.Fatal(err)
+		}
+		st, _ := os.Stat(path)
+		host, _ := os.Hostname()
+		box, err := seal(pub, SealMeta{
+			Name: filepath.Base(path), Type: mime.TypeByExtension(filepath.Ext(path)),
+			Size: len(content), Source: host, Modified: st.ModTime().Unix(),
+		}, content)
+		if err != nil {
+			log.Fatal(err)
+		}
+		req, _ := http.NewRequest("POST", *server+"/api/blobs", bytes.NewReader(box))
+		req.Header.Set("Authorization", "Bearer "+*token)
+		req.Header.Set("Content-Type", "application/octet-stream")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			log.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			log.Fatalf("%s: %s", path, body)
+		}
+		fmt.Printf("sealed %s (%d bytes -> %d) %s", filepath.Base(path), len(content), len(box), body)
+	}
+}
+
+// ---- selftest: seal/open roundtrip + store smoke test ----
+
+func selftest() {
+	priv, _ := ecdh.P256().GenerateKey(rand.Reader)
+	msg := []byte("the server never sees this")
+	box, err := seal(priv.PublicKey(), SealMeta{Name: "hello.txt", Size: len(msg)}, msg)
+	check(err)
+	meta, pt, err := open(priv, box)
+	check(err)
+	if meta.Name != "hello.txt" || !bytes.Equal(pt, msg) {
+		log.Fatal("roundtrip mismatch")
+	}
+	if len(box) != 1+65+4+len(`{"name":"hello.txt","size":26}`)+len(msg)+16 {
+		log.Fatalf("unexpected v2 box size %d", len(box))
+	}
+	box[len(box)-1] ^= 1
+	if _, _, err := open(priv, box); err == nil {
+		log.Fatal("tamper not detected")
+	}
+	dir, _ := os.MkdirTemp("", "prfect")
+	defer os.RemoveAll(dir)
+	st, err := OpenStore(filepath.Join(dir, "t.db"))
+	check(err)
+	u := &User{Handle: []byte("h"), Name: "t"}
+	check(st.CreateUser(u))
+	check(st.SetupAccount(u.ID, priv.PublicKey().Bytes(), []byte("w"), []byte("r"), []byte("a")))
+	if st.SetupAccount(u.ID, priv.PublicKey().Bytes(), nil, nil, nil) == nil {
+		log.Fatal("setup should be once-only")
+	}
+	fmt.Println("selftest ok", time.Now().Format(time.Kitchen))
+}
+
+func check(err error) {
+	if err != nil {
+		log.Fatal(err)
+	}
+}
