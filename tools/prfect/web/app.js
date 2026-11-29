@@ -186,8 +186,9 @@ async function adopt(user, amk, priv, pub) {
 
 async function addPasskey(label) {
   if (!state.amk) {
-    toast("Confirm with an existing passkey first: the master key isn't in memory after a reload");
-    await unlockWithPasskey();
+    // Step 1 of 2: the new passkey needs the master key, which isn't kept across reloads.
+    toast("Step 1 of 2: confirm with your current passkey. Then choose where to save the new one.");
+    await unlockWithPasskey({ username: state.me.user });
   }
   const reg = await W.register({ label });
   const prf = await prfForNewPasskey(reg);
@@ -198,7 +199,7 @@ async function addPasskey(label) {
 }
 
 async function rotateRecovery() {
-  if (!state.amk) await unlockWithPasskey();
+  if (!state.amk) await unlockWithPasskey({ username: state.me.user });
   const code = C.newRecoveryCode();
   const rk = await C.recoveryKeys(code);
   await send("POST", "/api/recovery", { slot: b64u.encode(await C.wrapAMK(state.amk, rk.kek)), auth: b64u.encode(rk.auth) });
@@ -620,7 +621,11 @@ function renderRecoveryCheck(me) {
           h("p", {}, h("strong", {}, where),
             ` ${lose}, ${me.hasRecovery ? "only your recovery code gets you back in" : "nothing gets you back in"}.`),
           h("p", {}, "Add a backup passkey with another provider: Google, 1Password, Bitwarden, or a security key."),
-          h("button", { class: "small", onclick: (e) => guard(e.target, () => addPasskey("backup passkey")) }, "Add a backup passkey")),
+          h("button", { class: "small", onclick: (e) => guard(e.target, () => addPasskey("backup passkey")) }, "Add a backup passkey"),
+          h("details", { class: "how" }, h("summary", {}, "How do I pick another provider?"), h("ul", {},
+            h("li", {}, h("strong", {}, "Google Password Manager: "), "do this in Chrome, signed in to Chrome."),
+            h("li", {}, h("strong", {}, "1Password, Bitwarden…: "), "install the app and turn it on in System Settings → General → AutoFill & Passwords. Safari then offers it when saving."),
+            h("li", {}, h("strong", {}, "Security key: "), "choose ", h("em", {}, "Other Options"), " or ", h("em", {}, "Security key"), " in the save prompt.")))),
     !me.hasRecovery && box(false, h("p", {}, h("strong", {}, "No recovery code."), " Make one below as a last resort.")),
   ].filter(Boolean)); // replaceChildren would print a literal "false"
 }
