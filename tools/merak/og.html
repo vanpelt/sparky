@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>merak — og image</title>
+<!-- Source for og.png (1200×630), the social preview card. Re-render after the data changes:
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless=new --hide-scrollbars \
+    --allow-file-access-from-files --window-size=1200,630 --virtual-time-budget=8000 \
+    --screenshot=og.png "file://$PWD/og.html" -->
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=Source+Sans+3:wght@400;600;700&display=block" rel="stylesheet">
+<style>
+:root{--band:#a51f19;--cream:#fff6ec;--ink:#1b1714;
+--c-sun:#c3850a;--c-rose:#cc4d66;--c-green:#1f7f63;--c-indigo:#2c4aa8;--c-violet:#7d49b0;--c-red:#b3241c;--c-ochre:#a95a23;--c-stone:#8a8580}
+*{box-sizing:border-box;margin:0}
+html,body{width:1200px;height:630px;overflow:hidden}
+body{background:var(--band);color:var(--cream);font-family:'Source Sans 3',sans-serif;position:relative}
+.kilim{position:absolute;left:0;width:1200px;height:30px}
+.kilim.top{top:0}.kilim.bot{bottom:0}
+.left{position:absolute;left:60px;top:80px;width:520px}
+.kick{font:700 21px/1 'Source Sans 3';letter-spacing:.14em;text-transform:uppercase;opacity:.85}
+h1{font-family:'Archivo';font-weight:900;font-stretch:125%;font-size:138px;line-height:.86;letter-spacing:-.05em;margin:18px 0 0 -6px}
+.lede{font-size:27px;line-height:1.28;margin-top:22px;max-width:23ch}
+.figs{display:flex;gap:38px;margin-top:30px}
+.figs b{display:block;font:900 46px/1 'Archivo';font-stretch:112%}
+.figs span{font-size:18px;opacity:.85}
+.card{position:absolute;right:52px;top:66px;width:530px;height:498px;background:var(--cream);border-radius:8px;box-shadow:0 18px 40px rgba(40,6,4,.35)}
+.card svg{display:block}
+</style>
+</head>
+<body>
+<svg class="kilim top" preserveAspectRatio="none"><use href="#kband"/></svg>
+<svg width="0" height="0" style="position:absolute">
+  <defs>
+    <pattern id="kp" width="56" height="30" patternUnits="userSpaceOnUse">
+      <rect width="56" height="30" fill="#1f2d5c"/>
+      <polygon points="28,2 50,15 28,28 6,15" fill="#e2a52b"/>
+      <polygon points="28,8 40,15 28,22 16,15" fill="#a51f19"/>
+      <rect x="25" y="12" width="6" height="6" fill="#fff6ec"/>
+      <polygon points="0,0 6,0 0,8" fill="#fff6ec"/><polygon points="56,0 50,0 56,8" fill="#fff6ec"/>
+      <polygon points="0,30 6,30 0,22" fill="#fff6ec"/><polygon points="56,30 50,30 56,22" fill="#fff6ec"/>
+    </pattern>
+    <rect id="kband" width="1200" height="30" fill="url(#kp)"/>
+  </defs>
+</svg>
+<svg class="kilim bot" preserveAspectRatio="none"><use href="#kband"/></svg>
+
+<div class="left">
+  <div class="kick">A map of Serbian feelings</div>
+  <h1>merak</h1>
+  <p class="lede">Emotion words mapped by how pleasant and how intense they are. Some have no English word at all.</p>
+  <div class="figs" id="figs"></div>
+</div>
+<div class="card"><svg id="map" width="530" height="498"></svg></div>
+
+<script src="data.js"></script>
+<script>
+const D = window.MERAK, W = D.words;
+const G = {joy:'sun',contentment:'sun',love:'rose',desire:'rose',compassion:'rose',interest:'green',anticipation:'green',surprise:'green',pride:'green',
+  sadness:'indigo',fear:'violet',anger:'red',hostility:'red',disgust:'red',shame:'ochre',boredom:'stone',mood:'stone'};
+const col = w => `var(--c-${G[w.family]})`;
+const untr = W.filter(w => w.no_english_equivalent);
+document.getElementById('figs').innerHTML =
+  `<div><b>${W.length}</b><span>words</span></div><div><b>${untr.length}</b><span>with no English word</span></div><div><b>${(D.expressions||[]).length || 57}</b><span>idioms</span></div>`;
+
+// map: valence 1..9 → x, arousal 1..9 → y
+const P = {l:40, r:22, t:24, b:40}, w = 530, h = 498;
+const X = v => P.l + (v - 1) / 8 * (w - P.l - P.r), Y = a => h - P.b - (a - 1) / 8 * (h - P.t - P.b);
+// deterministic jitter so stacked words separate
+const jit = (s, k) => { let x = 0; for (const c of s) x = (x * 31 + c.charCodeAt(0) + k) % 997; return (x / 997 - .5) * 9; };
+let g = '';
+g += `<line x1="${X(5)}" y1="${P.t}" x2="${X(5)}" y2="${h - P.b}" stroke="#e2d6c6" stroke-width="1.5" stroke-dasharray="3 5"/>`;
+g += `<line x1="${P.l}" y1="${Y(5)}" x2="${w - P.r}" y2="${Y(5)}" stroke="#e2d6c6" stroke-width="1.5" stroke-dasharray="3 5"/>`;
+const lab = (x, y, t, a = 'middle', rot = 0) => `<text x="${x}" y="${y}" text-anchor="${a}" ${rot ? `transform="rotate(${rot} ${x} ${y})"` : ''} font-family="Source Sans 3" font-weight="600" font-size="15" fill="#8b8077">${t}</text>`;
+g += lab(P.l, h - 14, '← unpleasant', 'start') + lab(w - P.r, h - 14, 'pleasant →', 'end');
+g += lab(20, Y(1), 'calm →', 'start', -90) + lab(20, P.t, '← intense', 'end', -90);
+for (const d of W.filter(d => !d.no_english_equivalent))
+  g += `<circle cx="${(X(d.valence) + jit(d.word, 1)).toFixed(1)}" cy="${(Y(d.arousal) + jit(d.word, 7)).toFixed(1)}" r="5.2" fill="${col(d)}" opacity=".5"/>`;
+const SHOW = {merak:[0,32], sevdah:[-13,6,'end'], dert:[0,26], inat:[0,-14], seta:[0,24], čama:[0,24], jal:[-12,6,'end'], ćef:[-4,-14], muka:[-12,6,'end'], radovanje:[0,-14], teskoba:[-14,6,'end']};
+for (const d of untr) {
+  const cx = X(d.valence) + ({sevdah:-6, volja:6}[d.word] || 0), cy = Y(d.arousal);
+  g += `<circle cx="${cx}" cy="${cy}" r="8.5" fill="${col(d)}" stroke="#fff6ec" stroke-width="2.5"/>`;
+  const s = SHOW[d.word]; if (!s) continue;
+  const big = d.word === 'merak';
+  g += `<text x="${cx + s[0]}" y="${cy + s[1]}" text-anchor="${s[2] || 'middle'}" font-family="Archivo" font-stretch="112%" font-weight="${big ? 900 : 800}" font-size="${big ? 26 : 19}" fill="${big ? '#a51f19' : '#1b1714'}" paint-order="stroke" stroke="#fff6ec" stroke-width="5" stroke-linejoin="round">${d.word}</text>`;
+}
+document.getElementById('map').innerHTML = g;
+</script>
+</body>
+</html>

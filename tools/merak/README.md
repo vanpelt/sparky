@@ -9,6 +9,7 @@ equivalent, valence, arousal, grammatical gender, register and etymological orig
 - **`data/expressions.csv`**: 57 verbs, idioms and dative "it is X to me" constructions
   (`žao mi je`, `mrsko mi je`, `pala mi je roletna`). Much Serbian emotion talk happens in these forms and not in nouns. They have no gender.
 - **`va-map.png`**: valence × arousal scatter of the nouns.
+- **`og.png`**: the 1200×630 social preview card, rendered from **`og.html`** with headless Chrome (command in the file's header comment).
 - **`index.html`** + generated **`data.js`**: an interactive explorer and learning tool, live at
   <https://vanpelt.github.io/sparky/tools/merak/>.
 
