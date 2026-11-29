@@ -43,7 +43,8 @@ const js = async (expr) => {
 const waitFor = async (expr, what, ms = 8000) => {
   for (let t = 0; t < ms; t += 100) { if (await js(expr).catch(() => false)) return; await sleep(100); }
   const toast = await js(`document.querySelector('#toast').textContent`);
-  throw new Error(`timeout waiting for ${what}; toast=${toast}`);
+  const tail = await js(`[...document.querySelectorAll('#trace li')].slice(0, 6).map(l=>l.textContent).join(' | ')`).catch(() => "?");
+  throw new Error(`timeout waiting for ${what}; toast=${toast}; recent trace: ${tail}`);
 };
 const trace = () => js(`[...document.querySelectorAll('#trace li')].reverse().map(l=>l.textContent).join('\\n')`);
 const ok = (cond, msg) => { if (!cond) throw new Error("FAIL: " + msg); console.log("  ✓", msg); };
@@ -99,38 +100,65 @@ await js(`document.querySelector('#blobs li button.x').click()`);
 await sleep(400);
 ok(await js(`document.querySelectorAll('#blobs li button.linkish').length`) === 2, "a single click on × does not delete");
 
-console.log("3b. prfect open: the CLI decrypts through this tab, never holding the key");
+console.log("3b. trusted device: prfect login, then prfect open through this tab");
 {
+  const env = { ...process.env, HOME: join(tmp, "home"), PRFECT_KEYSTORE: "file" }; // CI has no Secure Enclave
+  const run = (args) => {
+    const p = spawn(BIN, args, { env });
+    const r = { stdout: "", stderr: "" };
+    p.stdout.on("data", (d) => (r.stdout += d));
+    p.stderr.on("data", (d) => (r.stderr += d));
+    r.exited = new Promise((res) => p.on("exit", res));
+    return r;
+  };
+  const waitOut = async (r, re, what) => { for (let i = 0; !re.test(r.stderr + r.stdout); i++) { if (i > 100) throw new Error(`${what}: ${r.stderr}`); await sleep(100); } };
+  const modalText = () => js(`document.querySelector('#modal').open ? document.querySelector('#modal').textContent : ''`);
+  const click = (label) => js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent.startsWith(${JSON.stringify(label)})).click()`);
+
+  // Enroll: the scary modal, a fingerprint to compare, passkey to approve.
+  const login = run(["login", "-server", ORIGIN, "-browser=false"]);
+  await waitOut(login, /enroll-url: \S+/, "enroll link");
+  const fp = login.stderr.match(/fingerprint\s+([0-9a-f ]+)\n/)[1].trim();
+  await js(`location.hash = ${JSON.stringify(new URL(login.stderr.match(/enroll-url: (\S+)/)[1]).hash)}`);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').className === 'danger'`, "enrollment modal");
+  ok(await js(`location.hash`) === "", "enrollment link removed from the address bar");
+  const m = await modalText();
+  ok(m.includes(fp) && m.includes("same network as this browser") && m.includes("software key file"), `enrollment modal shows the terminal's fingerprint (${fp}), network and key storage`);
+  if (process.env.E2E_SHOTS) {
+    await cdp("Emulation.setDeviceMetricsOverride", { width: 1200, height: 900, deviceScaleFactor: 1, mobile: false });
+    writeFileSync(join(process.env.E2E_SHOTS, "enroll.png"), Buffer.from((await cdp("Page.captureScreenshot", { format: "png" })).data, "base64"));
+  }
+  await click("Approve with passkey");
+  ok((await login.exited) === 0 && login.stdout.includes("enrolled"), "approving with a passkey enrolled the device: " + login.stdout.split("\n")[0]);
+  await waitFor(`document.querySelector('#devices').textContent.includes('software key')`, "device listed");
+  ok(true, "device listed under Trusted devices");
+
+  // Open: no token, no link. The tab is listening and the device connects itself.
   const outDir = join(tmp, "opened");
   mkdirSync(outDir);
-  const cli = spawn(BIN, ["open", "-server", ORIGIN, "-token", token, "-browser=false", "-dir", outDir, "1", "2", "99"]);
-  let stdout = "", stderr = "";
-  cli.stdout.on("data", (d) => (stdout += d));
-  cli.stderr.on("data", (d) => (stderr += d));
-  const exited = new Promise((r) => cli.on("exit", r));
-  for (let i = 0; !/pair-url: \S+/.test(stderr); i++) { if (i > 50) throw new Error("no pairing link: " + stderr); await sleep(100); }
-  const link = stderr.match(/pair-url: (\S+)/)[1];
-  await js(`location.hash = ${JSON.stringify(new URL(link).hash)}`);
-  await waitFor(`!document.querySelector('#pair-card').hidden && !!document.querySelector('#pair-connect')`, "pairing prompt");
-  ok(await js(`location.hash`) === "", "pairing secret removed from the address bar");
-  await js(`document.querySelector('#pair-connect').click()`);
-  const button = (label) => `[...document.querySelectorAll('#pair-card li button')].find(b => b.textContent === ${JSON.stringify(label)})`;
-  await waitFor(`!!${button("Allow")} && document.querySelector('#pair-card').textContent.includes('note.txt')`, "request #1");
-  ok((await js(`document.querySelector('#pair-card').textContent`)).includes("prfect open 1 2 99"), "tab shows the CLI's command (and never its token)");
-  if (process.env.E2E_SHOTS) { // E2E_SHOTS=dir node e2e.mjs … saves what the approval prompt looks like
-    await cdp("Emulation.setDeviceMetricsOverride", { width: 1200, height: 900, deviceScaleFactor: 1, mobile: false });
-    const { data } = await cdp("Page.captureScreenshot", { format: "png" });
-    writeFileSync(join(process.env.E2E_SHOTS, "pair-request.png"), Buffer.from(data, "base64"));
-  }
-  await js(`${button("Allow")}.click()`);
-  await waitFor(`!!${button("Deny")} && document.querySelector('#pair-card').textContent.includes('e2e.mjs')`, "request #2");
-  await js(`${button("Deny")}.click()`);
-  const code = await exited;
-  ok(readFileSync(join(outDir, "note.txt"), "utf8") === "secret browser note", "CLI decrypted #1 with a one-box secret from the tab: " + stdout.trim());
-  ok(code === 1 && stderr.includes("#2: denied in the browser") && stderr.includes("#99: denied in the browser: no such item"), "denied and missing items are refused");
+  const open = (...ids) => run(["open", "-server", ORIGIN, "-browser=false", "-dir", outDir, ...ids]);
+  const o1 = open("1", "2", "99");
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('note.txt')`, "request #1");
+  ok((await modalText()).includes("prfect open 1 2 99"), "file request is a modal naming the device, command and file");
+  if (process.env.E2E_SHOTS) writeFileSync(join(process.env.E2E_SHOTS, "request.png"), Buffer.from((await cdp("Page.captureScreenshot", { format: "png" })).data, "base64"));
+  await click("Allow once");
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('e2e.mjs')`, "request #2");
+  await click("Deny");
+  const c1 = await o1.exited;
+  ok(readFileSync(join(outDir, "note.txt"), "utf8") === "secret browser note", "CLI decrypted #1 with a one-box secret from the tab");
+  ok(c1 === 1 && o1.stderr.includes("#2: denied in the browser") && o1.stderr.includes("#99: denied in the browser: no such item"), "denied and missing items are refused");
   ok(!readdirSync(outDir).includes("e2e.mjs"), "nothing written for the denied item");
-  await waitFor(`document.querySelector('#pair-card').hidden`, "pairing card closes when the CLI is done");
-  ok(true, "pairing ends when the CLI exits");
+
+  // Reconnect, and trust the device for a while.
+  const o2 = open("2");
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('e2e.mjs')`, "request #2 again");
+  await click("Trust ");
+  ok((await o2.exited) === 0 && readdirSync(outDir).includes("e2e.mjs"), "a second `prfect open` reconnects on its own; trusted for 15 minutes");
+  const o3 = open("1");
+  const c3 = await o3.exited;
+  ok(c3 === 0 && readdirSync(outDir).includes("note (1).txt") && !(await js(`document.querySelector('#modal').open`)), "within the trust window, no prompt at all");
+  await waitFor(`document.querySelector('#pair-card').hidden`, "connections close when CLIs exit");
+  ok(true, "connections close when the CLI exits");
 }
 
 console.log("4. add a second passkey (new authenticator = e.g. a YubiKey)");
@@ -150,8 +178,12 @@ await waitFor(`[...document.querySelectorAll('#creds li')].filter(l=>l.textConte
 ok(true, "two passkeys, both holding key slots");
 
 console.log("5. sign out, sign in with ONLY the second passkey");
+// The virtual authenticator answers passkey-autofill requests by itself (a real
+// browser waits for you to pick the passkey), which would sign straight back in.
+await js(`localStorage.setItem('prfect.autofill', 'off')`);
 await js(`document.querySelector('#btn-signout').click()`);
 await waitFor(`!document.querySelector('#signed-out').hidden`, "signed out");
+ok((await js(`document.querySelector('#btn-signin').textContent`)) === "Unlock as alice", "signed out: the page remembers who to unlock as");
 await cdp("WebAuthn.removeVirtualAuthenticator", { authenticatorId });
 await js(`document.querySelector('#btn-signin').click()`);
 await waitFor(`document.querySelector('#lock-pill')?.textContent==='unlocked'`, "unlocked via yubikey");

@@ -202,6 +202,22 @@ async function openV1(privateKey, recipientPub, box) {
   return { meta: JSON.parse(dec.decode(pt.slice(4, 4 + n))), content: pt.slice(4 + n) };
 }
 
+// ---- trusted devices (devices.go) ----
+// The tab MACs each device record with a key derived from the master key. The
+// server stores the MAC but can't make one, so it can't slip in a device of
+// its own: every tab checks the MAC before letting a device pair.
+
+export async function deviceMacKey(amk) {
+  const raw = new Uint8Array(await subtle.exportKey("raw", amk));
+  const bits = await hkdfBits(raw, new Uint8Array(), "prfect/v1/device-mac", 256);
+  return subtle.importKey("raw", bits, { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+}
+
+const deviceMacInput = (d) => concat(enc.encode(`prfect/v1/device\0${d.id}\0${d.label}\0${d.storage}\0`), d.pub);
+
+export const deviceMac = async (key, d) => new Uint8Array(await subtle.sign("HMAC", key, deviceMacInput(d)));
+export const verifyDevice = (key, d) => subtle.verify("HMAC", key, d.mac, deviceMacInput(d));
+
 // ---- device cache: the non-extractable private key, in IndexedDB ----
 // Structured clone keeps CryptoKey objects intact, and extractable:false holds:
 // script on this origin can *use* the key but can never read its bytes.

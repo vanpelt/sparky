@@ -14,7 +14,14 @@ const h = (tag, attrs = {}, ...kids) => {
   return el;
 };
 
-const state = { me: null, amk: null, priv: null, pub: null, pair: null };
+const state = {
+  me: null, amk: null, priv: null, pub: null,
+  macKey: null,      // HMAC key from the master key: vouches for trusted devices
+  pairs: new Map(),  // live CLI connections, by pairing id
+  enroll: null,      // a pending `prfect login` approval from the URL
+  listening: false,  // long-polling /api/pair/incoming
+  autofill: null,    // AbortController for the passkey-autofill request
+};
 
 // ---- activity trace: what just happened, cryptographically ----
 function trace(msg, kind = "") {
@@ -65,6 +72,7 @@ async function prfForNewPasskey(reg) {
 }
 
 async function createAccount(username) {
+  stopAutofill();
   const reg = await W.register({ username, label: "first passkey" });
   trace(`Passkey created for ${username}`);
   const prf = await prfForNewPasskey(reg);
@@ -88,8 +96,43 @@ async function createAccount(username) {
 }
 
 /** Unlock with any of this account's passkeys (or sign in, if signed out). */
-async function unlockWithPasskey() {
-  const res = await W.authenticate();
+function stopAutofill() { state.autofill?.abort(); state.autofill = null; } // one WebAuthn request at a time
+
+async function unlockWithPasskey(opts = {}) {
+  stopAutofill();
+  return finishUnlock(await W.authenticate(undefined, opts));
+}
+
+/**
+ * Passkey autofill: while signed out, the browser offers saved passkeys right
+ * in the username field (WebAuthn conditional mediation). Picking one signs in
+ * and unlocks in a single step, with no button press.
+ */
+async function startAutofill() {
+  if (state.autofill || state.me || localStorage.getItem("prfect.autofill") === "off" || !(await W.conditionalAvailable())) return;
+  const ac = new AbortController();
+  state.autofill = ac;
+  try {
+    const res = await W.authenticate(undefined, { mediation: "conditional", signal: ac.signal });
+    if (state.autofill === ac) state.autofill = null;
+    await finishUnlock(res);
+  } catch (e) {
+    if (state.autofill === ac) state.autofill = null;
+    if (ac.signal.aborted || e.name === "AbortError") return;
+    if (/ceremony/.test(e.message)) return startAutofill(); // the server-side challenge expired; offer a fresh one
+    toast(e.message, true);
+  }
+}
+
+function renderSignedOut() {
+  const last = localStorage.getItem("prfect.lastUser");
+  $("#remembered").hidden = !last;
+  $("#remembered-name").textContent = last || "";
+  $("#btn-signin").textContent = last ? `Unlock as ${last}` : "Sign in & unlock with passkey";
+  startAutofill();
+}
+
+async function finishUnlock(res) {
   trace(`Signed in as ${res.user} with “${res.label}”`);
   if (!res.prf) throw new Error("Signed in, but this passkey returned no PRF output, so it can't unlock.");
   trace(`PRF evaluated: ${res.prf.length} secret bytes`, "key");
@@ -131,8 +174,10 @@ async function recoverWithCode(username, code) {
 /** Hold the AMK in memory; cache the non-extractable private key for this device. */
 async function adopt(user, amk, priv, pub) {
   state.amk = amk; state.priv = priv; state.pub = pub;
-  await C.cache.put(user, { priv, pub });
-  trace("Private key cached in IndexedDB as a non-extractable CryptoKey");
+  state.macKey = await C.deviceMacKey(amk);
+  await C.cache.put(user, { priv, pub, macKey: state.macKey });
+  localStorage.setItem("prfect.lastUser", user);
+  trace("Private key (and the device-check key) cached in IndexedDB as non-extractable CryptoKeys");
   await refresh();
 }
 
@@ -160,9 +205,9 @@ async function rotateRecovery() {
 
 async function lock() {
   if (state.me) await C.cache.del(state.me.user);
-  state.amk = state.priv = null;
+  state.amk = state.priv = state.macKey = null;
   closePreview();
-  await endPairing("tab locked");
+  for (const pair of [...state.pairs.values()]) await endPairing(pair, "tab locked");
   trace("Locked: dropped master key from memory and the private key from IndexedDB");
   await refresh();
 }
@@ -245,41 +290,187 @@ async function renderVault() {
   $("#blob-hint").textContent = state.priv ? "Click an item to decrypt it in this tab." : "Locked: names and contents are sealed. Uploading still works.";
 }
 
-// ---- pairing: `prfect open` asks this tab to open files (pair.go, pair.js) ----
-//
-// pair = { link, p (Pairing once connected), info (what the CLI says it is),
-//          reqs: [{ id, name, size, status, decide }], autoUntil, ended }
+// ---- modals: anything that grants access gets the whole screen ----
 
-function takePairLink() {
-  const link = P.parseLink(location.hash);
-  if (!link) return;
-  // The fragment holds the pairing secret: get it out of the address bar and history.
-  history.replaceState(null, "", location.pathname + location.search);
-  if (state.pair) endPairing("replaced by a new pairing link");
-  state.pair = { link, reqs: [] };
-  trace("Pairing link received from a CLI (its secret stays in this tab)");
+let modalQueue = Promise.resolve();
+/**
+ * Show a modal; resolves with the clicked action's value (or `cancel` on Esc).
+ * Modals queue, so two CLIs asking at once get two prompts, one after another.
+ */
+function modal({ tone = "", title, body, actions, cancel = false, onOpen, skip }) {
+  const run = () => new Promise((resolve) => {
+    if (skip?.()) return resolve(cancel); // e.g. the CLI left while an earlier prompt was up
+    const dlg = $("#modal");
+    dlg.className = tone;
+    const done = (v) => { dlg.close(); resolve(v); };
+    dlg.replaceChildren(
+      h("h2", { class: "m-title" }, title),
+      h("div", { class: "m-body" }, body),
+      h("div", { class: "m-actions" }, ...actions.map((a) => h("button", {
+        class: a.kind ?? "ghost", autofocus: a.focus || false, // kind "" = the filled primary button
+        onclick: async (e) => {
+          if (!a.run) return done(a.value);
+          e.target.disabled = true;
+          try { done(await a.run()); } catch (err) { e.target.disabled = false; toast(err.name === "NotAllowedError" ? "Passkey prompt cancelled" : err.message, true); }
+        },
+      }, a.label))));
+    dlg.oncancel = (e) => { e.preventDefault(); done(cancel); };
+    dlg.dismiss = () => done(cancel);
+    dlg.showModal();
+    onOpen?.(dlg);
+  });
+  const p = modalQueue.then(run);
+  modalQueue = p.catch(() => {});
+  return p;
 }
 
-async function connectPairing() {
-  const pair = state.pair;
-  if (!state.priv) throw new Error("Unlock first: the tab needs your key to open files for the CLI.");
-  pair.p = new P.Pairing(pair.link);
-  await pair.p.connect();
-  trace("Paired: ECDH + the link's secret → an end-to-end channel the server can't read", "key");
-  renderPairing();
+const facts = (rows) => h("dl", { class: "facts" }, ...rows.filter(Boolean).flatMap(([k, v, note]) => [
+  h("dt", {}, k), h("dd", {}, v, note && h("span", { class: "note" }, ` ${note}`)),
+]));
+const chip = (good, text) => h("span", { class: "chip " + (good ? "good" : "warn") }, text);
+const storageChip = (st) => st === "secure-enclave"
+  ? chip(true, "Secure Enclave · can't be copied off the device")
+  : chip(false, "software key file · anyone who copies it can act as this device");
+const netChip = (same) => same ? chip(true, "same network as this browser") : chip(false, "different network from this browser");
+const spaced = (fp) => fp.match(/.{1,4}/g).join(" ");
+
+// ---- trusted devices: `prfect login` enrolls, the vault holder approves ----
+
+function takeEnrollLink() {
+  const link = P.parseEnrollLink(location.hash);
+  if (!link) return;
+  history.replaceState(null, "", location.pathname + location.search);
+  state.enroll = link;
+}
+
+/** Show the approval modal for a pending `prfect login`, once signed in. */
+async function reviewEnrollment() {
+  const link = state.enroll;
+  if (!link || !state.me) return;
+  state.enroll = null;
+  let req;
+  try { req = await get(`/api/enroll/${link.id}`); }
+  catch (e) { return toast(`That device request is gone (${e.message}). Run prfect login again.`, true); }
+  const r = req.request;
+  const pub = b64u.decode(r.pub);
+  const fp = await C.fingerprint(pub);
+  if (fp !== link.fingerprint) {
+    trace("Enrollment REFUSED: the server returned a different device key than the terminal created", "bad");
+    await send("POST", `/api/enroll/${link.id}/deny`);
+    return modal({ tone: "danger", title: "Don't trust this request",
+      body: h("p", {}, "The device key the server returned doesn't match the fingerprint your terminal put in the link. Someone may be trying to add their own device. It has been denied."),
+      actions: [{ label: "Close", value: false, kind: "" }] });
+  }
+  const name = h("input", { value: r.info.host?.replace(/\.local$/, "") || "my device", maxlength: 60 });
+  const ok = await modal({
+    tone: "danger",
+    title: "⚠ A new device wants access to your vault",
+    body: [
+      h("p", {}, "If you approve, ", h("strong", {}, "programs on this device can ask this browser to decrypt your files"),
+        " and can upload to your vault without a token. Only approve a device where you just ran ", h("code", {}, "prfect login"), " yourself."),
+      h("div", { class: "fp" }, h("div", { class: "muted" }, "Device key fingerprint — must match your terminal"), h("code", {}, spaced(fp))),
+      facts([
+        ["Name", name],
+        ["Computer", [r.info.host, r.info.os, r.info.arch].filter(Boolean).join(" · ") || "?", r.info.user && `user ${r.info.user}`],
+        ["Key", storageChip(r.storage), "(as reported by the device)"],
+        ["Network", h("span", {}, h("code", {}, r.ip), " ", netChip(req.sameIP)), "(seen by the server)"],
+        ["Client", h("code", {}, r.userAgent || "?")],
+        ["Requested", ago(r.createdAt)],
+      ]),
+      h("p", { class: "muted" }, "Approving needs your passkey. Each file still needs your OK here unless you trust the device for a while."),
+    ],
+    actions: [
+      { label: "Deny", value: false, focus: true },
+      { label: "Approve with passkey", kind: "danger", run: async () => {
+        await unlockWithPasskey({ username: state.me.user }); // fresh Touch ID → master key → device-check key
+        const label = name.value.trim() || "my device";
+        const mac = await C.deviceMac(state.macKey, { id: r.id, label, storage: r.storage, pub });
+        await send("POST", `/api/enroll/${r.id}/approve`, { label, mac: b64u.encode(mac) });
+        trace(`Trusted device “${label}” added: its record is MAC'd with a key only your vault holds`, "key");
+        return true;
+      } },
+    ],
+  });
+  if (!ok) { await send("POST", `/api/enroll/${link.id}/deny`).catch(() => {}); trace("Device enrollment denied"); }
+  await refresh();
+}
+
+const trustKey = (id) => `prfect.trust.${id}`;
+const trustedUntil = (id) => Number(localStorage.getItem(trustKey(id)) || 0);
+
+function renderDevices() {
+  const devs = state.me?.devices || [];
+  $("#devices").replaceChildren(...devs.map((d) => {
+    const until = trustedUntil(d.id);
+    const live = [...state.pairs.values()].some((p) => p.device.id === d.id);
+    return h("li", {},
+      h("span", { class: "dot " + (live ? "ok" : "") }),
+      h("strong", {}, d.label),
+      h("span", { class: "muted" }, ` ${d.storage === "secure-enclave" ? "Secure Enclave" : "software key ⚠"} · ${d.info.os || "?"} · seen ${d.lastSeen ? ago(d.lastSeen) : "never"}${d.lastIP ? ` from ${d.lastIP}` : ""}`),
+      until > Date.now() && h("button", { class: "small ghost", title: "Stop auto-approving", onclick: () => { localStorage.removeItem(trustKey(d.id)); renderDevices(); } },
+        `auto-approve until ${new Date(until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} ✕`),
+      h("button", { class: "x", title: "Remove device (click twice)", onclick: (e) => confirmThen(e.target, async () => {
+        await send("DELETE", `/api/devices/${d.id}`);
+        localStorage.removeItem(trustKey(d.id));
+        trace(`Removed trusted device “${d.label}”: its key no longer signs in`);
+        refresh();
+      }) }, "×"));
+  }));
+  if (!devs.length) $("#devices").append(h("li", { class: "muted" }, "No trusted devices yet."));
+  $("#login-cmd").textContent = `go run . login -server ${location.origin}`;
+  renderConnections();
+}
+
+// ---- pairing: trusted devices ask this tab to open files (pair.go, pair.js) ----
+
+/** While unlocked, listen for CLIs; trusted ones connect without a click. */
+async function listen() {
+  if (state.listening) return;
+  state.listening = true;
+  const seen = new Set();
   try {
-    for await (const m of pair.p.messages()) {
-      if (m.type === "info") { pair.info = m; renderPairing(); }
+    while (state.priv && state.me) {
+      const r = await fetch("/api/pair/incoming").catch(() => null);
+      if (!r?.ok) { await sleep(3000); continue; }
+      for (const raw of await r.json()) {
+        if (seen.has(raw.id)) continue;
+        seen.add(raw.id);
+        accept(P.decodeIncoming(raw)).catch((e) => { trace(`Pairing failed: ${e.message}`, "bad"); });
+      }
+    }
+  } finally { state.listening = false; }
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function accept(x) {
+  if (!state.macKey) {
+    toast(`${x.device.label} is trying to connect: unlock with your passkey to verify it`, true);
+    return;
+  }
+  const problem = await P.verifyIncoming(state.macKey, x);
+  if (problem) {
+    trace(`Ignored a pairing claiming to be “${x.device.label}”: ${problem}`, "bad");
+    toast(`Ignored an unverified device connection: ${problem}`, true);
+    return;
+  }
+  const pair = new P.Pairing(x, { priv: state.priv, pub: state.pub });
+  pair.reqs = [];
+  try { await pair.connect(); }
+  catch (e) { if (e.status === 409) return; throw e; } // another tab got it
+  state.pairs.set(pair.id, pair);
+  trace(`“${x.device.label}” connected: its signature checked out, and only your account key could answer it`, "key");
+  renderDevices();
+  try {
+    for await (const m of pair.messages()) {
+      if (m.type === "info") { pair.info = m; renderConnections(); }
       else if (m.type === "open") await pairOpen(pair, m.id);
       else if (m.type === "bye") break;
     }
-  } finally {
-    if (state.pair === pair) await endPairing();
-  }
+  } finally { await endPairing(pair); }
 }
 
 async function pairOpen(pair, id) {
-  const deny = (reason) => { trace(`Denied #${id} to the CLI: ${reason}`, "bad"); return pair.p.send({ type: "deny", id, reason }); };
+  const deny = (reason) => { trace(`Denied #${id} to “${pair.device.label}”: ${reason}`, "bad"); return pair.send({ type: "deny", id, reason }); };
   if (!state.priv) return deny("the tab is locked");
   const r = await fetch(`/api/blobs/${id}`);
   if (!r.ok) return deny("no such item");
@@ -287,66 +478,73 @@ async function pairOpen(pair, id) {
   let meta;
   try { ({ meta } = await C.open(state.priv, state.pub, box)); }
   catch (e) { return deny(e.message); }
+  if (box[0] === 1) return deny("it's a legacy v1 item: open it in the browser and upload it again");
   const req = { id, name: meta.name, size: meta.size, status: "asking" };
   pair.reqs.push(req);
-  let ok = pair.autoUntil > Date.now();
-  if (!ok) {
-    renderPairing();
-    ok = await new Promise((resolve) => (req.decide = resolve));
-  }
+  renderConnections();
+  let ok = trustedUntil(pair.device.id) > Date.now();
+  if (ok) trace(`Auto-approved #${id} for “${pair.device.label}” (trusted until ${new Date(trustedUntil(pair.device.id)).toLocaleTimeString()})`);
+  else ok = await askToOpen(pair, req);
   if (ok && !state.priv) ok = false;
   req.status = ok ? "allowed" : "denied";
-  renderPairing();
+  renderConnections();
   if (!ok) return deny("denied in the browser");
   const { suite, secret } = await C.boxSecret(state.priv, state.pub, box);
-  await pair.p.grant(id);
-  await pair.p.send({ type: "key", id, suite, secret: b64u.encode(secret) });
-  trace(`Gave the CLI the secret for #${id} (${meta.name}) only; it downloads and decrypts the box itself`, "key");
+  await pair.grant(id);
+  await pair.send({ type: "key", id, suite, secret: b64u.encode(secret) });
+  trace(`Gave “${pair.device.label}” the secret for #${id} (${meta.name}) only; it downloads and decrypts the box itself`, "key");
 }
 
-async function endPairing(reason) {
-  const pair = state.pair;
-  if (!pair) return;
-  state.pair = null;
-  for (const r of pair.reqs) r.decide?.(false);
-  if (pair.p) await pair.p.end();
-  else await new P.Pairing(pair.link).decline();
-  trace(`Pairing ended${reason ? ` (${reason})` : ""}`);
-  renderPairing();
+function askToOpen(pair, req) {
+  const d = pair.device;
+  return modal({
+    tone: "warn",
+    title: `${d.label} wants to decrypt a file`,
+    body: [
+      h("div", { class: "req" }, h("strong", {}, `#${req.id}`), ` ${req.name} `, h("span", { class: "muted" }, fmtBytes(req.size))),
+      facts([
+        ["Command", h("code", {}, pair.info?.cmd || "prfect open")],
+        ["Device", [d.info.host, d.info.os].filter(Boolean).join(" · "), `trusted since ${new Date(d.createdAt * 1000).toLocaleDateString()}`],
+        ["Key", storageChip(d.storage)],
+        ["Network", h("span", {}, h("code", {}, pair.ip), " ", netChip(pair.sameIP))],
+      ]),
+      h("p", { class: "muted" }, "Allowing sends a secret that opens this one file. Your private key never leaves this tab."),
+    ],
+    actions: [
+      { label: "Deny", value: false },
+      { label: `Trust ${d.label} for 15 min`, value: "trust" },
+      { label: "Allow once", value: true, kind: "", focus: true },
+    ],
+    onOpen: (dlg) => { req.dismiss = dlg.dismiss; },
+    skip: () => pair.closed,
+  }).then((v) => {
+    if (v === "trust") { localStorage.setItem(trustKey(d.id), String(Date.now() + 15 * 60e3)); renderDevices(); return true; }
+    return v;
+  });
 }
 
-function renderPairing() {
+async function endPairing(pair, reason) {
+  if (!state.pairs.has(pair.id) && pair.closed) return;
+  state.pairs.delete(pair.id);
+  for (const r of pair.reqs) if (r.status === "asking") r.dismiss?.();
+  await pair.end();
+  trace(`“${pair.device.label}” disconnected${reason ? ` (${reason})` : ""}`);
+  renderDevices();
+}
+
+function renderConnections() {
   const card = $("#pair-card");
-  const pair = state.pair;
-  card.hidden = !pair;
-  if (!pair) return card.replaceChildren();
-  if (!pair.p) {
-    card.replaceChildren(
-      h("h2", {}, "Pair a command-line prfect?"),
-      h("p", { class: "sub" }, "A ", h("code", {}, "prfect open"), " wants this tab to open files for it. Only connect if you just ran it yourself. It never gets your key: you approve each file here, and it receives a secret that opens that one file."),
-      h("div", { class: "row" },
-        h("button", { id: "pair-connect", disabled: !state.priv, onclick: (e) => guard(e.target, connectPairing) }, "Connect"),
-        h("button", { class: "ghost", onclick: () => guard(null, () => endPairing("ignored")) }, "Ignore"),
-        !state.priv && h("span", { class: "muted" }, "Unlock first.")));
-    return;
-  }
-  const info = pair.info;
-  card.replaceChildren(
+  card.hidden = !state.pairs.size;
+  card.replaceChildren(...[...state.pairs.values()].map((pair) => h("div", { class: "conn" },
     h("div", { class: "row" },
-      h("h2", { style: "margin:0" }, "Paired CLI"),
-      h("span", { class: "pill ok" }, "end-to-end"),
-      info && h("span", { class: "muted" }, h("code", {}, info.cmd), ` on ${info.host}${info.user ? ` (${info.user})` : ""}`),
-      h("button", { class: "small ghost", style: "margin-left:auto", onclick: () => guard(null, () => endPairing("disconnected")) }, "Disconnect")),
-    h("p", { class: "sub", style: "margin-top:8px" }, info ? "The host and command are what the CLI reports about itself." : "Waiting for the CLI…",
-      pair.autoUntil > Date.now() ? ` Auto-approving until ${new Date(pair.autoUntil).toLocaleTimeString()}.` : ""),
-    h("ul", { class: "list" }, ...pair.reqs.map((r) => h("li", {},
+      h("span", { class: "dot ok" }),
+      h("strong", {}, pair.device.label),
+      h("span", { class: "pill ok" }, "connected · end-to-end"),
+      pair.info && h("code", { class: "muted" }, pair.info.cmd),
+      h("button", { class: "small ghost", style: "margin-left:auto", onclick: () => guard(null, () => endPairing(pair, "disconnected here")) }, "Disconnect")),
+    pair.reqs.length > 0 && h("ul", { class: "list" }, ...pair.reqs.map((r) => h("li", {},
       h("strong", {}, `#${r.id}`), ` ${r.name} `, h("span", { class: "muted" }, fmtBytes(r.size)),
-      r.status === "asking"
-        ? h("span", { class: "acts" },
-            h("button", { class: "small", onclick: () => r.decide(true) }, "Allow"),
-            h("button", { class: "small ghost", onclick: () => { pair.autoUntil = Date.now() + 10 * 60e3; r.decide(true); } }, "Allow all for 10 min"),
-            h("button", { class: "small ghost", onclick: () => r.decide(false) }, "Deny"))
-        : h("span", { class: "acts" }, h("span", { class: "pill " + (r.status === "allowed" ? "ok" : "bad") }, r.status))))));
+      h("span", { class: "acts" }, h("span", { class: "pill " + (r.status === "allowed" ? "ok" : r.status === "denied" ? "bad" : "warn") }, r.status))))))));
 }
 
 // ---- render ----
@@ -357,12 +555,12 @@ async function refresh() {
   $("#signed-out").hidden = signedIn;
   $("#signed-in").hidden = !signedIn;
   $("#who").hidden = !signedIn;
-  if (!signedIn) return;
+  if (!signedIn) return renderSignedOut();
   const me = state.me;
 
   if (!state.priv) {
     const c = await C.cache.get(me.user);
-    if (c) { state.priv = c.priv; state.pub = c.pub; trace("Restored non-extractable private key from IndexedDB"); }
+    if (c) { state.priv = c.priv; state.pub = c.pub; state.macKey = c.macKey || null; trace("Restored non-extractable private key from IndexedDB"); }
   }
   $("#who-name").textContent = me.user;
   const pill = $("#lock-pill");
@@ -388,9 +586,11 @@ async function refresh() {
     h("strong", {}, t.label), h("span", { class: "muted" }, ` ${t.id.toLowerCase()} · ${ago(t.createdAt)}`),
     h("button", { class: "x", title: "Revoke (click twice)", onclick: (e) => confirmThen(e.target, async () => { await send("DELETE", `/api/tokens/${t.id}`); refresh(); }) }, "×"))));
 
-  renderPairing();
+  renderDevices();
   await renderVault();
   await renderServerView();
+  if (state.priv) listen();
+  reviewEnrollment();
 }
 
 async function renderServerView() {
@@ -416,9 +616,13 @@ function showRecoveryCode(code, title) {
 // ---- wire up ----
 
 $("#form-create").addEventListener("submit", (e) => { e.preventDefault(); guard(e.submitter, () => createAccount($("#username").value)); });
-$("#btn-signin").addEventListener("click", (e) => guard(e.target, unlockWithPasskey));
+$("#btn-signin").addEventListener("click", (e) => guard(e.target, () => {
+  const last = localStorage.getItem("prfect.lastUser");
+  return unlockWithPasskey(last ? { username: last } : {});
+}));
+$("#forget-user").addEventListener("click", (e) => { e.preventDefault(); localStorage.removeItem("prfect.lastUser"); renderSignedOut(); });
 $("#form-recover").addEventListener("submit", (e) => { e.preventDefault(); guard(e.submitter, () => recoverWithCode($("#rec-user").value, $("#rec-code").value)); });
-$("#btn-unlock").addEventListener("click", (e) => guard(e.target, unlockWithPasskey));
+$("#btn-unlock").addEventListener("click", (e) => guard(e.target, () => unlockWithPasskey({ username: state.me?.user })));
 $("#btn-lock").addEventListener("click", (e) => guard(e.target, lock));
 $("#btn-signout").addEventListener("click", (e) => guard(e.target, async () => {
   await lock();
@@ -431,8 +635,7 @@ $("#form-token").addEventListener("submit", (e) => { e.preventDefault(); guard(e
   const { token } = await send("POST", "/api/tokens", { label: $("#token-label").value || "ingest" });
   $("#token-out").hidden = false;
   $("#token-cmd").textContent = `go run . ingest -server ${location.origin} -token ${token} -pin ${state.me.fingerprint} ~/some/file.txt`;
-  $("#token-cmd").textContent += `\n# decrypt via this tab (you approve each file):\ngo run . open -server ${location.origin} -token ${token} <id>…`;
-  trace("Token created: it can fetch the public key, upload sealed boxes, and ask this tab to open files. It can't decrypt anything itself.");
+  trace("Token created: it can fetch the public key and upload sealed boxes, nothing else");
   refresh();
 }); });
 $("#btn-server-view").addEventListener("click", (e) => guard(e.target, renderServerView));
@@ -447,8 +650,8 @@ W.capabilities().then((c) => {
   $("#caps").textContent = !c.webauthn ? "This browser has no WebAuthn." :
     `Platform authenticator: ${c.platform ? "yes" : "no"} · PRF extension: ${c.prf}`;
 });
-takePairLink();
-window.addEventListener("hashchange", () => { takePairLink(); renderPairing(); });
-// Closing the tab ends the pairing, so the CLI stops waiting.
-window.addEventListener("pagehide", () => state.pair && fetch(`/api/pair/${state.pair.link.id}/tab`, { method: "DELETE", keepalive: true }));
+takeEnrollLink();
+window.addEventListener("hashchange", () => { takeEnrollLink(); reviewEnrollment(); });
+// Closing the tab ends its pairings, so CLIs stop waiting.
+window.addEventListener("pagehide", () => { for (const id of state.pairs.keys()) fetch(`/api/pair/${id}/tab`, { method: "DELETE", keepalive: true }); });
 refresh().catch((e) => toast(e.message, true));

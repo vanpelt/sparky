@@ -1,0 +1,63 @@
+// prfect-se: the device key for `prfect login`, kept in the Secure Enclave.
+// Embedded in the Go binary (device.go) and compiled with swiftc on first use.
+//
+// The private key is generated inside the Secure Enclave and never leaves it.
+// What we store on disk is CryptoKit's dataRepresentation: an opaque handle
+// that only this Mac's Secure Enclave can use. Copying the file to another
+// machine gets an attacker nothing.
+//
+//   prfect-se create [--touchid]   -> {"pub": b64, "key": b64}   (pub: x9.63, 65 bytes)
+//   prfect-se sign  < {"key": b64, "msg": b64}  -> {"sig": b64} (raw r||s, ECDSA P-256 / SHA-256)
+//   prfect-se check                 -> exit 0 if this Mac has a Secure Enclave
+import CryptoKit
+import Foundation
+import LocalAuthentication
+
+func fail(_ msg: String) -> Never {
+  FileHandle.standardError.write(Data((msg + "\n").utf8))
+  exit(1)
+}
+
+func emit(_ obj: [String: String]) {
+  let data = try! JSONSerialization.data(withJSONObject: obj)
+  FileHandle.standardOutput.write(data)
+}
+
+let args = CommandLine.arguments.dropFirst()
+guard SecureEnclave.isAvailable else { fail("no Secure Enclave on this machine") }
+
+switch args.first {
+case "check":
+  exit(0)
+
+case "create":
+  // .privateKeyUsage: the key can sign, but never be exported. --touchid adds
+  // a user-presence check to every signature.
+  var flags: SecAccessControlCreateFlags = [.privateKeyUsage]
+  if args.contains("--touchid") { flags.insert(.userPresence) }
+  var err: Unmanaged<CFError>?
+  guard let ac = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, flags, &err) else {
+    fail("access control: \(err!.takeRetainedValue())")
+  }
+  do {
+    let key = try SecureEnclave.P256.Signing.PrivateKey(accessControl: ac)
+    emit(["pub": key.publicKey.x963Representation.base64EncodedString(),
+          "key": key.dataRepresentation.base64EncodedString()])
+  } catch { fail("create: \(error)") }
+
+case "sign":
+  let input = FileHandle.standardInput.readDataToEndOfFile()
+  guard let obj = try? JSONSerialization.jsonObject(with: input) as? [String: String],
+        let keyData = Data(base64Encoded: obj["key"] ?? ""),
+        let msg = Data(base64Encoded: obj["msg"] ?? "") else { fail("sign: bad input") }
+  do {
+    let ctx = LAContext()
+    ctx.localizedReason = "sign in to prfect"
+    let key = try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: keyData, authenticationContext: ctx)
+    let sig = try key.signature(for: msg)
+    emit(["sig": sig.rawRepresentation.base64EncodedString()])
+  } catch { fail("sign: \(error)") }
+
+default:
+  fail("usage: prfect-se create [--touchid] | sign | check")
+}

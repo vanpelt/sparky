@@ -102,7 +102,7 @@ func TestServerBlobsOnS3(t *testing.T) {
 	must(t, store.CreateUser(u))
 	must(t, store.SetupAccount(u.ID, defaultSuite, priv.PublicKey().Bytes(), []byte("w"), []byte("r"), []byte("a")))
 	must(t, store.AddToken(u.ID, "studio-mac", "prf_test"))
-	srv.sessions["sid"] = u.ID
+	must(t, store.AddSession("sid", u.ID))
 
 	do := func(method, path string, body []byte, auth string) (*http.Response, []byte) {
 		req, _ := http.NewRequest(method, ts.URL+path, bytes.NewReader(body))

@@ -20,7 +20,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -32,20 +31,25 @@ import (
 // the account private key. The user's unlocked browser tab does the one step
 // that needs the key, and only after the user approves it there.
 //
-// Protocol (web/pair.js is the other half; the relay is relay.go):
+// Protocol (web/pair.js is the other half; the relay is relay.go). The CLI
+// must be a trusted device (`prfect login`, login.go): it holds a device key d
+// whose public half the vault holder approved, and it pinned the account
+// public key A at enrollment.
 //
-//  1. The CLI asks the server for a pairing session (token auth), makes an
-//     ephemeral P-256 key pair c and a 32-byte secret s, and opens
-//     <origin>/#pair=<id>.<b64u s>.<b64u c.pub>. The fragment after # never
-//     leaves the browser, so the server never learns s.
-//  2. The tab (signed in to the same account, and only after the user clicks
-//     Connect) makes an ephemeral key pair t and derives
-//     th  = SHA-256("prfect/v1/pair" || 0 || id || 0 || c.pub || t.pub)
-//     okm = HKDF-SHA256(ikm = ECDH(t, c), salt = s, info = th, 96 bytes)
+//  1. The CLI makes an ephemeral P-256 key pair c, signs
+//     "prfect/v2/pair-cli" || 0 || device id || 0 || c.pub with d, and creates
+//     a pairing. Unlocked tabs are long-polling for exactly this.
+//  2. A tab checks the device record's MAC (only the vault holder can make
+//     one, see devices.go) and the signature, so it knows c belongs to that
+//     device. It makes an ephemeral key pair t and derives
+//     th  = SHA-256("prfect/v2/pair" || 0 || id || 0 || d.pub || c.pub || t.pub || A)
+//     ikm = ECDH(t, c) || ECDH(a, c)        (a = the account private key)
+//     okm = HKDF-SHA256(ikm, salt = "", info = th, 96 bytes)
 //     = key CLI->tab || key tab->CLI || confirm key
-//     and sends {t:"hello", pub: t.pub, mac: HMAC(confirm, "prfect/v1/pair/tab")}.
-//     Only someone holding s can produce that MAC, so the relay can't sit in
-//     the middle. The ECDH keeps past sessions safe if s leaks later.
+//     and sends {t:"hello", pub: t.pub, mac: HMAC(confirm, "prfect/v2/pair/tab")}.
+//     The CLI computes ECDH(c, A) for the second half, so a valid MAC proves
+//     the other end holds the account private key: the relay can't stand in
+//     for the tab, and it can't stand in for the CLI without the device key.
 //  3. Everything after that is {t:"msg", n, ct}: AES-256-GCM with a per-direction
 //     counter nonce and th as AAD. Messages must arrive in order.
 //  4. The CLI asks {type:"open", id}. The tab fetches the box itself, decrypts
@@ -55,24 +59,31 @@ import (
 //     plaintext never crosses the relay.
 
 const (
-	pairLabel    = "prfect/v1/pair"
-	pairTabProof = "prfect/v1/pair/tab"
+	pairLabel    = "prfect/v2/pair"
+	pairTabProof = "prfect/v2/pair/tab"
 )
+
+func pairCLIMessage(deviceID string, cliPub []byte) []byte {
+	return append([]byte("prfect/v2/pair-cli\x00"+deviceID+"\x00"), cliPub...)
+}
 
 type pairKeys struct {
 	th, cliToTab, tabToCli, confirm []byte
 }
 
-func derivePairKeys(id string, secret, cliPub, tabPub, shared []byte) (pairKeys, error) {
+// derivePairKeys: ephemeral is ECDH(c, t), static is ECDH(c, A) = ECDH(a, c).
+func derivePairKeys(id string, devicePub, cliPub, tabPub, accountPub, ephemeral, static []byte) (pairKeys, error) {
 	h := sha256.New()
 	h.Write([]byte(pairLabel))
 	h.Write([]byte{0})
 	h.Write([]byte(id))
 	h.Write([]byte{0})
-	h.Write(cliPub)
-	h.Write(tabPub)
+	for _, b := range [][]byte{devicePub, cliPub, tabPub, accountPub} {
+		h.Write(b)
+	}
 	th := h.Sum(nil)
-	okm, err := hkdf.Key(sha256.New, shared, secret, string(th), 96)
+	ikm := append(append([]byte{}, ephemeral...), static...)
+	okm, err := hkdf.Key(sha256.New, ikm, nil, string(th), 96)
 	if err != nil {
 		return pairKeys{}, err
 	}
@@ -216,6 +227,7 @@ func (c *pairClient) do(method, path string, body, out any) error {
 	}
 	req, _ := http.NewRequest(method, c.server+path, rd)
 	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("User-Agent", fmt.Sprintf("prfect-cli (%s; %s)", runtime.GOOS, runtime.GOARCH))
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -264,8 +276,6 @@ type pairMsg struct {
 	Suite  byte    `json:"suite,omitempty"`
 	Secret string  `json:"secret,omitempty"`
 	Reason string  `json:"reason,omitempty"`
-	Host   string  `json:"host,omitempty"`
-	User   string  `json:"user,omitempty"`
 	Cmd    string  `json:"cmd,omitempty"`
 	IDs    []int64 `json:"ids,omitempty"`
 }
@@ -273,12 +283,11 @@ type pairMsg struct {
 func openCmd(args []string) {
 	fs := flag.NewFlagSet("open", flag.ExitOnError)
 	server := fs.String("server", "http://localhost:8787", "prfect server URL")
-	token := fs.String("token", os.Getenv("PRFECT_TOKEN"), "account token (or $PRFECT_TOKEN)")
 	dir := fs.String("dir", ".", "where to write decrypted files")
 	force := fs.Bool("force", false, "overwrite existing files")
-	browser := fs.Bool("browser", true, "open the pairing link in the default browser")
+	browser := fs.Bool("browser", true, "open prfect in the default browser if no tab is listening")
 	fs.Parse(args)
-	if *token == "" || fs.NArg() == 0 {
+	if fs.NArg() == 0 {
 		usage()
 	}
 	var ids []int64
@@ -289,27 +298,43 @@ func openCmd(args []string) {
 		}
 		ids = append(ids, id)
 	}
-	c := &pairClient{server: strings.TrimRight(*server, "/"), token: *token}
+	srv := strings.TrimRight(*server, "/")
 
-	// 1. Session, ephemeral key, secret, link.
-	var created struct{ ID string }
-	if err := c.do("POST", "/api/pair", nil, &created); err != nil {
+	// 1. Sign in as this device, then offer a pairing signed by the device key.
+	dev, key, token, err := deviceSession(srv)
+	if err != nil {
+		log.Fatal(err)
+	}
+	c := &pairClient{server: srv, token: token}
+	accountPub, _ := unb64u(dev.AccountPub)
+	acct, err := ecdh.P256().NewPublicKey(accountPub)
+	if err != nil {
+		log.Fatal(err)
+	}
+	priv, _ := ecdh.P256().GenerateKey(rand.Reader)
+	cliPub := priv.PublicKey().Bytes()
+	sig, err := key.Sign(pairCLIMessage(dev.ID, cliPub))
+	if err != nil {
+		log.Fatal(err)
+	}
+	var created struct {
+		ID        string
+		TabOnline bool `json:"tabOnline"`
+	}
+	if err := c.do("POST", "/api/pair", map[string]string{"pub": b64u(cliPub), "sig": b64u(sig)}, &created); err != nil {
 		log.Fatal(err)
 	}
 	c.id = created.ID
 	defer c.do("DELETE", "/api/pair/"+c.id+"/cli", nil, nil)
-	priv, _ := ecdh.P256().GenerateKey(rand.Reader)
-	secret := make([]byte, 32)
-	rand.Read(secret)
-	cliPub := priv.PublicKey().Bytes()
-	link := fmt.Sprintf("%s/#pair=%s.%s.%s", c.server, c.id, b64u(secret), b64u(cliPub))
-	if *browser && launchBrowser(link) == nil {
-		fmt.Fprintf(os.Stderr, "Approve in your browser: the prfect tab must be signed in and unlocked.\nIf no tab opened, visit:\n  %s\n", link)
+	if created.TabOnline {
+		fmt.Fprintln(os.Stderr, "Waiting for your prfect tab to answer…")
+	} else if *browser && launchBrowser(srv+"/") == nil {
+		fmt.Fprintln(os.Stderr, "Opened prfect in your browser: sign in or unlock there to answer.")
 	} else {
-		fmt.Fprintf(os.Stderr, "pair-url: %s\n", link)
+		fmt.Fprintf(os.Stderr, "Open %s in your browser and unlock to answer.\n", srv)
 	}
 
-	// 2. The tab's hello, checked against the secret only we and it know.
+	// 2. A tab's hello, which only the holder of the account key can produce.
 	w, err := c.next(time.Now().Add(5 * time.Minute))
 	if err != nil {
 		log.Fatal(err)
@@ -325,16 +350,20 @@ func openCmd(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	shared, err := priv.ECDH(tpk)
+	eph, err := priv.ECDH(tpk)
 	if err != nil {
 		log.Fatal(err)
 	}
-	keys, err := derivePairKeys(c.id, secret, cliPub, tabPub, shared)
+	static, err := priv.ECDH(acct)
+	if err != nil {
+		log.Fatal(err)
+	}
+	keys, err := derivePairKeys(c.id, key.Public(), cliPub, tabPub, accountPub, eph, static)
 	if err != nil {
 		log.Fatal(err)
 	}
 	if mac, _ := unb64u(w.MAC); !hmac.Equal(mac, tabProof(keys)) {
-		log.Fatal("REFUSING: the browser's hello doesn't prove it saw the pairing link (relay tampering?)")
+		log.Fatal("REFUSING: the answer didn't come from a holder of your account key (relay tampering?)")
 	}
 	out, in := newPairCipher(keys.cliToTab, keys.th), newPairCipher(keys.tabToCli, keys.th)
 	send := func(m pairMsg) {
@@ -343,18 +372,13 @@ func openCmd(args []string) {
 		}
 	}
 	defer send(pairMsg{Type: "bye"})
-	fmt.Fprintln(os.Stderr, "paired with the browser over an end-to-end encrypted channel")
+	fmt.Fprintln(os.Stderr, "connected to your browser over an end-to-end encrypted channel")
 
-	host, _ := os.Hostname()
-	who := ""
-	if u, err := user.Current(); err == nil {
-		who = u.Username
-	}
-	argv := []string{"prfect", "open"} // never echo the token
+	argv := []string{"prfect", "open"}
 	for _, id := range ids {
 		argv = append(argv, strconv.FormatInt(id, 10))
 	}
-	send(pairMsg{Type: "info", Host: host, User: who, Cmd: strings.Join(argv, " "), IDs: ids})
+	send(pairMsg{Type: "info", Cmd: strings.Join(argv, " "), IDs: ids})
 
 	// 3. One request per blob; each needs the tab's approval.
 	failed := 0
@@ -407,6 +431,7 @@ func suffix(reason string) string {
 func (c *pairClient) fetchAndOpen(id int64, suite byte, ss []byte, dir string, force bool) (string, int, error) {
 	req, _ := http.NewRequest("GET", fmt.Sprintf("%s/api/pair/%s/blobs/%d", c.server, c.id, id), nil)
 	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("User-Agent", fmt.Sprintf("prfect-cli (%s; %s)", runtime.GOOS, runtime.GOARCH))
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return "", 0, err

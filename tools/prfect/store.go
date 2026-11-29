@@ -43,6 +43,23 @@ CREATE TABLE IF NOT EXISTS blobs (
 	size        INTEGER NOT NULL,
 	created_at  INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS sessions (
+	hash        BLOB PRIMARY KEY,            -- sha256(cookie value); the cookie itself is never stored
+	user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	expires_at  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS devices (
+	id          TEXT PRIMARY KEY,            -- the enrollment id
+	user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	label       TEXT NOT NULL,
+	pub         BLOB NOT NULL,               -- P-256 ECDSA public key (65 bytes); the private half stays on the device
+	storage     TEXT NOT NULL,               -- "secure-enclave" or "file", as the device reported it
+	info        TEXT NOT NULL,               -- what the device said about itself at enrollment (JSON)
+	mac         BLOB NOT NULL,               -- HMAC by a key only the vault holder has: the server can't add devices
+	created_at  INTEGER NOT NULL,
+	last_seen   INTEGER,
+	last_ip     TEXT
+);
 CREATE TABLE IF NOT EXISTS ingest_tokens (
 	hash        BLOB PRIMARY KEY,            -- sha256(token)
 	user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -426,4 +443,107 @@ func (s *Store) RawRows(userID int64) (map[string]any, error) {
 		"credentials": cs,
 		"blobs":       blobs,
 	}, nil
+}
+
+// ---- browser sessions ----
+
+const sessionTTL = 30 * 24 * time.Hour
+
+func (s *Store) AddSession(sid string, userID int64) error {
+	_, err := s.db.Exec(`INSERT INTO sessions (hash, user_id, expires_at) VALUES (?, ?, ?)`,
+		tokenHash(sid), userID, time.Now().Add(sessionTTL).Unix())
+	return err
+}
+
+func (s *Store) SessionUser(sid string) (int64, bool) {
+	var uid int64
+	err := s.db.QueryRow(`SELECT user_id FROM sessions WHERE hash = ? AND expires_at > ?`, tokenHash(sid), time.Now().Unix()).Scan(&uid)
+	return uid, err == nil
+}
+
+func (s *Store) DeleteSession(sid string) {
+	s.db.Exec(`DELETE FROM sessions WHERE hash = ? OR expires_at < ?`, tokenHash(sid), time.Now().Unix())
+}
+
+// ---- trusted devices ----
+
+type DeviceInfo struct {
+	Host string `json:"host,omitempty"`
+	User string `json:"user,omitempty"`
+	OS   string `json:"os,omitempty"`
+	Arch string `json:"arch,omitempty"`
+}
+
+type Device struct {
+	ID        string     `json:"id"`
+	UserID    int64      `json:"-"`
+	Label     string     `json:"label"`
+	Pub       b64        `json:"pub"`
+	Storage   string     `json:"storage"`
+	Info      DeviceInfo `json:"info"`
+	MAC       b64        `json:"mac"`
+	CreatedAt int64      `json:"createdAt"`
+	LastSeen  int64      `json:"lastSeen,omitempty"`
+	LastIP    string     `json:"lastIP,omitempty"`
+}
+
+const deviceCols = `id, user_id, label, pub, storage, info, mac, created_at, coalesce(last_seen, 0), coalesce(last_ip, '')`
+
+func scanDevice(sc interface{ Scan(...any) error }) (*Device, error) {
+	d := &Device{}
+	var info string
+	var pub, mac []byte
+	if err := sc.Scan(&d.ID, &d.UserID, &d.Label, &pub, &d.Storage, &info, &mac, &d.CreatedAt, &d.LastSeen, &d.LastIP); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	d.Pub, d.MAC = pub, mac
+	json.Unmarshal([]byte(info), &d.Info)
+	return d, nil
+}
+
+func (s *Store) AddDevice(d *Device) error {
+	info, _ := json.Marshal(d.Info)
+	d.CreatedAt = time.Now().Unix()
+	_, err := s.db.Exec(`INSERT INTO devices (id, user_id, label, pub, storage, info, mac, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		d.ID, d.UserID, d.Label, []byte(d.Pub), d.Storage, string(info), []byte(d.MAC), d.CreatedAt)
+	return err
+}
+
+func (s *Store) DeviceByID(id string) (*Device, error) {
+	return scanDevice(s.db.QueryRow(`SELECT `+deviceCols+` FROM devices WHERE id = ?`, id))
+}
+
+func (s *Store) Devices(userID int64) ([]*Device, error) {
+	rows, err := s.db.Query(`SELECT `+deviceCols+` FROM devices WHERE user_id = ? ORDER BY created_at`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*Device{}
+	for rows.Next() {
+		d, err := scanDevice(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) TouchDevice(id, ip string) {
+	s.db.Exec(`UPDATE devices SET last_seen = ?, last_ip = ? WHERE id = ?`, time.Now().Unix(), ip, id)
+}
+
+func (s *Store) DeleteDevice(userID int64, id string) error {
+	res, err := s.db.Exec(`DELETE FROM devices WHERE user_id = ? AND id = ?`, userID, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }

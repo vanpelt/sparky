@@ -48,8 +48,8 @@ type Server struct {
 
 	mu         sync.Mutex
 	ceremonies map[string]*ceremony
-	sessions   map[string]int64 // sid -> user id
-	pairs      *pairHub         // CLI <-> browser relay (relay.go)
+	pairs      *pairHub    // CLI <-> browser relay (relay.go)
+	devs       *deviceAuth // enrollments, challenges, device tokens (devices.go)
 }
 
 func NewServer(store *Store, blobs BlobStore, rpID string, origins []string) (*Server, error) {
@@ -61,7 +61,7 @@ func NewServer(store *Store, blobs BlobStore, rpID string, origins []string) (*S
 	if err != nil {
 		return nil, err
 	}
-	return &Server{store: store, blobs: blobs, wa: wa, ceremonies: map[string]*ceremony{}, sessions: map[string]int64{}, pairs: newPairHub()}, nil
+	return &Server{store: store, blobs: blobs, wa: wa, ceremonies: map[string]*ceremony{}, pairs: newPairHub(), devs: newDeviceAuth()}, nil
 }
 
 func randID() string {
@@ -99,6 +99,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/blobs", s.uploadBlob)
 
 	s.pairRoutes(mux)
+	s.deviceRoutes(mux)
 	return logRequests(mux)
 }
 
@@ -133,18 +134,17 @@ func (s *Server) sessionUser(r *http.Request) (int64, bool) {
 	if err != nil {
 		return 0, false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	uid, ok := s.sessions[c.Value]
-	return uid, ok
+	return s.store.SessionUser(c.Value)
 }
 
 func (s *Server) startSession(w http.ResponseWriter, uid int64) {
 	sid := randID()
-	s.mu.Lock()
-	s.sessions[sid] = uid
-	s.mu.Unlock()
-	http.SetCookie(w, &http.Cookie{Name: "prfect_sid", Value: sid, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	if err := s.store.AddSession(sid, uid); err != nil {
+		log.Printf("session: %v", err)
+	}
+	// Sessions live in SQLite, so restarting the server doesn't sign anyone out.
+	http.SetCookie(w, &http.Cookie{Name: "prfect_sid", Value: sid, Path: "/", HttpOnly: true,
+		SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL / time.Second)})
 }
 
 func (s *Server) authed(h func(http.ResponseWriter, *http.Request, *User)) http.HandlerFunc {
@@ -165,6 +165,10 @@ func (s *Server) authed(h func(http.ResponseWriter, *http.Request, *User)) http.
 
 // tokenOrSession resolves either an ingest bearer token or a browser session.
 func (s *Server) tokenOrSession(r *http.Request) (*User, string, error) {
+	if t, ok := s.deviceToken(r); ok {
+		u, err := s.store.UserByID(t.userID)
+		return u, t.label, err
+	}
 	if tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
 		uid, label, err := s.store.TokenUser(tok)
 		if err != nil {
@@ -296,17 +300,26 @@ func (s *Server) registerFinish(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) loginBegin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		CredentialID b64 `json:"credentialId"` // optional: pin the ceremony to one passkey
+		CredentialID b64    `json:"credentialId"` // optional: pin the ceremony to one passkey
+		Username     string `json:"username"`     // optional: offer only this account's passkeys
 	}
 	_ = readJSON(r, &req)
 	opts := []webauthn.LoginOption{
 		webauthn.WithUserVerification(protocol.VerificationRequired),
 		webauthn.WithAssertionExtensions(webauthn.WithExtensionPRF(prfValues())),
 	}
+	var allow []protocol.CredentialDescriptor
 	if len(req.CredentialID) > 0 {
-		opts = append(opts, webauthn.WithAllowedCredentials([]protocol.CredentialDescriptor{
-			{Type: protocol.PublicKeyCredentialType, CredentialID: req.CredentialID},
-		}))
+		allow = append(allow, protocol.CredentialDescriptor{Type: protocol.PublicKeyCredentialType, CredentialID: req.CredentialID})
+	} else if u, err := s.store.UserByName(req.Username); req.Username != "" && err == nil {
+		// Remembered user: the browser can go straight to their passkey. (This
+		// reveals which credential ids an account has, as allowCredentials always does.)
+		for _, c := range u.WebAuthnCredentials() {
+			allow = append(allow, c.Descriptor())
+		}
+	}
+	if len(allow) > 0 {
+		opts = append(opts, webauthn.WithAllowedCredentials(allow))
 	}
 	assertion, data, err := s.wa.BeginDiscoverableLogin(opts...)
 	if err != nil {
@@ -392,9 +405,7 @@ func (s *Server) recover(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie("prfect_sid"); err == nil {
-		s.mu.Lock()
-		delete(s.sessions, c.Value)
-		s.mu.Unlock()
+		s.store.DeleteSession(c.Value)
 	}
 	http.SetCookie(w, &http.Cookie{Name: "prfect_sid", Path: "/", MaxAge: -1})
 	writeJSON(w, 200, map[string]bool{"ok": true})
@@ -412,9 +423,10 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request, u *User) {
 		})
 	}
 	tokens, _ := s.store.Tokens(u.ID)
+	devices, _ := s.store.Devices(u.ID)
 	resp := map[string]any{
 		"user": u.Name, "credentials": cs, "hasRecovery": u.RecoverySlot != nil,
-		"tokens": tokens, "account": account(u),
+		"tokens": tokens, "devices": devices, "account": account(u),
 	}
 	if u.AccountPub != nil {
 		resp["fingerprint"] = fingerprint(u.AccountPub)

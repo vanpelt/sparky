@@ -2,7 +2,8 @@
 //
 //	prfect serve   [-addr :8787] [-db prfect.db] [-blobs DIR|s3://bucket/prefix] [-rp-id localhost] [-origin http://localhost:8787]
 //	prfect ingest  -server URL -token TOKEN file...   (encrypt-only: never holds a decryption key)
-//	prfect open    -server URL -token TOKEN id...     (decrypts via your browser tab; see pair.go)
+//	prfect login   -server URL                        (enroll this machine as a trusted device; login.go)
+//	prfect open    -server URL id...                  (decrypts via your browser tab; see pair.go)
 //	prfect selftest
 package main
 
@@ -36,6 +37,10 @@ func main() {
 		ingest(os.Args[2:])
 	case "open":
 		openCmd(os.Args[2:])
+	case "login":
+		loginCmd(os.Args[2:])
+	case "logout":
+		logoutCmd(os.Args[2:])
 	case "selftest":
 		selftest()
 	default:
@@ -47,7 +52,10 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   prfect serve    [-addr :8787] [-db prfect.db] [-blobs DIR|s3://bucket/prefix] [-rp-id localhost] [-origin http://localhost:8787]
   prfect ingest   -server http://localhost:8787 -token prf_... [-pin FINGERPRINT] file...
-  prfect open     -server http://localhost:8787 -token prf_... [-dir .] [-force] [-browser=false] blob-id...
+  prfect login    -server http://localhost:8787 [-touchid] [-keystore auto|secure-enclave|file]
+  prfect open     -server http://localhost:8787 [-dir .] [-force] blob-id...      (needs prfect login)
+  prfect ingest   -server http://localhost:8787 file...                          (as a trusted device)
+  prfect logout   -server http://localhost:8787
   prfect selftest`)
 	os.Exit(2)
 }
@@ -98,13 +106,21 @@ func pinPath() string {
 func ingest(args []string) {
 	fs := flag.NewFlagSet("ingest", flag.ExitOnError)
 	server := fs.String("server", "http://localhost:8787", "prfect server URL")
-	token := fs.String("token", os.Getenv("PRFECT_TOKEN"), "ingest token (or $PRFECT_TOKEN)")
+	token := fs.String("token", os.Getenv("PRFECT_TOKEN"), "ingest token (or $PRFECT_TOKEN); default: this machine's trusted device")
 	pin := fs.String("pin", "", "expected account key fingerprint (default: trust on first use)")
 	fs.Parse(args)
-	if *token == "" || fs.NArg() == 0 {
+	if fs.NArg() == 0 {
 		usage()
 	}
 	*server = strings.TrimRight(*server, "/")
+	if *token == "" {
+		// No token: act as this machine's trusted device (prfect login).
+		_, _, t, err := deviceSession(*server)
+		if err != nil {
+			log.Fatal(err)
+		}
+		*token = t
+	}
 
 	// 1. Fetch the account public key. This is the only key ingest ever has.
 	req, _ := http.NewRequest("GET", *server+"/api/pubkey", nil)

@@ -65,9 +65,9 @@ export async function register({ username, label }) {
  * goes straight to that passkey (used right after create() on platforms that
  * don't return PRF results at registration).
  */
-export async function authenticate(credentialId) {
-  const { ceremony, options } = await api("/api/login/begin", credentialId ? { credentialId } : {});
-  const cred = await navigator.credentials.get({ publicKey: requestOptions(options.publicKey) });
+export async function authenticate(credentialId, { username, mediation, signal } = {}) {
+  const { ceremony, options } = await api("/api/login/begin", credentialId ? { credentialId } : username ? { username } : {});
+  const cred = await navigator.credentials.get({ publicKey: requestOptions(options.publicKey), mediation, signal });
   const prf = prfOf(cred);
   const r = cred.response;
   const res = await api(`/api/login/finish?c=${ceremony}`, {
@@ -82,6 +82,11 @@ export async function authenticate(credentialId) {
     clientExtensionResults: {}, // deliberately empty: the PRF output is the key
   });
   return { ...res, prf: prf.first };
+}
+
+/** Passkey autofill: the browser offers saved passkeys in the username field. */
+export async function conditionalAvailable() {
+  return !!(await PublicKeyCredential?.isConditionalMediationAvailable?.().catch(() => false));
 }
 
 export async function capabilities() {

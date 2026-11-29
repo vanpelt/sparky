@@ -29,28 +29,42 @@ For a walkthrough with diagrams of every layer, the standards involved, and what
 
 Open http://localhost:8787 in Safari 18+ or Chrome and create an account. Your passkey provider must support PRF. iCloud Keychain, Google Password Manager, 1Password and most recent FIDO2 keys do. WebAuthn treats `localhost` as a secure context, so no TLS is needed for local testing. To use a real domain, set `-rp-id example.com -origin https://example.com`.
 
-**Ingest from another machine.** In the web UI, create a token, then:
+**Make this machine a trusted device.** One time, from a terminal:
 
 ```sh
-go run . ingest -server http://localhost:8787 -token prf_… -pin <fingerprint> file…
+go run . login -server http://localhost:8787     # add -touchid to require Touch ID for every use
 ```
 
-The ingest side only ever has the account **public** key. It can seal files, but it can't open anything, including what it uploaded itself. It pins the key's fingerprint on first use (`~/Library/Application Support/prfect/pins.json`) and refuses to seal if the server ever returns a different key. That check is what stops a malicious server from quietly swapping in its own key.
+- **Where the device key lives.** On a Mac, `login` creates the device key in the **Secure Enclave**: a P-256 signing key that can't be exported. `se.swift` is embedded in the binary and compiled with `swiftc` the first time it's needed. Elsewhere, the key goes in a 0600 software key file, and the UI warns about it.
+- **What you see.** The CLI prints the key's fingerprint and opens the vault, which shows a full-screen warning listing:
+  - that fingerprint, to compare with your terminal
+  - the computer, OS and user the device reports
+  - where its key lives
+  - the IP address the server saw, and whether it matches your browser's network
+- **Approving takes a fresh passkey Touch ID.** That unlock gives the tab a device-check key derived from the master key, and the tab uses it to MAC the device record. The server stores the MAC but can't make one, so it can't add a device of its own: every tab checks the MAC before talking to a device.
+- **After that, the device signs in by itself** (a challenge-response with its key, giving a 30-minute token). There's nothing to copy around. Remove a device under **Trusted devices** to revoke it.
 
-**Decrypt from the command line, without the key.** `prfect open` borrows your unlocked browser tab instead of holding a private key:
+**Ingest.** The ingest side only ever has the account **public** key. It can seal files, but it can't open anything, including what it uploaded itself:
 
 ```sh
-go run . open -server http://localhost:8787 -token prf_… 42 43   # writes the files to -dir (default .)
+go run . ingest file…                                   # as this trusted device
+go run . ingest -token prf_… -pin <fingerprint> file…   # or with an upload-only token, for scripts and servers
 ```
 
-1. The CLI opens a pairing link in your browser. The link carries a one-time secret after the `#`, which browsers never send to the server.
-2. You click **Connect** in the tab.
-3. The CLI and the tab set up an end-to-end encrypted channel. It combines ECDH with that secret, so the relaying server can't read or alter it.
-4. For each file, the tab decrypts the box locally and shows you its name, and you click Allow or Deny.
-5. On Allow, the tab gives the CLI that one box's HPKE shared secret, and the server lets the pairing download that box once.
-6. The CLI runs the rest of the HPKE key schedule itself (`hpkeKeyNonce` in `pair.go`).
+A trusted device pins the account key when it's approved. Token-based ingest pins it on first use (`~/Library/Application Support/prfect/pins.json`). Either way, it refuses to seal if the server ever returns a different key, which is what stops a malicious server from quietly swapping in its own.
 
-The secret opens that box and no other, the private key never leaves the tab, and the plaintext never crosses the server. Both ends must be the same account: the CLI side needs a token, and the tab side needs a signed-in session. A pairing link someone sends you is useless without your token. The protocol is documented at the top of `pair.go`, and the relay is `relay.go`.
+**Decrypt from the command line, without the key.** `prfect open` borrows your unlocked browser tab instead of holding the private key:
+
+```sh
+go run . open 42 43        # writes the files to -dir (default .)
+```
+
+- **How it connects.** Unlocked prfect tabs listen for trusted devices. If none is open, the CLI opens one, and you unlock it with your passkey.
+- **Handshake.** The CLI signs a fresh ephemeral key with its device key. The tab checks that signature and the device's MAC, then answers with a key exchange that only the holder of the account private key can complete. Neither the relay nor anyone else can impersonate either end, and everything after the handshake is end-to-end encrypted.
+- **Approval.** For each file, the tab decrypts the box locally and asks in a modal: **Deny**, **Allow once**, or **Trust this device for 15 min**. Trusting means later `prfect open` runs, including new ones, go through without a prompt until the window ends.
+- **What the CLI gets.** On Allow, the tab hands the CLI only that box's HPKE shared secret, and the server lets the pairing download that box once. The CLI runs the rest of the HPKE key schedule itself (`hpkeKeyNonce` in `pair.go`). The secret opens no other box, the private key never leaves the tab, and the plaintext never crosses the server.
+
+The protocol is documented at the top of `pair.go`. Enrollment and device sign-in are in `devices.go` and `login.go`, and the relay is `relay.go`.
 
 ## Design
 
@@ -76,7 +90,15 @@ The secret opens that box and no other, the private key never leaves the tab, an
 
 - `server.go`: HTTP API and WebAuthn ceremonies (go-webauthn). `store.go`: SQLite metadata (modernc, pure Go). `blobstore.go`: directory and S3 (minio-go) blob stores. `seal.go`: the sealed-box format.
 - `web/crypto.js`: all key handling (WebCrypto, plus hpke-js for the box format). `web/webauthn.js`: ceremonies plus PRF. `web/app.js`: UI. `web/how.html`: the How it works page.
-- `main.go`: `serve`, `ingest`, `open`, `selftest`. `pair.go`: the CLI side of pairing and remote open. `relay.go`: the server's pairing relay. `web/pair.js`: the tab side.
+- `main.go`: `serve`, `ingest`, `login`, `logout`, `open`, `selftest`.
+- Trusted devices:
+  - `login.go`: the CLI side (key storage, enrollment, device sign-in).
+  - `se.swift`: the Secure Enclave helper.
+  - `devices.go`: the server side.
+- Pairing:
+  - `pair.go`: the CLI side of pairing and remote open.
+  - `relay.go`: the server's relay.
+  - `web/pair.js`: the tab side.
 - `SSH.md`: design notes (not built) for Secure Enclave SSH keys: SSH-signed uploads, keys vouching for account keys, an ssh-agent that can decrypt, scp through a relay, an SSH CA.
 - `POST-QUANTUM.md`: what is exposed to quantum attacks, the upgrade seams, and the checklist for a hybrid ML-KEM suite.
 
@@ -84,7 +106,8 @@ The secret opens that box and no other, the private key never leaves the tab, an
 
 ```sh
 go test ./...   # RFC 9180 vector (Go + hpke-js), Go ⇄ web/crypto.js interop, slot roundtrips, pairing
-                # channel Go ⇄ web/pair.js, remote open's key schedule, the relay's access rules,
+                # channel Go ⇄ web/pair.js (device MACs, signatures, handshake), remote open's key schedule,
+                # device enrollment and sign-in, the relay's access rules,
                 # both blob stores (S3 against an in-process gofakes3), HTTP upload/download/delete on S3
 go build -o /tmp/prfect . && node e2e.mjs /tmp/prfect   # E2E_SHOTS=dir also saves the pairing prompt
 ```
@@ -97,18 +120,26 @@ go build -o /tmp/prfect . && node e2e.mjs /tmp/prfect   # E2E_SHOTS=dir also sav
 - a reload that stays unlocked from the device cache
 - adding a second passkey, then unlocking with only that one
 - recovering with the code after every passkey is lost
-- `prfect open` through the tab: Allow, Deny, a missing item, and the pairing secret leaving the address bar
+- `prfect login`:
+  - the enrollment modal shows the terminal's fingerprint
+  - a passkey approves the device
+- `prfect open` through the tab:
+  - Allow once, Deny, and a missing item
+  - a second run reconnecting by itself
+  - "trust for 15 min" skipping the prompt
+- remembering who to unlock as after signing out
 
 ## Known gaps (it's a prototype)
 
 - **Web E2E's trust problem.** The server serves the JS that receives the PRF output, so a malicious or compromised server could ship code that exfiltrates it. Mitigations: do decryption in a signed native app, use strict CSP and Trusted Types, or adopt code-transparency approaches (WEBCAT, Code Verify).
 - **Uploads go through the server.** With an object store, the next step is presigned PUT/GET URLs, so ciphertext goes straight between the client and the bucket and the server handles only metadata and authorization.
 - **No orphan sweep yet** for objects whose row is gone.
-- **Pairing limits.**
-  - The host and command the tab shows are what the CLI says about itself; they aren't verified. What *is* verified: the CLI holds one of your tokens, and it got the link's secret.
-  - Messages go through the server by HTTP long-polling and live only in memory. WebRTC could later add a direct path for big transfers, but it wouldn't add security, because its handshake would also travel through the server.
-  - "Allow all for 10 min" trusts the CLI for that window.
-- **Server state is minimal.** Sessions and ceremonies live in memory (a restart signs everyone out). There's no rate limiting beyond a delay on failed recovery, no CSRF tokens beyond `SameSite=Strict`, and a stolen ingest token can still fill the vault with junk.
+- **Device trust is self-reported.** The tab shows where a device says its key lives. An unsigned CLI can't *prove* its key is in the Secure Enclave: Apple's attestation (App Attest) needs a signed app with an entitlement. What *is* proven:
+  - you approved this exact key with a passkey (the fingerprint and the MAC)
+  - every connection is signed by that key
+- **"Trust for 15 min" is per browser.** It's stored in this browser's localStorage, so it applies only here.
+- **The pairing relay is long-polling.** Messages go through the server and live only in memory. WebRTC could later add a direct path for big transfers, but it wouldn't add security, because its handshake would also travel through the server.
+- **Server state is minimal.** Sessions persist in SQLite, but ceremonies, pending enrollments, device tokens and pairings live in memory, so a restart only interrupts what's in flight. There's no rate limiting beyond a delay on failed recovery, no CSRF tokens beyond `SameSite=Strict`, and a stolen ingest token can still fill the vault with junk.
 - **Next steps:**
   - a Swift ingest agent whose Secure Enclave key (`SecureEnclave.P256.KeyAgreement`) gets its own slot
   - per-object data keys, so items can be shared by wrapping a key to another account's public key

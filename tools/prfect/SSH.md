@@ -1,6 +1,6 @@
 # SSH keys and prfect: design notes
 
-**Status: brainstorm, not implemented.** This doc is about what SSH keys, and especially Secure Enclave–backed SSH keys on macOS, could do for prfect. It is a separate track from the CLI ↔ browser pairing in `pair.go`.
+**Status: brainstorm, not implemented.** This doc is about what SSH keys, and especially Secure Enclave–backed SSH keys on macOS, could do for prfect. It is a separate track from the CLI ↔ browser pairing in `pair.go`, though trusted devices (see the end) already cover part of it.
 
 ## Ground truth
 
@@ -94,4 +94,4 @@ build-box: prfect open 42 -o report.pdf
 3. **The SFTP relay from idea 4.**
 4. **The SSH CA from idea 5,** whenever SSH access management is worth having on its own.
 
-One point of overlap with the browser pairing: a CLI could prove its identity to the browser tab with an SSH signature, in place of the pairing secret in the URL.
+**Overlap with trusted devices (built).** `prfect login` (`login.go`, `devices.go`) already does much of idea 1, with a device key of its own in the Secure Enclave. You approve it once with a passkey, and it signs every sign-in and pairing. The natural next step is to let that device key *be* an SSH key: enroll the `sc_auth` identity directly, so one Secure Enclave key covers both prfect and `ssh`.

@@ -76,7 +76,33 @@
   .stack > * + * { margin-top: 12px; }
   .card.pair { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent); }
   .card.pair .row { flex-wrap: wrap; }
+  .card.pair .conn + .conn { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+  .card.pair ul { margin: 8px 0 0; }
   .card.pair li .acts { margin-left: auto; display: flex; gap: 6px; }
+  .dot { background: var(--line); }
+  #modal { max-width: 560px; width: calc(100vw - 32px); padding: 0; overflow: hidden; }
+  #modal .m-title { font-size: 19px; margin: 0; padding: 20px 24px 14px; }
+  #modal .m-body { padding: 0 24px; }
+  #modal .m-body > * + * { margin-top: 12px; }
+  #modal .m-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 18px 24px 20px; flex-wrap: wrap; }
+  #modal.danger { border: 2px solid var(--bad); }
+  #modal.danger .m-title { background: color-mix(in srgb, var(--bad) 13%, transparent); color: var(--bad); border-bottom: 1px solid color-mix(in srgb, var(--bad) 30%, transparent); margin-bottom: 16px; }
+  #modal.warn { border: 2px solid var(--warn); }
+  #modal.warn .m-title { background: color-mix(in srgb, var(--warn) 13%, transparent); border-bottom: 1px solid color-mix(in srgb, var(--warn) 30%, transparent); margin-bottom: 16px; }
+  #modal.danger::backdrop { background: rgb(60 0 0 / .55); backdrop-filter: blur(3px); }
+  #modal.warn::backdrop { backdrop-filter: blur(2px); }
+  button.danger { background: var(--bad); border-color: var(--bad); color: #fff; }
+  .facts { display: grid; grid-template-columns: max-content 1fr; gap: 7px 14px; margin: 0; font-size: 14px; }
+  .facts dt { color: var(--muted); }
+  .facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+  .facts .note { color: var(--muted); font-size: 12.5px; }
+  .facts input { width: 100%; }
+  .chip { display: inline-block; font-size: 12.5px; font-weight: 600; padding: 1px 8px; border-radius: 6px; }
+  .chip.good { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
+  .chip.warn { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+  .fp { background: var(--code); border-radius: 10px; padding: 12px 14px; text-align: center; }
+  .fp code { font-size: 20px; letter-spacing: .06em; font-weight: 650; }
+  .req { font-size: 16px; padding: 10px 12px; background: var(--code); border-radius: 8px; }
   .pill.bad { background: color-mix(in srgb, var(--bad) 15%, transparent); color: var(--bad); }
 </style>
 </head>
@@ -112,7 +138,8 @@
       </div>
       <div class="card stack">
         <h2>Welcome back</h2>
-        <p class="sub">Signing in and unlocking are the same Touch ID.</p>
+        <p class="sub">Signing in and unlocking are the same Touch ID. Your saved passkey also shows up when you click the username box.</p>
+        <p class="sub" id="remembered" hidden>Last signed in here as <strong id="remembered-name"></strong>. <a href="#" id="forget-user">Not you?</a></p>
         <button id="btn-signin">Sign in &amp; unlock with passkey</button>
         <details>
           <summary>Lost every passkey? Use your recovery code</summary>
@@ -164,18 +191,24 @@ ingest CLI / browser ──seal(account PUBLIC key)──▶ server ◀── ac
       </div>
 
       <div class="card">
-        <h2>Ingest devices</h2>
-        <p class="sub">A token lets a machine fetch your <em>public</em> key and upload sealed boxes. It can also ask this tab to open files with <code>prfect open</code>, which you approve here one file at a time. A stolen token can add junk to your vault but can't read it.</p>
-        <ul class="list" id="tokens"></ul>
-        <form id="form-token">
-          <input id="token-label" placeholder="label, e.g. studio-mac">
-          <button>New token</button>
-        </form>
-        <div id="token-out" hidden style="margin-top:12px">
-          <p class="muted">Shown once. From <code>tools/prfect</code>:</p>
-          <pre id="token-cmd"></pre>
-        </div>
-        <p class="muted" style="margin-top:12px">Account key fingerprint <code id="fp"></code>. Ingest pins it on first use and refuses to seal if the server ever swaps it.</p>
+        <h2>Trusted devices</h2>
+        <p class="sub">A trusted device signs in with its own key, kept in the Secure Enclave where there is one. It can upload, and it can ask this tab to open files (<code>prfect open</code>), which you approve here. Add one from a terminal in <code>tools/prfect</code>:</p>
+        <pre id="login-cmd"></pre>
+        <ul class="list" id="devices" style="margin-top:12px"></ul>
+        <details>
+          <summary>Automation tokens (upload only)</summary>
+          <p class="sub">For scripts and servers that can't enroll: a token can fetch your <em>public</em> key and upload sealed boxes, nothing else. A stolen token can add junk to your vault but can't read it.</p>
+          <ul class="list" id="tokens"></ul>
+          <form id="form-token">
+            <input id="token-label" placeholder="label, e.g. backup-cron">
+            <button>New token</button>
+          </form>
+          <div id="token-out" hidden style="margin-top:12px">
+            <p class="muted">Shown once. From <code>tools/prfect</code>:</p>
+            <pre id="token-cmd"></pre>
+          </div>
+        </details>
+        <p class="muted" style="margin-top:12px">Account key fingerprint <code id="fp"></code>. Devices pin it when they're enrolled and refuse to work if the server ever swaps it.</p>
       </div>
 
       <div class="card">
@@ -202,6 +235,7 @@ ingest CLI / browser ──seal(account PUBLIC key)──▶ server ◀── ac
   <button id="rc-done" disabled>Done</button>
 </dialog>
 
+<dialog id="modal"></dialog>
 <div id="toast"></div>
 <script type="module" src="app.js"></script>
 </body>
