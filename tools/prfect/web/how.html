@@ -513,6 +513,14 @@
   <li><strong>The curve changes.</strong> The only hybrid that both Go and hpke-js support today is X-Wing (ML-KEM-768 + X25519), not P-256, so the account key would no longer match the Secure Enclave's curve.</li>
   <li><strong>Hybrid HPKE codepoints are still IETF drafts.</strong> The box's version byte is what makes a later change survivable.</li>
 </ul>
+<p><strong>Status: deferred, but upgradable.</strong> Today the cost isn't worth it, so the groundwork is in place instead:</p>
+<ul>
+  <li><strong>The box's first byte is a suite id.</strong> Readers dispatch on it and keep old suites readable.</li>
+  <li><strong>Each account records its suite.</strong> Writers seal with that suite.</li>
+  <li><strong>The server and the ingest CLI refuse suites they don't know,</strong> so nothing falls back to the weaker format without anyone noticing.</li>
+  <li><strong>A test keeps the Go and browser suite tables identical.</strong></li>
+</ul>
+<p>Adding X-Wing would be "suite 3" plus a key migration. The checklist is in <a href="https://github.com/vanpelt/sparky/blob/main/tools/prfect/POST-QUANTUM.md"><code>POST-QUANTUM.md</code></a>.</p>
 
 <footer>prfect is a prototype in <a href="https://github.com/vanpelt/sparky/tree/main/tools/prfect">vanpelt/sparky</a>. Read <code>web/crypto.js</code>: all the key handling is in about 200 lines.</footer>
 </main>

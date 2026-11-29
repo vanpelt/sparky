@@ -77,7 +77,7 @@ async function createAccount(username) {
   trace("Generated master key + P-256 account keypair; wrapped master key twice (passkey slot, recovery slot)", "key");
 
   await send("POST", "/api/setup", {
-    publicKey: b64u.encode(acct.pub), wrappedPriv: b64u.encode(acct.wrappedPriv),
+    suite: acct.suite, publicKey: b64u.encode(acct.pub), wrappedPriv: b64u.encode(acct.wrappedPriv),
     credentialId: reg.credentialId, slot: b64u.encode(slot),
     recoverySlot: b64u.encode(recoverySlot), recoveryAuth: b64u.encode(rk.auth),
   });
@@ -101,7 +101,7 @@ async function unlockWithPasskey() {
   const amk = await C.unwrapAMK(b64u.decode(res.slot), await C.kekFromPRF(res.prf));
   trace("Master key unwrapped with the passkey's PRF", "key");
   const pub = b64u.decode(res.account.publicKey);
-  await adopt(res.user, amk, await C.openAccount(amk, b64u.decode(res.account.wrappedPriv)), pub);
+  await adopt(res.user, amk, await C.openAccount(amk, b64u.decode(res.account.wrappedPriv), res.account.suite), pub);
 }
 
 async function finishSetup(res) {
@@ -109,7 +109,7 @@ async function finishSetup(res) {
   const code = C.newRecoveryCode();
   const rk = await C.recoveryKeys(code);
   await send("POST", "/api/setup", {
-    publicKey: b64u.encode(acct.pub), wrappedPriv: b64u.encode(acct.wrappedPriv), credentialId: res.credentialId,
+    suite: acct.suite, publicKey: b64u.encode(acct.pub), wrappedPriv: b64u.encode(acct.wrappedPriv), credentialId: res.credentialId,
     slot: b64u.encode(await C.wrapAMK(acct.amk, await C.kekFromPRF(res.prf))),
     recoverySlot: b64u.encode(await C.wrapAMK(acct.amk, rk.kek)), recoveryAuth: b64u.encode(rk.auth),
   });
@@ -123,7 +123,7 @@ async function recoverWithCode(username, code) {
   const amk = await C.unwrapAMK(b64u.decode(res.slot), rk.kek);
   trace("Master key unwrapped with the recovery code", "key");
   const pub = b64u.decode(res.account.publicKey);
-  await adopt(res.user, amk, await C.openAccount(amk, b64u.decode(res.account.wrappedPriv)), pub);
+  await adopt(res.user, amk, await C.openAccount(amk, b64u.decode(res.account.wrappedPriv), res.account.suite), pub);
   toast("Recovered. Add a new passkey, then rotate your recovery code.");
 }
 
@@ -171,7 +171,8 @@ async function upload(files) {
   const pub = state.pub || (state.me?.account && b64u.decode(state.me.account.publicKey));
   for (const f of files) {
     const content = new Uint8Array(await f.arrayBuffer());
-    const box = await C.seal(pub, { name: f.name, type: f.type, size: f.size, source: "browser", modified: Math.floor(f.lastModified / 1000) }, content);
+    const box = await C.seal(pub, { name: f.name, type: f.type, size: f.size, source: "browser", modified: Math.floor(f.lastModified / 1000) }, content,
+      state.me?.account?.suite ?? C.DEFAULT_SUITE);
     const r = await fetch("/api/blobs", { method: "POST", body: box, headers: { "Content-Type": "application/octet-stream" } });
     if (!r.ok) throw new Error((await r.json()).error);
     trace(`Sealed ${f.name} to the account public key${state.priv ? "" : " (while locked: sealing needs no secret)"}`);

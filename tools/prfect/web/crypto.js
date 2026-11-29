@@ -103,11 +103,15 @@ export async function newAccount() {
   const pkcs8 = await subtle.exportKey("pkcs8", kp.privateKey);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const wrappedPriv = concat(iv, await subtle.encrypt({ name: "AES-GCM", iv, additionalData: PRIV_AAD }, amk, pkcs8));
-  return { amk, pub, wrappedPriv, privateKey: await importPriv(pkcs8) };
+  return { suite: DEFAULT_SUITE, amk, pub, wrappedPriv, privateKey: await importPriv(pkcs8) };
 }
 
-/** Decrypt the account private key with the AMK and import it NON-extractable. */
-export async function openAccount(amk, wrappedPriv) {
+/**
+ * Decrypt the account private key with the AMK and import it NON-extractable.
+ * Suite 2 stores pkcs8. A new suite brings its own private-key encoding (and AAD).
+ */
+export async function openAccount(amk, wrappedPriv, suiteId = DEFAULT_SUITE) {
+  if (suiteId !== 2) throw new Error(`no private-key format for suite ${suiteId} yet`);
   const pkcs8 = await subtle.decrypt({ name: "AES-GCM", iv: wrappedPriv.slice(0, 12), additionalData: PRIV_AAD },
     amk, wrappedPriv.slice(12));
   return importPriv(pkcs8);
@@ -120,21 +124,37 @@ export async function fingerprint(pub) {
   return [...h.slice(0, 10)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// ---- sealed boxes (v2): RFC 9180 HPKE, must match seal.go ----
-// 0x02 || enc (65) || ct   with DHKEM(P-256, HKDF-SHA256) / HKDF-SHA256 / AES-256-GCM
+// ---- sealed boxes: RFC 9180 HPKE, must match boxSuites in seal.go ----
+// suite id (1 byte) || enc || ct. Each account records its suite (account.suite);
+// seal with that one, and open whatever the first byte says. A new suite (the
+// post-quantum one in POST-QUANTUM.md) is a new entry here, not a format change.
 
-const BOX_VERSION = 2;
-const BOX_INFO = enc.encode("prfect/v2/box");
-export const suite = new CipherSuite({ kem: new DhkemP256HkdfSha256(), kdf: new HkdfSha256(), aead: new Aes256Gcm() });
+export const SUITES = {
+  2: { // DHKEM(P-256, HKDF-SHA256) / HKDF-SHA256 / AES-256-GCM
+    cs: new CipherSuite({ kem: new DhkemP256HkdfSha256(), kdf: new HkdfSha256(), aead: new Aes256Gcm() }),
+    info: enc.encode("prfect/v2/box"), pubLen: 65, encLen: 65,
+  },
+  // 3: reserved for X-Wing (ML-KEM-768 + X25519) via @hpke/hybridkem-x-wing.
+};
+export const DEFAULT_SUITE = 2;
+export const suite = SUITES[2].cs; // the RFC 9180 vector test uses it directly
+
+function suiteFor(id) {
+  const s = SUITES[id];
+  if (!s) throw new Error(`box suite ${id} isn't supported by this page; reload to update`);
+  return s;
+}
 
 /** Encrypt-only: needs nothing but the account PUBLIC key. Works while locked. */
-export async function seal(recipientPub, meta, content) {
-  const recipientPublicKey = await suite.kem.deserializePublicKey(recipientPub);
+export async function seal(recipientPub, meta, content, suiteId = DEFAULT_SUITE) {
+  const s = suiteFor(suiteId);
+  if (recipientPub.length !== s.pubLen) throw new Error(`suite ${suiteId} wants a ${s.pubLen}-byte public key`);
+  const recipientPublicKey = await s.cs.kem.deserializePublicKey(recipientPub);
   const mj = enc.encode(JSON.stringify(meta));
   const len = new Uint8Array(4);
   new DataView(len.buffer).setUint32(0, mj.length);
-  const { ct, enc: encap } = await suite.seal({ recipientPublicKey, info: BOX_INFO }, concat(len, mj, content));
-  return concat(new Uint8Array([BOX_VERSION]), encap, ct);
+  const { ct, enc: encap } = await s.cs.seal({ recipientPublicKey, info: s.info }, concat(len, mj, content));
+  return concat(new Uint8Array([suiteId]), encap, ct);
 }
 
 /**
@@ -145,10 +165,10 @@ export async function seal(recipientPub, meta, content) {
 export async function open(privateKey, recipientPub, box) {
   box = new Uint8Array(box);
   if (box[0] === 1) return openV1(privateKey, recipientPub, box);
-  if (box[0] !== BOX_VERSION) throw new Error(`unsupported box version ${box[0]}`);
-  const publicKey = await suite.kem.deserializePublicKey(recipientPub);
-  const pt = new Uint8Array(await suite.open(
-    { recipientKey: { privateKey, publicKey }, enc: box.slice(1, 66), info: BOX_INFO }, box.slice(66)));
+  const s = suiteFor(box[0]);
+  const publicKey = await s.cs.kem.deserializePublicKey(recipientPub);
+  const pt = new Uint8Array(await s.cs.open(
+    { recipientKey: { privateKey, publicKey }, enc: box.slice(1, 1 + s.encLen), info: s.info }, box.slice(1 + s.encLen)));
   const n = new DataView(pt.buffer).getUint32(0);
   return { meta: JSON.parse(dec.decode(pt.slice(4, 4 + n))), content: pt.slice(4 + n) };
 }

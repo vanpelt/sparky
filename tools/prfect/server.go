@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
@@ -313,15 +314,16 @@ func (s *Server) loginBegin(w http.ResponseWriter, r *http.Request) {
 }
 
 type accountKeys struct {
-	PublicKey   b64 `json:"publicKey"`
-	WrappedPriv b64 `json:"wrappedPriv"`
+	Suite       byte `json:"suite"` // which box suite the key belongs to; seal with this one
+	PublicKey   b64  `json:"publicKey"`
+	WrappedPriv b64  `json:"wrappedPriv"`
 }
 
 func account(u *User) *accountKeys {
 	if u.AccountPub == nil {
 		return nil
 	}
-	return &accountKeys{u.AccountPub, u.WrappedPriv}
+	return &accountKeys{u.AccountSuite, u.AccountPub, u.WrappedPriv}
 }
 
 func (s *Server) loginFinish(w http.ResponseWriter, r *http.Request) {
@@ -419,23 +421,32 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request, u *User) {
 
 func (s *Server) setup(w http.ResponseWriter, r *http.Request, u *User) {
 	var req struct {
-		PublicKey    b64 `json:"publicKey"`
-		WrappedPriv  b64 `json:"wrappedPriv"`
-		CredentialID b64 `json:"credentialId"`
-		Slot         b64 `json:"slot"`
-		RecoverySlot b64 `json:"recoverySlot"`
-		RecoveryAuth b64 `json:"recoveryAuth"`
+		Suite        byte `json:"suite"` // optional: defaults to defaultSuite
+		PublicKey    b64  `json:"publicKey"`
+		WrappedPriv  b64  `json:"wrappedPriv"`
+		CredentialID b64  `json:"credentialId"`
+		Slot         b64  `json:"slot"`
+		RecoverySlot b64  `json:"recoverySlot"`
+		RecoveryAuth b64  `json:"recoveryAuth"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		fail(w, 400, "bad request")
 		return
 	}
-	if len(req.PublicKey) != 65 || len(req.Slot) != 40 || len(req.RecoverySlot) != 40 || len(req.RecoveryAuth) != 32 {
+	if req.Suite == 0 {
+		req.Suite = defaultSuite
+	}
+	suite, err := suiteByID(req.Suite)
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	if _, err := suite.PublicKey(req.PublicKey); err != nil || len(req.Slot) != 40 || len(req.RecoverySlot) != 40 || len(req.RecoveryAuth) != 32 {
 		fail(w, 400, "malformed keys")
 		return
 	}
 	auth := sha256.Sum256(req.RecoveryAuth)
-	if err := s.store.SetupAccount(u.ID, req.PublicKey, req.WrappedPriv, req.RecoverySlot, auth[:]); err != nil {
+	if err := s.store.SetupAccount(u.ID, suite.ID, req.PublicKey, req.WrappedPriv, req.RecoverySlot, auth[:]); err != nil {
 		fail(w, 409, err.Error())
 		return
 	}
@@ -518,7 +529,8 @@ func (s *Server) pubkey(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "account has no key yet")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"user": u.Name, "publicKey": b64(u.AccountPub), "fingerprint": fingerprint(u.AccountPub)})
+	writeJSON(w, 200, map[string]any{"user": u.Name, "suite": u.AccountSuite,
+		"publicKey": b64(u.AccountPub), "fingerprint": fingerprint(u.AccountPub)})
 }
 
 const maxBlob = 64 << 20
@@ -540,9 +552,20 @@ func (s *Server) uploadBlob(w http.ResponseWriter, r *http.Request) {
 		fail(w, 413, "too large")
 		return
 	}
+	if u.AccountPub == nil {
+		fail(w, 409, "account has no key yet")
+		return
+	}
+	// A box must be sealed with the suite of the account's current key. That
+	// also refuses a client too old to know the account moved to a new suite.
+	suite, err := suiteByID(u.AccountSuite)
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
 	body := bufio.NewReader(http.MaxBytesReader(w, r.Body, size))
-	if head, err := body.Peek(1 + 65 + 16); err != nil || head[0] != sealVersion {
-		fail(w, 400, "not a v2 sealed box")
+	if head, err := body.Peek(suite.MinBox()); err != nil || head[0] != suite.ID {
+		fail(w, 400, fmt.Sprintf("not a sealed box for this account (want suite %d)", suite.ID))
 		return
 	}
 	key := newObjectKey()

@@ -1,0 +1,78 @@
+# Post-quantum: where prfect stands and how to upgrade
+
+**Status (Nov 2026): not implemented, on purpose.** Today it would cost too much for what it buys: a JavaScript ML-KEM implementation, a curve change, and boxes about 1.1 KB bigger. The format and code are set up so that adding it later is a new suite and a migration, not a redesign. This doc covers what is exposed, the seams that already exist, and the work left to do.
+
+## What a quantum computer would break
+
+The worry is "harvest now, decrypt later": someone records ciphertext today and breaks it once a large quantum computer exists. Shor's algorithm breaks elliptic-curve Diffie-Hellman and signatures. Grover's algorithm only halves symmetric key strength, so 256-bit keys stay safe.
+
+| Layer | Primitive | Exposed? |
+|---|---|---|
+| Passkey PRF → KEK | HMAC-SHA-256, HKDF | No: symmetric |
+| Key slots (AMK wrapping) | AES-256-KW | No |
+| Account private key at rest | AES-256-GCM under the AMK | No |
+| Recovery code | 160-bit secret → HKDF | No: brute force stays infeasible even with Grover |
+| **Sealed boxes** | **HPKE DHKEM(P-256)** | **Yes.** A recorded box plus the public account key is enough. |
+| Passkey sign-in | ECDSA P-256 | Only for authentication. A future forgery could sign in, but sign-in alone opens no data. |
+| Transport | TLS | The browser's choice. Chrome, Safari and Firefox already use hybrid ML-KEM by default. |
+
+So the job is narrow: **replace the key exchange in the sealed box.** Nothing else in the key hierarchy needs to change.
+
+## The upgrade seams that exist today
+
+These were added so the change can be made without breaking old data:
+
+1. **The box's first byte names a suite.** It covers the whole HPKE ciphersuite plus the `info` string. Readers dispatch on it, and old suites stay readable forever.
+   - Go: `boxSuites` in `seal.go`. Suite 1 is the legacy hand-rolled box, read-only in the browser. Suite 2 is the current HPKE suite.
+   - Browser: `SUITES` in `web/crypto.js`.
+   - `TestSuitesMatchBrowser` fails if the two registries differ in their KEM, KDF and AEAD ids, `info`, key length or encapsulation length. It also checks that each Go suite seals and opens, and that its declared lengths match what the KEM actually produces.
+2. **Each account records its suite** in `users.account_suite`. The API returns it in three places:
+   - `account.suite` from `/api/me`, login and recovery
+   - `suite` from `/api/pubkey`
+   - `/api/setup` accepts it
+   Writers seal with the account's suite rather than a constant.
+3. **The server enforces the suite on upload.** A box must start with the account's current suite id and be at least that suite's minimum size. An ingest client too old to know about a new suite gets a clear refusal instead of writing data sealed the old way.
+4. **The ingest CLI checks the suite.** If `/api/pubkey` names a suite the binary doesn't know, it stops and says to update prfect. It never falls back to a weaker suite.
+5. **The private-key encoding depends on the suite.** `openAccount(amk, wrappedPriv, suite)` refuses suites it has no format for, and the AAD is versioned (`prfect/v1/account-priv`).
+6. **Everything else is versioned too:** the HKDF info strings, the PRF salt and the box `info`.
+
+## What adding suite 3 would take
+
+The plan is **X-Wing** (ML-KEM-768 combined with X25519, HPKE KEM `0x647a`). It is the only post-quantum hybrid that both sides support today:
+- Go 1.26+ has it in the standard library as `hpke.MLKEM768X25519()`.
+- In the browser, hpke-js has `@hpke/hybridkem-x-wing`.
+
+Go also has `MLKEM768P256`, which would keep the curve the Secure Enclave uses. hpke-js has no P-256 hybrid, though, so choosing it would mean writing our own combiner in JavaScript. Don't.
+
+### Checklist
+
+1. **Browser library.** Add `@hpke/hybridkem-x-wing` in `hpke-build/` (`pnpm add`), re-export it from `entry.js`, and rebuild `web/vendor/hpke.js`.
+2. **Registries.** Add `boxSuites[3]` (`hpke.MLKEM768X25519()`, HKDF-SHA256, AES-256-GCM, info `prfect/v3/box`, PubLen 1216, EncLen 1120) and the matching `SUITES[3]`. `TestSuitesMatchBrowser` keeps them in step.
+3. **Cross-implementation vectors.** Add a suite 3 vector under `testdata/` and check it in both Go and hpke-js, as `TestRFC9180VectorGo/JS` do for suite 2. Then add Go↔JS interop, extending `TestInteropWithBrowserCrypto`. The hybrid KEM's codepoint and combiner come from IETF drafts (draft-ietf-hpke-pq, draft-connolly-cfrg-xwing-kem), so pin the exact versions both libraries implement.
+4. **Private-key format for suite 3.** The private key is a 32-byte X-Wing seed, AES-GCM under the AMK with AAD `prfect/v3/account-priv`. Teach `newAccount` and `openAccount` about it.
+5. **A keyring instead of one key per account.** Move `account_pub` and `wrapped_priv` to an `account_keys(user_id, suite, pub, wrapped_priv, created_at, retired_at)` table. One row is current, and the old rows are kept to open old boxes. `open` picks the key by the box's suite byte (and a key id, once one suite can have several keys). The same table is what ordinary key rotation needs.
+6. **Upgrade flow.** On the next unlock of an account still on suite 2:
+   - the browser generates the X-Wing key, wraps it under the AMK, and posts it
+   - the server makes that key current
+   No passkey or slot changes. Re-sealing old boxes (open with the old key, seal with the new one, replace the object) is optional and can run in the background. It removes the exposure of data at rest, but **not** of copies someone recorded earlier.
+7. **Ingest pins.** The new key has a new fingerprint, so pinned ingest machines refuse it. That is correct behaviour, but it needs a smooth path. Either re-pin from the fingerprint shown in the UI, or have the old account key vouch for the new one in a signed rotation statement. The latter needs a signing key, because P-256 ECDH keys can't sign. Ideally that signing key is ML-DSA, so the statement itself is post-quantum.
+8. **Flip the default.** Set `defaultSuite` and `DEFAULT_SUITE` to 3.
+
+## The compromises we would accept
+
+- **The ML-KEM half of the private key can't be non-extractable.** WebCrypto has no ML-KEM yet. It is proposed in the WICG "Modern Algorithms in WebCrypto" spec, but not shipped everywhere we need it. So the seed lives in JavaScript memory as bytes.
+  - The device cache can no longer hold a key that page script cannot read. Choose between no cache (a Touch ID after every reload) and a cache that wraps the seed under a non-extractable AES key in IndexedDB. The second protects the key at rest, but not from script running on the page.
+  - The hybrid limits the damage: a stolen ML-KEM half alone opens nothing.
+- **The curve changes from P-256 to X25519.** A future Secure Enclave ingest agent would need X-Wing on the Mac side. Apple's CryptoKit added ML-KEM and X-Wing in its 2025 releases; check Secure Enclave support before relying on it.
+- **Size.**
+  - A box grows by about 1.05 KB (1120-byte encapsulation instead of 65), which is fine for files.
+  - The public key goes from 65 to 1216 bytes.
+  - Per-reader sharing envelopes go from about 115 B to about 1.2 KB each.
+- **Draft codepoints.** If the final RFCs change the combiner or the KEM id, that becomes suite 4. The suite byte is what makes that safe.
+
+## When to revisit
+
+- Browsers ship ML-KEM in WebCrypto. That removes the biggest compromise.
+- The hybrid HPKE draft becomes an RFC with stable codepoints.
+- Sharing between users ships. Envelopes for other people's files are the most attractive target for recording now and decrypting later.
+- Stored data needs to stay secret for longer than the expected time to a large quantum computer.

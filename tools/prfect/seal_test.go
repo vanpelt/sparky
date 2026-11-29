@@ -16,6 +16,8 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -50,14 +52,14 @@ func unhex(s string) []byte { b, _ := hex.DecodeString(s); return b }
 
 func TestRFC9180VectorGo(t *testing.T) {
 	v := loadVector(t)
-	sk, err := sealKEM.NewPrivateKey(unhex(v.SkRm))
+	sk, err := boxSuites[2].KEM.NewPrivateKey(unhex(v.SkRm))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(sk.PublicKey().Bytes(), unhex(v.PkRm)) {
 		t.Fatal("pkRm mismatch")
 	}
-	r, err := hpke.NewRecipient(unhex(v.Enc), sk, sealKDF, sealAEAD, unhex(v.Info))
+	r, err := hpke.NewRecipient(unhex(v.Enc), sk, boxSuites[2].KDF, boxSuites[2].AEAD, unhex(v.Info))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +133,7 @@ func TestInteropWithBrowserCrypto(t *testing.T) {
 	}
 	priv, _ := ecdh.P256().GenerateKey(rand.Reader)
 	pkcs8, _ := x509.MarshalPKCS8PrivateKey(priv)
-	box1, err := seal(priv.PublicKey(), SealMeta{Name: "from-go.txt", Size: 9}, []byte("hi from go"))
+	box1, err := seal(boxSuites[2], priv.PublicKey().Bytes(), SealMeta{Name: "from-go.txt", Size: 9}, []byte("hi from go"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +160,7 @@ func TestInteropWithBrowserCrypto(t *testing.T) {
 		t.Fatalf("JS failed to open Go box: %+v", res)
 	}
 	box2, _ := base64.RawURLEncoding.DecodeString(res.Box2)
-	meta, pt, err := open(priv, box2)
+	meta, pt, err := open(dhkemKey(priv), box2)
 	if err != nil || !bytes.Equal(pt, []byte("hello")) || meta.Name != "from-js.txt" {
 		t.Fatalf("Go failed to open JS box: %v %q %+v", err, pt, meta)
 	}
@@ -203,5 +205,76 @@ console.log(r.meta.name + ":" + new TextDecoder().decode(r.content));
 `, enc(pkcs8), enc(priv.PublicKey().Bytes()), enc(box)).CombinedOutput()
 	if err != nil || strings.TrimSpace(string(out)) != "old.txt:from before v2" {
 		t.Fatalf("%v: %s", err, out)
+	}
+}
+
+// Adding a suite (say the post-quantum one) means touching boxSuites in Go and
+// SUITES in crypto.js. This fails if one side gets it and the other doesn't.
+const suitesJS = `
+import { SUITES, DEFAULT_SUITE } from "./web/crypto.js";
+const out = { default: DEFAULT_SUITE, suites: {} };
+for (const [id, s] of Object.entries(SUITES))
+  out.suites[id] = { kem: s.cs.kem.id, kdf: s.cs.kdf.id, aead: s.cs.aead.id,
+    info: new TextDecoder().decode(s.info), pubLen: s.pubLen, encLen: s.encLen };
+console.log(JSON.stringify(out));
+`
+
+type suiteDesc struct {
+	KEM    uint16 `json:"kem"`
+	KDF    uint16 `json:"kdf"`
+	AEAD   uint16 `json:"aead"`
+	Info   string `json:"info"`
+	PubLen int    `json:"pubLen"`
+	EncLen int    `json:"encLen"`
+}
+
+func TestSuitesMatchBrowser(t *testing.T) {
+	want := map[string]suiteDesc{}
+	for id, s := range boxSuites {
+		if s.ID != id {
+			t.Fatalf("boxSuites[%d] has ID %d", id, s.ID)
+		}
+		k, err := s.KEM.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := len(k.PublicKey().Bytes()); n != s.PubLen {
+			t.Fatalf("suite %d: PubLen %d, KEM gives %d", id, s.PubLen, n)
+		}
+		box, err := seal(s, k.PublicKey().Bytes(), SealMeta{Name: "x"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := open(k, box); err != nil {
+			t.Fatalf("suite %d roundtrip: %v", id, err)
+		}
+		mj, _ := json.Marshal(SealMeta{Name: "x"})
+		if len(box) != s.MinBox()+4+len(mj) {
+			t.Fatalf("suite %d: EncLen %d disagrees with box size %d", id, s.EncLen, len(box))
+		}
+		want[strconv.Itoa(int(id))] = suiteDesc{s.KEM.ID(), s.KDF.ID(), s.AEAD.ID(), string(s.Info), s.PubLen, s.EncLen}
+	}
+	if _, err := suiteByID(99); err == nil {
+		t.Fatal("unknown suite accepted")
+	}
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	out, err := exec.Command("node", "--input-type=module", "-e", suitesJS).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	var got struct {
+		Default byte                 `json:"default"`
+		Suites  map[string]suiteDesc `json:"suites"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if got.Default != defaultSuite {
+		t.Errorf("default suite: Go %d, JS %d", defaultSuite, got.Default)
+	}
+	if !reflect.DeepEqual(got.Suites, want) {
+		t.Errorf("suites differ\nGo: %+v\nJS: %+v", want, got.Suites)
 	}
 }

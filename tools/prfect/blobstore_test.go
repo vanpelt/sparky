@@ -100,7 +100,7 @@ func TestServerBlobsOnS3(t *testing.T) {
 	priv, _ := ecdh.P256().GenerateKey(rand.Reader)
 	u := &User{Handle: []byte("h"), Name: "alice"}
 	must(t, store.CreateUser(u))
-	must(t, store.SetupAccount(u.ID, priv.PublicKey().Bytes(), []byte("w"), []byte("r"), []byte("a")))
+	must(t, store.SetupAccount(u.ID, defaultSuite, priv.PublicKey().Bytes(), []byte("w"), []byte("r"), []byte("a")))
 	must(t, store.AddToken(u.ID, "studio-mac", "prf_test"))
 	srv.sessions["sid"] = u.ID
 
@@ -120,7 +120,7 @@ func TestServerBlobsOnS3(t *testing.T) {
 		return resp, b
 	}
 
-	box, _ := seal(priv.PublicKey(), SealMeta{Name: "a.txt"}, []byte("sealed on the mac"))
+	box, _ := seal(boxSuites[2], priv.PublicKey().Bytes(), SealMeta{Name: "a.txt"}, []byte("sealed on the mac"))
 	if resp, b := do("POST", "/api/blobs", []byte("\x01not-a-box-but-long-enough-to-pass-the-length-check-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"), "prf_test"); resp.StatusCode != 400 {
 		t.Fatalf("v1/garbage box accepted: %d %s", resp.StatusCode, b)
 	}
@@ -142,7 +142,7 @@ func TestServerBlobsOnS3(t *testing.T) {
 	if resp.StatusCode != 200 || !bytes.Equal(got, box) || resp.Header.Get("Content-Length") != fmt.Sprint(len(box)) {
 		t.Fatalf("download: %d, %d bytes", resp.StatusCode, len(got))
 	}
-	if _, pt, err := open(priv, got); err != nil || string(pt) != "sealed on the mac" {
+	if _, pt, err := open(dhkemKey(priv), got); err != nil || string(pt) != "sealed on the mac" {
 		t.Fatalf("open downloaded box: %v", err)
 	}
 	if resp, _ := do("GET", "/api/blobs/1", nil, "prf_test"); resp.StatusCode != 401 {

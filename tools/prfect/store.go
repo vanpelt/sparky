@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS users (
 	id            INTEGER PRIMARY KEY,
 	handle        BLOB NOT NULL UNIQUE,      -- WebAuthn user handle (random)
 	name          TEXT NOT NULL UNIQUE,
-	account_pub   BLOB,                      -- P-256 public key, uncompressed (65 bytes). Anyone may encrypt to it.
+	account_suite INTEGER NOT NULL DEFAULT 2, -- box suite of the account key (seal.go boxSuites)
+	account_pub   BLOB,                      -- suite 2: P-256 public key, uncompressed (65 bytes). Anyone may encrypt to it.
 	wrapped_priv  BLOB,                      -- account private key (pkcs8), AES-GCM under the AMK: iv || ct
 	recovery_slot BLOB,                      -- AMK wrapped (AES-KW) by a KEK derived from the recovery code
 	recovery_auth BLOB,                      -- sha256 of an auth secret derived from the recovery code
@@ -64,7 +65,21 @@ func OpenStore(path string) (*Store, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, err
 	}
+	if err := addColumn(db, "users", "account_suite", "INTEGER NOT NULL DEFAULT 2"); err != nil {
+		return nil, err
+	}
 	return &Store{db}, nil
+}
+
+// addColumn brings databases made before a column existed up to date.
+func addColumn(db *sql.DB, table, col, decl string) error {
+	var n int
+	db.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name = ?`, table, col).Scan(&n)
+	if n > 0 {
+		return nil
+	}
+	_, err := db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + col + ` ` + decl)
+	return err
 }
 
 // migrateInlineBlobs parks the first prototype's blobs table, which kept the
@@ -136,6 +151,7 @@ type User struct {
 	ID           int64
 	Handle       []byte
 	Name         string
+	AccountSuite byte
 	AccountPub   []byte
 	WrappedPriv  []byte
 	RecoverySlot []byte
@@ -151,11 +167,11 @@ func (u *User) WebAuthnCredentials() []webauthn.Credential { return u.creds }
 
 var ErrNotFound = errors.New("not found")
 
-const userCols = `id, handle, name, account_pub, wrapped_priv, recovery_slot, recovery_auth, created_at`
+const userCols = `id, handle, name, account_suite, account_pub, wrapped_priv, recovery_slot, recovery_auth, created_at`
 
 func (s *Store) scanUser(row *sql.Row) (*User, error) {
 	u := &User{}
-	err := row.Scan(&u.ID, &u.Handle, &u.Name, &u.AccountPub, &u.WrappedPriv, &u.RecoverySlot, &u.RecoveryAuth, &u.CreatedAt)
+	err := row.Scan(&u.ID, &u.Handle, &u.Name, &u.AccountSuite, &u.AccountPub, &u.WrappedPriv, &u.RecoverySlot, &u.RecoveryAuth, &u.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -192,9 +208,9 @@ func (s *Store) CreateUser(u *User) error {
 }
 
 // SetupAccount stores the account keypair and recovery slot exactly once.
-func (s *Store) SetupAccount(userID int64, pub, wrappedPriv, recoverySlot, recoveryAuth []byte) error {
-	res, err := s.db.Exec(`UPDATE users SET account_pub = ?, wrapped_priv = ?, recovery_slot = ?, recovery_auth = ?
-		WHERE id = ? AND account_pub IS NULL`, pub, wrappedPriv, recoverySlot, recoveryAuth, userID)
+func (s *Store) SetupAccount(userID int64, suite byte, pub, wrappedPriv, recoverySlot, recoveryAuth []byte) error {
+	res, err := s.db.Exec(`UPDATE users SET account_suite = ?, account_pub = ?, wrapped_priv = ?, recovery_slot = ?, recovery_auth = ?
+		WHERE id = ? AND account_pub IS NULL`, suite, pub, wrappedPriv, recoverySlot, recoveryAuth, userID)
 	if err != nil {
 		return err
 	}

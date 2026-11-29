@@ -111,6 +111,7 @@ func ingest(args []string) {
 	}
 	var pk struct {
 		User        string `json:"user"`
+		Suite       byte   `json:"suite"`
 		PublicKey   string `json:"publicKey"`
 		Fingerprint string `json:"fingerprint"`
 		Error       string `json:"error"`
@@ -124,8 +125,14 @@ func ingest(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	pub, err := ecdh.P256().NewPublicKey(raw)
+	if pk.Suite == 0 {
+		pk.Suite = defaultSuite // servers from before suites were named
+	}
+	suite, err := suiteByID(pk.Suite)
 	if err != nil {
+		log.Fatalf("%v: the account moved to a newer format, so update prfect", err)
+	}
+	if _, err := suite.PublicKey(raw); err != nil {
 		log.Fatal(err)
 	}
 	fp := fingerprint(raw) // computed locally, never trust the server's claim
@@ -159,7 +166,7 @@ func ingest(args []string) {
 		}
 		st, _ := os.Stat(path)
 		host, _ := os.Hostname()
-		box, err := seal(pub, SealMeta{
+		box, err := seal(suite, raw, SealMeta{
 			Name: filepath.Base(path), Type: mime.TypeByExtension(filepath.Ext(path)),
 			Size: len(content), Source: host, Modified: st.ModTime().Unix(),
 		}, content)
@@ -187,9 +194,9 @@ func ingest(args []string) {
 func selftest() {
 	priv, _ := ecdh.P256().GenerateKey(rand.Reader)
 	msg := []byte("the server never sees this")
-	box, err := seal(priv.PublicKey(), SealMeta{Name: "hello.txt", Size: len(msg)}, msg)
+	box, err := seal(boxSuites[defaultSuite], priv.PublicKey().Bytes(), SealMeta{Name: "hello.txt", Size: len(msg)}, msg)
 	check(err)
-	meta, pt, err := open(priv, box)
+	meta, pt, err := open(dhkemKey(priv), box)
 	check(err)
 	if meta.Name != "hello.txt" || !bytes.Equal(pt, msg) {
 		log.Fatal("roundtrip mismatch")
@@ -198,7 +205,7 @@ func selftest() {
 		log.Fatalf("unexpected v2 box size %d", len(box))
 	}
 	box[len(box)-1] ^= 1
-	if _, _, err := open(priv, box); err == nil {
+	if _, _, err := open(dhkemKey(priv), box); err == nil {
 		log.Fatal("tamper not detected")
 	}
 	dir, _ := os.MkdirTemp("", "prfect")
@@ -207,8 +214,8 @@ func selftest() {
 	check(err)
 	u := &User{Handle: []byte("h"), Name: "t"}
 	check(st.CreateUser(u))
-	check(st.SetupAccount(u.ID, priv.PublicKey().Bytes(), []byte("w"), []byte("r"), []byte("a")))
-	if st.SetupAccount(u.ID, priv.PublicKey().Bytes(), nil, nil, nil) == nil {
+	check(st.SetupAccount(u.ID, defaultSuite, priv.PublicKey().Bytes(), []byte("w"), []byte("r"), []byte("a")))
+	if st.SetupAccount(u.ID, defaultSuite, priv.PublicKey().Bytes(), nil, nil, nil) == nil {
 		log.Fatal("setup should be once-only")
 	}
 	fmt.Println("selftest ok", time.Now().Format(time.Kitchen))
