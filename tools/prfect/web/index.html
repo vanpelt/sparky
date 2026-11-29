@@ -74,6 +74,10 @@
   #toast.show { opacity: 1; transform: translate(-50%, 0); }
   #toast.bad { background: var(--bad); color: #fff; }
   .stack > * + * { margin-top: 12px; }
+  .card.pair { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent); }
+  .card.pair .row { flex-wrap: wrap; }
+  .card.pair li .acts { margin-left: auto; display: flex; gap: 6px; }
+  .pill.bad { background: color-mix(in srgb, var(--bad) 15%, transparent); color: var(--bad); }
 </style>
 </head>
 <body>
@@ -136,6 +140,7 @@ ingest CLI / browser ──seal(account PUBLIC key)──▶ server ◀── ac
   <!-- ============ signed in ============ -->
   <section id="signed-in" hidden>
     <div class="grid">
+      <div class="card wide pair" id="pair-card" hidden></div>
       <div class="card wide">
         <h2>Vault</h2>
         <p class="sub" id="blob-hint"></p>
@@ -160,7 +165,7 @@ ingest CLI / browser ──seal(account PUBLIC key)──▶ server ◀── ac
 
       <div class="card">
         <h2>Ingest devices</h2>
-        <p class="sub">A token lets a machine fetch your <em>public</em> key and upload sealed boxes. A stolen token can add junk to your vault but can't read it.</p>
+        <p class="sub">A token lets a machine fetch your <em>public</em> key and upload sealed boxes. It can also ask this tab to open files with <code>prfect open</code>, which you approve here one file at a time. A stolen token can add junk to your vault but can't read it.</p>
         <ul class="list" id="tokens"></ul>
         <form id="form-token">
           <input id="token-label" placeholder="label, e.g. studio-mac">

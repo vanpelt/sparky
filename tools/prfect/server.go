@@ -49,6 +49,7 @@ type Server struct {
 	mu         sync.Mutex
 	ceremonies map[string]*ceremony
 	sessions   map[string]int64 // sid -> user id
+	pairs      *pairHub         // CLI <-> browser relay (relay.go)
 }
 
 func NewServer(store *Store, blobs BlobStore, rpID string, origins []string) (*Server, error) {
@@ -60,7 +61,7 @@ func NewServer(store *Store, blobs BlobStore, rpID string, origins []string) (*S
 	if err != nil {
 		return nil, err
 	}
-	return &Server{store: store, blobs: blobs, wa: wa, ceremonies: map[string]*ceremony{}, sessions: map[string]int64{}}, nil
+	return &Server{store: store, blobs: blobs, wa: wa, ceremonies: map[string]*ceremony{}, sessions: map[string]int64{}, pairs: newPairHub()}, nil
 }
 
 func randID() string {
@@ -96,6 +97,8 @@ func (s *Server) Routes() http.Handler {
 	// Session or ingest token: the ingest path only ever needs these two.
 	mux.HandleFunc("GET /api/pubkey", s.pubkey)
 	mux.HandleFunc("POST /api/blobs", s.uploadBlob)
+
+	s.pairRoutes(mux)
 	return logRequests(mux)
 }
 
@@ -594,7 +597,11 @@ func (s *Server) listBlobs(w http.ResponseWriter, r *http.Request, u *User) {
 
 func (s *Server) getBlob(w http.ResponseWriter, r *http.Request, u *User) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	key, size, err := s.store.BlobKey(u.ID, id)
+	s.serveBlob(w, r, u.ID, id)
+}
+
+func (s *Server) serveBlob(w http.ResponseWriter, r *http.Request, userID, id int64) {
+	key, size, err := s.store.BlobKey(userID, id)
 	if err != nil {
 		fail(w, 404, "not found")
 		return

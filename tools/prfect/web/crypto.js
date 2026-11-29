@@ -174,6 +174,20 @@ export async function open(privateKey, recipientPub, box) {
 }
 
 /**
+ * The HPKE shared secret for one box, for `prfect open` (pair.go). The CLI
+ * runs the rest of the key schedule itself. The secret opens this box only:
+ * every box has its own ephemeral key, so it says nothing about any other.
+ */
+export async function boxSecret(privateKey, recipientPub, box) {
+  box = new Uint8Array(box);
+  if (box[0] === 1) throw new Error("legacy v1 box: open it here and re-upload it to use the CLI");
+  const s = suiteFor(box[0]);
+  const publicKey = await s.cs.kem.deserializePublicKey(recipientPub);
+  const secret = await s.cs.kem.decap({ recipientKey: { privateKey, publicKey }, enc: box.slice(1, 1 + s.encLen) });
+  return { suite: box[0], secret: new Uint8Array(secret) };
+}
+
+/**
  * Legacy v1 boxes (the first prototype's hand-rolled ECIES), read-only:
  * 0x01 || epk (65) || AES-256-GCM, key||nonce = HKDF(ECDH x, salt=epk||pub, "prfect/v1/seal", 44 bytes).
  */

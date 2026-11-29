@@ -120,6 +120,12 @@ func open(priv hpke.PrivateKey, box []byte) (SealMeta, []byte, error) {
 	if err != nil {
 		return meta, nil, err
 	}
+	return parsePlaintext(pt)
+}
+
+// parsePlaintext splits u32be(len meta) || meta JSON || content.
+func parsePlaintext(pt []byte) (SealMeta, []byte, error) {
+	var meta SealMeta
 	if len(pt) < 4 {
 		return meta, nil, errors.New("short plaintext")
 	}

@@ -2,6 +2,7 @@
 //
 //	prfect serve   [-addr :8787] [-db prfect.db] [-blobs DIR|s3://bucket/prefix] [-rp-id localhost] [-origin http://localhost:8787]
 //	prfect ingest  -server URL -token TOKEN file...   (encrypt-only: never holds a decryption key)
+//	prfect open    -server URL -token TOKEN id...     (decrypts via your browser tab; see pair.go)
 //	prfect selftest
 package main
 
@@ -33,6 +34,8 @@ func main() {
 		serve(os.Args[2:])
 	case "ingest":
 		ingest(os.Args[2:])
+	case "open":
+		openCmd(os.Args[2:])
 	case "selftest":
 		selftest()
 	default:
@@ -44,6 +47,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   prfect serve    [-addr :8787] [-db prfect.db] [-blobs DIR|s3://bucket/prefix] [-rp-id localhost] [-origin http://localhost:8787]
   prfect ingest   -server http://localhost:8787 -token prf_... [-pin FINGERPRINT] file...
+  prfect open     -server http://localhost:8787 -token prf_... [-dir .] [-force] [-browser=false] blob-id...
   prfect selftest`)
 	os.Exit(2)
 }

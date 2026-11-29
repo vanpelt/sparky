@@ -37,6 +37,21 @@ go run . ingest -server http://localhost:8787 -token prf_… -pin <fingerprint> 
 
 The ingest side only ever has the account **public** key. It can seal files, but it can't open anything, including what it uploaded itself. It pins the key's fingerprint on first use (`~/Library/Application Support/prfect/pins.json`) and refuses to seal if the server ever returns a different key. That check is what stops a malicious server from quietly swapping in its own key.
 
+**Decrypt from the command line, without the key.** `prfect open` borrows your unlocked browser tab instead of holding a private key:
+
+```sh
+go run . open -server http://localhost:8787 -token prf_… 42 43   # writes the files to -dir (default .)
+```
+
+1. The CLI opens a pairing link in your browser. The link carries a one-time secret after the `#`, which browsers never send to the server.
+2. You click **Connect** in the tab.
+3. The CLI and the tab set up an end-to-end encrypted channel. It combines ECDH with that secret, so the relaying server can't read or alter it.
+4. For each file, the tab decrypts the box locally and shows you its name, and you click Allow or Deny.
+5. On Allow, the tab gives the CLI that one box's HPKE shared secret, and the server lets the pairing download that box once.
+6. The CLI runs the rest of the HPKE key schedule itself (`hpkeKeyNonce` in `pair.go`).
+
+The secret opens that box and no other, the private key never leaves the tab, and the plaintext never crosses the server. Both ends must be the same account: the CLI side needs a token, and the tab side needs a signed-in session. A pairing link someone sends you is useless without your token. The protocol is documented at the top of `pair.go`, and the relay is `relay.go`.
+
 ## Design
 
 | Piece | What it is | Where it lives |
@@ -61,15 +76,17 @@ The ingest side only ever has the account **public** key. It can seal files, but
 
 - `server.go`: HTTP API and WebAuthn ceremonies (go-webauthn). `store.go`: SQLite metadata (modernc, pure Go). `blobstore.go`: directory and S3 (minio-go) blob stores. `seal.go`: the sealed-box format.
 - `web/crypto.js`: all key handling (WebCrypto, plus hpke-js for the box format). `web/webauthn.js`: ceremonies plus PRF. `web/app.js`: UI. `web/how.html`: the How it works page.
-- `main.go`: `serve`, `ingest`, `selftest`.
+- `main.go`: `serve`, `ingest`, `open`, `selftest`. `pair.go`: the CLI side of pairing and remote open. `relay.go`: the server's pairing relay. `web/pair.js`: the tab side.
+- `SSH.md`: design notes (not built) for Secure Enclave SSH keys: SSH-signed uploads, keys vouching for account keys, an ssh-agent that can decrypt, scp through a relay, an SSH CA.
 - `POST-QUANTUM.md`: what is exposed to quantum attacks, the upgrade seams, and the checklist for a hybrid ML-KEM suite.
 
 ## Tests
 
 ```sh
-go test ./...   # RFC 9180 vector (Go + hpke-js), Go ⇄ web/crypto.js interop, slot roundtrips,
+go test ./...   # RFC 9180 vector (Go + hpke-js), Go ⇄ web/crypto.js interop, slot roundtrips, pairing
+                # channel Go ⇄ web/pair.js, remote open's key schedule, the relay's access rules,
                 # both blob stores (S3 against an in-process gofakes3), HTTP upload/download/delete on S3
-go build -o /tmp/prfect . && node e2e.mjs /tmp/prfect
+go build -o /tmp/prfect . && node e2e.mjs /tmp/prfect   # E2E_SHOTS=dir also saves the pairing prompt
 ```
 
 `e2e.mjs` drives the real UI in headless Chrome with a PRF-capable **virtual authenticator** over CDP. It covers:
@@ -80,12 +97,17 @@ go build -o /tmp/prfect . && node e2e.mjs /tmp/prfect
 - a reload that stays unlocked from the device cache
 - adding a second passkey, then unlocking with only that one
 - recovering with the code after every passkey is lost
+- `prfect open` through the tab: Allow, Deny, a missing item, and the pairing secret leaving the address bar
 
 ## Known gaps (it's a prototype)
 
 - **Web E2E's trust problem.** The server serves the JS that receives the PRF output, so a malicious or compromised server could ship code that exfiltrates it. Mitigations: do decryption in a signed native app, use strict CSP and Trusted Types, or adopt code-transparency approaches (WEBCAT, Code Verify).
 - **Uploads go through the server.** With an object store, the next step is presigned PUT/GET URLs, so ciphertext goes straight between the client and the bucket and the server handles only metadata and authorization.
 - **No orphan sweep yet** for objects whose row is gone.
+- **Pairing limits.**
+  - The host and command the tab shows are what the CLI says about itself; they aren't verified. What *is* verified: the CLI holds one of your tokens, and it got the link's secret.
+  - Messages go through the server by HTTP long-polling and live only in memory. WebRTC could later add a direct path for big transfers, but it wouldn't add security, because its handshake would also travel through the server.
+  - "Allow all for 10 min" trusts the CLI for that window.
 - **Server state is minimal.** Sessions and ceremonies live in memory (a restart signs everyone out). There's no rate limiting beyond a delay on failed recovery, no CSRF tokens beyond `SameSite=Strict`, and a stolen ingest token can still fill the vault with junk.
 - **Next steps:**
   - a Swift ingest agent whose Secure Enclave key (`SecureEnclave.P256.KeyAgreement`) gets its own slot

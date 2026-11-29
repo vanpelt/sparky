@@ -2,7 +2,7 @@
 //   go build -o /tmp/prfect . && node e2e.mjs /tmp/prfect
 // Starts its own server (temp DB, :8799) and Chrome (:9333), and cleans up after.
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 const ORIGIN = "http://localhost:8799";
@@ -98,6 +98,40 @@ ok(true, "decrypted CLI-sealed file in the browser");
 await js(`document.querySelector('#blobs li button.x').click()`);
 await sleep(400);
 ok(await js(`document.querySelectorAll('#blobs li button.linkish').length`) === 2, "a single click on × does not delete");
+
+console.log("3b. prfect open: the CLI decrypts through this tab, never holding the key");
+{
+  const outDir = join(tmp, "opened");
+  mkdirSync(outDir);
+  const cli = spawn(BIN, ["open", "-server", ORIGIN, "-token", token, "-browser=false", "-dir", outDir, "1", "2", "99"]);
+  let stdout = "", stderr = "";
+  cli.stdout.on("data", (d) => (stdout += d));
+  cli.stderr.on("data", (d) => (stderr += d));
+  const exited = new Promise((r) => cli.on("exit", r));
+  for (let i = 0; !/pair-url: \S+/.test(stderr); i++) { if (i > 50) throw new Error("no pairing link: " + stderr); await sleep(100); }
+  const link = stderr.match(/pair-url: (\S+)/)[1];
+  await js(`location.hash = ${JSON.stringify(new URL(link).hash)}`);
+  await waitFor(`!document.querySelector('#pair-card').hidden && !!document.querySelector('#pair-connect')`, "pairing prompt");
+  ok(await js(`location.hash`) === "", "pairing secret removed from the address bar");
+  await js(`document.querySelector('#pair-connect').click()`);
+  const button = (label) => `[...document.querySelectorAll('#pair-card li button')].find(b => b.textContent === ${JSON.stringify(label)})`;
+  await waitFor(`!!${button("Allow")} && document.querySelector('#pair-card').textContent.includes('note.txt')`, "request #1");
+  ok((await js(`document.querySelector('#pair-card').textContent`)).includes("prfect open 1 2 99"), "tab shows the CLI's command (and never its token)");
+  if (process.env.E2E_SHOTS) { // E2E_SHOTS=dir node e2e.mjs … saves what the approval prompt looks like
+    await cdp("Emulation.setDeviceMetricsOverride", { width: 1200, height: 900, deviceScaleFactor: 1, mobile: false });
+    const { data } = await cdp("Page.captureScreenshot", { format: "png" });
+    writeFileSync(join(process.env.E2E_SHOTS, "pair-request.png"), Buffer.from(data, "base64"));
+  }
+  await js(`${button("Allow")}.click()`);
+  await waitFor(`!!${button("Deny")} && document.querySelector('#pair-card').textContent.includes('e2e.mjs')`, "request #2");
+  await js(`${button("Deny")}.click()`);
+  const code = await exited;
+  ok(readFileSync(join(outDir, "note.txt"), "utf8") === "secret browser note", "CLI decrypted #1 with a one-box secret from the tab: " + stdout.trim());
+  ok(code === 1 && stderr.includes("#2: denied in the browser") && stderr.includes("#99: denied in the browser: no such item"), "denied and missing items are refused");
+  ok(!readdirSync(outDir).includes("e2e.mjs"), "nothing written for the denied item");
+  await waitFor(`document.querySelector('#pair-card').hidden`, "pairing card closes when the CLI is done");
+  ok(true, "pairing ends when the CLI exits");
+}
 
 console.log("4. add a second passkey (new authenticator = e.g. a YubiKey)");
 // lock + unlock with passkey #1 so the master key is in memory, then make #2 the only one answering

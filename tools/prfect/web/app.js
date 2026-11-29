@@ -1,6 +1,7 @@
 import * as C from "./crypto.js";
 import { b64u } from "./crypto.js";
 import * as W from "./webauthn.js";
+import * as P from "./pair.js";
 
 const $ = (s, el = document) => el.querySelector(s);
 const h = (tag, attrs = {}, ...kids) => {
@@ -13,7 +14,7 @@ const h = (tag, attrs = {}, ...kids) => {
   return el;
 };
 
-const state = { me: null, amk: null, priv: null, pub: null };
+const state = { me: null, amk: null, priv: null, pub: null, pair: null };
 
 // ---- activity trace: what just happened, cryptographically ----
 function trace(msg, kind = "") {
@@ -161,6 +162,7 @@ async function lock() {
   if (state.me) await C.cache.del(state.me.user);
   state.amk = state.priv = null;
   closePreview();
+  await endPairing("tab locked");
   trace("Locked: dropped master key from memory and the private key from IndexedDB");
   await refresh();
 }
@@ -243,6 +245,110 @@ async function renderVault() {
   $("#blob-hint").textContent = state.priv ? "Click an item to decrypt it in this tab." : "Locked: names and contents are sealed. Uploading still works.";
 }
 
+// ---- pairing: `prfect open` asks this tab to open files (pair.go, pair.js) ----
+//
+// pair = { link, p (Pairing once connected), info (what the CLI says it is),
+//          reqs: [{ id, name, size, status, decide }], autoUntil, ended }
+
+function takePairLink() {
+  const link = P.parseLink(location.hash);
+  if (!link) return;
+  // The fragment holds the pairing secret: get it out of the address bar and history.
+  history.replaceState(null, "", location.pathname + location.search);
+  if (state.pair) endPairing("replaced by a new pairing link");
+  state.pair = { link, reqs: [] };
+  trace("Pairing link received from a CLI (its secret stays in this tab)");
+}
+
+async function connectPairing() {
+  const pair = state.pair;
+  if (!state.priv) throw new Error("Unlock first: the tab needs your key to open files for the CLI.");
+  pair.p = new P.Pairing(pair.link);
+  await pair.p.connect();
+  trace("Paired: ECDH + the link's secret → an end-to-end channel the server can't read", "key");
+  renderPairing();
+  try {
+    for await (const m of pair.p.messages()) {
+      if (m.type === "info") { pair.info = m; renderPairing(); }
+      else if (m.type === "open") await pairOpen(pair, m.id);
+      else if (m.type === "bye") break;
+    }
+  } finally {
+    if (state.pair === pair) await endPairing();
+  }
+}
+
+async function pairOpen(pair, id) {
+  const deny = (reason) => { trace(`Denied #${id} to the CLI: ${reason}`, "bad"); return pair.p.send({ type: "deny", id, reason }); };
+  if (!state.priv) return deny("the tab is locked");
+  const r = await fetch(`/api/blobs/${id}`);
+  if (!r.ok) return deny("no such item");
+  const box = new Uint8Array(await r.arrayBuffer());
+  let meta;
+  try { ({ meta } = await C.open(state.priv, state.pub, box)); }
+  catch (e) { return deny(e.message); }
+  const req = { id, name: meta.name, size: meta.size, status: "asking" };
+  pair.reqs.push(req);
+  let ok = pair.autoUntil > Date.now();
+  if (!ok) {
+    renderPairing();
+    ok = await new Promise((resolve) => (req.decide = resolve));
+  }
+  if (ok && !state.priv) ok = false;
+  req.status = ok ? "allowed" : "denied";
+  renderPairing();
+  if (!ok) return deny("denied in the browser");
+  const { suite, secret } = await C.boxSecret(state.priv, state.pub, box);
+  await pair.p.grant(id);
+  await pair.p.send({ type: "key", id, suite, secret: b64u.encode(secret) });
+  trace(`Gave the CLI the secret for #${id} (${meta.name}) only; it downloads and decrypts the box itself`, "key");
+}
+
+async function endPairing(reason) {
+  const pair = state.pair;
+  if (!pair) return;
+  state.pair = null;
+  for (const r of pair.reqs) r.decide?.(false);
+  if (pair.p) await pair.p.end();
+  else await new P.Pairing(pair.link).decline();
+  trace(`Pairing ended${reason ? ` (${reason})` : ""}`);
+  renderPairing();
+}
+
+function renderPairing() {
+  const card = $("#pair-card");
+  const pair = state.pair;
+  card.hidden = !pair;
+  if (!pair) return card.replaceChildren();
+  if (!pair.p) {
+    card.replaceChildren(
+      h("h2", {}, "Pair a command-line prfect?"),
+      h("p", { class: "sub" }, "A ", h("code", {}, "prfect open"), " wants this tab to open files for it. Only connect if you just ran it yourself. It never gets your key: you approve each file here, and it receives a secret that opens that one file."),
+      h("div", { class: "row" },
+        h("button", { id: "pair-connect", disabled: !state.priv, onclick: (e) => guard(e.target, connectPairing) }, "Connect"),
+        h("button", { class: "ghost", onclick: () => guard(null, () => endPairing("ignored")) }, "Ignore"),
+        !state.priv && h("span", { class: "muted" }, "Unlock first.")));
+    return;
+  }
+  const info = pair.info;
+  card.replaceChildren(
+    h("div", { class: "row" },
+      h("h2", { style: "margin:0" }, "Paired CLI"),
+      h("span", { class: "pill ok" }, "end-to-end"),
+      info && h("span", { class: "muted" }, h("code", {}, info.cmd), ` on ${info.host}${info.user ? ` (${info.user})` : ""}`),
+      h("button", { class: "small ghost", style: "margin-left:auto", onclick: () => guard(null, () => endPairing("disconnected")) }, "Disconnect")),
+    h("p", { class: "sub", style: "margin-top:8px" }, info ? "The host and command are what the CLI reports about itself." : "Waiting for the CLI…",
+      pair.autoUntil > Date.now() ? ` Auto-approving until ${new Date(pair.autoUntil).toLocaleTimeString()}.` : ""),
+    h("ul", { class: "list" }, ...pair.reqs.map((r) => h("li", {},
+      h("strong", {}, `#${r.id}`), ` ${r.name} `, h("span", { class: "muted" }, fmtBytes(r.size)),
+      r.status === "asking"
+        ? h("span", { class: "acts" },
+            h("button", { class: "small", onclick: () => r.decide(true) }, "Allow"),
+            h("button", { class: "small ghost", onclick: () => { pair.autoUntil = Date.now() + 10 * 60e3; r.decide(true); } }, "Allow all for 10 min"),
+            h("button", { class: "small ghost", onclick: () => r.decide(false) }, "Deny"))
+        : h("span", { class: "acts" }, h("span", { class: "pill " + (r.status === "allowed" ? "ok" : "bad") }, r.status))))));
+}
+
 // ---- render ----
 
 async function refresh() {
@@ -282,6 +388,7 @@ async function refresh() {
     h("strong", {}, t.label), h("span", { class: "muted" }, ` ${t.id.toLowerCase()} · ${ago(t.createdAt)}`),
     h("button", { class: "x", title: "Revoke (click twice)", onclick: (e) => confirmThen(e.target, async () => { await send("DELETE", `/api/tokens/${t.id}`); refresh(); }) }, "×"))));
 
+  renderPairing();
   await renderVault();
   await renderServerView();
 }
@@ -324,7 +431,8 @@ $("#form-token").addEventListener("submit", (e) => { e.preventDefault(); guard(e
   const { token } = await send("POST", "/api/tokens", { label: $("#token-label").value || "ingest" });
   $("#token-out").hidden = false;
   $("#token-cmd").textContent = `go run . ingest -server ${location.origin} -token ${token} -pin ${state.me.fingerprint} ~/some/file.txt`;
-  trace("Ingest token created: it can fetch the public key and upload sealed boxes, nothing else");
+  $("#token-cmd").textContent += `\n# decrypt via this tab (you approve each file):\ngo run . open -server ${location.origin} -token ${token} <id>…`;
+  trace("Token created: it can fetch the public key, upload sealed boxes, and ask this tab to open files. It can't decrypt anything itself.");
   refresh();
 }); });
 $("#btn-server-view").addEventListener("click", (e) => guard(e.target, renderServerView));
@@ -339,4 +447,8 @@ W.capabilities().then((c) => {
   $("#caps").textContent = !c.webauthn ? "This browser has no WebAuthn." :
     `Platform authenticator: ${c.platform ? "yes" : "no"} · PRF extension: ${c.prf}`;
 });
+takePairLink();
+window.addEventListener("hashchange", () => { takePairLink(); renderPairing(); });
+// Closing the tab ends the pairing, so the CLI stops waiting.
+window.addEventListener("pagehide", () => state.pair && fetch(`/api/pair/${state.pair.link.id}/tab`, { method: "DELETE", keepalive: true }));
 refresh().catch((e) => toast(e.message, true));
