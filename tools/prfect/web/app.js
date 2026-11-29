@@ -2,6 +2,7 @@ import * as C from "./crypto.js";
 import { b64u } from "./crypto.js";
 import * as W from "./webauthn.js";
 import * as P from "./pair.js";
+import { provider, independence } from "./providers.js";
 
 const $ = (s, el = document) => el.querySelector(s);
 const h = (tag, attrs = {}, ...kids) => {
@@ -573,7 +574,7 @@ async function refresh() {
   $("#creds").replaceChildren(...me.credentials.map((c) => h("li", {},
     h("span", { class: "dot " + (c.hasSlot ? "ok" : "warn") }),
     h("strong", {}, c.label),
-    h("span", { class: "muted" }, ` ${c.synced ? "synced" : "device-bound"} · ${c.hasSlot ? "holds a key slot" : "no key slot"} · ${ago(c.createdAt)}`),
+    h("span", { class: "muted" }, ` ${provider(c).name} · ${c.synced ? "synced" : "device-bound"} · ${c.hasSlot ? "holds a key slot" : "no key slot"} · ${ago(c.createdAt)}`),
     h("button", { class: "x", title: "Remove passkey (click twice)", onclick: (e) => confirmThen(e.target, async () => {
       await send("DELETE", `/api/credentials/${c.id}`);
       W.signalGone(c.id);
@@ -581,6 +582,7 @@ async function refresh() {
       refresh();
     }) }, "×"))));
   $("#recovery-state").textContent = me.hasRecovery ? "Recovery code is set." : "No recovery code!";
+  renderRecoveryCheck(me);
 
   $("#tokens").replaceChildren(...me.tokens.map((t) => h("li", {},
     h("strong", {}, t.label), h("span", { class: "muted" }, ` ${t.id.toLowerCase()} · ${ago(t.createdAt)}`),
@@ -588,15 +590,114 @@ async function refresh() {
 
   renderDevices();
   await renderVault();
-  await renderServerView();
+  if ($("#server-details").open) await renderServerView();
   if (state.priv) listen();
   reviewEnrollment();
 }
 
+/**
+ * Passkeys from two independent providers are the best recovery: losing an
+ * Apple Account (say) still leaves the Google or 1Password passkey. The code
+ * is the last resort.
+ */
+function renderRecoveryCheck(me) {
+  const slots = me.credentials.filter((c) => c.hasSlot);
+  const names = [...new Set(slots.map((c) => provider(c).name))];
+  const n = independence(me.credentials);
+  const device = slots.length > 0 && provider(slots[0]).family.startsWith("device:");
+  const where = slots.length === 1
+    ? (device ? "Your only passkey is a single device (a security key, or this computer)." : `Your only passkey is in ${names[0]}.`)
+    : `All your passkeys are in ${names[0] || "one provider"}.`;
+  const lose = device ? "If you lose it" : "If you lose access to that account";
+  const box = (good, ...kids) => h("div", { class: "check " + (good ? "good" : "warn") }, h("span", { class: "ico" }, good ? "✓" : "⚠"), h("div", {}, ...kids));
+  $("#recovery-check").replaceChildren(
+    n >= 2
+      ? box(true, h("p", {}, h("strong", {}, `Passkeys with ${n} independent providers`), ` (${names.join(", ")}). Losing access to one of them won't lock you out.`))
+      : box(false,
+          h("p", {}, h("strong", {}, where),
+            ` ${lose}, ${me.hasRecovery ? "your recovery code is the only way back in" : "nothing can get you back in"}.`),
+          h("p", {}, "Add a backup passkey with a different provider: Google Password Manager, 1Password, Bitwarden, or a hardware security key. Your current provider will decline (it already has one for this account), so pick the other option in the browser's prompt."),
+          h("button", { class: "small", onclick: (e) => guard(e.target, () => addPasskey("backup passkey")) }, "Add a backup passkey")),
+    !me.hasRecovery && box(false, h("p", {}, h("strong", {}, "No recovery code."), " Make one below; it's the last resort if every passkey is lost.")));
+}
+
+// What the server holds, field by field. kind: public | sealed | hash | random | meta;
+// b = the value is bytes (shown as length + first bytes).
+const FIELDS = {
+  user: {
+    name: ["meta", "your username"],
+    handle: ["random", "random WebAuthn user id, so your name isn't inside the passkey", 1],
+    account_suite: ["meta", "box format of your account key"],
+    account_pub: ["public", "account public key: anyone may encrypt to it", 1],
+    wrapped_priv: ["sealed", "account private key, AES-GCM under your master key", 1],
+    recovery_slot: ["sealed", "master key, wrapped by a key from your recovery code", 1],
+    recovery_auth: ["hash", "checks a recovery code without revealing it", 1],
+  },
+  credentials: {
+    label: ["meta"], id: ["random", "credential id", 1],
+    publicKey: ["public", "passkey's public key: verifies sign-ins only", 1],
+    slot: ["sealed", "master key, wrapped under this passkey's PRF", 1],
+    backedUp: ["meta", "synced by the provider"],
+  },
+  devices: {
+    label: ["meta"], storage: ["meta", "where the device says its key lives"],
+    pub: ["public", "device's signing key", 1],
+    mac: ["hash", "MAC from your vault: the server can't forge one", 1],
+    last_ip: ["meta"],
+  },
+  ingest_tokens: { label: ["meta"], id: ["hash", "start of the token's hash"], createdAt: ["meta"] },
+  blobs: {
+    id: ["meta"], source: ["meta"], bytes: ["meta", "size"],
+    object_key: ["random", "random object name: no owner or filename in it"],
+    head: ["sealed", "first bytes of the ciphertext, as stored", 1],
+  },
+};
+
+function bytesCell(v) {
+  if (!v) return h("span", { class: "muted" }, "—");
+  let bin;
+  try { bin = atob(v.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(v.length / 4) * 4, "=")); }
+  catch { return v; }
+  const hex = [...bin].map((c) => c.charCodeAt(0).toString(16).padStart(2, "0")).join("");
+  return h("span", { class: "bytes", title: hex }, h("b", {}, `${bin.length} B`), hex.slice(0, 24).replace(/(.{4})/g, "$1 ") + (hex.length > 24 ? "…" : ""));
+}
+
+function cell(table, field, v) {
+  const [, , isBytes] = FIELDS[table]?.[field] || [];
+  if (isBytes) return bytesCell(v);
+  if (typeof v === "boolean") return v ? "yes" : "no";
+  if (field === "createdAt") return ago(v);
+  if (v === "" || v == null) return h("span", { class: "muted" }, "—");
+  return String(v);
+}
+const kindDot = (kind) => h("i", { class: `k k-${kind}` });
+
 async function renderServerView() {
   const rows = await get("/api/debug/rows");
-  const short = (v) => typeof v === "string" && v.length > 48 ? v.slice(0, 44) + "…" : v;
-  $("#server-view").textContent = JSON.stringify(rows, (k, v) => short(v), 2);
+  if (!rows) return;
+  const sections = [];
+  // users: one row, so show it as field / value / what it is
+  sections.push(h("h3", {}, "users"), h("div", { class: "scroll" }, h("table", {}, h("tbody", {},
+    ...Object.entries(FIELDS.user).map(([f, [kind, note]]) => h("tr", {},
+      h("td", { class: "f" }, kindDot(kind), " ", f),
+      h("td", {}, cell("user", f, rows.user[f])),
+      h("td", { class: "note" }, note || "")))))));
+  for (const [table, title] of [["credentials", "credentials"], ["devices", "devices"], ["ingest_tokens", "ingest_tokens"], ["blobs", `blobs`]]) {
+    const list = rows[table] || [];
+    const cols = Object.entries(FIELDS[table]);
+    const extra = table === "blobs"
+      ? ` · ${rows.blobCount > list.length ? `newest ${list.length} of ${rows.blobCount}` : rows.blobCount} · in ${rows.blobStore}`
+      : ` · ${list.length}`;
+    sections.push(h("h3", {}, title, h("span", { class: "muted" }, extra)));
+    if (!list.length) { sections.push(h("p", { class: "muted" }, "none")); continue; }
+    sections.push(h("div", { class: "scroll" }, h("table", {},
+      h("thead", {}, h("tr", {}, ...cols.map(([f, [kind, note]]) => h("th", { title: note || "" }, kindDot(kind), " ", f)))),
+      h("tbody", {}, ...list.map((r) => h("tr", {}, ...cols.map(([f]) => h("td", {}, cell(table, f, r[f])))))))));
+  }
+  sections.push(h("p", { class: "muted", style: "margin-top:14px" }, `Plus ${rows.sessions} active session${rows.sessions === 1 ? "" : "s"} (stored as hashes). Hover a column for what it holds.`));
+  $("#server-view").replaceChildren(h("div", { class: "sv" }, ...sections));
+  const n = 1 + rows.credentials.length + rows.devices.length + rows.ingest_tokens.length + rows.blobCount;
+  $("#sv-summary").textContent = `${n} rows · public keys, wrapped keys, hashes and ciphertext. Nothing here can decrypt anything.`;
 }
 
 function showRecoveryCode(code, title) {
@@ -608,6 +709,16 @@ function showRecoveryCode(code, title) {
     $("#rc-done").disabled = true;
     $("#rc-ack").onchange = (e) => ($("#rc-done").disabled = !e.target.checked);
     $("#rc-copy").onclick = () => navigator.clipboard.writeText(code).then(() => toast("Copied"));
+    $("#rc-download").onclick = () => {
+      const user = state.me?.user || "(your username)";
+      const text = `prfect recovery code\n\nAccount: ${user}\nSite:    ${location.origin}\nMade:    ${new Date().toLocaleString()}\n\n    ${code}\n\n` +
+        `If you ever lose every passkey: open ${location.origin}, choose "Lost every passkey? Use your recovery code",\n` +
+        `and enter your username and this code. Anyone with both can open your vault, so keep this private.\n` +
+        `Making a new code in prfect makes this one stop working.\n`;
+      const a = h("a", { href: URL.createObjectURL(new Blob([text], { type: "text/plain" })), download: `prfect-recovery-${user}.txt` });
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    };
     $("#rc-done").onclick = () => { dlg.close(); resolve(); };
     dlg.showModal();
   });
@@ -639,6 +750,7 @@ $("#form-token").addEventListener("submit", (e) => { e.preventDefault(); guard(e
   refresh();
 }); });
 $("#btn-server-view").addEventListener("click", (e) => guard(e.target, renderServerView));
+$("#server-details").addEventListener("toggle", (e) => { if (e.target.open) guard(null, renderServerView); });
 
 const drop = $("#drop");
 $("#file").addEventListener("change", (e) => guard(null, () => upload(e.target.files)));

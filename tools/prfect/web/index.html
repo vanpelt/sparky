@@ -102,6 +102,31 @@
   .chip.warn { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
   .fp { background: var(--code); border-radius: 10px; padding: 12px 14px; text-align: center; }
   .fp code { font-size: 20px; letter-spacing: .06em; font-weight: 650; }
+  #recovery-check { margin: 0 0 10px; }
+  .check { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: 9px; font-size: 13.5px; margin-bottom: 8px; }
+  .check.good { background: color-mix(in srgb, var(--ok) 10%, transparent); }
+  .check.warn { background: color-mix(in srgb, var(--warn) 13%, transparent); }
+  .check .ico { font-size: 15px; line-height: 1.3; }
+  .check p { margin: 0 0 6px; } .check p:last-child { margin: 0; }
+  .tips { margin: 14px 0 0; padding-left: 18px; font-size: 13.5px; } .tips li { margin: 4px 0; }
+  #server-details > summary { list-style: none; cursor: pointer; display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+  #server-details > summary::-webkit-details-marker { display: none; }
+  #server-details > summary::before { content: "▸"; color: var(--muted); transition: transform .15s; display: inline-block; }
+  #server-details[open] > summary::before { transform: rotate(90deg); }
+  .sv-title { font-weight: 650; font-size: 15px; }
+  .legend { font-size: 12.5px; color: var(--muted); display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .legend i, .sv i.k { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-left: 6px; }
+  .k-public { background: var(--ok); } .k-sealed { background: var(--accent); } .k-hash { background: var(--warn); } .k-random { background: var(--muted); } .k-meta { background: transparent; border: 1px solid var(--line); }
+  .sv h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 18px 0 6px; font-weight: 650; }
+  .sv h3 .muted { text-transform: none; letter-spacing: 0; font-weight: 400; }
+  .sv table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .sv th, .sv td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  .sv th { font-weight: 600; color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .sv td.f { white-space: nowrap; font-family: ui-monospace, monospace; font-size: 12.5px; }
+  .sv .bytes { font-family: ui-monospace, monospace; font-size: 12px; }
+  .sv .bytes b { font-weight: 600; color: var(--muted); margin-right: 6px; }
+  .sv .note { color: var(--muted); font-size: 12.5px; }
+  .sv .scroll { overflow-x: auto; }
   .req { font-size: 16px; padding: 10px 12px; background: var(--code); border-radius: 8px; }
   .pill.bad { background: color-mix(in srgb, var(--bad) 15%, transparent); color: var(--bad); }
 </style>
@@ -179,6 +204,7 @@ ingest CLI / browser ──seal(account PUBLIC key)──▶ server ◀── ac
       <div class="card">
         <h2>Ways to unlock</h2>
         <p class="sub">Each passkey holds its own wrapped copy of the same master key, like LUKS key slots. Removing one doesn't touch your data.</p>
+        <div id="recovery-check"></div>
         <ul class="list" id="creds"></ul>
         <form id="form-addkey">
           <input id="addkey-label" placeholder="label, e.g. YubiKey, 1Password">
@@ -217,11 +243,14 @@ ingest CLI / browser ──seal(account PUBLIC key)──▶ server ◀── ac
         <ul id="trace"></ul>
       </div>
 
-      <div class="card">
-        <div class="row"><h2>The server's view</h2><button id="btn-server-view" class="small ghost" style="margin-left:auto">Refresh</button></div>
-        <p class="sub">Everything the server stores for you. Nothing here decrypts anything.</p>
-        <pre id="server-view"></pre>
-      </div>
+      <details class="card wide" id="server-details">
+        <summary><span class="sv-title">What the server stores about you</span> <span class="muted" id="sv-summary">Nothing here can decrypt anything. Open to look.</span></summary>
+        <div class="row" style="margin:6px 0 4px">
+          <span class="legend"><i class="k-public"></i>public <i class="k-sealed"></i>encrypted <i class="k-hash"></i>hash / MAC <i class="k-random"></i>random id</span>
+          <button id="btn-server-view" class="small ghost" style="margin-left:auto">Refresh</button>
+        </div>
+        <div id="server-view"></div>
+      </details>
     </div>
   </section>
 </main>
@@ -230,7 +259,12 @@ ingest CLI / browser ──seal(account PUBLIC key)──▶ server ◀── ac
   <h2 id="rc-title">Save your recovery code</h2>
   <p class="sub">If you lose every passkey, this is the only way back in. The server can't reset it, because it never had your key.</p>
   <pre id="rc-code"></pre>
-  <div class="row"><button id="rc-copy" class="ghost small">Copy</button></div>
+  <div class="row"><button id="rc-copy" class="ghost small">Copy</button><button id="rc-download" class="ghost small">Download .txt</button></div>
+  <ul class="tips">
+    <li><strong>Best:</strong> save it as a <em>secure note</em> in a password manager, ideally not the one that holds your passkey. If your passkey is in Apple Passwords, use 1Password, Bitwarden or Google Password Manager.</li>
+    <li><strong>Or</strong> print it, or download it, and keep it with your important papers.</li>
+    <li><strong>Not</strong> in email, chat, or a screenshot. Anyone with this code and your username can open your vault.</li>
+  </ul>
   <label class="row" style="margin:16px 0"><input type="checkbox" id="rc-ack"> I saved it somewhere that isn't this computer</label>
   <button id="rc-done" disabled>Done</button>
 </dialog>

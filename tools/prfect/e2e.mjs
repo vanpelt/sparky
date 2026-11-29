@@ -47,6 +47,13 @@ const waitFor = async (expr, what, ms = 8000) => {
   throw new Error(`timeout waiting for ${what}; toast=${toast}; recent trace: ${tail}`);
 };
 const trace = () => js(`[...document.querySelectorAll('#trace li')].reverse().map(l=>l.textContent).join('\\n')`);
+const shot = async (name, selector) => { // E2E_SHOTS=dir saves screenshots of the key screens
+  if (!process.env.E2E_SHOTS) return;
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 1200, height: 900, deviceScaleFactor: 1, mobile: false });
+  if (selector) await js(`document.querySelector(${JSON.stringify(selector)}).scrollIntoView({ block: "start" })`);
+  await sleep(150);
+  writeFileSync(join(process.env.E2E_SHOTS, `${name}.png`), Buffer.from((await cdp("Page.captureScreenshot", { format: "png" })).data, "base64"));
+};
 const ok = (cond, msg) => { if (!cond) throw new Error("FAIL: " + msg); console.log("  ✓", msg); };
 
 await cdp("Runtime.enable");
@@ -64,11 +71,14 @@ await js(`document.querySelector('#username').value='alice'; document.querySelec
 await waitFor(`document.querySelector('#recovery-dialog').open`, "recovery dialog");
 const code = await js(`document.querySelector('#rc-code').textContent`);
 ok(/^[0-9A-Z]{4}(-[0-9A-Z]{4}){7}$/.test(code), `recovery code shown: ${code}`);
+await shot("recovery-dialog");
 await js(`document.querySelector('#rc-ack').click(); document.querySelector('#rc-done').click()`);
 await waitFor(`document.querySelector('#lock-pill').textContent==='unlocked'`, "unlocked");
 ok(true, "unlocked after setup");
 console.log((await trace()).split("\n").map((l) => "     " + l).join("\n"));
 
+ok((await js(`document.querySelector('#recovery-check').textContent`)).includes("Add a backup passkey"), "recovery check nudges toward a backup passkey from another provider");
+await shot("recovery-check", "#recovery-check");
 console.log("2. upload from browser + ingest from CLI");
 await js(`(async()=>{const dt=new DataTransfer(); dt.items.add(new File(['secret browser note'],'note.txt',{type:'text/plain'}));
   document.querySelector('#drop').dispatchEvent(new DragEvent('drop',{dataTransfer:dt,bubbles:true}));})()`);
@@ -81,9 +91,12 @@ const out = execFileSync(BIN, ["ingest", "-server", ORIGIN, "-token", token, "-p
 ok(out.includes("sealed e2e.mjs"), "ingest CLI sealed a file: " + out.trim().split("\n").pop());
 const bad = (() => { try { execFileSync(BIN, ["ingest", "-server", ORIGIN, "-token", token, "-pin", "deadbeef", "/etc/hosts"], { stdio: "pipe" }); return false; } catch (e) { return String(e.stderr).includes("REFUSING"); } })();
 ok(bad, "ingest refuses a mismatched key pin");
-await js(`document.querySelector('#btn-server-view').click()`);
-await sleep(300);
+ok(await js(`!document.querySelector('#server-details').open`), "server view starts collapsed");
+await js(`document.querySelector('#server-details').open = true`);
+await waitFor(`document.querySelectorAll('#server-view table').length >= 4`, "server view tables");
 const sv = await js(`document.querySelector('#server-view').textContent`);
+ok(sv.includes("wrapped_priv") && /65 B/.test(sv) && sv.includes("object_key"), "server view renders tables with byte sizes (account key: 65 B)");
+await shot("server-view", "#server-details");
 ok(!sv.includes("secret browser note") && !sv.includes("note.txt"), "server view contains no plaintext or filenames");
 
 console.log("3. decrypt both");
@@ -176,6 +189,7 @@ await cdp("WebAuthn.setAutomaticPresenceSimulation", { authenticatorId, enabled:
 await js(`document.querySelector('#addkey-label').value='yubikey'; document.querySelector('#form-addkey button').click()`);
 await waitFor(`[...document.querySelectorAll('#creds li')].filter(l=>l.textContent.includes('holds a key slot')).length===2`, "2 slots", 10000);
 ok(true, "two passkeys, both holding key slots");
+ok((await js(`document.querySelector('#recovery-check').textContent`)).includes("2 independent providers"), "recovery check: two independent passkeys");
 
 console.log("5. sign out, sign in with ONLY the second passkey");
 // The virtual authenticator answers passkey-autofill requests by itself (a real

@@ -437,11 +437,25 @@ func (s *Store) RawRows(userID int64) (map[string]any, error) {
 			blobs = append(blobs, map[string]any{"id": id, "source": src, "object_key": key, "bytes": n})
 		}
 	}
+	devs, _ := s.Devices(userID)
+	ds := []map[string]any{}
+	for _, d := range devs {
+		ds = append(ds, map[string]any{"id": d.ID, "label": d.Label, "pub": []byte(d.Pub), "storage": d.Storage, "mac": []byte(d.MAC), "last_ip": d.LastIP})
+	}
+	tokens, _ := s.Tokens(userID)
+	var sessions int
+	s.db.QueryRow(`SELECT count(*) FROM sessions WHERE user_id = ? AND expires_at > ?`, userID, time.Now().Unix()).Scan(&sessions)
+	var blobCount int
+	s.db.QueryRow(`SELECT count(*) FROM blobs WHERE user_id = ?`, userID).Scan(&blobCount)
 	return map[string]any{
-		"user": map[string]any{"name": u.Name, "handle": u.Handle, "account_pub": u.AccountPub,
+		"user": map[string]any{"name": u.Name, "handle": u.Handle, "account_suite": u.AccountSuite, "account_pub": u.AccountPub,
 			"wrapped_priv": u.WrappedPriv, "recovery_slot": u.RecoverySlot, "recovery_auth": u.RecoveryAuth},
-		"credentials": cs,
-		"blobs":       blobs,
+		"credentials":   cs,
+		"devices":       ds,
+		"ingest_tokens": tokens,
+		"blobs":         blobs,
+		"blobCount":     blobCount,
+		"sessions":      sessions,
 	}, nil
 }
 
