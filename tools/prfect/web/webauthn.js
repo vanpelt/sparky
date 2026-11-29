@@ -41,11 +41,20 @@ function prfOf(cred) {
   return { enabled: p?.enabled, first: p?.results?.first ? new Uint8Array(p.results.first) : null };
 }
 
+export const NO_PRF = "That passkey provider can't derive keys (no PRF support), so it can't unlock your vault. " +
+  "Chrome's “Your Chrome profile” option is one of these. Use Google Password Manager, Apple Passwords, 1Password, Bitwarden, or a security key.";
+
 /** Create a passkey. Signed out → new account; signed in → extra passkey for this account. */
 export async function register({ username, label }) {
   const { ceremony, options } = await api("/api/register/begin", { username, label });
   const cred = await navigator.credentials.create({ publicKey: creationOptions(options.publicKey) });
   const prf = prfOf(cred);
+  if (prf.enabled === false) {
+    // The provider says it can't do PRF, so this passkey could never unlock the
+    // vault. Don't register it, and ask the provider to forget it.
+    signalGone(b64u.encode(new Uint8Array(cred.rawId)));
+    throw new Error(NO_PRF);
+  }
   const r = cred.response;
   const res = await api(`/api/register/finish?c=${ceremony}`, {
     id: cred.id, rawId: b64u.encode(cred.rawId), type: cred.type,

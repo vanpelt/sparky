@@ -64,7 +64,7 @@ async function send(method, path, body) {
 
 /** Get a PRF output for a just-created passkey: from create() if the platform gave one, else one more Touch ID. */
 async function prfForNewPasskey(reg) {
-  if (reg.prf.enabled === false) throw new Error("This passkey provider doesn't support PRF, so it can't hold a key. Try iCloud Keychain, Google Password Manager, 1Password, or a recent security key.");
+  if (reg.prf.enabled === false) throw new Error(W.NO_PRF);
   if (reg.prf.first) { trace("PRF returned during create() — no second prompt needed"); return reg.prf.first; }
   trace("PRF not returned by create(); asking the new passkey once more");
   const a = await W.authenticate(reg.credentialId);
@@ -191,7 +191,15 @@ async function addPasskey(label) {
     await unlockWithPasskey({ username: state.me.user });
   }
   const reg = await W.register({ label });
-  const prf = await prfForNewPasskey(reg);
+  let prf;
+  try { prf = await prfForNewPasskey(reg); }
+  catch (e) {
+    // It registered but turned out unable to unlock anything: take it back out.
+    await send("DELETE", `/api/credentials/${reg.credentialId}`).catch(() => {});
+    W.signalGone(reg.credentialId);
+    await refresh();
+    throw e.message.includes("PRF") ? new Error(W.NO_PRF) : e;
+  }
   const slot = await C.wrapAMK(state.amk, await C.kekFromPRF(prf));
   await send("POST", "/api/slots", { credentialId: reg.credentialId, slot: b64u.encode(slot) });
   trace(`Added key slot for “${label}”: same master key, wrapped under a new PRF`, "key");

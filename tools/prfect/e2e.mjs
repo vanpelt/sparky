@@ -183,6 +183,21 @@ await waitFor(`document.querySelector('#lock-pill').textContent==='locked'`, "lo
 ok(await js(`document.querySelector('#preview').hidden && !document.querySelector('#preview').textContent`), "Lock removes decrypted plaintext from the page");
 await js(`document.querySelector('#btn-unlock').click()`);
 await waitFor(`document.querySelector('#lock-pill').textContent==='unlocked'`, "unlocked w/ AMK in memory");
+{ // a provider without PRF (like Chrome's "Your Chrome profile") must be refused and not left behind
+  const noPrf = await cdp("WebAuthn.addVirtualAuthenticator", { options: {
+    protocol: "ctap2", ctap2Version: "ctap2_1", transport: "usb", hasResidentKey: true,
+    hasUserVerification: true, isUserVerified: true, hasPrf: false, automaticPresenceSimulation: true,
+  } });
+  await cdp("WebAuthn.setAutomaticPresenceSimulation", { authenticatorId, enabled: false });
+  const before = await js(`document.querySelectorAll('#creds li').length`);
+  await js(`document.querySelector('#addkey-label').value='no-prf'; document.querySelector('#form-addkey button').click()`);
+  await waitFor(`document.querySelector('#toast').textContent.includes('no PRF support')`, "no-PRF refusal");
+  await sleep(300);
+  ok(await js(`document.querySelectorAll('#creds li').length`) === before && !(await js(`document.querySelector('#creds').textContent.includes('no-prf')`)),
+    "a passkey without PRF is refused and not left on the account");
+  await cdp("WebAuthn.removeVirtualAuthenticator", { authenticatorId: noPrf.authenticatorId });
+  await cdp("WebAuthn.setAutomaticPresenceSimulation", { authenticatorId, enabled: true });
+}
 const second = await cdp("WebAuthn.addVirtualAuthenticator", { options: {
   protocol: "ctap2", ctap2Version: "ctap2_1", transport: "usb", hasResidentKey: true,
   hasUserVerification: true, isUserVerified: true, hasPrf: true, automaticPresenceSimulation: true,
