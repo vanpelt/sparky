@@ -25,6 +25,8 @@ AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… \
 go run . serve -blobs s3://my-bucket/prfect
 ```
 
+For a walkthrough with diagrams of every layer, the standards involved, and what's next (rotation, sharing, post-quantum), open http://localhost:8787/how.html.
+
 Open http://localhost:8787 in Safari 18+ or Chrome and create an account. Your passkey provider must support PRF. iCloud Keychain, Google Password Manager, 1Password and most recent FIDO2 keys do. WebAuthn treats `localhost` as a secure context, so no TLS is needed for local testing. To use a real domain, set `-rp-id example.com -origin https://example.com`.
 
 **Ingest from another machine.** In the web UI, create a token, then:
@@ -57,7 +59,7 @@ The ingest side only ever has the account **public** key. It can seal files, but
 ## Files
 
 - `server.go`: HTTP API and WebAuthn ceremonies (go-webauthn). `store.go`: SQLite metadata (modernc, pure Go). `blobstore.go`: directory and S3 (minio-go) blob stores. `seal.go`: the sealed-box format.
-- `web/crypto.js`: all key handling (WebCrypto, plus hpke-js for the box format). `web/webauthn.js`: ceremonies plus PRF. `web/app.js`: UI.
+- `web/crypto.js`: all key handling (WebCrypto, plus hpke-js for the box format). `web/webauthn.js`: ceremonies plus PRF. `web/app.js`: UI. `web/how.html`: the How it works page.
 - `main.go`: `serve`, `ingest`, `selftest`.
 
 ## Tests

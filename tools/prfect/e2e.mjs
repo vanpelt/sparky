@@ -56,6 +56,8 @@ const { authenticatorId } = await cdp("WebAuthn.addVirtualAuthenticator", { opti
 } });
 await cdp("Page.navigate", { url: ORIGIN });
 await waitFor(`!document.querySelector('#signed-out').hidden`, "signed-out view");
+const how = await fetch(ORIGIN + "/how.html");
+ok(how.ok && (await how.text()).includes("Your passkey is the key."), "How it works page is served");
 console.log("1. create account");
 await js(`document.querySelector('#username').value='alice'; document.querySelector('#form-create button').click()`);
 await waitFor(`document.querySelector('#recovery-dialog').open`, "recovery dialog");

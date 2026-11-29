@@ -20,7 +20,9 @@
   .logo { font-weight: 750; font-size: 20px; letter-spacing: -.02em; }
   .logo span { color: var(--accent); }
   .tag { color: var(--muted); }
-  #who { margin-left: auto; display: flex; gap: 10px; align-items: center; }
+  .howlink { margin-left: auto; color: var(--muted); text-decoration: none; font-size: 14.5px; }
+  .howlink:hover { color: var(--ink); }
+  #who { margin-left: 16px; display: flex; gap: 10px; align-items: center; }
   main { max-width: 1120px; margin: 0 auto; padding: 28px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 18px; }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px 22px; }
@@ -78,6 +80,7 @@
 <header>
   <div class="logo">pr<span>f</span>ect</div>
   <div class="tag">the passkey is the key</div>
+  <a class="howlink" href="/how.html">How it works</a>
   <div id="who" hidden>
     <span id="lock-pill" class="pill warn">locked</span>
     <strong id="who-name"></strong>
@@ -118,7 +121,7 @@
       </div>
       <div class="card wide">
         <h2>How it works</h2>
-        <p class="sub" id="caps">Checking this browser…</p>
+        <p class="sub"><span id="caps">Checking this browser…</span> · <a href="/how.html">Read the full explanation, with diagrams →</a></p>
 <div class="flow">passkey ──PRF(salt)──▶ 32 secret bytes ──HKDF──▶ KEK ─┐
 recovery code ─────────────────────────────HKDF──▶ KEK ─┼─AES-KW─▶ <b>master key</b> (random, never leaves the client)
 SE / device key (next)  ───────────────────ECDH──▶ KEK ─┘                 │
