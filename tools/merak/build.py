@@ -1,8 +1,9 @@
 """merak: validate the Serbian emotion lexicon, merge it into one CSV (plus
-app/data.js for the explorer), and report on it.
+data.js for the explorer), and report on it.
 
     uv run build.py                 # validate + write emotions.csv + print report
     uv run build.py --plot map.png  # also draw the valence/arousal map
+    uv run build.py --serve 8766    # rebuild, then serve the site at /tools/merak/
 """
 
 from __future__ import annotations
@@ -12,6 +13,8 @@ import csv
 import json
 import sys
 from collections import Counter, defaultdict
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from statistics import mean
 
@@ -19,7 +22,8 @@ ROOT = Path(__file__).parent
 LEXICON_DIR = ROOT / "data" / "lexicon"
 EXPRESSIONS = ROOT / "data" / "expressions.csv"
 OUT = ROOT / "emotions.csv"
-APP_DATA = ROOT / "app" / "data.js"
+APP_DATA = ROOT / "data.js"
+SITE_ROOT = ROOT.parent.parent  # the repo root, which GitHub Pages publishes
 
 # Order is the order families appear in the merged file and the report.
 FAMILIES = [
@@ -171,7 +175,7 @@ def load_expressions(errors: list[str]) -> list[dict]:
 
 
 def write_app_data(rows: list[dict], expressions: list[dict]) -> None:
-    """app/data.js, loaded with a plain <script> so the app also works from file://."""
+    """data.js, loaded with a plain <script> so the app also works from file://."""
     words = []
     for row in rows:
         w = {k: row[k] for k in OUT_COLUMNS if k in row}
@@ -293,10 +297,22 @@ def plot(rows: list[dict], path: Path) -> None:
     print(f"\nwrote {path}")
 
 
+def serve(port: int) -> None:
+    """Serve the repo root, as GitHub Pages does, so links like ../../ work."""
+    handler = partial(SimpleHTTPRequestHandler, directory=str(SITE_ROOT))
+    with ThreadingHTTPServer(("127.0.0.1", port), handler) as httpd:
+        print(f"\nserving http://localhost:{port}/tools/merak/ (Ctrl-C to stop)", flush=True)
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--plot", type=Path, help="write a valence/arousal scatter to this PNG")
     ap.add_argument("--quiet", action="store_true", help="validate and write only, no report")
+    ap.add_argument("--serve", type=int, metavar="PORT", help="after building, serve the site on this port")
     args = ap.parse_args()
 
     errors: list[str] = []
@@ -311,10 +327,12 @@ def main() -> int:
     write_merged(rows)
     write_app_data(rows, expressions)
     print(f"wrote {OUT.relative_to(ROOT)} ({len(rows)} rows) and {APP_DATA.relative_to(ROOT)}")
-    if not args.quiet:
+    if not (args.quiet or args.serve):
         report(rows, expressions)
     if args.plot:
         plot(rows, args.plot)
+    if args.serve:
+        serve(args.serve)
     return 0
 
 
