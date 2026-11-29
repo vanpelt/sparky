@@ -17,7 +17,7 @@ The tool is named after *merak*, the untranslatable pleasure of savoring somethi
 ```bash
 uv run build.py                    # validate sources, write emotions.csv + data.js, print report
 uv run build.py --plot va-map.png  # also redraw the static map
-python3 -m http.server 8766        # then open http://localhost:8766
+uv run build.py --serve 8766       # rebuild, then serve http://localhost:8766/tools/merak/
 ```
 
 ## The explorer (`index.html`)
