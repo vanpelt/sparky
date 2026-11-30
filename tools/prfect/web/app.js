@@ -4,6 +4,7 @@ import * as W from "./webauthn.js";
 import * as P from "./pair.js";
 import { provider, independence } from "./providers.js";
 import { writeTarGz, readTarAny } from "./tar.js";
+import { Database, isSQLite, quote } from "./db.js";
 
 const $ = (s, el = document) => el.querySelector(s);
 const h = (tag, attrs = {}, ...kids) => {
@@ -19,6 +20,7 @@ const h = (tag, attrs = {}, ...kids) => {
 const state = {
   me: null, amk: null, priv: null, pub: null,
   openId: null, openUrls: [], // what the preview is showing, so Close/Lock can drop it
+  dbEdit: null, // the open database: { b, db, title, name, version, saved (mark), table }
   macKey: null,      // HMAC key from the master key: vouches for trusted devices
   pairs: new Map(),  // live CLI connections, by pairing id
   enroll: null,      // a pending `prfect login` approval from the URL
@@ -218,6 +220,7 @@ async function rotateRecovery() {
 }
 
 async function lock() {
+  if (!(await leaveDatabase("lock"))) return;
   if (state.me) await C.cache.del(state.me.user);
   state.amk = state.priv = state.macKey = null;
   closePreview();
@@ -232,6 +235,7 @@ async function lock() {
 // show names as soon as you unlock, and renaming never re-encrypts the item.
 
 const MAX_ITEM = 64 << 20; // must match maxBlob in server.go
+const SQLITE_TYPE = "application/vnd.sqlite3";
 const accountPub = () => state.pub || (state.me?.account && b64u.decode(state.me.account.publicKey));
 const suiteId = () => state.me?.account?.suite ?? C.DEFAULT_SUITE;
 
@@ -274,6 +278,10 @@ function itemsFromFolderInput(fileList) {
 
 async function sealItem(item) {
   const pub = accountPub();
+  if (item.kind === "db") {
+    const name = `${item.title.replace(/[\/:]/g, "-")}.sqlite`;
+    return { title: item.title, content: item.bytes, meta: { name, type: SQLITE_TYPE, size: item.bytes.length, kind: "database", source: "browser", modified: Math.floor(Date.now() / 1000) }, label: { title: item.title, kind: "database" }, pub };
+  }
   if (item.kind === "folder") {
     const files = [];
     for (const f of item.files) files.push({ path: f.path, data: new Uint8Array(await f.file.arrayBuffer()), mtime: f.file.lastModified / 1000 });
@@ -283,7 +291,10 @@ async function sealItem(item) {
   }
   const f = item.file;
   const content = new Uint8Array(await f.arrayBuffer());
-  return { title: f.name, content, meta: { name: f.name, type: f.type, size: f.size, source: "browser", modified: Math.floor(f.lastModified / 1000) }, label: { title: f.name, kind: "file" }, pub };
+  const meta = { name: f.name, type: f.type, size: f.size, source: "browser", modified: Math.floor(f.lastModified / 1000) };
+  const kind = isSQLite(content) ? "database" : "file"; // SQLite files open in the database editor
+  if (kind === "database") Object.assign(meta, { type: SQLITE_TYPE, kind });
+  return { title: f.name, content, meta, label: { title: f.name, kind }, pub };
 }
 
 async function upload(items) {
@@ -294,6 +305,7 @@ async function upload(items) {
     const label = await C.sealLabel(it.pub, it.label, suiteId());
     const r = await fetch("/api/blobs", { method: "POST", body: box, headers: { "Content-Type": "application/octet-stream", "X-Prfect-Label": b64u.encode(label) } });
     if (!r.ok) throw new Error((await r.json()).error);
+    item.id = (await r.json()).id;
     trace(`Sealed ${item.kind === "folder" ? `folder “${it.title}” (${it.label.files} files, gzipped tar)` : it.title} to the account public key${state.priv ? "" : " (while locked: sealing needs no secret)"}`);
   }
   await renderVault();
@@ -334,7 +346,10 @@ function objectURL(bytes, type) {
 
 async function openBlob(b) {
   if (!state.priv) { toast("Locked: unlock with a passkey to decrypt", true); return; }
-  const box = await (await fetch(`/api/blobs/${b.id}`)).arrayBuffer();
+  if (!(await leaveDatabase())) return;
+  const resp = await fetch(`/api/blobs/${b.id}`);
+  const version = Number(resp.headers.get("X-Prfect-Version") || 1);
+  const box = await resp.arrayBuffer();
   const { meta, content } = await C.open(state.priv, state.pub, box);
   const label = await labelOf(b);
   const title = label?.title || meta.name;
@@ -346,6 +361,7 @@ async function openBlob(b) {
   closePreview();
   state.openId = b.id;
   const pv = $("#preview");
+  if (meta.kind === "database") return openDatabase(b, meta, content, title, version);
   if (meta.kind === "folder") {
     const files = await readTarAny(content);
     const total = files.reduce((n, f) => n + f.data.length, 0);
@@ -379,12 +395,187 @@ async function openBlob(b) {
 
 /** Drop decrypted plaintext from the page: the DOM nodes and every blob: URL. */
 function closePreview() {
+  if (state.dbEdit) { state.dbEdit.db.close(); state.dbEdit = null; }
   const pv = $("#preview");
   pv.replaceChildren();
   pv.hidden = true;
   for (const u of state.openUrls) URL.revokeObjectURL(u);
   state.openUrls = [];
   state.openId = null;
+}
+
+// ---- database editor (db.js) ----
+
+const dirty = () => !!state.dbEdit && state.dbEdit.db.mark() !== state.dbEdit.saved;
+
+async function newDatabase() {
+  if (!state.priv) throw new Error("Unlock first to create a database");
+  const input = h("input", { value: "Untitled database", maxlength: 120 });
+  const title = await modal({
+    title: "New database",
+    body: [h("p", { class: "muted" }, "An empty SQLite database, sealed into your vault. You edit it here, in memory; Save re-seals it."), input],
+    actions: [{ label: "Cancel", value: null }, { label: "Create", kind: "", run: async () => input.value.trim() || "Untitled database" }],
+    onOpen: () => { input.focus(); input.select(); input.addEventListener("keydown", (e) => { if (e.key === "Enter") e.target.closest("dialog").querySelector("button:last-child").click(); }); },
+    cancel: null,
+  });
+  if (!title) return;
+  const db = await Database.open(null);
+  const bytes = db.export();
+  db.close();
+  const item = { kind: "db", title, bytes };
+  await upload([item]);
+  const blobs = await get("/api/blobs");
+  const b = blobs.find((x) => x.id === item.id);
+  if (b) await openBlob(b);
+}
+
+async function openDatabase(b, meta, content, title, version) {
+  let db;
+  try { db = await Database.open(content); }
+  catch (e) { throw new Error(`Couldn't open “${title}” as a database: ${e.message}`); }
+  state.dbEdit = { b, db, title, name: meta.name, version, saved: db.mark(), table: null, result: null };
+  trace(`Opened database “${title}” (v${version}) in this tab's memory with SQLite ${db.sqlite3.version.libVersion} (WebAssembly)`, "key");
+  const tables = db.tables();
+  state.dbEdit.table = tables[0]?.name || null;
+  renderDatabase();
+}
+
+function cellText(v) {
+  if (v === null || v === undefined) return h("span", { class: "null" }, "NULL");
+  if (v instanceof Uint8Array) return h("span", { class: "null" }, `<blob ${v.length} B>`);
+  return String(v);
+}
+const parseCell = (s) => s === "NULL" ? null : /^-?\d+(\.\d+)?(e-?\d+)?$/i.test(s.trim()) ? Number(s) : s;
+
+function resultTable(columns, rows, { rowids, onEdit, onDelete } = {}) {
+  if (!columns.length) return h("p", { class: "muted" }, "No columns.");
+  return h("div", { class: "grid-wrap" }, h("table", { class: "dbgrid" },
+    h("thead", {}, h("tr", {}, ...columns.map((c) => h("th", {}, c)), onDelete && h("th", {}))),
+    h("tbody", {}, ...rows.map((r, i) => h("tr", {},
+      ...r.map((v, j) => h("td", {
+        title: onEdit ? "Double-click to edit" : "",
+        ondblclick: onEdit && ((e) => editCell(e.currentTarget, v, (nv) => onEdit(rowids[i], columns[j], nv))),
+      }, cellText(v))),
+      onDelete && h("td", { class: "rowdel" }, h("button", { class: "x", title: "Delete row (click twice)", onclick: (e) => confirmThen(e.target, () => onDelete(rowids[i])) }, "×")))))));
+}
+
+function editCell(td, value, commit) {
+  const input = h("input", { value: value === null ? "NULL" : value instanceof Uint8Array ? "" : String(value), class: "cell" });
+  const finish = (save) => {
+    if (save) guard(null, async () => { commit(parseCell(input.value)); renderDatabase(); });
+    else renderDatabase();
+  };
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") finish(true); if (e.key === "Escape") finish(false); });
+  input.addEventListener("blur", () => finish(true), { once: true });
+  td.replaceChildren(input);
+  input.focus();
+  input.select();
+}
+
+function renderDatabase() {
+  const d = state.dbEdit;
+  if (!d) return;
+  const { db } = d;
+  const tables = db.tables();
+  const isDirty = dirty();
+  const pv = $("#preview");
+  let main;
+  if (d.result) {
+    const r = d.result;
+    main = [h("div", { class: "row" }, h("strong", {}, "Result"), h("span", { class: "muted" }, r.error ? "" : ` ${r.rows.length} row${r.rows.length === 1 ? "" : "s"}${r.changed ? ` · ${r.changed} changed` : ""}`),
+      h("button", { class: "small ghost", style: "margin-left:auto", onclick: () => { d.result = null; renderDatabase(); } }, "Back to table")),
+      r.error ? h("pre", { class: "err" }, r.error) : r.columns.length ? resultTable(r.columns, r.rows) : h("p", { class: "muted" }, "Done.")];
+  } else if (d.table) {
+    const t = tables.find((x) => x.name === d.table);
+    const data = db.browse(d.table);
+    const editable = t?.type === "table" && data.rowids;
+    const total = db.count(d.table);
+    main = [h("div", { class: "row" }, h("strong", {}, d.table), h("span", { class: "muted" }, ` ${total} row${total === 1 ? "" : "s"}${total > data.rows.length ? `, first ${data.rows.length} shown` : ""}${editable ? " · double-click a cell to edit" : " · read-only"}`),
+      editable && h("button", { class: "small ghost", style: "margin-left:auto", onclick: () => guard(null, async () => { db.insert(d.table); renderDatabase(); }) }, "+ Row")),
+      resultTable(data.columns, data.rows, editable ? {
+        rowids: data.rowids,
+        onEdit: (rowid, col, v) => db.update(d.table, rowid, col, v),
+        onDelete: (rowid) => { db.remove(d.table, rowid); renderDatabase(); },
+      } : {})];
+  } else main = [h("p", { class: "muted" }, "No tables yet. Create one in the console below, e.g. ", h("code", {}, "CREATE TABLE notes (title TEXT, body TEXT);"))];
+
+  const sql = h("textarea", { class: "sql", rows: 3, placeholder: "SQL… (⌘/Ctrl + Enter to run)", spellcheck: "false" }, d.sql || "");
+  const run = () => guard(null, async () => {
+    d.sql = sql.value;
+    try { d.result = db.run(sql.value); }
+    catch (e) { d.result = { error: e.message.replace(/^SQLITE_\w+: sqlite3 result code \d+: /, "") }; }
+    const after = db.tables();
+    if (d.table && !after.some((x) => x.name === d.table)) d.table = after[0]?.name || null;
+    if (!d.table && after[0]) d.table = after[0].name;
+    renderDatabase();
+  });
+  sql.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); run(); } });
+
+  pv.replaceChildren(
+    h("div", { class: "pv-head" }, h("strong", {}, `🗄️ ${d.title}`),
+      h("span", { class: "pill " + (isDirty ? "warn" : "ok"), id: "db-state" }, isDirty ? "unsaved changes" : `saved · v${d.version}`),
+      h("button", { class: "small" + (isDirty ? "" : " ghost"), id: "db-save", style: "margin-left:auto", onclick: (e) => guard(e.target, saveDatabase) }, "Save"),
+      h("button", { class: "small ghost", onclick: () => { // export only when asked: it copies the whole database
+        const a = h("a", { href: objectURL(db.export(), SQLITE_TYPE), download: /\.(sqlite3?|db)$/i.test(d.name) ? d.name : `${d.title}.sqlite` });
+        a.click();
+      } }, "Download .sqlite"),
+      h("button", { class: "small ghost", onclick: () => guard(null, async () => { if (await leaveDatabase()) closePreview(); }) }, "Close")),
+    h("div", { class: "dbwrap" },
+      h("ul", { class: "dbtables" }, ...tables.map((t) => h("li", { class: t.name === d.table && !d.result ? "on" : "" },
+        h("button", { class: "linkish", onclick: () => { d.table = t.name; d.result = null; renderDatabase(); } }, `${t.type === "view" ? "👁 " : ""}${t.name}`))),
+        !tables.length && h("li", { class: "muted" }, "no tables")),
+      h("div", { class: "dbmain" }, ...main)),
+    h("div", { class: "row sqlrow" }, sql, h("button", { class: "small", onclick: run }, "Run")));
+  pv.hidden = false;
+}
+
+/** Seal the whole database as a new version of the item (Stage 1: snapshots). */
+async function saveDatabase(force = false) {
+  const d = state.dbEdit;
+  if (!d) return;
+  const bytes = d.db.export();
+  if (bytes.length > MAX_ITEM) throw new Error(`The database is ${fmtBytes(bytes.length)}: over the ${MAX_ITEM >> 20} MB per-item limit`);
+  const mark = d.db.mark();
+  const box = await C.seal(accountPub(), { name: d.name, type: SQLITE_TYPE, size: bytes.length, kind: "database", source: "browser", modified: Math.floor(Date.now() / 1000) }, bytes, suiteId());
+  const r = await fetch(`/api/blobs/${d.b.id}`, { method: "PUT", body: box, headers: { "Content-Type": "application/octet-stream", "If-Match": force ? "*" : String(d.version) } });
+  const j = await r.json().catch(() => ({}));
+  if (r.status === 409) {
+    const choice = await modal({
+      tone: "warn", title: `“${d.title}” changed somewhere else`,
+      body: h("p", {}, `It's at v${j.version} now; you opened v${d.version}. Saving here would replace those changes.`),
+      actions: [{ label: "Cancel", value: null }, { label: "Save as a copy", value: "copy" }, { label: "Overwrite theirs", value: "overwrite", kind: "" }],
+      cancel: null,
+    });
+    if (choice === "overwrite") return saveDatabase(true);
+    if (choice === "copy") {
+      const item = { kind: "db", title: `${d.title} (copy)`, bytes };
+      await upload([item]);
+      Object.assign(d, { b: { ...d.b, id: item.id }, title: item.title, version: 1, saved: mark });
+      trace(`Saved a copy as “${item.title}”`);
+      return renderDatabase();
+    }
+    return;
+  }
+  if (!r.ok) throw new Error(j.error || `save failed (${r.status})`);
+  d.version = j.version;
+  d.saved = mark;
+  trace(`Saved “${d.title}” as v${d.version}: the whole database re-sealed to your public key (${fmtBytes(bytes.length)})`, "key");
+  renderDatabase();
+  renderVault();
+}
+
+/** Before closing/locking/switching away from a database with unsaved changes, ask. */
+async function leaveDatabase(action = "close") {
+  if (!dirty()) return true;
+  const d = state.dbEdit;
+  const choice = await modal({
+    tone: "warn", title: `Unsaved changes in “${d.title}”`,
+    body: h("p", {}, action === "lock" ? "Locking drops the database from memory." : "Your changes exist only in this tab until you save."),
+    actions: [{ label: "Cancel", value: null }, { label: "Discard", value: "discard" }, { label: action === "lock" ? "Save & lock" : "Save", value: "save", kind: "", focus: true }],
+    cancel: null,
+  });
+  if (choice === "save") { await saveDatabase(); return !dirty(); }
+  return choice === "discard";
 }
 
 /** Swap an item's title for an input; Enter saves, Esc cancels. */
@@ -433,9 +624,9 @@ async function renderVault() {
   const list = $("#blobs");
   const rows = await Promise.all(blobs.map(async (b) => {
     const label = await labelOf(b);
-    const icon = !state.priv ? "🔒" : label?.kind === "folder" ? "📁" : "📄";
+    const icon = !state.priv ? "🔒" : { folder: "📁", database: "🗄️" }[label?.kind] || "📄";
     const title = label?.title || (state.priv ? `#${b.id} (untitled: open it to name it)` : `Sealed item #${b.id}`);
-    const what = label?.kind === "folder" ? `${label.files} file${label.files === 1 ? "" : "s"} · ` : "";
+    const what = label?.kind === "folder" ? `${label.files} file${label.files === 1 ? "" : "s"} · ` : label?.kind === "database" ? `database · v${b.version} · ` : "";
     const row = h("li", { class: "item vault" },
       h("span", { class: "icon" }, icon),
       h("div", {},
@@ -919,6 +1110,11 @@ $("#server-details").addEventListener("toggle", (e) => { if (e.target.open) guar
 
 const drop = $("#drop");
 $("#file").addEventListener("change", (e) => guard(null, () => upload([...e.target.files].map((file) => ({ kind: "file", file })))));
+$("#btn-newdb").addEventListener("click", (e) => guard(e.target, newDatabase));
+document.addEventListener("keydown", (e) => {
+  if (state.dbEdit && e.key === "s" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); guard($("#db-save"), saveDatabase); }
+});
+window.addEventListener("beforeunload", (e) => { if (dirty()) e.preventDefault(); });
 $("#folder").addEventListener("change", (e) => guard(null, () => upload(itemsFromFolderInput(e.target.files))));
 drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
 drop.addEventListener("dragleave", () => drop.classList.remove("over"));
@@ -935,6 +1131,7 @@ window.addEventListener("pagehide", () => { for (const id of state.pairs.keys())
 // Items can arrive from other devices (prfect ingest): refresh the list when the
 // tab comes back into view, and now and then while it's visible.
 const refreshVault = () => { if (state.me && !document.hidden && !$("#blobs input.rename")) renderVault().catch(() => {}); };
+// (a background refresh never touches an open database: renderVault only redraws the list)
 window.addEventListener("focus", refreshVault);
 document.addEventListener("visibilitychange", refreshVault);
 setInterval(refreshVault, 20_000);

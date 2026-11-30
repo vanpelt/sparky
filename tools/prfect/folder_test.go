@@ -4,10 +4,12 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -196,4 +198,85 @@ func TestExtractStopsGzipBomb(t *testing.T) {
 	if _, err := extractTar(buf.Bytes(), t.TempDir()); err == nil || !strings.Contains(err.Error(), "expands") {
 		t.Fatalf("bomb not stopped: %v", err)
 	}
+}
+
+// Saving a database replaces the item in place, guarded by its version.
+func TestReplaceBlobVersions(t *testing.T) {
+	s := newTestServer(t)
+	acct, _ := ecdh.P256().GenerateKey(rand.Reader)
+	pub := acct.PublicKey().Bytes()
+	alice := &User{Handle: []byte("a"), Name: "alice"}
+	must(t, s.store.CreateUser(alice))
+	must(t, s.store.SetupAccount(alice.ID, defaultSuite, pub, []byte("w"), []byte("r"), []byte("a")))
+	must(t, s.store.AddToken(alice.ID, "cron", "prf_alice"))
+	must(t, s.store.AddSession("alice", alice.ID))
+
+	v1, _ := seal(boxSuites[2], pub, SealMeta{Name: "db.sqlite", Kind: "database"}, []byte("SQLite format 3\x00 v1"))
+	if code := httpCode(t, httpReq(t, s, "POST", "/api/blobs", v1, "prf_alice")); code != 200 {
+		t.Fatalf("upload: %d", code)
+	}
+	var keyBefore string
+	s.store.db.QueryRow(`SELECT object_key FROM blobs WHERE id = 1`).Scan(&keyBefore)
+
+	put := func(body []byte, auth, ifMatch string) (int, map[string]any) {
+		req, _ := http.NewRequest("PUT", s.ts.URL+"/api/blobs/1", bytes.NewReader(body))
+		req.AddCookie(&http.Cookie{Name: "prfect_sid", Value: auth})
+		if strings.HasPrefix(auth, "prf_") {
+			req.Header.Set("Authorization", "Bearer "+auth)
+		}
+		if ifMatch != "" {
+			req.Header.Set("If-Match", ifMatch)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		must(t, err)
+		defer resp.Body.Close()
+		var out map[string]any
+		json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	v2, _ := seal(boxSuites[2], pub, SealMeta{Name: "db.sqlite", Kind: "database"}, []byte("SQLite format 3\x00 v2"))
+	if code, _ := put(v2, "prf_alice", "1"); code != 401 {
+		t.Fatalf("an upload token replaced an item: %d", code)
+	}
+	if code, _ := put(v2, "alice", ""); code != 428 {
+		t.Fatalf("replace without If-Match: %d", code)
+	}
+	if code, out := put(v2, "alice", "1"); code != 200 || out["version"] != float64(2) {
+		t.Fatalf("save v2: %d %v", code, out)
+	}
+	if _, err := s.srv.blobs.Get(context.Background(), keyBefore); err == nil {
+		t.Fatal("old version's object wasn't deleted")
+	}
+	v3, _ := seal(boxSuites[2], pub, SealMeta{Name: "db.sqlite", Kind: "database"}, []byte("SQLite format 3\x00 v3"))
+	if code, out := put(v3, "alice", "1"); code != 409 || out["version"] != float64(2) {
+		t.Fatalf("stale save wasn't refused: %d %v", code, out)
+	}
+	var objects int
+	s.store.db.QueryRow(`SELECT count(*) FROM blobs`).Scan(&objects)
+	if code, out := put(v3, "alice", "*"); code != 200 || out["version"] != float64(3) {
+		t.Fatalf("overwrite: %d %v", code, out)
+	}
+	resp := httpDo(t, s, "GET", "/api/blobs/1", "alice")
+	got, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.Header.Get("X-Prfect-Version") != "3" {
+		t.Fatalf("download version header: %q", resp.Header.Get("X-Prfect-Version"))
+	}
+	if _, pt, err := open(dhkemKey(acct), got); err != nil || !bytes.HasSuffix(pt, []byte("v3")) {
+		t.Fatalf("latest version: %v %q", err, pt)
+	}
+	if objects != 1 {
+		t.Fatalf("rows: %d", objects)
+	}
+	if !isSQLite([]byte("SQLite format 3\x00rest")) || isSQLite([]byte("SQLite format 2")) {
+		t.Fatal("isSQLite")
+	}
+}
+
+func httpDo(t *testing.T, s *testServer, method, path, session string) *http.Response {
+	req, _ := http.NewRequest(method, s.ts.URL+path, nil)
+	req.AddCookie(&http.Cookie{Name: "prfect_sid", Value: session})
+	resp, err := http.DefaultClient.Do(req)
+	must(t, err)
+	return resp
 }

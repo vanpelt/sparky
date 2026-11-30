@@ -229,6 +229,68 @@ console.log("3c. folders: one sealed .tar.gz item with an editable title");
   }
 }
 
+console.log("3d. databases: SQLite in the tab, saved as sealed versions");
+{
+  const env = { ...process.env, HOME: join(tmp, "home"), PRFECT_KEYSTORE: "file" };
+  const pill = () => js(`document.querySelector('#db-state')?.textContent || ''`);
+  const modalClick = (label) => js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent.startsWith(${JSON.stringify(label)})).click()`);
+  await js(`document.querySelector('#btn-newdb').click()`);
+  await waitFor(`document.querySelector('#modal').open && !!document.querySelector('#modal input')`, "new database modal");
+  await js(`document.querySelector('#modal input').value = 'Contacts'`);
+  await modalClick("Create");
+  await waitFor(`!!document.querySelector('#preview .dbwrap') && document.querySelector('#preview').textContent.includes('No tables yet')`, "empty database editor", 15000);
+  ok(true, "new database opens in the editor (SQLite WebAssembly, in memory)");
+
+  await js(`(() => { const t = document.querySelector('textarea.sql'); t.value = "CREATE TABLE people (name TEXT, age INT); INSERT INTO people VALUES ('Ada', 36), ('Grace', 45);"; t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true })); })()`);
+  await waitFor(`document.querySelector('#preview').textContent.includes('2 changed')`, "SQL ran");
+  ok((await pill()) === "unsaved changes", "running SQL marks the database unsaved");
+  await js(`[...document.querySelectorAll('ul.dbtables button')].find(b => b.textContent === 'people').click()`);
+  await waitFor(`document.querySelectorAll('table.dbgrid tbody tr').length === 2`, "grid rows");
+  await js(`(() => { const td = [...document.querySelectorAll('table.dbgrid td')].find(td => td.textContent === '36'); td.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); })()`);
+  await js(`(() => { const i = document.querySelector('input.cell'); i.value = '37'; i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); })()`);
+  await waitFor(`[...document.querySelectorAll('table.dbgrid td')].some(td => td.textContent === '37')`, "cell edited");
+  ok(true, "double-click edits a cell");
+  await shot("database", "#preview");
+  await js(`document.querySelector('#db-save').click()`);
+  await waitFor(`document.querySelector('#db-state').textContent === 'saved · v2'`, "saved v2");
+  ok(true, "Save seals a new version (v2)");
+
+  await js(`location.reload()`);
+  await waitFor(`document.querySelector('#blobs').textContent.includes('Contacts')`, "database listed");
+  ok((await js(`[...document.querySelectorAll('#blobs li')].find(l => l.textContent.includes('Contacts')).textContent`)).includes("database · v2"), "vault lists it as a database at v2");
+  await openItem("Contacts");
+  await waitFor(`[...document.querySelectorAll('table.dbgrid td')].some(td => td.textContent === '37')`, "reopened with edits", 15000);
+  ok(true, "reopening shows the saved edits");
+
+  // Another tab saves first: re-upload the current ciphertext as v3 behind our back.
+  const id = await js(`fetch('/api/blobs').then(r => r.json()).then(l => l.find(b => b.version === 2).id)`);
+  await js(`(async () => { const box = await (await fetch('/api/blobs/${id}')).arrayBuffer(); const r = await fetch('/api/blobs/${id}', { method: 'PUT', body: box, headers: { 'If-Match': '2' } }); return r.status; })()`);
+  await js(`(() => { const t = document.querySelector('textarea.sql'); t.value = "INSERT INTO people VALUES ('Linus', 55);"; t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true })); })()`);
+  await waitFor(`document.querySelector('#db-state').textContent === 'unsaved changes'`, "dirty again");
+  await js(`document.querySelector('#db-save').click()`);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('changed somewhere else')`, "conflict modal");
+  ok((await js(`document.querySelector('#modal').textContent`)).includes("v3"), "a stale save is caught (it's at v3 now, you opened v2)");
+  await modalClick("Overwrite theirs");
+  await waitFor(`document.querySelector('#db-state').textContent === 'saved · v4'`, "overwrite saved");
+  ok(true, "overwriting on purpose saves v4");
+
+  // Unsaved changes are protected on Close.
+  await js(`(() => { const t = document.querySelector('textarea.sql'); t.value = "DELETE FROM people;"; t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true })); })()`);
+  await waitFor(`document.querySelector('#db-state').textContent === 'unsaved changes'`, "dirty before close");
+  await js(`[...document.querySelectorAll('#preview .pv-head button')].find(b => b.textContent === 'Close').click()`);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('Unsaved changes')`, "unsaved modal");
+  await modalClick("Discard");
+  await waitFor(`document.querySelector('#preview').hidden`, "closed");
+  ok(true, "closing with unsaved changes asks first (Discard drops them)");
+
+  // The CLI gets a plain SQLite file through the trusted device.
+  const dest = join(tmp, "opened-db");
+  mkdirSync(dest);
+  execFileSync(BIN, ["open", "-server", ORIGIN, "-browser=false", "-dir", dest, String(id)], { env });
+  const file = readFileSync(join(dest, "Contacts.sqlite"));
+  ok(file.subarray(0, 15).toString() === "SQLite format 3" && file.includes("Linus") && !file.includes("DELETE"), "prfect open writes Contacts.sqlite (v4, with Linus)");
+}
+
 console.log("4. add a second passkey (new authenticator = e.g. a YubiKey)");
 // lock + unlock with passkey #1 so the master key is in memory, then make #2 the only one answering
 await js(`document.querySelector('#btn-lock').click()`);

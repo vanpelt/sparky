@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS blobs (
 	object_key  TEXT NOT NULL UNIQUE,        -- where the sealed box lives in the BlobStore (random)
 	size        INTEGER NOT NULL,
 	label       BLOB,                        -- title etc. as its own small sealed box: renaming needn't touch the item
+	version     INTEGER NOT NULL DEFAULT 1,  -- bumped by each replace (database saves); If-Match compares it
 	created_at  INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sessions (
@@ -87,6 +88,9 @@ func OpenStore(path string) (*Store, error) {
 		return nil, err
 	}
 	if err := addColumn(db, "blobs", "label", "BLOB"); err != nil {
+		return nil, err
+	}
+	if err := addColumn(db, "blobs", "version", "INTEGER NOT NULL DEFAULT 1"); err != nil {
 		return nil, err
 	}
 	return &Store{db}, nil
@@ -324,6 +328,7 @@ type BlobRow struct {
 	Source    string `json:"source"`
 	Size      int    `json:"size"`
 	Label     b64    `json:"label,omitempty"` // sealed: only the vault holder can read the title
+	Version   int64  `json:"version"`
 	CreatedAt int64  `json:"createdAt"`
 }
 
@@ -337,7 +342,7 @@ func (s *Store) AddBlob(userID int64, source, key string, size int64, label []by
 }
 
 func (s *Store) Blobs(userID int64) ([]BlobRow, error) {
-	rows, err := s.db.Query(`SELECT id, source, size, label, created_at FROM blobs WHERE user_id = ? ORDER BY id DESC`, userID)
+	rows, err := s.db.Query(`SELECT id, source, size, label, version, created_at FROM blobs WHERE user_id = ? ORDER BY id DESC`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -346,13 +351,45 @@ func (s *Store) Blobs(userID int64) ([]BlobRow, error) {
 	for rows.Next() {
 		var b BlobRow
 		var label []byte
-		if err := rows.Scan(&b.ID, &b.Source, &b.Size, &label, &b.CreatedAt); err != nil {
+		if err := rows.Scan(&b.ID, &b.Source, &b.Size, &label, &b.Version, &b.CreatedAt); err != nil {
 			return nil, err
 		}
 		b.Label = label
 		out = append(out, b)
 	}
 	return out, rows.Err()
+}
+
+var ErrConflict = errors.New("version conflict")
+
+// ReplaceBlob points an item at a new object, if its version is still expect
+// (-1: any). It returns the old object key (for the caller to delete) and the
+// new version, or ErrConflict and the current version.
+func (s *Store) ReplaceBlob(userID, id, expect int64, key string, size int64, label []byte) (string, int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", 0, err
+	}
+	defer tx.Rollback()
+	var oldKey string
+	var version int64
+	if err := tx.QueryRow(`SELECT object_key, version FROM blobs WHERE id = ? AND user_id = ?`, id, userID).Scan(&oldKey, &version); err != nil {
+		return "", 0, ErrNotFound
+	}
+	if expect >= 0 && expect != version {
+		return "", version, ErrConflict
+	}
+	if _, err := tx.Exec(`UPDATE blobs SET object_key = ?, size = ?, version = version + 1, label = coalesce(?, label) WHERE id = ?`,
+		key, size, label, id); err != nil {
+		return "", 0, err
+	}
+	return oldKey, version + 1, tx.Commit()
+}
+
+func (s *Store) BlobVersion(userID, id int64) (int64, error) {
+	var v int64
+	err := s.db.QueryRow(`SELECT version FROM blobs WHERE id = ? AND user_id = ?`, id, userID).Scan(&v)
+	return v, err
 }
 
 func (s *Store) SetBlobLabel(userID, id int64, label []byte) error {

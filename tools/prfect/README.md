@@ -93,13 +93,14 @@ The protocol is documented at the top of `pair.go`. Enrollment and device sign-i
   - Single files aren't compressed, since they usually already are. Compressing before encrypting is safe here: the CRIME/BREACH attacks need repeated sealing of data an attacker can influence.
   - Each item's **title** is its own small sealed box (`blobs.label`). The vault lists titles as soon as you unlock, and renaming replaces only that box. Anyone with the public key can set a title at upload (`ingest -title`), but only the vault holder can read one.
   - Limit: the server could swap labels between items (cosmetic, not a leak). Binding a label to its item is future work.
+- **Databases.** A SQLite file in the vault opens in an in-browser editor running SQLite's official WebAssembly build, in memory only. You get a table grid and a SQL console. **Save** re-seals the whole file as a new version, and `If-Match` stops two tabs from silently overwriting each other. See [DATABASES.md](DATABASES.md) for this (Stage 1) and the encrypted sync design (Stages 2–3).
 - **Versioned everything.** HKDF info strings (`prfect/v1/…`), the PRF salt and the box format all carry `v1`, so they can be rotated. To rotate the PRF salt, evaluate `first` (old) and `second` (new) in one ceremony and re-wrap.
 
 ## Files
 
 - `server.go`: HTTP API and WebAuthn ceremonies (go-webauthn). `store.go`: SQLite metadata (modernc, pure Go). `blobstore.go`: directory and S3 (minio-go) blob stores. `seal.go`: the sealed-box format.
 - `web/crypto.js`: all key handling (WebCrypto, plus hpke-js for the box format). `web/webauthn.js`: ceremonies plus PRF. `web/app.js`: UI. `web/how.html`: the How it works page.
-- `main.go`: `serve`, `ingest`, `login`, `logout`, `open`, `selftest`. `folder.go` + `web/tar.js`: folders as .tar.gz, and item labels.
+- `main.go`: `serve`, `ingest`, `login`, `logout`, `open`, `selftest`. `folder.go` + `web/tar.js`: folders as .tar.gz, and item labels. `web/db.js`: the database editor's SQLite layer (`web/vendor/sqlite`, rebuilt with `sqlite-build/`).
 - Trusted devices:
   - `login.go`: the CLI side (key storage, enrollment, device sign-in).
   - `se.swift`: the Secure Enclave helper.

@@ -1,0 +1,11 @@
+{
+  "name": "prfect-sqlite-build",
+  "private": true,
+  "description": "Vendors the official SQLite WASM build into web/vendor/sqlite: pnpm install && pnpm run vendor",
+  "scripts": {
+    "vendor": "rm -rf ../web/vendor/sqlite && mkdir -p ../web/vendor/sqlite && cp node_modules/@sqlite.org/sqlite-wasm/dist/index.mjs ../web/vendor/sqlite/sqlite3.mjs && cp node_modules/@sqlite.org/sqlite-wasm/dist/sqlite3.wasm ../web/vendor/sqlite/"
+  },
+  "dependencies": {
+    "@sqlite.org/sqlite-wasm": "3.54.1-build1"
+  }
+}

@@ -42,6 +42,12 @@ type ItemLabel struct {
 
 const labelName = "prfect-label"
 
+// Database items are plain SQLite files, edited in the browser with SQLite's
+// own WebAssembly build (web/db.js) and saved back as new versions.
+const sqliteType = "application/vnd.sqlite3"
+
+func isSQLite(b []byte) bool { return bytes.HasPrefix(b, []byte("SQLite format 3\x00")) }
+
 func sealLabel(suite *BoxSuite, accountPub []byte, l ItemLabel) ([]byte, error) {
 	j, _ := json.Marshal(l)
 	return seal(suite, accountPub, SealMeta{Name: labelName, Size: len(j)}, j)

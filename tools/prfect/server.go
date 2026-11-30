@@ -91,6 +91,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/blobs/{id}", s.authed(s.getBlob))
 	mux.HandleFunc("DELETE /api/blobs/{id}", s.authed(s.deleteBlob))
 	mux.HandleFunc("PATCH /api/blobs/{id}", s.authed(s.relabelBlob))
+	mux.HandleFunc("PUT /api/blobs/{id}", s.authed(s.replaceBlob))
 	mux.HandleFunc("POST /api/tokens", s.authed(s.createToken))
 	mux.HandleFunc("DELETE /api/tokens/{id}", s.authed(s.deleteToken))
 	mux.HandleFunc("GET /api/debug/rows", s.authed(s.rawRows))
@@ -559,7 +560,23 @@ func (s *Server) uploadBlob(w http.ResponseWriter, r *http.Request) {
 		fail(w, 401, err.Error())
 		return
 	}
-	size := r.ContentLength
+	key, size, label, ok := s.storeBox(w, r, u)
+	if !ok {
+		return
+	}
+	id, err := s.store.AddBlob(u.ID, source, key, size, label)
+	if err != nil {
+		s.blobs.Delete(r.Context(), key)
+		fail(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"id": id, "version": 1})
+}
+
+// storeBox checks a request body is a sealed box for u's account and streams
+// it into the BlobStore under a fresh random key. It writes the error itself.
+func (s *Server) storeBox(w http.ResponseWriter, r *http.Request, u *User) (key string, size int64, label []byte, ok bool) {
+	size = r.ContentLength
 	switch {
 	case size < 0:
 		fail(w, 411, "Content-Length required")
@@ -584,24 +601,59 @@ func (s *Server) uploadBlob(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, fmt.Sprintf("not a sealed box for this account (want suite %d)", suite.ID))
 		return
 	}
-	label, err := parseLabel(suite, r.Header.Get("X-Prfect-Label"))
-	if err != nil {
+	if label, err = parseLabel(suite, r.Header.Get("X-Prfect-Label")); err != nil {
 		fail(w, 400, err.Error())
 		return
 	}
-	key := newObjectKey()
+	key = newObjectKey()
 	if err := s.blobs.Put(r.Context(), key, body, size); err != nil {
 		log.Printf("blob put %s: %v", key, err)
 		fail(w, 502, "storing the object failed")
 		return
 	}
-	id, err := s.store.AddBlob(u.ID, source, key, size, label)
-	if err != nil {
-		s.blobs.Delete(r.Context(), key)
-		fail(w, 500, err.Error())
+	return key, size, label, true
+}
+
+// replaceBlob saves a new version of an item (a database snapshot, say).
+// If-Match carries the version the client started from, and a stale one gets
+// 409 with the current version, so two tabs can't silently overwrite each
+// other ("*" overwrites on purpose). The new object is stored before the row
+// is swapped, and the old object is deleted only after, so a failure at any
+// step leaves the previous version intact.
+func (s *Server) replaceBlob(w http.ResponseWriter, r *http.Request, u *User) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	match := strings.Trim(r.Header.Get("If-Match"), `"`)
+	expect := int64(-1)
+	if match != "*" {
+		v, err := strconv.ParseInt(match, 10, 64)
+		if err != nil {
+			fail(w, 428, `If-Match: <version> (or "*") required`)
+			return
+		}
+		expect = v
+	}
+	if _, _, err := s.store.BlobKey(u.ID, id); err != nil {
+		fail(w, 404, "not found")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"id": id})
+	key, size, label, ok := s.storeBox(w, r, u)
+	if !ok {
+		return
+	}
+	oldKey, version, err := s.store.ReplaceBlob(u.ID, id, expect, key, size, label)
+	if err != nil {
+		s.blobs.Delete(r.Context(), key)
+		if errors.Is(err, ErrConflict) {
+			writeJSON(w, 409, map[string]any{"error": "changed elsewhere since you opened it", "version": version})
+			return
+		}
+		fail(w, 404, "not found")
+		return
+	}
+	if err := s.blobs.Delete(r.Context(), oldKey); err != nil {
+		log.Printf("blob delete %s (orphaned): %v", oldKey, err)
+	}
+	writeJSON(w, 200, map[string]any{"id": id, "version": version})
 }
 
 const maxLabel = 4 << 10
@@ -671,6 +723,9 @@ func (s *Server) serveBlob(w http.ResponseWriter, r *http.Request, userID, id in
 	defer obj.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	if v, err := s.store.BlobVersion(userID, id); err == nil {
+		w.Header().Set("X-Prfect-Version", strconv.FormatInt(v, 10)) // what to send back as If-Match
+	}
 	io.Copy(w, obj)
 }
 

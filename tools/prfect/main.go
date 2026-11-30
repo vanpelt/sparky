@@ -206,6 +206,9 @@ func ingest(args []string) {
 				log.Fatal(err)
 			}
 			meta.Type = mime.TypeByExtension(filepath.Ext(path))
+			if isSQLite(content) { // opens in the vault's database editor
+				meta.Type, meta.Kind, label.Kind = sqliteType, "database", "database"
+			}
 		}
 		meta.Size = len(content)
 		if *title != "" {

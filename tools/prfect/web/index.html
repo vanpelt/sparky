@@ -145,6 +145,24 @@
   ul.files { margin: 10px 0 0; max-height: 320px; overflow: auto; }
   ul.files li.item { padding: 4px 0; }
   .pv-file > * { margin-top: 10px; }
+  .dbwrap { display: grid; grid-template-columns: 170px minmax(0, 1fr); gap: 14px; margin-top: 12px; }
+  @media (max-width: 700px) { .dbwrap { grid-template-columns: minmax(0, 1fr); } }
+  ul.dbtables { list-style: none; margin: 0; padding: 0; border-right: 1px solid var(--line); }
+  ul.dbtables li { padding: 4px 8px; border-radius: 6px; margin-right: 10px; overflow-wrap: anywhere; }
+  ul.dbtables li.on { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+  .dbmain { min-width: 0; }
+  .dbmain > * + * { margin-top: 8px; }
+  .grid-wrap { overflow: auto; max-height: 420px; border: 1px solid var(--line); border-radius: 8px; }
+  table.dbgrid { border-collapse: collapse; font-size: 13px; width: 100%; }
+  table.dbgrid th { position: sticky; top: 0; background: var(--card); text-align: left; font-weight: 600; color: var(--muted); }
+  table.dbgrid th, table.dbgrid td { padding: 5px 9px; border-bottom: 1px solid var(--line); white-space: nowrap; max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
+  table.dbgrid td { cursor: default; }
+  table.dbgrid td.rowdel { width: 1%; }
+  table.dbgrid .null { color: var(--muted); font-style: italic; }
+  input.cell { font: inherit; width: 100%; min-width: 80px; padding: 2px 4px; border: 1px solid var(--accent); border-radius: 4px; background: var(--bg); color: var(--ink); }
+  .sqlrow { margin-top: 12px; align-items: flex-end; }
+  textarea.sql { flex: 1; font: 12.5px/1.5 ui-monospace, "SF Mono", Menlo, monospace; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--code); color: var(--ink); resize: vertical; }
+  pre.err { color: var(--bad); }
   .req { font-size: 16px; padding: 10px 12px; background: var(--code); border-radius: 8px; }
   .pill.bad { background: color-mix(in srgb, var(--bad) 15%, transparent); color: var(--bad); }
 </style>
@@ -215,6 +233,7 @@ ingest CLI / browser ──seal(account PUBLIC key)──▶ server ◀── ac
         <h2>Vault</h2>
         <p class="sub" id="blob-hint"></p>
         <div id="drop">Drop files or folders to seal them, or choose <label>files<input id="file" type="file" multiple hidden></label> or <label>a folder<input id="folder" type="file" webkitdirectory hidden></label>. Only your public key is used.</div>
+        <div class="row" style="margin:-4px 0 12px"><button id="btn-newdb" class="small ghost">+ New database</button><span class="muted">SQLite, edited right here in your browser.</span></div>
         <ul class="list" id="blobs"></ul>
         <div id="preview" hidden></div>
       </div>
