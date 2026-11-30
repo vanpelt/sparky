@@ -1,4 +1,5 @@
 :root {
+  --field-line: color-mix(in srgb, var(--ink) 22%, transparent); /* input outlines: visible on cards in both themes */
   --ctl: 38px; --ctl-sm: 28px; /* one height for inputs and buttons, one for small buttons */
   --bg: #f6f5f1; --card: #fff; --ink: #1c1b19; --muted: #77736b; --line: #e4e1d9;
   --accent: #2d5bd7; --ok: #1f8a4c; --warn: #b7791f; --bad: #c0392b; --code: #f1efe9;
@@ -27,12 +28,20 @@ ul.list li.item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto
 li.item .meta { color: var(--muted); font-size: 13px; }
 li.item .acts { display: flex; gap: 6px; align-items: center; }
 li.item button.x { margin-left: 0; }
-#login-cmd { white-space: pre; word-break: normal; overflow-x: auto; }
+/* Install + enroll commands: label | command | Copy */
+ol.cmds { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+ol.cmds li { display: grid; grid-template-columns: 56px minmax(0, 1fr) auto; align-items: center; gap: 10px;
+  background: var(--code); border-radius: 8px; padding: 6px 6px 6px 12px; }
+ol.cmds .step { color: var(--muted); font-size: 12.5px; }
+ol.cmds code { white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
 h2 { font-size: 15px; margin: 0 0 4px; }
 .sub { color: var(--muted); font-size: 13.5px; margin: 0 0 14px; }
 .muted { color: var(--muted); font-size: 13.5px; }
-input[type=text], input:not([type]) { font: inherit; height: var(--ctl); padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); min-width: 0; flex: 1; }
+input[type=text], input:not([type]) { font: inherit; height: var(--ctl); padding: 0 10px; border: 1px solid var(--field-line); border-radius: 8px; background: var(--bg); color: var(--ink); min-width: 0; flex: 1; }
 form, .row { display: flex; gap: 8px; align-items: center; }
+/* An input and its button: one shared height, even if a font or zoom rounds differently. */
+form:has(> input:not([type=checkbox])) { align-items: stretch; }
+input[type=text]:focus, input:not([type]):focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 25%, transparent); }
 button, .btn { font: inherit; font-weight: 550; height: var(--ctl); padding: 0 14px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; line-height: 1; border-radius: 8px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; text-decoration: none; white-space: nowrap; }
 button.ghost, .btn.ghost { background: transparent; color: var(--accent); }
 button:disabled { opacity: .5; cursor: progress; }

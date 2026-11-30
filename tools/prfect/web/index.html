@@ -95,8 +95,12 @@ upload CLI / browser ──seal(account PUBLIC key)──▶ server ◀── ac
 
       <div class="card">
         <h2>Trusted devices</h2>
-        <p class="sub">Devices sign in with their own key (in the Secure Enclave when there is one) and can ask this tab to open files. Add one from <code>tools/prfect</code>:</p>
-        <pre id="login-cmd"></pre>
+        <p class="sub">Devices sign in with their own key (in the Secure Enclave when there is one) and can ask this tab to open files. To add a computer, run in its terminal:</p>
+        <ol class="cmds">
+          <li><span class="step">Install</span><code id="install-cmd"></code><button type="button" class="small ghost" data-copy="install-cmd">Copy</button></li>
+          <li><span class="step">Enroll</span><code id="login-cmd"></code><button type="button" class="small ghost" data-copy="login-cmd">Copy</button></li>
+        </ol>
+        <p class="muted mt6">The installer checks the release's checksum, build provenance and, on macOS, its Apple signature. <a href="/install">Read it first</a>.</p>
         <ul class="list mt12" id="devices"></ul>
         <details>
           <summary>Automation tokens (upload only)</summary>
