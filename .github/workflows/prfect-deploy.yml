@@ -5,7 +5,9 @@
 #   push to main touching prfect  -> tests, deploy, then wait for the new build
 #
 # The deploy job reads CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID from the
-# `cloudflare` environment, which only main may use.
+# `cloudflare` environment: only main may use it, and each deploy waits for a
+# required reviewer to approve it. Pull requests (forks included) never get
+# the secrets, and the deploy job doesn't run for them.
 name: prfect deploy
 
 on:
