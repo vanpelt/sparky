@@ -31,10 +31,11 @@ li.item .acts { display: flex; gap: 6px; align-items: center; }
 li.item button.x { margin-left: 0; }
 /* Install + enroll commands: label | command | Copy */
 ol.cmds { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
-ol.cmds li { display: grid; grid-template-columns: 56px minmax(0, 1fr) auto; align-items: center; gap: 10px;
+/* label above, so the command gets the whole width and stays on one line */
+ol.cmds li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0 10px;
   background: var(--code); border-radius: 8px; padding: 6px 6px 6px 12px; }
-ol.cmds .step { color: var(--muted); font-size: 12.5px; }
-ol.cmds code { white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
+ol.cmds .step { grid-column: 1 / -1; color: var(--muted); font-size: 11.5px; line-height: 1.3; }
+ol.cmds code { white-space: pre; overflow-x: auto; scrollbar-width: thin; padding: 2px 0; user-select: all; } /* one line: a wrapped command reads as two */
 h2 { font-size: 15px; margin: 0 0 4px; }
 .sub { color: var(--muted); font-size: 13.5px; margin: 0 0 14px; }
 .muted { color: var(--muted); font-size: 13.5px; }
@@ -209,8 +210,6 @@ body > main { flex: 1 0 auto; width: 100%; }
   form:has(> input:not([type=checkbox])) > input { flex: 1 0 100%; }
   form:has(> input:not([type=checkbox])) > button { flex: 1 0 auto; }
   input[type=text], input[type=password], input:not([type]), textarea { font-size: 16px; } /* below 16px, iOS zooms in on focus */
-  ol.cmds li { grid-template-columns: minmax(0, 1fr) auto; }
-  ol.cmds .step { display: none; }
   .pv-head .muted { flex: 1 0 100%; order: 1; }
   .sqlrow { flex-direction: column; align-items: stretch; }
   ul.dbtables { border-right: none; border-bottom: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 4px; padding-bottom: 8px; }
@@ -233,3 +232,4 @@ label.field { display: flex; flex-direction: column; gap: 4px; font-size: 13.5px
 label.field input { flex: none; width: 100%; font-weight: 400; }
 label.field .muted { font-weight: 400; font-size: 12.5px; }
 .row.wrap { flex-wrap: wrap; }
+li.item .meta .id { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; color: var(--ink); }
