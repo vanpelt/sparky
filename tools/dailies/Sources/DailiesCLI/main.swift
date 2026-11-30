@@ -122,7 +122,8 @@ func makeProxies(_ shoot: Shoot, only: Camera?, force: Bool) async throws {
             case .iphone:
                 try await Proxy.transcodeAppleLog(source: URL(fileURLWithPath: src), to: dst)
             case .dji, .sony:
-                let tc = try await Timecode.read(AVURLAsset(url: URL(fileURLWithPath: c.path)))
+                let tc = try await Timecode.read(AVURLAsset(url: URL(fileURLWithPath: c.path))) ?? Timecode.readMP4(c.path)
+                if tc == nil { print("    no timecode in \(c.name); Resolve may refuse the proxy") }
                 try await Proxy.retime(source: URL(fileURLWithPath: src), to: dst, frameRate: c.frameRate,
                                        frames: c.frames, timecode: tc)
             }

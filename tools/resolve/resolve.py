@@ -559,7 +559,8 @@ def cmd_render(a) -> None:
 PROXY_WHEN_AVAILABLE = "1"   # perfProxyMediaMode: 0 off, 1 use proxies when available, 2 camera originals
 CAMERA_COLOR = {"dji": "Orange", "iphone": "Teal", "sony": "Yellow"}
 # Input colour spaces to try for each log curve the catalog reports (first one Resolve accepts wins).
-INPUT_COLOR = {"Apple Log": ["Apple Log"], "D-Log": ["DJI D-Log", "DJI D-Log M"], "D-Log M": ["DJI D-Log M", "DJI D-Log"],
+INPUT_COLOR = {"Apple Log": ["Apple Log"], "D-Log": ["DJI D-Gamut/D-Log", "DJI D-Log"],
+               "D-Log M": ["DJI D-Log M", "DJI D-Gamut/D-Log"],
                "S-Log3": ["S-Gamut3.Cine/S-Log3", "Sony S-Gamut3.Cine/S-Log3"]}
 
 
@@ -618,9 +619,8 @@ def cmd_import_shoot(a) -> None:
         print(f"  {m['frameRate']} fps, {m['width']}x{m['height']}, colour science {project.GetSetting('colorScienceMode')}")
 
     name = a.name or m["timeline"]
-    for i in range(1, project.GetTimelineCount() + 1):
-        if project.GetTimelineByIndex(i).GetName() == name:
-            die(f"project already has a timeline \"{name}\"; nothing changed (pass --name for another)")
+    existing = next((project.GetTimelineByIndex(i) for i in range(1, project.GetTimelineCount() + 1)
+                     if project.GetTimelineByIndex(i).GetName() == name), None)
 
     mp = project.GetMediaPool()
     shoot_bin = sub_folder(mp, sub_folder(mp, mp.GetRootFolder(), "Dailies"), m["shoot"])
@@ -662,6 +662,12 @@ def cmd_import_shoot(a) -> None:
     if missing:
         print(f"  WARNING: no proxy on {len(missing)} clip(s), Resolve will read their originals from Drive: {', '.join(missing)}")
 
+    if existing:
+        # Re-running after new proxies: media and links are updated above; the timeline is the
+        # user's now and stays as it is.
+        print(f"timeline \"{name}\" already exists; left unchanged (pass --name to build another)")
+        ensure_proxy_mode(project)
+        return
     mp.SetCurrentFolder(shoot_bin)
     order = [items[c["id"]] for c in sorted(m["clips"], key=lambda c: c["start"])]
     tl = mp.CreateTimelineFromClips(name, order)

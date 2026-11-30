@@ -45,6 +45,7 @@ public enum Proxy {
         ])
         vIn.expectsMediaDataInRealTime = false
         vIn.transform = try await vTrack.load(.preferredTransform)
+        vIn.mediaTimeScale = try await vTrack.load(.naturalTimeScale)
         writer.add(vIn)
         var aIn: AVAssetWriterInput?
         if let aTrack {
@@ -93,7 +94,11 @@ public enum Proxy {
         if let aOut { reader.add(aOut) }
 
         let tmp = partial(dst)
+        let step = frameDuration(frameRate)
         let writer = try AVAssetWriter(outputURL: tmp, fileType: .mov)
+        // The default timescale (600) can't hold 1001/60000 s frames: times get rounded, Resolve
+        // sees an uneven rate and refuses the proxy. Write in the frame rate's own timescale.
+        writer.movieTimeScale = step.timescale
         let vIn = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.hevc,
             AVVideoWidthKey: Int(natural.width), AVVideoHeightKey: Int(natural.height),
@@ -104,6 +109,7 @@ public enum Proxy {
         ])
         vIn.expectsMediaDataInRealTime = false
         vIn.transform = try await vTrack.load(.preferredTransform)
+        vIn.mediaTimeScale = step.timescale
         writer.add(vIn)
         var aIn: AVAssetWriterInput?
         if let aTrack {
@@ -118,7 +124,6 @@ public enum Proxy {
         guard writer.startWriting() else { throw writer.error ?? DailiesError("writer failed") }
         writer.startSession(atSourceTime: .zero)
 
-        let step = frameDuration(frameRate)
         var i = 0
         var current: CMSampleBuffer?
         var upcoming = vOut.copyNextSampleBuffer()

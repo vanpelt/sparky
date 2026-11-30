@@ -55,7 +55,7 @@ public enum Probe {
         return Media(duration: duration, frameRate: fps, frames: Int((duration * fps).rounded()),
                      width: Int(size.width), height: Int(size.height), rotation: rotation, codec: codec, log: log,
                      audioTracks: audio, creationDate: created, metadata: md,
-                     timecode: try await Timecode.read(asset))
+                     timecode: try await Timecode.read(asset) ?? Timecode.readMP4(url.path))
     }
 
     static func standardRate(_ r: Double) -> Double {
@@ -90,6 +90,56 @@ public struct Timecode: @unchecked Sendable {
         return Timecode(format: fd, frameNumber: Int32(bigEndian: be))
     }
 
+    /// The timecode track of an MP4 straight from its boxes. AVFoundation doesn't expose the
+    /// `tmcd` track in DJI's MP4s, but Resolve won't link a proxy without the original's timecode.
+    /// Reads box headers, the `moov` and 4 bytes of sample data: cheap on the Drive mount.
+    public static func readMP4(_ path: String) -> Timecode? {
+        guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? fh.close() }
+        let fileSize = (try? fh.seekToEnd()) ?? 0
+        func read(_ off: UInt64, _ n: Int) -> Data? {
+            guard (try? fh.seek(toOffset: off)) != nil, let d = try? fh.read(upToCount: n), d.count == n else { return nil }
+            return d
+        }
+        // Top level: find moov.
+        var off: UInt64 = 0
+        var moov: Data?
+        while off + 8 <= fileSize, let h = read(off, 16) {
+            var size = UInt64(h.be32(0))
+            let type = h.fourCC(4)
+            if size == 1 { size = h.be64(8) } else if size == 0 { size = fileSize - off }
+            guard size >= 8 else { return nil }
+            if type == "moov" { moov = read(off, Int(size)); break }
+            off += size
+        }
+        guard let moov else { return nil }
+        for trak in moov.children(in: 8..<moov.count, named: "trak") {
+            guard let mdia = moov.children(in: trak, named: "mdia").first,
+                  let hdlr = moov.children(in: mdia, named: "hdlr").first,
+                  moov.fourCC(hdlr.lowerBound + 8) == "tmcd",
+                  let minf = moov.children(in: mdia, named: "minf").first,
+                  let stbl = moov.children(in: minf, named: "stbl").first,
+                  let stsd = moov.children(in: stbl, named: "stsd").first else { continue }
+            // stsd: version/flags(4) count(4), then the entry: size(4) 'tmcd'(4) reserved(6)
+            // dataRefIndex(2) reserved(4) flags(4) timescale(4) frameDuration(4) frames(1).
+            let e = stsd.lowerBound + 8
+            guard moov.fourCC(e + 4) == "tmcd" else { continue }
+            let flags = moov.be32(e + 20), timescale = moov.be32(e + 24), frameDuration = moov.be32(e + 28)
+            let quanta = UInt32(moov[e + 32])
+            var chunk: UInt64?
+            if let stco = moov.children(in: stbl, named: "stco").first { chunk = UInt64(moov.be32(stco.lowerBound + 8)) }
+            if let co64 = moov.children(in: stbl, named: "co64").first { chunk = moov.be64(co64.lowerBound + 8) }
+            guard let chunk, let sample = read(chunk, 4) else { continue }
+            var fd: CMTimeCodeFormatDescription?
+            CMTimeCodeFormatDescriptionCreate(allocator: nil, timeCodeFormatType: kCMTimeCodeFormatType_TimeCode32,
+                                              frameDuration: CMTime(value: CMTimeValue(frameDuration), timescale: CMTimeScale(timescale)),
+                                              frameQuanta: quanta, flags: flags, extensions: nil, formatDescriptionOut: &fd)
+            guard let fd else { continue }
+            return Timecode(format: fd, frameNumber: Int32(bitPattern: sample.be32(0)))
+        }
+        return nil
+    }
+
     /// "HH:MM:SS:FF", or with ";" before the frames when drop-frame.
     public var string: String {
         let quanta = Int(CMTimeCodeFormatDescriptionGetFrameQuanta(format))
@@ -104,5 +154,24 @@ public struct Timecode: @unchecked Sendable {
         }
         let ff = n % quanta, s = n / quanta
         return String(format: "%02d:%02d:%02d%@%02d", s / 3600, s / 60 % 60, s % 60, drop ? ";" : ":", ff)
+    }
+}
+
+extension Data {
+    func be32(_ i: Int) -> UInt32 { self[i..<i + 4].reduce(0) { $0 << 8 | UInt32($1) } }
+    func be64(_ i: Int) -> UInt64 { self[i..<i + 8].reduce(0) { $0 << 8 | UInt64($1) } }
+    func fourCC(_ i: Int) -> String { String(decoding: self[i..<i + 4], as: UTF8.self) }
+
+    /// Payload ranges of the child boxes called `type` inside `range` (a container's payload).
+    func children(in range: Range<Int>, named type: String) -> [Range<Int>] {
+        var out: [Range<Int>] = []
+        var i = range.lowerBound
+        while i + 8 <= range.upperBound {
+            let size = Int(be32(i))
+            guard size >= 8, i + size <= range.upperBound else { break }
+            if fourCC(i + 4) == type { out.append((i + 8)..<(i + size)) }
+            i += size
+        }
+        return out
     }
 }

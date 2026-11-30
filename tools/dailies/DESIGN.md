@@ -129,7 +129,7 @@ coverage, estimated from audio (Milestone 4).
 
 | Camera | Proxy | Work |
 |---|---|---|
-| DJI | `.LRF` from Drive, **frame-doubled** | The LRF has half the original's frames (29.97 vs 59.94), so Resolve refuses it as a proxy. Re-time it to the original's rate with duplicated frames (VideoToolbox HEVC, ~6 s and ~50 MB per minute of footage). AVFoundation doesn't expose the timecode track in DJI's MP4s, so the proxy has none; whether Resolve links it without one is still to be confirmed (the M0 test proxy had timecode). Duplicated frames are fine for cutting; renders use the original. No DJI original is downloaded. |
+| DJI | `.LRF` from Drive, **frame-doubled** | The LRF has half the original's frames (29.97 vs 59.94), so Resolve refuses it as a proxy. Re-time it to the original's rate with duplicated frames (VideoToolbox HEVC, ~6 s and ~50 MB per minute of footage). Resolve links it only if it carries the original's timecode **and** is written at the frame rate's own timescale (1/60000, not AVAssetWriter's default 600). AVFoundation doesn't expose the `tmcd` track in DJI's MP4s, so Dailies reads it from the MP4 boxes (M1). Duplicated frames are fine for cutting; renders use the original. No DJI original is downloaded. |
 | Sony | `S03.MP4` from Drive | Copy (frame rate to be checked as for DJI). |
 | iPhone | **made by Dailies** | VideoToolbox → 1920×1080 HEVC Main10, ~15 Mbit/s, **still Apple Log**: `AVVideoLogTransferFunctionKey = AppleLog` (macOS 27) with BT.2020 primaries and matrix, the `LogTransferFunction` attachment on every buffer, the track's rotation (`preferredTransform`) carried over, same frame count and timing, first (stereo) audio track kept. |
 
@@ -211,6 +211,34 @@ Still open: a grade-match check (proxy vs original at render), Sony (S03 frame r
 and whether Resolve features such as Smart Cache, transcription or AI analysis read originals
 (assume they do; keep them off during offline editing).
 
+## M1 results (2026-11-30)
+
+`dailies-cli` and `resolve.py import-shoot` built the 2026-11-29 shoot end to end:
+
+- **Catalogue:** the first full scan probed 57 clips (every DJI day folder plus the iPhone folder) and read 127 MB from
+  Drive. `shoot 2026-11-29` gives 17 clips, 13.7 min, 21.41 GB of originals, and the two scenes
+  (15:59:10–16:11:55, 7 clips; 16:27:30–16:45:42, 10 clips).
+- **iPhone proxies:** 8 in **166 s** including a 16.70 GB download (~800 Mbit/s with the next
+  clip prefetched while the current one transcodes); 425 MB of proxies; every original evicted.
+- **DJI proxies:** 9 in ~50 s from the LRFs (487 MB); no DJI original downloaded.
+- **Resolve:** project "Dailies 2026-11-29" (29.97 fps UHD, DaVinci YRGB Color Managed v2), bins
+  per camera, all 17 proxies linked, input colour **Apple Log** (automatic) and **DJI
+  D-Gamut/D-Log** (set by script; "DJI D-Log" and "DJI D-Log M" are not names Resolve accepts),
+  timeline in shooting order with camera clip colours and one marker per scene. Scrubbing all
+  1642 positions read **0 bytes** more from Drive.
+
+Learned on the way:
+
+- iPhone ProRes is **30 fps** in Resolve (not 29.97); `nominalFrameRate` is right,
+  `minFrameDuration` is not.
+- A 59.94 proxy needs the frame rate's own timescale **and** the original's timecode before
+  `LinkProxyMedia` accepts it. Neither alone was enough.
+- `SaveProject` on Resolve's empty "Untitled Project" opens a modal naming dialog that blocks
+  the script; `import-shoot` now leaves that project unsaved.
+- Import before proxies exist and Resolve reads the originals (373 MB of DJI originals while
+  their proxies were broken). Make proxies first; `import-shoot` warns about any clip without one.
+- Originals Resolve has open can't be evicted (`EBUSY`); evict before importing.
+
 ## Google Drive API (later)
 
 v1 needs only the mount. The Drive API is for what the mount can't do:
@@ -245,7 +273,9 @@ Two uses, neither needed for v1:
 iPhone proxies via whole-file download → VideoToolbox → evict; DJI proxies by frame-doubling the
 LRF.
 
-**M1 — catalog + manifest.** `dailies-cli scan` and `scenes` reproduce the 2026-11-29 table and
+**M1 — catalog + manifest. Done 2026-11-30**, see M1 results.
+
+**M1 as planned:** `dailies-cli scan` and `scenes` reproduce the 2026-11-29 table and
 its two scenes. `dailies-cli proxy` makes all eight iPhone proxies.
 `resolve.py import-shoot` builds `Dailies 2026-11-29` in a new project, and the user can play
 and cut it without the originals downloading.
