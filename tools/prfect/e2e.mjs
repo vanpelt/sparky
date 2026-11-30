@@ -160,6 +160,8 @@ console.log("3b. trusted device: prfect login, then prfect download through this
   }
   await click("Approve with passkey");
   ok((await login.exited) === 0 && login.stdout.includes("enrolled"), "approving with a passkey enrolled the device: " + login.stdout.split("\n")[0]);
+  await waitOut(login, /rotation hand-off key/, "login's hand-off note"); // stderr can land after "exit"
+  ok(login.stderr.includes("got this device's rotation hand-off key"), "login fetched the device's rotation hand-off key from the tab that approved it" + (login.stderr.includes("got this") ? "" : ": " + login.stderr.slice(-400)));
   await waitFor(`document.querySelector('#devices').textContent.includes('software key')`, "device listed");
   ok(true, "device listed under Trusted devices");
   await shot("devices", "#devices");
@@ -492,6 +494,138 @@ ok(true, "recovery code (typed lowercase) unlocks the vault");
 console.log("7. last-slot guard");
 const del = await js(`fetch('/api/me').then(r=>r.json()).then(async me=>{ let last; for (const c of me.credentials){ const r=await fetch('/api/credentials/'+c.id,{method:'DELETE'}); last=[r.status, await r.json()]; } return last; })`);
 ok(del[0] === 200, "deleting passkeys while a recovery slot remains is allowed");
+
+console.log("9. rotation: PRF salt, account key, re-sealing, and devices and tokens following");
+{
+  const env = { ...process.env, HOME: join(tmp, "home"), PRFECT_KEYSTORE: "file" };
+  const restartServer = async (...extra) => {
+    const old = procs[0];
+    const gone = new Promise((r) => old.on("exit", r));
+    old.kill();
+    await gone;
+    const start = () => (procs[0] = spawn(BIN, ["serve", "-addr", `:${PORT}`, "-db", join(tmp, "e2e.db"), ...extra], { stdio: "ignore" }));
+    start();
+    for (let i = 0; ; i++) {
+      try { if ((await fetch(ORIGIN + "/healthz")).ok) break; } catch {}
+      if (i > 300) throw new Error("server didn't restart");
+      if (procs[0].exitCode !== null) start(); // the port wasn't free yet
+      await sleep(100);
+    }
+  };
+  const me = () => js(`fetch('/api/me').then(r => r.json())`);
+  const run9 = (args) => {
+    const p = spawn(BIN, args, { env });
+    const r = { out: "" };
+    p.stdout.on("data", (d) => (r.out += d));
+    p.stderr.on("data", (d) => (r.out += d));
+    r.exited = new Promise((res) => p.on("exit", res));
+    return r;
+  };
+
+  // A passkey made while the server is on salt v1...
+  await restartServer("--prf-salt-version", "1");
+  const third = await cdp("WebAuthn.addVirtualAuthenticator", { options: {
+    protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true,
+    hasUserVerification: true, isUserVerified: true, hasPrf: true, automaticPresenceSimulation: true,
+  } });
+  await js(`document.querySelector('#addkey-label').value='salt-v1'; document.querySelector('#form-addkey button').click()`);
+  await waitFor(`document.querySelector('#creds').textContent.includes('salt-v1')`, "v1 passkey", 10000);
+  ok((await me()).credentials.find((c) => c.label === "salt-v1").saltVersion === 1, "a passkey added on salt v1 records v1");
+  // ...unlocks after the move to v2: both salts in one ceremony, and the slot is re-wrapped.
+  await restartServer();
+  await js(`document.querySelector('#btn-signout').click()`);
+  await waitFor(`!document.querySelector('#signed-out').hidden`, "signed out");
+  await js(`document.querySelector('#btn-signin').click()`);
+  await waitFor(`document.querySelector('#lock-pill')?.textContent==='unlocked'`, "unlocked with a v1 slot", 10000);
+  ok((await trace()).includes("re-wrapped under salt v2"), "the virtual authenticator returns PRF first and second; the v1 slot was re-wrapped in the same ceremony");
+  ok((await me()).credentials.find((c) => c.label === "salt-v1").saltVersion === 2, "the server now records salt v2 for it");
+  await js(`document.querySelector('#btn-lock').click()`);
+  await waitFor(`document.querySelector('#lock-pill').textContent==='locked'`, "locked");
+  await js(`document.querySelector('#btn-unlock').click()`);
+  await waitFor(`document.querySelector('#lock-pill').textContent==='unlocked'`, "unlocked on v2 alone");
+  ok(!(await trace()).split("\n").slice(-3).join(" ").includes("re-wrapped"), "the next unlock needs only the v2 salt");
+
+  // Rotate the account key.
+  const fp0 = (await me()).fingerprint;
+  await waitFor(`document.querySelector('#btn-rotate-key') && !document.querySelector('#btn-rotate-key').disabled`, "Rotate now button");
+  await js(`document.querySelector('#btn-rotate-key').click()`);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('every item you already have still opens')`, "rotate confirmation");
+  await shot("rotate-confirm");
+  await js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent === 'Rotate now').click()`);
+  await waitFor(`document.querySelector('#fp')?.textContent && document.querySelector('#fp').textContent !== ${JSON.stringify(fp0)}`, "new fingerprint", 10000);
+  const m1 = await me();
+  ok(m1.account.keys.length >= 2 && m1.account.keys.filter((k) => k.retired).length >= 1 && m1.rotations.at(-1).followers >= 2,
+    `rotated: ${fp0} retired, ${m1.fingerprint} is the default, with a hand-off for ${m1.rotations.at(-1).followers} devices/tokens`);
+  await openItem("note.txt");
+  await waitFor(`document.querySelector('#preview pre')?.textContent.includes('secret browser note')`, "old item after rotation");
+  ok(true, "an item sealed to the old key still opens");
+  await shot("account-key", "#account-key");
+
+  // The upload token follows, verifying the statement with its hand-off key (and the old --pin still works).
+  const up = execFileSync(BIN, ["upload", "--server", ORIGIN, "--token", token, "--pin", pin, "/etc/hosts"], { encoding: "utf8", env, stdio: ["ignore", "pipe", "pipe"] });
+  ok(/sealed hosts/.test(up), "ingest with the old token and old --pin still works after the rotation");
+  const pins = JSON.parse(readFileSync(join(tmp, "home", "Library", "Application Support", "prfect", "pins.json"), "utf8"));
+  ok(Object.values(pins).includes(m1.fingerprint), "and it re-pinned the new key");
+
+  // The trusted device follows too, and still downloads.
+  const dest = join(tmp, "after-rotation");
+  mkdirSync(dest);
+  const dl = spawn(BIN, ["download", "--server", ORIGIN, "--browser=false", "--dir", dest, "1"], { env });
+  let dlErr = "";
+  dl.stderr.on("data", (d) => (dlErr += d));
+  dl.stdout.on("data", (d) => (dlErr += d));
+  const dlDone = new Promise((r) => dl.on("exit", r));
+  for (let i = 0; i < 80 && dl.exitCode === null; i++) { // past the trust window, it asks again
+    if (await js(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('note.txt')`)) {
+      await js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent.startsWith('Allow once')).click()`);
+    }
+    await sleep(100);
+  }
+  ok((await dlDone) === 0 && readFileSync(join(dest, "note.txt"), "utf8") === "secret browser note", "the trusted device still downloads after the rotation");
+  ok(/followed a key rotation|re-pinned the new account key/.test(dlErr), "it followed the rotation without a re-login: " + (dlErr.match(/(followed|re-pinned)[^\n]*/) || [""])[0]);
+
+  // Re-seal older items to the new key.
+  await js(`location.reload()`);
+  await waitFor(`document.querySelector('#btn-reseal')`, "Re-seal button", 15000);
+  const label = await js(`document.querySelector('#btn-reseal').textContent`);
+  ok(/Re-seal \d+ older item/.test(label), `the vault offers: ${label}`);
+  await js(`document.querySelector('#btn-reseal').click()`);
+  await waitFor(`document.querySelector('#reseal-progress')?.textContent.includes('Nothing needs a retired key')`, "re-seal done", 30000);
+  ok(/Re-sealed [1-9]\d* item/.test(await trace()), "re-sealed: " + (await trace()).match(/Re-sealed[^\n]*/)[0]);
+  const after = await js(`fetch('/api/blobs').then(r => r.json()).then(l => l.map(b => b.id))`);
+  ok(after.length >= 2, "items remain after re-sealing");
+  await openItem("note.txt");
+  await waitFor(`document.querySelector('#preview pre')?.textContent.includes('secret browser note')`, "re-sealed item opens");
+  ok(await js(`!!document.querySelector('#account-key button[title="Nothing needs this key any more"]')`), "once nothing needs the retired key, the vault offers to delete it (kept by default)");
+  const dest2 = join(tmp, "after-reseal");
+  mkdirSync(dest2);
+  const dl2 = spawn(BIN, ["download", "--server", ORIGIN, "--browser=false", "--dir", dest2, "1"], { env });
+  const dl2Done = new Promise((r) => dl2.on("exit", r));
+  for (let i = 0; i < 80 && dl2.exitCode === null; i++) {
+    if (await js(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('note.txt')`)) {
+      await js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent.startsWith('Allow once')).click()`);
+    }
+    await sleep(100);
+  }
+  ok((await dl2Done) === 0 && readFileSync(join(dest2, "note.txt"), "utf8") === "secret browser note", "and downloads the re-sealed item");
+
+  // A device with no hand-off key (enrolled before they existed) confirms the new key through the tab instead.
+  const devPath = join(tmp, "home", "Library", "Application Support", "prfect", "devices.json");
+  const devs = JSON.parse(readFileSync(devPath, "utf8"));
+  for (const d of Object.values(devs)) delete d.follow;
+  writeFileSync(devPath, JSON.stringify(devs));
+  const fp1 = (await me()).fingerprint;
+  await js(`document.querySelector('#btn-rotate-key').click()`);
+  await waitFor(`document.querySelector('#modal').open`, "second rotate confirmation");
+  await js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent === 'Rotate now').click()`);
+  await waitFor(`document.querySelector('#fp')?.textContent !== ${JSON.stringify(fp1)}`, "second rotation", 10000);
+  const upDev = run9(["upload", "--server", ORIGIN, "/etc/hosts"]);
+  const upCode = await upDev.exited;
+  ok(upCode === 0 && /re-pinned the new account key/.test(upDev.out) && /sealed hosts/.test(upDev.out),
+    "a device without a hand-off key re-pins through the tab (which proved the old key) and uploads: " + (upDev.out.match(/re-pinned[^\n]*/) || [upDev.out.slice(-300)])[0]);
+  ok(Object.values(JSON.parse(readFileSync(devPath, "utf8")))[0].follow, "and it got a hand-off key for next time");
+  await cdp("WebAuthn.removeVirtualAuthenticator", { authenticatorId: third.authenticatorId });
+}
 
 console.log("8. lockdown: security headers, and nothing the CSP blocked");
 const hdrs = await js(`fetch('/').then(r => Object.fromEntries(['content-security-policy','x-frame-options','cross-origin-opener-policy','x-content-type-options'].map(h => [h, r.headers.get(h)])))`);
