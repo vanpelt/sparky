@@ -1,5 +1,5 @@
 # Deploy prfect to Cloudflare (prfect.cvp.sh) when it changes on main.
-# See tools/prfect/DEPLOY.md.
+# See tools/prfect/docs/DEPLOY.md.
 #
 #   pull request touching prfect  -> tests + a dry-run deploy, no secrets
 #   push to main touching prfect  -> tests, deploy, then wait for the new build

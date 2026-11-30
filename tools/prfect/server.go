@@ -93,6 +93,7 @@ func (s *Server) Routes() http.Handler {
 
 	mux.HandleFunc("GET /api/me", s.authed(s.me))
 	mux.HandleFunc("POST /api/setup", s.authed(s.setup))
+	mux.HandleFunc("POST /api/account/keys", s.authed(s.addAccountKey))
 	mux.HandleFunc("POST /api/slots", s.authed(s.addSlot))
 	mux.HandleFunc("POST /api/recovery", s.authed(s.rotateRecovery))
 	mux.HandleFunc("DELETE /api/credentials/{id}", s.authed(s.deleteCredential))
@@ -344,17 +345,21 @@ func (s *Server) loginBegin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ceremony": s.putCeremony(&ceremony{data: *data}), "options": assertion})
 }
 
+// accountKeys is "account" in /api/me, login and recovery. Suite, PublicKey
+// and WrappedPriv are the default write key (the users mirror); Keys is the
+// whole keyring, active first and then retired, newest first.
 type accountKeys struct {
-	Suite       byte `json:"suite"` // which box suite the key belongs to; seal with this one
-	PublicKey   b64  `json:"publicKey"`
-	WrappedPriv b64  `json:"wrappedPriv"`
+	Suite       byte         `json:"suite"` // the default suite; seal with this one unless told otherwise
+	PublicKey   b64          `json:"publicKey"`
+	WrappedPriv b64          `json:"wrappedPriv"`
+	Keys        []AccountKey `json:"keys"`
 }
 
 func account(u *User) *accountKeys {
 	if u.AccountPub == nil {
 		return nil
 	}
-	return &accountKeys{u.AccountSuite, u.AccountPub, u.WrappedPriv}
+	return &accountKeys{u.AccountSuite, u.AccountPub, u.WrappedPriv, u.Keys}
 }
 
 func (s *Server) loginFinish(w http.ResponseWriter, r *http.Request) {
@@ -471,7 +476,7 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request, u *User) {
 		fail(w, 400, err.Error())
 		return
 	}
-	if _, err := suite.PublicKey(req.PublicKey); err != nil || len(req.Slot) != 40 || len(req.RecoverySlot) != 40 || len(req.RecoveryAuth) != 32 {
+	if _, err := suite.PublicKey(req.PublicKey); err != nil || len(req.WrappedPriv) < minWrappedPriv || len(req.Slot) != 40 || len(req.RecoverySlot) != 40 || len(req.RecoveryAuth) != 32 {
 		fail(w, 400, "malformed keys")
 		return
 	}
@@ -485,6 +490,41 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request, u *User) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"fingerprint": fingerprint(req.PublicKey)})
+}
+
+// minWrappedPriv: an AES-GCM iv (12) and tag (16) around at least one byte.
+const minWrappedPriv = 12 + 16 + 1
+
+// addAccountKey adds a key pair to the keyring (key rotation, or a key for
+// another suite). It retires that suite's active key, and with makeDefault
+// (or when the suite already is the default) makes it the default write key.
+// Like the other session POSTs it relies on the SameSite=Strict cookie.
+func (s *Server) addAccountKey(w http.ResponseWriter, r *http.Request, u *User) {
+	var req struct {
+		Suite       byte `json:"suite"`
+		Pub         b64  `json:"pub"`
+		WrappedPriv b64  `json:"wrappedPriv"`
+		MakeDefault bool `json:"makeDefault"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		fail(w, 400, "bad request")
+		return
+	}
+	suite, err := suiteByID(req.Suite)
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	if _, err := suite.PublicKey(req.Pub); err != nil || len(req.WrappedPriv) < minWrappedPriv {
+		fail(w, 400, "malformed keys")
+		return
+	}
+	kid, err := s.store.AddAccountKey(u.ID, suite.ID, req.Pub, req.WrappedPriv, req.MakeDefault)
+	if err != nil {
+		fail(w, 409, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"kid": kid, "fingerprint": fingerprint(req.Pub)})
 }
 
 func (s *Server) addSlot(w http.ResponseWriter, r *http.Request, u *User) {
@@ -559,8 +599,42 @@ func (s *Server) pubkey(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "account has no key yet")
 		return
 	}
+	// suite/publicKey: the default write key (what pins are taken on). keys: the
+	// active keys, one per suite, so a writer can choose a suite the account has.
+	type pubKey struct {
+		KID   int64 `json:"kid"`
+		Suite byte  `json:"suite"`
+		Pub   b64   `json:"pub"`
+	}
+	keys := []pubKey{}
+	for _, k := range u.Keys {
+		if k.Retired == nil {
+			keys = append(keys, pubKey{k.KID, k.Suite, k.Pub})
+		}
+	}
 	writeJSON(w, 200, map[string]any{"user": u.Name, "suite": u.AccountSuite,
-		"publicKey": b64(u.AccountPub), "fingerprint": fingerprint(u.AccountPub)})
+		"publicKey": b64(u.AccountPub), "fingerprint": fingerprint(u.AccountPub), "keys": keys})
+}
+
+// writeSuite is the suite of a box (or label) that u may store: one the
+// account has an ACTIVE key for. Retired keys only open old boxes. This also
+// refuses a client too old to know the account moved to a new suite.
+func writeSuite(u *User, first byte) (*BoxSuite, error) {
+	suite, err := suiteByID(first)
+	if err != nil || u.ActiveKey(first) == nil {
+		return nil, fmt.Errorf("not a sealed box for this account (want suite %s)", activeSuites(u))
+	}
+	return suite, nil
+}
+
+func activeSuites(u *User) string {
+	var out []string
+	for _, k := range u.Keys {
+		if k.Retired == nil {
+			out = append(out, strconv.Itoa(int(k.Suite)))
+		}
+	}
+	return strings.Join(out, " or ")
 }
 
 const maxBlob = 64 << 20
@@ -602,19 +676,24 @@ func (s *Server) storeBox(w http.ResponseWriter, r *http.Request, u *User) (key 
 		fail(w, 409, "account has no key yet")
 		return
 	}
-	// A box must be sealed with the suite of the account's current key. That
-	// also refuses a client too old to know the account moved to a new suite.
-	suite, err := suiteByID(u.AccountSuite)
-	if err != nil {
-		fail(w, 500, err.Error())
-		return
-	}
+	// A box must be sealed to a suite the account has an active key for, and
+	// be at least that suite's minimum size.
 	body := bufio.NewReader(http.MaxBytesReader(w, r.Body, size))
-	if head, err := body.Peek(suite.MinBox()); err != nil || head[0] != suite.ID {
-		fail(w, 400, fmt.Sprintf("not a sealed box for this account (want suite %d)", suite.ID))
+	first, err := body.Peek(1)
+	if err != nil {
+		fail(w, 400, "empty box")
 		return
 	}
-	if label, err = parseLabel(suite, r.Header.Get("X-Prfect-Label")); err != nil {
+	suite, err := writeSuite(u, first[0])
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	if _, err := body.Peek(suite.MinBox()); err != nil {
+		fail(w, 400, "short box")
+		return
+	}
+	if label, err = parseLabel(u, r.Header.Get("X-Prfect-Label")); err != nil {
 		fail(w, 400, err.Error())
 		return
 	}
@@ -672,14 +751,19 @@ func (s *Server) replaceBlob(w http.ResponseWriter, r *http.Request, u *User) {
 const maxLabel = 4 << 10
 
 // parseLabel checks an item's sealed label: base64url, small, and a box for
-// the account's suite. The server can't read it, only check its shape.
-func parseLabel(suite *BoxSuite, v string) ([]byte, error) {
+// a suite the account has an active key for (the same rule as the item). The
+// server can't read it, only check its shape.
+func parseLabel(u *User, v string) ([]byte, error) {
 	if v == "" {
 		return nil, nil
 	}
 	b, err := unb64u(v)
-	if err != nil || len(b) > maxLabel || len(b) < suite.MinBox() || b[0] != suite.ID {
-		return nil, errors.New("label must be a small sealed box for this account")
+	bad := errors.New("label must be a small sealed box for this account")
+	if err != nil || len(b) == 0 || len(b) > maxLabel {
+		return nil, bad
+	}
+	if suite, err := writeSuite(u, b[0]); err != nil || len(b) < suite.MinBox() {
+		return nil, bad
 	}
 	return b, nil
 }
@@ -690,12 +774,11 @@ func (s *Server) relabelBlob(w http.ResponseWriter, r *http.Request, u *User) {
 	var req struct {
 		Label string `json:"label"`
 	}
-	suite, err := suiteByID(u.AccountSuite)
-	if err != nil || readJSON(r, &req) != nil {
+	if readJSON(r, &req) != nil {
 		fail(w, 400, "bad request")
 		return
 	}
-	label, err := parseLabel(suite, req.Label)
+	label, err := parseLabel(u, req.Label)
 	if err != nil || label == nil {
 		fail(w, 400, "label must be a small sealed box for this account")
 		return

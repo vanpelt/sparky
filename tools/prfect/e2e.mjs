@@ -2,26 +2,29 @@
 //   go build -o /tmp/prfect . && node e2e.mjs /tmp/prfect
 // E2E_SHOTS=dir saves screenshots of key screens; add E2E_WIDTH=390 to see them at phone size.
 // Starts its own server (temp DB, :8799) and Chrome (:9333), and cleans up after.
+// E2E_PORT and E2E_CHROME_PORT pick other ports, to run beside a server already on them.
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-const ORIGIN = "http://localhost:8799";
+const PORT = process.env.E2E_PORT || "8799";
+const CDP = process.env.E2E_CHROME_PORT || "9333";
+const ORIGIN = `http://localhost:${PORT}`;
 const BIN = process.argv[2];
 if (!BIN) { console.error("usage: node e2e.mjs path/to/prfect-binary"); process.exit(2); }
 const CHROME = process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const tmp = mkdtempSync(join(tmpdir(), "prfect-e2e-"));
 const procs = [
-  spawn(BIN, ["serve", "-addr", ":8799", "-db", join(tmp, "e2e.db")], { stdio: "ignore" }),
-  spawn(CHROME, ["--headless=new", "--remote-debugging-port=9333", `--user-data-dir=${join(tmp, "chrome")}`, "--no-first-run", "about:blank"], { stdio: "ignore" }),
+  spawn(BIN, ["serve", "-addr", `:${PORT}`, "-db", join(tmp, "e2e.db")], { stdio: "ignore" }),
+  spawn(CHROME, ["--headless=new", `--remote-debugging-port=${CDP}`, `--user-data-dir=${join(tmp, "chrome")}`, "--no-first-run", "about:blank"], { stdio: "ignore" }),
 ];
 const cleanup = () => { procs.forEach((p) => p.kill()); try { rmSync(tmp, { recursive: true, force: true }); } catch {} };
 process.on("exit", cleanup);
 for (let i = 0; ; i++) {
-  try { await fetch("http://localhost:9333/json/version"); await fetch(ORIGIN); break; }
+  try { await fetch(`http://localhost:${CDP}/json/version`); await fetch(ORIGIN); break; }
   catch { if (i > 50) throw new Error("server/chrome didn't start"); await new Promise((r) => setTimeout(r, 200)); }
 }
-const tab = await (await fetch(`http://localhost:9333/json/new?${ORIGIN}`, { method: "PUT" })).json();
+const tab = await (await fetch(`http://localhost:${CDP}/json/new?${ORIGIN}`, { method: "PUT" })).json();
 const ws = new WebSocket(tab.webSocketDebuggerUrl);
 await new Promise((r) => (ws.onopen = r));
 let id = 0;

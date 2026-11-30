@@ -22,7 +22,9 @@ const h = (tag, attrs = {}, ...kids) => {
 };
 
 const state = {
-  me: null, amk: null, priv: null, pub: null,
+  me: null, amk: null,
+  priv: null, pub: null, // the default write key: what devices and ingest pin, and what the pairing handshake proves
+  ring: null,            // the whole keyring, opened: [{ kid, suite, pub, priv, retired }] in C.keyOrder (crypto.js)
   openId: null, openUrls: [], // what the preview is showing, so Close/Lock can drop it
   dbEdit: null, // the open database: { b, db, title, name, version, saved (mark), table }
   macKey: null,      // HMAC key from the master key: vouches for trusted devices
@@ -101,7 +103,7 @@ async function createAccount(username) {
     recoverySlot: b64u.encode(recoverySlot), recoveryAuth: b64u.encode(rk.auth),
   });
   trace("Uploaded: public key, wrapped private key, two wrapped slots. No secrets.");
-  await adopt(username, acct.amk, acct.privateKey, acct.pub);
+  await adopt(username, acct.amk, newRing(acct));
   await showRecoveryCode(code, "Save your recovery code");
 }
 
@@ -156,8 +158,7 @@ async function finishUnlock(res) {
   if (!res.slot) throw new Error(`“${res.label}” is registered but holds no key slot. Unlock with another method and re-add it.`);
   const amk = await C.unwrapAMK(b64u.decode(res.slot), await C.kekFromPRF(res.prf));
   trace("Master key unwrapped with the passkey's PRF", "key");
-  const pub = b64u.decode(res.account.publicKey);
-  await adopt(res.user, amk, await C.openAccount(amk, b64u.decode(res.account.wrappedPriv), res.account.suite), pub);
+  await adopt(res.user, amk, await openRing(amk, res.account));
 }
 
 async function finishSetup(res) {
@@ -169,7 +170,7 @@ async function finishSetup(res) {
     slot: b64u.encode(await C.wrapAMK(acct.amk, await C.kekFromPRF(res.prf))),
     recoverySlot: b64u.encode(await C.wrapAMK(acct.amk, rk.kek)), recoveryAuth: b64u.encode(rk.auth),
   });
-  await adopt(res.user, acct.amk, acct.privateKey, acct.pub);
+  await adopt(res.user, acct.amk, newRing(acct));
   await showRecoveryCode(code, "Save your recovery code");
 }
 
@@ -178,19 +179,50 @@ async function recoverWithCode(username, code) {
   const res = await send("POST", "/api/recover", { username, auth: b64u.encode(rk.auth) });
   const amk = await C.unwrapAMK(b64u.decode(res.slot), rk.kek);
   trace("Master key unwrapped with the recovery code", "key");
-  const pub = b64u.decode(res.account.publicKey);
-  await adopt(res.user, amk, await C.openAccount(amk, b64u.decode(res.account.wrappedPriv), res.account.suite), pub);
+  await adopt(res.user, amk, await openRing(amk, res.account));
   toast("Recovered. Add a new passkey, then rotate your recovery code.");
 }
 
-/** Hold the AMK in memory; cache the non-extractable private key for this device. */
-async function adopt(user, amk, priv, pub) {
-  state.amk = amk; state.priv = priv; state.pub = pub;
+/** A brand-new account's keyring: kid 1, which /api/setup also writes. */
+const newRing = (acct) => ({ ring: [{ kid: 1, suite: acct.suite, pub: acct.pub, priv: acct.privateKey, retired: null }], pub: acct.pub });
+
+/** Open every keyring private key with the AMK. account.keys is absent from servers older than the keyring. */
+async function openRing(amk, account) {
+  const pub = b64u.decode(account.publicKey);
+  const keys = account.keys?.length ? account.keys
+    : [{ kid: 1, suite: account.suite, pub: account.publicKey, wrappedPriv: account.wrappedPriv, retired: null }];
+  const ring = await C.openKeyring(amk, keys, pub);
+  if (ring.length > 1) trace(`Opened ${ring.length} account keys (${ring.filter((k) => k.retired).length} retired, kept for older items)`, "key");
+  return { ring, pub };
+}
+
+/** Hold the AMK in memory; cache the non-extractable private keys for this device. */
+async function adopt(user, amk, { ring, pub }) {
+  const def = C.ringKey(ring, pub);
+  state.amk = amk; state.ring = ring; state.priv = def.priv; state.pub = def.pub;
   state.macKey = await C.deviceMacKey(amk);
-  await C.cache.put(user, { priv, pub, macKey: state.macKey });
+  // priv/pub: the default key, as caches before the keyring held it. ring: every key.
+  await C.cache.put(user, { priv: def.priv, pub: def.pub, ring, macKey: state.macKey });
   localStorage.setItem("prfect.lastUser", user);
-  trace("Private key (and the device-check key) cached in IndexedDB as non-extractable CryptoKeys");
+  trace(`Private key${ring.length > 1 ? "s" : ""} (and the device-check key) cached in IndexedDB as non-extractable CryptoKeys`);
   await refresh();
+}
+
+/**
+ * The cached keyring, checked against what the server lists now. Caches from
+ * before the keyring hold one key. If the default key isn't in the cache (it
+ * was rotated on another device), the cache is stale: unlock again.
+ */
+function restoreRing(c, account) {
+  const legacyKid = account?.keys?.find((k) => k.pub === account.publicKey)?.kid ?? 1;
+  let ring = c.ring || [{ kid: legacyKid, suite: account?.suite ?? C.DEFAULT_SUITE, pub: c.pub, priv: c.priv, retired: null }];
+  if (account?.keys) {
+    // The server is the record of which keys are retired; the cache only holds the private halves.
+    const retired = new Map(account.keys.map((k) => [k.kid, k.retired ?? null]));
+    ring = ring.map((k) => ({ ...k, retired: retired.has(k.kid) ? retired.get(k.kid) : k.retired }));
+  }
+  if (account && !C.ringKey(ring, b64u.decode(account.publicKey))) return null;
+  return C.keyOrder(ring);
 }
 
 async function addPasskey(label) {
@@ -227,7 +259,7 @@ async function rotateRecovery() {
 async function lock() {
   if (!(await leaveDatabase("lock"))) return;
   if (state.me) await C.cache.del(state.me.user);
-  state.amk = state.priv = state.macKey = null;
+  state.amk = state.priv = state.pub = state.ring = state.macKey = null;
   closePreview();
   for (const pair of [...state.pairs.values()]) await endPairing(pair, "tab locked");
   trace("Locked: dropped master key from memory and the private key from IndexedDB");
@@ -330,7 +362,7 @@ async function upload(items) {
 const labels = new Map();
 async function labelOf(b) {
   if (!b.label || !state.priv) return null;
-  if (!labels.has(b.label)) labels.set(b.label, await C.openLabel(state.priv, state.pub, b64u.decode(b.label)).catch(() => null));
+  if (!labels.has(b.label)) labels.set(b.label, await C.openLabelAny(state.ring, b64u.decode(b.label)).catch(() => null));
   return labels.get(b.label);
 }
 
@@ -365,7 +397,7 @@ async function openBlob(b) {
   const resp = await fetch(`/api/blobs/${b.id}`);
   const version = Number(resp.headers.get("X-Prfect-Version") || 1);
   const box = await resp.arrayBuffer();
-  const { meta, content } = await C.open(state.priv, state.pub, box);
+  const { meta, content } = await C.openAny(state.ring, box);
   const label = await labelOf(b);
   const title = label?.title || meta.name;
   trace(`Opened #${b.id} (${title}) locally`, "key");
@@ -992,7 +1024,7 @@ async function refreshRuns() {
     let rep = null;
     if (state.priv) {
       if (!runReports.has(x.sealed)) {
-        runReports.set(x.sealed, await C.open(state.priv, state.pub, b64u.decode(x.sealed))
+        runReports.set(x.sealed, await C.openAny(state.ring, b64u.decode(x.sealed))
           .then(({ meta, content }) => (meta.kind === "run" ? JSON.parse(dec.decode(content)) : null)).catch(() => null));
       }
       rep = runReports.get(x.sealed);
@@ -1090,14 +1122,14 @@ async function openForRequest(id) {
   const r = await fetch(`/api/blobs/${id}`);
   if (!r.ok) return { error: "no such item" };
   const box = new Uint8Array(await r.arrayBuffer());
-  try { return { box, ...(await C.open(state.priv, state.pub, box)) }; }
+  try { return { box, ...(await C.openAny(state.ring, box)) }; } // key: the ring entry that opened it
   catch (e) { return { error: e.message }; }
 }
 
 async function pairOpen(pair, id, ttl) {
   const deny = (reason) => { trace(`Denied #${id} to “${pair.device.label}”: ${reason}`, "bad"); return pair.send({ type: "deny", id, reason }); };
   if (!state.priv) return deny("the tab is locked");
-  const { box, meta, content, error } = await openForRequest(id);
+  const { box, meta, content, key, error } = await openForRequest(id);
   if (error) return deny(error);
   if (box[0] === 1) return deny("it's a legacy v1 item: open it in the browser and upload it again");
   const req = { id, name: meta.kind === "folder" ? `📁 ${meta.name} (folder, ${meta.files} files)` : meta.kind === "credential" ? `🔑 ${meta.name}` : meta.kind === CRED_SET_KIND ? `🗝️ ${meta.name}` : meta.name, size: meta.size, status: "asking" };
@@ -1136,7 +1168,8 @@ async function pairOpen(pair, id, ttl) {
     pair.approvedViaSet ??= new Set();
     for (const c of req.creds) pair.approvedViaSet.add(c.id);
   }
-  const { suite, secret } = await C.boxSecret(state.priv, state.pub, box);
+  // The key that opened the box: decapsulating with any other gives a wrong secret, not an error.
+  const { suite, secret } = await C.boxSecret(key.priv, key.pub, box);
   await pair.grant(id);
   await pair.send({ type: "key", id, suite, secret: b64u.encode(secret) });
   trace(`Gave “${pair.device.label}” the secret for #${id} (${meta.name}) only${isCred ? `, ${usableFor(ttl)}` : "; it downloads and decrypts the box itself"}`, "key");
@@ -1221,7 +1254,15 @@ async function refresh() {
 
   if (!state.priv) {
     const c = await C.cache.get(me.user);
-    if (c) { state.priv = c.priv; state.pub = c.pub; state.macKey = c.macKey || null; trace("Restored non-extractable private key from IndexedDB"); }
+    const ring = c && restoreRing(c, me.account);
+    if (ring) {
+      const def = me.account ? C.ringKey(ring, b64u.decode(me.account.publicKey)) : ring[0];
+      state.ring = ring; state.priv = def.priv; state.pub = def.pub; state.macKey = c.macKey || null;
+      trace(`Restored non-extractable private key${ring.length > 1 ? "s" : ""} from IndexedDB`);
+    } else if (c) {
+      trace("This device's cached keys are out of date (the account key changed elsewhere): unlock again", "bad");
+      await C.cache.del(me.user);
+    }
   }
   $("#who-name").textContent = me.user;
   const pill = $("#lock-pill");
@@ -1290,11 +1331,17 @@ const FIELDS = {
   user: {
     name: ["meta", "your username"],
     handle: ["random", "random WebAuthn user id, so your name isn't inside the passkey", 1],
-    account_suite: ["meta", "box format of your account key"],
-    account_pub: ["public", "account public key: anyone may encrypt to it", 1],
-    wrapped_priv: ["sealed", "account private key, AES-GCM under your master key", 1],
+    account_suite: ["meta", "default box suite: what new items are sealed with"],
+    account_pub: ["public", "default account public key (a copy of its account_keys row): anyone may encrypt to it", 1],
+    wrapped_priv: ["sealed", "its private key, AES-GCM under your master key (a copy of its account_keys row)", 1],
     recovery_slot: ["sealed", "master key, wrapped by a key from your recovery code", 1],
     recovery_auth: ["hash", "checks a recovery code without revealing it", 1],
+  },
+  account_keys: {
+    kid: ["meta", "key number, counting up"], suite: ["meta", "box suite of this key"],
+    pub: ["public", "public key: anyone may encrypt to it", 1],
+    wrapped_priv: ["sealed", "private key, AES-GCM under your master key", 1],
+    created_at: ["meta"], retired_at: ["meta", "retired keys only open older items"],
   },
   credentials: {
     label: ["meta"], id: ["random", "credential id", 1],
@@ -1329,7 +1376,7 @@ function cell(table, field, v) {
   const [, , isBytes] = FIELDS[table]?.[field] || [];
   if (isBytes) return bytesCell(v);
   if (typeof v === "boolean") return v ? "yes" : "no";
-  if (field === "createdAt") return ago(v);
+  if ((field === "createdAt" || field === "created_at" || field === "retired_at") && v) return ago(v);
   if (v === "" || v == null) return h("span", { class: "muted" }, "—");
   return String(v);
 }
@@ -1345,7 +1392,7 @@ async function renderServerView() {
       h("td", { class: "f" }, kindDot(kind), " ", f),
       h("td", {}, cell("user", f, rows.user[f])),
       h("td", { class: "note" }, note || "")))))));
-  for (const [table, title] of [["credentials", "credentials"], ["devices", "devices"], ["ingest_tokens", "ingest_tokens"], ["blobs", `blobs`]]) {
+  for (const [table, title] of [["account_keys", "account_keys"], ["credentials", "credentials"], ["devices", "devices"], ["ingest_tokens", "ingest_tokens"], ["blobs", `blobs`]]) {
     const list = rows[table] || [];
     const cols = Object.entries(FIELDS[table]);
     const extra = table === "blobs"
@@ -1359,7 +1406,7 @@ async function renderServerView() {
   }
   sections.push(h("p", { class: "muted", style: "margin-top:14px" }, `Plus ${rows.sessions} active session${rows.sessions === 1 ? "" : "s"} (stored as hashes). Hover a column for what it holds.`));
   $("#server-view").replaceChildren(h("div", { class: "sv" }, ...sections));
-  const n = 1 + rows.credentials.length + rows.devices.length + rows.ingest_tokens.length + rows.blobCount;
+  const n = 1 + (rows.account_keys?.length || 0) + rows.credentials.length + rows.devices.length + rows.ingest_tokens.length + rows.blobCount;
   $("#sv-summary").textContent = `${n} rows · public keys, wrapped keys, hashes and ciphertext. Nothing here can decrypt anything.`;
 }
 

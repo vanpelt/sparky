@@ -1,4 +1,4 @@
-# Signed, notarized prfect CLI builds (tools/prfect/RELEASING.md).
+# Signed, notarized prfect CLI builds (tools/prfect/docs/RELEASING.md).
 #
 #   git tag prfect-v0.1.0 && git push origin prfect-v0.1.0   -> GitHub Release
 #   Actions > prfect release > Run workflow                  -> build artifacts only
@@ -120,7 +120,7 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" dist/*.zip dist/*.tar.gz dist/SHA256SUMS \
             --title "prfect ${{ steps.v.outputs.version }}" \
-            --notes "Experimental, unaudited prototype; use at your own risk. macOS build is Developer ID signed and notarized. See tools/prfect/RELEASING.md."
+            --notes "Experimental, unaudited prototype; use at your own risk. macOS build is Developer ID signed and notarized. See tools/prfect/docs/RELEASING.md."
 
       - name: Clean up the keychain
         if: always() && steps.cert.outputs.keychain != ''

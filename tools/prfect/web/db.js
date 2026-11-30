@@ -3,7 +3,7 @@
 // memory. Nothing is written to OPFS or anywhere else on disk; Save seals a
 // snapshot (sqlite3_js_db_export) back into the vault.
 //
-// Stage 1 of DATABASES.md: whole-file snapshots. Stage 2 would swap Save for
+// Stage 1 of docs/DATABASES.md: whole-file snapshots. Stage 2 would swap Save for
 // encrypted page or changeset segments.
 
 let loading;
