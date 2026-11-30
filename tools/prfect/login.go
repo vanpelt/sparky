@@ -51,6 +51,10 @@ type deviceConfig struct {
 	KeyFile    string `json:"keyFile"`
 	AccountPub string `json:"accountPub"` // pinned when the enrollment was approved
 	Suite      byte   `json:"suite"`
+	// Follow is this device's rotation hand-off key, from the tab over the
+	// pairing channel: it verifies the statements that let the pin follow a
+	// key rotation (follow.go). Empty until the first pairing.
+	Follow string `json:"follow,omitempty"`
 }
 
 func devicesPath() string { return filepath.Join(configDir(), "devices.json") }
@@ -384,6 +388,15 @@ prfect login --touchid`,
 		}
 		pub, _ := unb64u(st.AccountPub)
 		okf("enrolled: this machine is a trusted device of %s %s", st.User, dimStyle.Render("(account key "+fingerprint(pub)+")"))
+		// The tab that approved is still listening: get this device's rotation
+		// hand-off key from it now, so a later key rotation needs no tab
+		// (follow.go). Best effort: the first download gets it otherwise.
+		if link, err := startPairingWith(srv, "prfect login (fetching the rotation hand-off key)", nil, pairOpts{wait: 20 * time.Second, online: true}); err == nil {
+			link.close()
+			notef("%s", dimStyle.Render("got this device's rotation hand-off key from your tab"))
+		} else {
+			notef("%s", dimStyle.Render("no rotation hand-off key yet ("+err.Error()+"); the first `prfect download` fetches it"))
+		}
 		notef("Next: %s or %s", cmdStyle.Render(cmdLine("upload <file>", srv)), cmdStyle.Render(cmdLine("download <id>", srv)))
 	}
 	return c
@@ -442,7 +455,12 @@ func deviceSession(srv string) (*deviceConfig, deviceKey, string, error) {
 		return nil, nil, "", err
 	}
 	if auth.AccountPub != d.AccountPub {
-		return nil, nil, "", errors.New("REFUSING: the server's account key differs from the one pinned at enrollment")
+		// Rotated? Follow it if a statement verifies (follow.go). If not, the
+		// error is an *errPinMoved, returned along with the session, so that a
+		// pairing can confirm the new key with the tab (startPairing).
+		if err := followDevice(srv, d, auth.Token, auth.AccountPub); err != nil {
+			return d, key, auth.Token, err
+		}
 	}
 	return d, key, auth.Token, nil
 }
