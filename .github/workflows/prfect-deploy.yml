@@ -50,7 +50,9 @@ jobs:
         run: npx -y pnpm@10 install --frozen-lockfile
       - name: Type-check the Worker
         working-directory: tools/prfect/cloud
-        run: npx -y -p typescript tsc --noEmit -p .
+        run: |
+          npx -y pnpm@10 run types   # cf workers types -> .cloudflare/types (gitignored)
+          npx -y -p typescript tsc --noEmit -p .
       - name: Dry-run deploy (builds the container image; no credentials)
         working-directory: tools/prfect/cloud
         run: npx -y pnpm@10 exec cf deploy --dry-run
