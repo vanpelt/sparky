@@ -110,6 +110,7 @@ func (s *Server) Routes() http.Handler {
 	s.pairRoutes(mux)
 	s.deviceRoutes(mux)
 	s.rotationRoutes(mux)
+	s.settingsRoutes(mux)
 	s.runRoutes(mux)
 	mux.HandleFunc("GET /install", serveInstall)
 	mux.HandleFunc("GET /install.sh", serveInstall)
@@ -932,18 +933,22 @@ func (s *Server) deleteBlob(w http.ResponseWriter, r *http.Request, u *User) {
 func (s *Server) createToken(w http.ResponseWriter, r *http.Request, u *User) {
 	var req struct {
 		Label string `json:"label"`
-		Days  int    `json:"days"` // 0: never expires (rotation.go)
+		Days  *int   `json:"days"` // absent: 1 year; 0: never expires (rotation.go)
 	}
 	_ = readJSON(r, &req)
 	if strings.TrimSpace(req.Label) == "" {
 		req.Label = "ingest"
 	}
-	if req.Days < 0 || req.Days > 3650 {
+	days := tokenDefaultDays
+	if req.Days != nil {
+		days = *req.Days
+	}
+	if days < 0 || days > 3650 {
 		fail(w, 400, "days must be 0 (never) to 3650")
 		return
 	}
 	tok := "prf_" + randID()
-	if err := s.store.AddTokenTTL(u.ID, strings.TrimSpace(req.Label), tok, time.Duration(req.Days)*24*time.Hour); err != nil {
+	if err := s.store.AddTokenTTL(u.ID, strings.TrimSpace(req.Label), tok, time.Duration(days)*24*time.Hour); err != nil {
 		fail(w, 500, err.Error())
 		return
 	}

@@ -659,6 +659,7 @@ func (s *Store) RawRows(userID int64) (map[string]any, error) {
 		"ingest_tokens": tokens,
 		"blobs":         blobs,
 		"blobCount":     blobCount,
+		"settings":      settingsRow(s, userID), // settings.go: sealed, so only its size means anything
 		"sessions":      sessions,
 	}, nil
 }

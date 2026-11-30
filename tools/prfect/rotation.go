@@ -146,7 +146,7 @@ CREATE TABLE IF NOT EXISTS rotation_macs (
 `
 
 func migrateRotation(db *sql.DB) error {
-	if _, err := db.Exec(rotationSchema); err != nil {
+	if _, err := db.Exec(rotationSchema + settingsSchema); err != nil {
 		return err
 	}
 	for _, c := range [][3]string{
@@ -305,6 +305,10 @@ func (st *Store) DeleteRetiredKey(userID, kid int64) error {
 // ---- upload tokens: expiry and last use ----
 
 var ErrExpired = errors.New("token expired")
+
+// tokenDefaultDays is a new token's lifetime unless the tab picks another
+// (0, "never", stays available for cron jobs that must not lapse).
+const tokenDefaultDays = 365
 
 func tokenID(tok string) string { return strings.ToUpper(hex.EncodeToString(tokenHash(tok)[:6])) }
 
