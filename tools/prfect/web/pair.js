@@ -13,10 +13,14 @@ const concat = (...a) => {
 };
 const ecdh = (raw) => subtle.importKey("raw", raw, { name: "ECDH", namedCurve: "P-256" }, false, []);
 
-/** Parse "#enroll=<id>.<fingerprint>" from `prfect login`. */
+/**
+ * Parse "#enroll=<id>.<fingerprint>[.<secret>]" from `prfect login`. The
+ * secret never reaches the server (it's in the #fragment): the tab MACs the
+ * account key with it, so the device pins the key this vault holds (login.go).
+ */
 export function parseEnrollLink(hash) {
-  const m = /^#enroll=([A-Za-z0-9_-]{16,64})\.([0-9a-f]{20})$/.exec(hash);
-  return m ? { id: m[1], fingerprint: m[2] } : null;
+  const m = /^#enroll=([A-Za-z0-9_-]{16,64})\.([0-9a-f]{20})(?:\.([A-Za-z0-9_-]{22}))?$/.exec(hash);
+  return m ? { id: m[1], fingerprint: m[2], secret: m[3] || null } : null;
 }
 
 /** The CLI's ephemeral key must be signed by the (MAC-checked) device key. */

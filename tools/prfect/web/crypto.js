@@ -439,6 +439,16 @@ export function rotationStatement(oldSuite, oldPub, newSuite, newPub, at) {
     new Uint8Array([newSuite]), u16(newPub.length), newPub, t);
 }
 
+/**
+ * What the approving tab MACs (with the enrollment link's secret) to tell a
+ * new device which account keys to pin. Must match enrollPinMessage in devices.go.
+ */
+export function enrollPinStatement(id, suite, pub, pqPub = new Uint8Array()) {
+  const u16 = (n) => new Uint8Array([n >> 8, n & 255]);
+  return concat(enc.encode(`prfect/v1/enroll-pin\0${id}\0`), new Uint8Array([suite]), u16(pub.length), pub, u16(pqPub.length), pqPub);
+}
+
+/** HMAC-SHA256 under raw key bytes: rotation statements (key = a hand-off key) and enrollment pins (key = the link's secret). */
 export async function rotationMac(fk, statement) {
   const k = await subtle.importKey("raw", fk, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   return new Uint8Array(await subtle.sign("HMAC", k, statement));

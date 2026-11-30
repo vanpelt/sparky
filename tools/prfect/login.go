@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
@@ -346,7 +347,12 @@ prfect login --touchid`,
 			log.Fatal(err)
 		}
 		fp := fingerprint(key.Public()) // computed here, never taken from the server
-		link := fmt.Sprintf("%s/#enroll=%s.%s", srv, started.ID, fp)
+		// The link's #fragment never reaches the server. Its last part is a
+		// secret the approving tab MACs the account key with, so the server
+		// can't hand this device a key of its own to pin (checkEnrollPin).
+		pinSecret := make([]byte, 16)
+		rand.Read(pinSecret)
+		link := fmt.Sprintf("%s/#enroll=%s.%s.%s", srv, started.ID, fp, b64u(pinSecret))
 		where := map[string]string{"secure-enclave": "in the Secure Enclave", "file": "in a software key file"}[key.Storage()]
 		notef("Device key created %s.\n\n  fingerprint  %s\n\nApprove this device in your browser, and check it shows the same fingerprint.", where, boldStyle.Render(spaced(fp)))
 		if *browser && launchBrowser(link) == nil {
@@ -361,6 +367,7 @@ prfect login --touchid`,
 			DeviceID   string `json:"deviceId"`
 			AccountPub string `json:"accountPub"`
 			Suite      byte
+			Pin        *enrollPin `json:"pin"`
 		}
 		for deadline := time.Now().Add(enrollTTL); ; time.Sleep(time.Second) {
 			if time.Now().After(deadline) {
@@ -376,6 +383,11 @@ prfect login --touchid`,
 		if st.Status != "approved" {
 			log.Fatal("denied in the browser")
 		}
+		// Pin what the tab vouched for, never what the server says.
+		pin, err := checkEnrollPin(pinSecret, started.ID, st.AccountPub, st.Pin)
+		if err != nil {
+			log.Fatalf("%v\nNothing was saved. Remove the new device under Trusted devices in your vault.", err)
+		}
 
 		keyPath := filepath.Join(configDir(), "device-"+st.DeviceID[:12]+".key")
 		b, _ := json.Marshal(kf)
@@ -383,12 +395,14 @@ prfect login --touchid`,
 			log.Fatal(err)
 		}
 		devs[srv] = &deviceConfig{ID: st.DeviceID, User: st.User, Label: deviceInfo().Host, Storage: key.Storage(),
-			KeyFile: keyPath, AccountPub: st.AccountPub, Suite: st.Suite}
+			KeyFile: keyPath, AccountPub: b64u(pin.Pub), Suite: pin.Suite, PQPub: b64u(pin.PQPub)}
+		if len(pin.PQPub) == 0 {
+			devs[srv].PQPub = ""
+		}
 		if err := saveDevices(devs); err != nil {
 			log.Fatal(err)
 		}
-		pub, _ := unb64u(st.AccountPub)
-		okf("enrolled: this machine is a trusted device of %s %s", st.User, dimStyle.Render("(account key "+fingerprint(pub)+")"))
+		okf("enrolled: this machine is a trusted device of %s %s", st.User, dimStyle.Render("(account key "+fingerprint(pin.Pub)+", confirmed by your vault tab)"))
 		// The tab that approved is still listening: get this device's rotation
 		// hand-off key from it now, so a later key rotation needs no tab
 		// (follow.go). Best effort: the first download gets it otherwise.
@@ -464,6 +478,39 @@ func deviceSession(srv string) (*deviceConfig, deviceKey, string, error) {
 		}
 	}
 	return d, key, auth.Token, nil
+}
+
+// checkEnrollPin verifies the account keys the approving tab sent for this
+// device to pin: MAC'd with the link's secret, which only the CLI and the tab
+// have (the #fragment never reaches the server). serverPub is what the server
+// reports; it must agree, or one of them is lying, and only the tab can't.
+func checkEnrollPin(secret []byte, id, serverPub string, pin *enrollPin) (*enrollPin, error) {
+	if pin == nil {
+		return nil, errors.New("REFUSING: your vault tab didn't confirm the account key for this device, so the only word for it is the server's.\n" +
+			"Is the server older than this prfect? Update it, or the vault page (reload it), and run prfect login again")
+	}
+	m := hmac.New(sha256.New, secret)
+	m.Write(enrollPinMessage(id, pin.Suite, pin.Pub, pin.PQPub))
+	if !hmac.Equal(m.Sum(nil), pin.MAC) {
+		return nil, errors.New("REFUSING: the account key the server relayed isn't the one your vault tab approved (its MAC doesn't check out). Someone between your tab and this machine changed it")
+	}
+	suite, err := suiteByID(pin.Suite)
+	if err != nil {
+		return nil, fmt.Errorf("%v: the account uses a newer format, so update prfect (prfect upgrade)", err)
+	}
+	if _, err := suite.PublicKey(pin.Pub); err != nil {
+		return nil, err
+	}
+	if len(pin.PQPub) > 0 {
+		if _, err := boxSuites[pqSuite].PublicKey(pin.PQPub); err != nil {
+			return nil, err
+		}
+	}
+	if serverPub != b64u(pin.Pub) {
+		s, _ := unb64u(serverPub)
+		return nil, fmt.Errorf("REFUSING: the server says the account key is %s, but your vault tab holds %s. Don't trust this server", fingerprint(s), fingerprint(pin.Pub))
+	}
+	return pin, nil
 }
 
 func isFile(p string) bool {

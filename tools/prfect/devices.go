@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"math/big"
 	"net/http"
@@ -47,6 +48,27 @@ type enrollment struct {
 	Created int64      `json:"createdAt"`
 	Status  string     `json:"status"` // pending | approved | denied
 	userID  int64
+	pin     *enrollPin // the account keys as the approving tab vouched for them
+}
+
+// enrollPin is the account key the approving tab tells a new device to pin,
+// MAC'd with a secret from the enrollment link's #fragment, which the server
+// never sees (login.go checkEnrollPin). The server only relays it.
+type enrollPin struct {
+	Suite byte `json:"suite"`
+	Pub   b64  `json:"pub"`
+	PQPub b64  `json:"pqPub,omitempty"` // the suite-3 key, if the account has one (pq.go)
+	MAC   b64  `json:"mac"`
+}
+
+// enrollPinMessage is what the MAC covers. Must match crypto.js enrollPinStatement.
+func enrollPinMessage(id string, suite byte, pub, pqPub []byte) []byte {
+	m := []byte("prfect/v1/enroll-pin\x00" + id + "\x00")
+	m = append(m, suite)
+	m = binary.BigEndian.AppendUint16(m, uint16(len(pub)))
+	m = append(m, pub...)
+	m = binary.BigEndian.AppendUint16(m, uint16(len(pqPub)))
+	return append(m, pqPub...)
 }
 
 type devToken struct {
@@ -192,6 +214,9 @@ func (s *Server) enrollStatus(w http.ResponseWriter, r *http.Request) {
 		resp["deviceId"] = e.ID
 		resp["suite"] = u.AccountSuite
 		resp["accountPub"] = b64(u.AccountPub)
+		if e.pin != nil {
+			resp["pin"] = e.pin
+		}
 	}
 	writeJSON(w, 200, resp)
 }
@@ -208,10 +233,11 @@ func (s *Server) enrollGet(w http.ResponseWriter, r *http.Request, u *User) {
 
 func (s *Server) enrollApprove(w http.ResponseWriter, r *http.Request, u *User) {
 	var req struct {
-		Label string `json:"label"`
-		MAC   b64    `json:"mac"`
+		Label string     `json:"label"`
+		MAC   b64        `json:"mac"`
+		Pin   *enrollPin `json:"pin"` // optional; the CLI insists on it (login.go)
 	}
-	if err := readJSON(r, &req); err != nil || len(req.MAC) != 32 {
+	if err := readJSON(r, &req); err != nil || len(req.MAC) != 32 || (req.Pin != nil && (len(req.Pin.MAC) != 32 || len(req.Pin.Pub) > 4096 || len(req.Pin.PQPub) > 4096)) {
 		fail(w, 400, "bad request")
 		return
 	}
@@ -235,7 +261,7 @@ func (s *Server) enrollApprove(w http.ResponseWriter, r *http.Request, u *User) 
 		fail(w, 409, "already "+e.Status)
 		return
 	}
-	e.Status, e.userID = "approved", u.ID
+	e.Status, e.userID, e.pin = "approved", u.ID, req.Pin
 	s.devs.mu.Unlock()
 	dev := &Device{ID: e.ID, UserID: u.ID, Label: req.Label, Pub: e.Pub, Storage: e.Storage, Info: e.Info, MAC: req.MAC}
 	if err := s.store.AddDevice(dev); err != nil {
