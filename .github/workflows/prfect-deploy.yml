@@ -59,6 +59,29 @@ jobs:
         working-directory: tools/prfect/cloud
         run: npx -y pnpm@10 exec cf deploy --dry-run
 
+  # A deploy job waiting for approval already holds the prfect-deploy
+  # concurrency slot, so a newer run couldn't ask for approval until the older
+  # one was approved or rejected: merging three PRs meant three approvals,
+  # oldest first. This job cancels older runs still waiting for approval, so
+  # only the newest commit asks. A run whose deploy was approved and is
+  # running is "in_progress", not "waiting", and is never touched.
+  supersede:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write # cancel this workflow's older runs
+    steps:
+      - name: Cancel older runs still waiting for deploy approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/prfect-deploy.yml/runs?branch=main&status=waiting&per_page=50" \
+            --jq ".workflow_runs[] | select(.run_number < $GITHUB_RUN_NUMBER) | \"\(.id) \(.head_sha[0:7])\"" |
+          while read -r id sha; do
+            echo "superseded: run $id ($sha) was waiting for approval; this run deploys $GITHUB_SHA instead"
+            gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$id/cancel" || echo "::warning::couldn't cancel run $id"
+          done
+
   # No `needs: check`: this job starts with the check, so its approval request
   # shows up right away and can be granted while the check runs. Its first
   # step then waits for the check and stops unless it passed, so nothing
