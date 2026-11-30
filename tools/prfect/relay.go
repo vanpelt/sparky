@@ -45,6 +45,7 @@ type pairSession struct {
 	deviceID string
 	cliPub   b64 // the CLI's ephemeral key, signed by the device key
 	cliSig   b64
+	pinned   b64 // the account key the device pinned, so the tab answers with that key (rotation.go)
 	ip, ua   string
 	created  time.Time
 	claimed  bool
@@ -312,8 +313,11 @@ func (s *Server) pairCreate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Pub b64 `json:"pub"`
 		Sig b64 `json:"sig"`
+		// The account key this device pinned. Only a hint: if the server
+		// changed it, the tab answers with the wrong key and the CLI refuses.
+		Pinned b64 `json:"pinned"`
 	}
-	if err := readJSON(r, &req); err != nil || len(req.Pub) != 65 {
+	if err := readJSON(r, &req); err != nil || len(req.Pub) != 65 || len(req.Pinned) > 4096 {
 		fail(w, 400, "bad request")
 		return
 	}
@@ -327,7 +331,7 @@ func (s *Server) pairCreate(w http.ResponseWriter, r *http.Request) {
 		ua = ua[:160]
 	}
 	p, err := s.pairs.create(t.userID, func(p *pairSession) {
-		p.deviceID, p.cliPub, p.cliSig, p.ip, p.ua = dev.ID, req.Pub, req.Sig, clientIP(r), ua
+		p.deviceID, p.cliPub, p.cliSig, p.pinned, p.ip, p.ua = dev.ID, req.Pub, req.Sig, req.Pinned, clientIP(r), ua
 	})
 	if err != nil {
 		fail(w, 429, err.Error())
@@ -345,7 +349,7 @@ func (s *Server) pairIncoming(w http.ResponseWriter, r *http.Request, u *User) {
 		if err != nil {
 			continue
 		}
-		out = append(out, map[string]any{"id": p.id, "device": dev, "cliPub": p.cliPub, "sig": p.cliSig,
+		out = append(out, map[string]any{"id": p.id, "device": dev, "cliPub": p.cliPub, "sig": p.cliSig, "pinned": p.pinned,
 			"ip": p.ip, "userAgent": p.ua, "createdAt": p.created.Unix(), "sameIP": p.ip == clientIP(r)})
 	}
 	writeJSON(w, 200, out)

@@ -51,7 +51,12 @@ prfect serve --rp-id vault.example.com --origin https://vault.example.com --blob
 	origin := f.String("origin", "", "allowed origins, comma separated (default http://localhost<addr>)")
 	backup := f.Bool("backup-db", false, "copy the database to blob storage, and restore it at boot")
 	ipHeader := f.String("client-ip-header", "", "trust this header for client IPs (only behind a proxy that sets it)")
+	saltVersion := f.Int("prf-salt-version", prfSaltVersion, "PRF salt version for passkey slots; older slots upgrade at their next sign-in (docs/ROTATION.md)")
 	c.Run = func(*cobra.Command, []string) {
+		if _, ok := prfSalts[*saltVersion]; !ok {
+			log.Fatalf("--prf-salt-version: no salt version %d", *saltVersion)
+		}
+		prfSaltVersion = *saltVersion
 		if *origin == "" {
 			*origin = "http://localhost" + *addr
 		}
@@ -158,13 +163,28 @@ prfect upload --token prf_… --pin 3f2a… backup.tar`,
 		}
 		*server = strings.TrimRight(*server, "/")
 		var dev *deviceConfig
+		var followKey []byte
 		if *token == "" {
 			// No token: act as this machine's trusted device (prfect login).
 			d, _, t, err := deviceSession(*server)
+			var moved *errPinMoved
+			if errors.As(err, &moved) {
+				// Rotated, and this device has no hand-off key yet: confirm the
+				// new key with the tab once (follow.go), then carry on.
+				link, perr := startPairing(*server, "prfect upload (confirming a rotated account key)", nil, true)
+				if perr != nil {
+					log.Fatalf("%v\n(%v)", moved, perr)
+				}
+				link.close()
+				d, _, t, err = deviceSession(*server)
+			}
 			if err != nil {
 				log.Fatal(err)
 			}
 			dev, *token = d, t
+		} else {
+			// "prf_….<F>": F is the token's rotation hand-off key, never sent.
+			*token, followKey = splitToken(*token)
 		}
 
 		// 1. Fetch the account public key. This is the only key ingest ever has.
@@ -180,6 +200,7 @@ prfect upload --token prf_… --pin 3f2a… backup.tar`,
 			PublicKey   string        `json:"publicKey"`
 			Fingerprint string        `json:"fingerprint"`
 			Keys        []pubKeyEntry `json:"keys"`
+			Expires     int64         `json:"tokenExpires"`
 			Error       string        `json:"error"`
 		}
 		json.NewDecoder(resp.Body).Decode(&pk)
@@ -205,22 +226,45 @@ prfect upload --token prf_… --pin 3f2a… backup.tar`,
 
 		// 2. Pin it. A malicious server could otherwise swap in its own key and
 		//    read everything ingested from then on.
-		pins := map[string]string{}
+		//    A trusted device pinned at enrollment (and follows rotations in
+		//    deviceSession); a token pins in pins.json and follows here.
+		pins := tokenPins{}
 		if b, err := os.ReadFile(pinPath()); err == nil {
 			json.Unmarshal(b, &pins)
 		}
 		key := *server + "#" + pk.User
-		switch {
-		case *pin != "" && *pin != fp:
-			log.Fatalf("REFUSING: account key %s does not match --pin %s", fp, *pin)
-		case pins[key] != "" && pins[key] != fp:
-			log.Fatalf("REFUSING: account key changed! pinned %s, server now says %s\n(delete it from %s if you rotated on purpose)", pins[key], fp, pinPath())
-		case pins[key] == "":
-			pins[key] = fp
-			os.MkdirAll(filepath.Dir(pinPath()), 0o700)
-			b, _ := json.MarshalIndent(pins, "", "  ")
-			os.WriteFile(pinPath(), b, 0o600)
-			notef("pinned %s's account key %s %s", pk.User, boldStyle.Render(fp), dimStyle.Render("(first use: compare it with the web vault)"))
+		if dev != nil {
+			if pk.PublicKey != dev.AccountPub {
+				log.Fatalf("REFUSING: the server's account key %s isn't the one this device pinned", fp)
+			}
+		} else {
+			first := pins[key] == "" && *pin == ""
+			changed, n, err := checkTokenPin(pins, key, *pin, fp, raw, followKey, func() ([]Rotation, error) {
+				l, err := fetchRotations(*server, *token)
+				if err != nil {
+					return nil, err
+				}
+				return l.Rotations, nil
+			})
+			if err != nil {
+				log.Fatal(err)
+			}
+			if changed {
+				os.MkdirAll(filepath.Dir(pinPath()), 0o700)
+				b, _ := json.MarshalIndent(pins, "", "  ")
+				os.WriteFile(pinPath(), b, 0o600)
+			}
+			switch {
+			case n > 0:
+				okf("followed %s to the new account key %s %s", plural(n, "key rotation"), boldStyle.Render(fp), dimStyle.Render("(statement verified with this token's hand-off key)"))
+			case first:
+				notef("pinned %s's account key %s %s", pk.User, boldStyle.Render(fp), dimStyle.Render("(first use: compare it with the web vault)"))
+			}
+			if pk.Expires > 0 {
+				if left := time.Until(time.Unix(pk.Expires, 0)); left < 14*24*time.Hour {
+					warnf("this upload token expires in %s (%s): make a new one in the vault", left.Round(time.Hour), time.Unix(pk.Expires, 0).Format("2 Jan 2006"))
+				}
+			}
 		}
 
 		// 2b. --pq: seal to the suite-3 key instead, once it's authenticated (pq.go).

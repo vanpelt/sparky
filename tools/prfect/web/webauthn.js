@@ -11,9 +11,11 @@ async function api(path, body) {
   return j;
 }
 
+/** PRF eval: first is the current salt; second, when present, an older one a slot may still use (rotation.go). */
 function prfInput(ext) {
-  const first = ext?.prf?.eval?.first;
-  return first ? { prf: { eval: { first: b64u.decode(first) } } } : {};
+  const { first, second } = ext?.prf?.eval || {};
+  if (!first) return {};
+  return { prf: { eval: second ? { first: b64u.decode(first), second: b64u.decode(second) } : { first: b64u.decode(first) } } };
 }
 
 function creationOptions(o) {
@@ -38,7 +40,8 @@ function requestOptions(o) {
 /** PRF output as Uint8Array, or null. `enabled` tells us whether the authenticator supports it at all. */
 function prfOf(cred) {
   const p = cred.getClientExtensionResults?.().prf;
-  return { enabled: p?.enabled, first: p?.results?.first ? new Uint8Array(p.results.first) : null };
+  return { enabled: p?.enabled, first: p?.results?.first ? new Uint8Array(p.results.first) : null,
+    second: p?.results?.second ? new Uint8Array(p.results.second) : null };
 }
 
 export const NO_PRF = "That passkey provider can't derive keys (no PRF support), so it can't unlock your vault. " +
@@ -75,7 +78,7 @@ export async function register({ username, label }) {
  * don't return PRF results at registration).
  */
 export async function authenticate(credentialId, { username, mediation, signal } = {}) {
-  const { ceremony, options } = await api("/api/login/begin", credentialId ? { credentialId } : username ? { username } : {});
+  const { ceremony, options, prfSaltVersion } = await api("/api/login/begin", credentialId ? { credentialId } : username ? { username } : {});
   const cred = await navigator.credentials.get({ publicKey: requestOptions(options.publicKey), mediation, signal });
   const prf = prfOf(cred);
   const r = cred.response;
@@ -90,7 +93,8 @@ export async function authenticate(credentialId, { username, mediation, signal }
     },
     clientExtensionResults: {}, // deliberately empty: the PRF output is the key
   });
-  return { ...res, prf: prf.first };
+  // prfSecond: the output for the older salt, if one was asked for; prfSaltVersion: the version of prf (first).
+  return { ...res, prf: prf.first, prfSecond: prf.second, prfSaltVersion };
 }
 
 /** Passkey autofill: the browser offers saved passkeys in the username field. */

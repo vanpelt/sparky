@@ -102,6 +102,8 @@ await js(`document.querySelector('#token-label').value='studio-mac'; document.qu
 await waitFor(`!document.querySelector('#token-out').hidden`, "token");
 const cmd = await js(`document.querySelector('#token-cmd').textContent`);
 const token = cmd.match(/--token (\S+)/)[1], pin = cmd.match(/--pin (\S+)/)[1];
+await waitFor(`document.querySelector('#tokens').textContent.includes('studio-mac')`, "token listed");
+ok(/expires \S+/.test(await js(`document.querySelector('#tokens').textContent`)) && token.includes("."), "a new token expires in a year by default, and carries its rotation hand-off key after a dot");
 const out = execFileSync(BIN, ["upload", "-server", ORIGIN, "-token", token, "-pin", pin, /* single-dash flags still work */ new URL(import.meta.url).pathname], { encoding: "utf8", env: { ...process.env, HOME: join(tmp, "home") } });
 ok(out.includes("sealed e2e.mjs"), "ingest CLI sealed a file: " + out.trim().split("\n").pop());
 const bad = (() => { try { execFileSync(BIN, ["upload", "--server", ORIGIN, "--token", token, "--pin", "deadbeef", "/etc/hosts"], { stdio: "pipe" }); return false; } catch (e) { return String(e.stderr).includes("REFUSING"); } })();
@@ -160,8 +162,32 @@ console.log("3b. trusted device: prfect login, then prfect download through this
   }
   await click("Approve with passkey");
   ok((await login.exited) === 0 && login.stdout.includes("enrolled"), "approving with a passkey enrolled the device: " + login.stdout.split("\n")[0]);
+  await waitOut(login, /rotation hand-off key/, "login's hand-off note"); // stderr can land after "exit"
+  ok(login.stderr.includes("got this device's rotation hand-off key"), "login fetched the device's rotation hand-off key from the tab that approved it" + (login.stderr.includes("got this") ? "" : ": " + login.stderr.slice(-400)));
   await waitFor(`document.querySelector('#devices').textContent.includes('software key')`, "device listed");
   ok(true, "device listed under Trusted devices");
+  ok(login.stdout.includes("confirmed by your vault tab"), "the account key the device pinned is the one the tab MAC'd, not just the server's word");
+
+  // A server that swaps the account key on its way to the CLI is refused. The tab MACs the key with a secret from the
+  // link's #fragment, which the server never sees; handing the tab a different secret stands in for that tampering.
+  {
+    const liar = spawn(BIN, ["login", "--server", ORIGIN, "--browser=false"], { env: { ...env, HOME: join(tmp, "home-liar") } });
+    let lout = "";
+    liar.stdout.on("data", (d) => (lout += d));
+    liar.stderr.on("data", (d) => (lout += d));
+    const lexit = new Promise((r) => liar.on("exit", r));
+    for (let i = 0; !/enroll-url: \S+/.test(lout); i++) { if (i > 100) throw new Error("no enroll link: " + lout); await sleep(100); }
+    const hash = new URL(lout.match(/enroll-url: (\S+)/)[1]).hash;
+    ok(/\.[A-Za-z0-9_-]{22}$/.test(hash), "the enrollment link carries a secret in its #fragment");
+    await js(`location.hash = ${JSON.stringify(hash.replace(/\.[A-Za-z0-9_-]{22}$/, ".AAAAAAAAAAAAAAAAAAAAAA"))}`);
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').className === 'danger'`, "second enrollment modal");
+    await click("Approve with passkey");
+    const lcode = await lexit;
+    for (let i = 0; !/REFUSING/.test(lout) && i < 50; i++) await sleep(100); // stderr can land after "exit"
+    ok(lcode !== 0 && /REFUSING: the account key the server relayed isn't the one your vault tab approved/.test(lout), "login refuses an account key the tab didn't vouch for, and saves nothing");
+    const extra = await js(`fetch('/api/me').then(r => r.json()).then(m => m.devices.slice(1).map(d => d.id))`);
+    for (const d of extra) await js(`fetch('/api/devices/${d}', { method: 'DELETE' }).then(r => r.status)`);
+  }
   await shot("devices", "#devices");
 
   // Open: no token, no link. The tab is listening and the device connects itself.
@@ -591,6 +617,212 @@ ok(true, "recovery code (typed lowercase) unlocks the vault");
 console.log("7. last-slot guard");
 const del = await js(`fetch('/api/me').then(r=>r.json()).then(async me=>{ let last; for (const c of me.credentials){ const r=await fetch('/api/credentials/'+c.id,{method:'DELETE'}); last=[r.status, await r.json()]; } return last; })`);
 ok(del[0] === 200, "deleting passkeys while a recovery slot remains is allowed");
+
+console.log("9. rotation: PRF salt, account key, re-sealing, and devices and tokens following");
+{
+  const env = { ...process.env, HOME: join(tmp, "home"), PRFECT_KEYSTORE: "file" };
+  const restartServer = async (...extra) => {
+    const old = procs[0];
+    const gone = new Promise((r) => old.on("exit", r));
+    old.kill();
+    await gone;
+    const start = () => (procs[0] = spawn(BIN, ["serve", "-addr", `:${PORT}`, "-db", join(tmp, "e2e.db"), ...extra], { stdio: "ignore" }));
+    start();
+    for (let i = 0; ; i++) {
+      try { if ((await fetch(ORIGIN + "/healthz")).ok) break; } catch {}
+      if (i > 300) throw new Error("server didn't restart");
+      if (procs[0].exitCode !== null) start(); // the port wasn't free yet
+      await sleep(100);
+    }
+  };
+  const me = () => js(`fetch('/api/me').then(r => r.json())`);
+  const run9 = (args) => {
+    const p = spawn(BIN, args, { env });
+    const r = { out: "" };
+    p.stdout.on("data", (d) => (r.out += d));
+    p.stderr.on("data", (d) => (r.out += d));
+    r.exited = new Promise((res) => p.on("exit", res));
+    return r;
+  };
+
+  // A passkey made while the server is on salt v1...
+  await restartServer("--prf-salt-version", "1");
+  const third = await cdp("WebAuthn.addVirtualAuthenticator", { options: {
+    protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true,
+    hasUserVerification: true, isUserVerified: true, hasPrf: true, automaticPresenceSimulation: true,
+  } });
+  await js(`document.querySelector('#addkey-label').value='salt-v1'; document.querySelector('#form-addkey button').click()`);
+  await waitFor(`document.querySelector('#creds').textContent.includes('salt-v1')`, "v1 passkey", 10000);
+  ok((await me()).credentials.find((c) => c.label === "salt-v1").saltVersion === 1, "a passkey added on salt v1 records v1");
+  // ...unlocks after the move to v2: both salts in one ceremony, and the slot is re-wrapped.
+  await restartServer();
+  await js(`document.querySelector('#btn-signout').click()`);
+  await waitFor(`!document.querySelector('#signed-out').hidden`, "signed out");
+  await js(`document.querySelector('#btn-signin').click()`);
+  await waitFor(`document.querySelector('#lock-pill')?.textContent==='unlocked'`, "unlocked with a v1 slot", 10000);
+  ok((await trace()).includes("re-wrapped under salt v2"), "the virtual authenticator returns PRF first and second; the v1 slot was re-wrapped in the same ceremony");
+  ok((await me()).credentials.find((c) => c.label === "salt-v1").saltVersion === 2, "the server now records salt v2 for it");
+  await js(`document.querySelector('#btn-lock').click()`);
+  await waitFor(`document.querySelector('#lock-pill').textContent==='locked'`, "locked");
+  await js(`document.querySelector('#btn-unlock').click()`);
+  await waitFor(`document.querySelector('#lock-pill').textContent==='unlocked'`, "unlocked on v2 alone");
+  ok(!(await trace()).split("\n").slice(-3).join(" ").includes("re-wrapped"), "the next unlock needs only the v2 salt");
+
+  // Rotate the account key.
+  const fp0 = (await me()).fingerprint;
+  await waitFor(`document.querySelector('#btn-rotate-key') && !document.querySelector('#btn-rotate-key').disabled`, "Rotate now button");
+  await js(`document.querySelector('#btn-rotate-key').click()`);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('every item you already have still opens')`, "rotate confirmation");
+  await shot("rotate-confirm");
+  await js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent === 'Rotate now').click()`);
+  await waitFor(`document.querySelector('#fp')?.textContent && document.querySelector('#fp').textContent !== ${JSON.stringify(fp0)}`, "new fingerprint", 10000);
+  const m1 = await me();
+  ok(m1.account.keys.length >= 2 && m1.account.keys.filter((k) => k.retired).length >= 1 && m1.rotations.at(-1).followers >= 2,
+    `rotated: ${fp0} retired, ${m1.fingerprint} is the default, with a hand-off for ${m1.rotations.at(-1).followers} devices/tokens`);
+  await openItem("note.txt");
+  await waitFor(`document.querySelector('#preview pre')?.textContent.includes('secret browser note')`, "old item after rotation");
+  ok(true, "an item sealed to the old key still opens");
+  await shot("account-key", "#account-key");
+
+  // The upload token follows, verifying the statement with its hand-off key (and the old --pin still works).
+  const up = execFileSync(BIN, ["upload", "--server", ORIGIN, "--token", token, "--pin", pin, "/etc/hosts"], { encoding: "utf8", env, stdio: ["ignore", "pipe", "pipe"] });
+  ok(/sealed hosts/.test(up), "ingest with the old token and old --pin still works after the rotation");
+  const pins = JSON.parse(readFileSync(join(tmp, "home", "Library", "Application Support", "prfect", "pins.json"), "utf8"));
+  ok(Object.values(pins).includes(m1.fingerprint), "and it re-pinned the new key");
+
+  // The trusted device follows too, and still downloads.
+  const dest = join(tmp, "after-rotation");
+  mkdirSync(dest);
+  const dl = spawn(BIN, ["download", "--server", ORIGIN, "--browser=false", "--dir", dest, "1"], { env });
+  let dlErr = "";
+  dl.stderr.on("data", (d) => (dlErr += d));
+  dl.stdout.on("data", (d) => (dlErr += d));
+  const dlDone = new Promise((r) => dl.on("exit", r));
+  for (let i = 0; i < 80 && dl.exitCode === null; i++) { // past the trust window, it asks again
+    if (await js(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('note.txt')`)) {
+      await js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent.startsWith('Allow once')).click()`);
+    }
+    await sleep(100);
+  }
+  ok((await dlDone) === 0 && readFileSync(join(dest, "note.txt"), "utf8") === "secret browser note", "the trusted device still downloads after the rotation");
+  ok(/followed a key rotation|re-pinned the new account key/.test(dlErr), "it followed the rotation without a re-login: " + (dlErr.match(/(followed|re-pinned)[^\n]*/) || [""])[0]);
+
+  // Re-seal older items to the new key.
+  await js(`location.reload()`);
+  await waitFor(`document.querySelector('#btn-reseal')`, "Re-seal button", 15000);
+  const label = await js(`document.querySelector('#btn-reseal').textContent`);
+  ok(/Re-seal \d+ older item/.test(label), `the vault offers: ${label}`);
+  await js(`document.querySelector('#btn-reseal').click()`);
+  await waitFor(`document.querySelector('#reseal-progress')?.textContent.includes('Nothing needs a retired key')`, "re-seal done", 30000);
+  ok(/Re-sealed [1-9]\d* item/.test(await trace()), "re-sealed: " + (await trace()).match(/Re-sealed[^\n]*/)[0]);
+  const after = await js(`fetch('/api/blobs').then(r => r.json()).then(l => l.map(b => b.id))`);
+  ok(after.length >= 2, "items remain after re-sealing");
+  await openItem("note.txt");
+  await waitFor(`document.querySelector('#preview pre')?.textContent.includes('secret browser note')`, "re-sealed item opens");
+  ok(await js(`!!document.querySelector('#account-key button[title="Nothing needs this key any more"]')`), "once nothing needs the retired key, the vault offers to delete it (kept by default)");
+  const dest2 = join(tmp, "after-reseal");
+  mkdirSync(dest2);
+  const dl2 = spawn(BIN, ["download", "--server", ORIGIN, "--browser=false", "--dir", dest2, "1"], { env });
+  const dl2Done = new Promise((r) => dl2.on("exit", r));
+  for (let i = 0; i < 80 && dl2.exitCode === null; i++) {
+    if (await js(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('note.txt')`)) {
+      await js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent.startsWith('Allow once')).click()`);
+    }
+    await sleep(100);
+  }
+  ok((await dl2Done) === 0 && readFileSync(join(dest2, "note.txt"), "utf8") === "secret browser note", "and downloads the re-sealed item");
+
+  // A device with no hand-off key (enrolled before they existed) confirms the new key through the tab instead.
+  const devPath = join(tmp, "home", "Library", "Application Support", "prfect", "devices.json");
+  const devs = JSON.parse(readFileSync(devPath, "utf8"));
+  for (const d of Object.values(devs)) delete d.follow;
+  writeFileSync(devPath, JSON.stringify(devs));
+  const fp1 = (await me()).fingerprint;
+  await js(`document.querySelector('#btn-rotate-key').click()`);
+  await waitFor(`document.querySelector('#modal').open`, "second rotate confirmation");
+  await js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent === 'Rotate now').click()`);
+  await waitFor(`document.querySelector('#fp')?.textContent !== ${JSON.stringify(fp1)}`, "second rotation", 10000);
+  const upDev = run9(["upload", "--server", ORIGIN, "/etc/hosts"]);
+  const upCode = await upDev.exited;
+  ok(upCode === 0 && /re-pinned the new account key/.test(upDev.out) && /sealed hosts/.test(upDev.out),
+    "a device without a hand-off key re-pins through the tab (which proved the old key) and uploads: " + (upDev.out.match(/re-pinned[^\n]*/) || [upDev.out.slice(-300)])[0]);
+  ok(Object.values(JSON.parse(readFileSync(devPath, "utf8")))[0].follow, "and it got a hand-off key for next time");
+
+  // Synced settings: one sealed box on the server.
+  const settings = () => js(`fetch('/api/settings').then(r => r.json())`);
+  const v0 = (await settings()).version;
+  await waitFor(`document.querySelector('#auto-rotate') && !document.querySelector('#auto-rotate').disabled`, "yearly rotation switch");
+  await js(`document.querySelector('#auto-rotate').click()`);
+  for (let i = 0; (await settings()).version === v0; i++) { if (i > 80) throw new Error("settings not saved"); await sleep(100); }
+  const s1 = await settings();
+  ok(!Buffer.from(s1.sealed, "base64url").toString("latin1").includes("autoRotate"), "turning yearly rotation off saved a sealed settings box (no plaintext on the server)");
+  await js(`localStorage.setItem('prfect.pqDefault.alice', '1')`); // the post-quantum default as older tabs kept it
+  await js(`location.reload()`);
+  await waitFor(`document.querySelector('#auto-rotate') && !document.querySelector('#auto-rotate').disabled`, "account key panel after reload", 10000);
+  const after9 = await js(`[document.querySelector('#auto-rotate').checked, document.querySelector('#pq-default')?.checked ?? 'missing']`);
+  ok(after9[0] === false && after9[1] === true, `settings after reload: yearly rotation ${after9[0]}, post-quantum default ${after9[1]}`);
+  ok(await js(`localStorage.getItem('prfect.pqDefault.alice') === null`), "settings survive a reload, and the old localStorage post-quantum default moved into them");
+
+  // The yearly notice: age the key, then unlock.
+  await js(`document.querySelector('#auto-rotate').click()`); // back on
+  await waitFor(`document.querySelector('#auto-rotate').checked`, "rotation on again");
+  await sleep(500);
+  execFileSync("sqlite3", [join(tmp, "e2e.db"), "UPDATE account_keys SET created_at = created_at - 400*86400 WHERE retired_at IS NULL AND suite = 2"]);
+  const relock = async () => {
+    await js(`document.querySelector('#btn-lock').click()`);
+    await waitFor(`document.querySelector('#lock-pill').textContent==='locked'`, "locked");
+    await js(`document.querySelector('#btn-unlock').click()`);
+    await waitFor(`document.querySelector('#lock-pill').textContent==='unlocked'`, "unlocked");
+  };
+  const fpA = (await me()).fingerprint;
+  await relock();
+  await waitFor(`document.querySelector('#rotate-notice')?.textContent.includes('days old')`, "rotation notice");
+  ok(!(await js(`document.querySelector('#modal').open`)), "a year-old key gets a notice with a countdown, not a dialog");
+  await shot("rotate-notice", "#rotate-notice");
+  await js(`document.querySelector('#rotate-notice-later').click()`);
+  await sleep(1500);
+  ok((await me()).fingerprint === fpA && !(await js(`!!document.querySelector('#rotate-notice')`)), "Not now: no rotation, until the next unlock");
+  await relock();
+  await waitFor(`document.querySelector('#rotate-notice')`, "notice again at the next unlock");
+  await js(`document.querySelector('#rotate-notice-off').click()`);
+  await waitFor(`document.querySelector('#auto-rotate') && !document.querySelector('#auto-rotate').checked`, "switch off");
+  await relock();
+  await sleep(1500);
+  ok((await me()).fingerprint === fpA && !(await js(`!!document.querySelector('#rotate-notice')`)), "Turn off yearly rotation: saved, so the next unlock doesn't ask");
+  await js(`document.querySelector('#auto-rotate').click()`);
+  await waitFor(`document.querySelector('#auto-rotate').checked`, "rotation on");
+  await relock();
+  await waitFor(`document.querySelector('#rotate-notice')`, "notice");
+  await waitFor(`!document.querySelector('#rotate-notice') && document.querySelector('#fp')?.textContent !== ${JSON.stringify(fpA)}`, "rotation after the countdown", 30000);
+  ok(true, "left alone, the notice rotates the key when its countdown ends");
+  await waitFor(`[...document.querySelectorAll('#trace li')].some(l => l.textContent.includes('Re-sealed your synced settings'))`, "settings re-sealed", 10000);
+  ok(true, "the settings box was re-sealed to the new key");
+  await js(`location.reload()`);
+  await waitFor(`document.querySelector('#auto-rotate')?.checked && document.querySelector('#pq-default')?.checked`, "settings open after rotation", 10000);
+  ok(true, "and still opens after a reload");
+
+  // Secrets don't linger: the master key's raw export, the MAC key's bytes and the PRF output are zeroed after use.
+  await js(`window.__prfectWiped = []`);
+  await relock();
+  const wiped = await js(`window.__prfectWiped.map(a => [a.length, a.every(b => b === 0)])`);
+  ok(wiped.length >= 3 && wiped.every(([n, z]) => n > 0 && z), `after an unlock, ${wiped.length} secret byte arrays (master key export, MAC key, PRF output) are zeroed`);
+
+  // Leaving the page drops the master key, and the back/forward cache brings the tab back without it.
+  const signIns = async () => (await trace()).split("\n").filter((l) => l.includes("Signed in as")).length;
+  await js(`window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })); window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))`);
+  await waitFor(`document.querySelector('#lock-pill').textContent === 'unlocked · device cache'`, "device-cache unlock after pagehide");
+  ok((await trace()).includes("dropped the master key from memory"), "pagehide drops the master key; the tab comes back as “unlocked · device cache”");
+  await openItem("note.txt");
+  await waitFor(`document.querySelector('#preview pre')?.textContent.includes('secret browser note')`, "item opens from the cache");
+  ok(true, "items still open from the device cache, with no Touch ID");
+  const n0 = await signIns(), fpB = (await me()).fingerprint;
+  await js(`document.querySelector('#btn-rotate-key').click()`);
+  await waitFor(`document.querySelector('#modal').open`, "rotate confirmation");
+  await js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent === 'Rotate now').click()`);
+  await waitFor(`document.querySelector('#fp')?.textContent !== ${JSON.stringify(fpB)}`, "rotation after pagehide", 15000);
+  ok((await signIns()) === n0 + 1, "rotating then asked for the passkey first (the master key was gone), instead of failing");
+  await cdp("WebAuthn.removeVirtualAuthenticator", { authenticatorId: third.authenticatorId });
+}
 
 console.log("8. lockdown: security headers, and nothing the CSP blocked");
 const hdrs = await js(`fetch('/').then(r => Object.fromEntries(['content-security-policy','x-frame-options','cross-origin-opener-policy','x-content-type-options'].map(h => [h, r.headers.get(h)])))`);

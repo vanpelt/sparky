@@ -382,9 +382,27 @@ async function fromCache(v) {
 // its own: every tab checks the MAC before letting a device pair.
 
 export async function deviceMacKey(amk) {
-  const raw = new Uint8Array(await subtle.exportKey("raw", amk));
-  const bits = await hkdfBits(raw, new Uint8Array(), "prfect/v1/device-mac", 256);
-  return subtle.importKey("raw", bits, { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+  const raw = new Uint8Array(await subtle.exportKey("raw", amk)); // the master key's bytes, briefly
+  let bits;
+  try {
+    bits = await hkdfBits(raw, new Uint8Array(), "prfect/v1/device-mac", 256);
+    return await subtle.importKey("raw", bits, { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+  } finally { wipe(raw, bits); }
+}
+
+/**
+ * Zero secret bytes once they've been used (the master key's raw export, the
+ * MAC key's bytes, PRF outputs). Best effort: JavaScript can't promise there
+ * is no other copy (the browser's own buffers, the garbage collector), but it
+ * keeps these arrays from holding a usable secret for the life of the page.
+ * A test can set globalThis.__prfectWiped = [] to see what was wiped.
+ */
+export function wipe(...arrays) {
+  for (const a of arrays) {
+    if (!(a instanceof Uint8Array)) continue;
+    a.fill(0);
+    if (Array.isArray(globalThis.__prfectWiped)) globalThis.__prfectWiped.push(a);
+  }
 }
 
 const deviceMacInput = (d) => concat(enc.encode(`prfect/v1/device\0${d.id}\0${d.label}\0${d.storage}\0`), d.pub);
@@ -419,3 +437,53 @@ export const cache = {
   del: (user) => tx("readwrite", (s) => s.delete(user)),
 };
 export const cacheCodec = { toCache, fromCache }; // for pq_test.go, which has no IndexedDB
+
+// ---- rotation (docs/ROTATION.md, rotation.go, follow.go) ----
+// When the default account key changes, devices and upload tokens that pinned
+// the old one follow a statement "old key → new key", MAC'd under each
+// follower's hand-off key. That key comes from the device-MAC key, so only
+// this vault can make it, and the server never sees it.
+
+/** A follower's hand-off key: HMAC(device-MAC key, "prfect/v1/follow\0" || follower), 32 bytes. follower: "device:<id>" or "token:<id>". */
+export const followKey = async (macKey, follower) =>
+  new Uint8Array(await subtle.sign("HMAC", macKey, enc.encode(`prfect/v1/follow\0${follower}`)));
+
+/** What a rotation MAC covers. Must match rotationMessage in rotation.go. */
+export function rotationStatement(oldSuite, oldPub, newSuite, newPub, at) {
+  const u16 = (n) => new Uint8Array([n >> 8, n & 255]);
+  const t = new Uint8Array(8);
+  new DataView(t.buffer).setBigUint64(0, BigInt(at));
+  return concat(enc.encode("prfect/v1/rotation\0"), new Uint8Array([oldSuite]), u16(oldPub.length), oldPub,
+    new Uint8Array([newSuite]), u16(newPub.length), newPub, t);
+}
+
+/**
+ * What the approving tab MACs (with the enrollment link's secret) to tell a
+ * new device which account keys to pin. Must match enrollPinMessage in devices.go.
+ */
+export function enrollPinStatement(id, suite, pub, pqPub = new Uint8Array()) {
+  const u16 = (n) => new Uint8Array([n >> 8, n & 255]);
+  return concat(enc.encode(`prfect/v1/enroll-pin\0${id}\0`), new Uint8Array([suite]), u16(pub.length), pub, u16(pqPub.length), pqPub);
+}
+
+/** HMAC-SHA256 under raw key bytes: rotation statements (key = a hand-off key) and enrollment pins (key = the link's secret). */
+export async function rotationMac(fk, statement) {
+  const k = await subtle.importKey("raw", fk, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await subtle.sign("HMAC", k, statement));
+}
+
+/**
+ * Whether a (non-extractable) P-256 private key belongs to pub: ECDH with a
+ * throwaway key both ways. The server supplies public keys, so the tab checks
+ * this before vouching for one (rotation statements, a device's new pin).
+ */
+export async function keyMatches(priv, pub) {
+  try {
+    const e = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+    const ePub = await subtle.exportKey("raw", e.publicKey);
+    const imp = (raw) => subtle.importKey("raw", raw, { name: "ECDH", namedCurve: "P-256" }, false, []);
+    const a = new Uint8Array(await subtle.deriveBits({ name: "ECDH", public: await imp(ePub) }, priv, 256));
+    const b = new Uint8Array(await subtle.deriveBits({ name: "ECDH", public: await imp(pub) }, e.privateKey, 256));
+    return sameBytes(a, b);
+  } catch { return false; }
+}

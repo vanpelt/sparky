@@ -12,6 +12,20 @@ Less than it might seem, which sets how much hardening is worth:
 
 So the key is a way to *ask*, not a way to *read*. Hardening it is defense in depth, and it also stops someone else from enrolling a look-alike device.
 
+## What else is in the config directory
+
+Next to the device key, `devices.json` holds what the device trusts:
+- the account key it **pinned**, and its post-quantum key, if any
+- its rotation **hand-off key** (docs/ROTATION.md)
+
+**The pin is the vault's word, not the server's.** `prfect login` puts a secret in the enrollment link's `#fragment`, which the server never sees. The approving tab MACs the account keys it holds with that secret, and the CLI refuses if the MAC fails or the server reports a different key (`checkEnrollPin`). Before this, the pin was whatever the server said at enrollment.
+
+**Stealing `devices.json` decrypts nothing:**
+- **The hand-off key** only *verifies* rotation statements for this one device. A thief who also controls the server could use it to forge a rotation and move this device's pin to a key of their own.
+- **The pinned key** is public anyway.
+
+So `devices.json` deserves the same 0600 file and the same protection as the device key, and the passphrase in Option 1 should cover both.
+
 ## Threats, and what each defense stops
 
 | Threat | Plaintext file | Passphrase file | TPM (+ PIN) |

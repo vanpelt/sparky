@@ -83,7 +83,7 @@ So the job is narrow: **replace the key exchange in the sealed box.** Nothing el
 ## Still planned
 
 1. **Re-seal on request.** Open an item with its old key and seal it as suite 3, with an explicit "change suite" save the server allows. It removes the exposure of data at rest, but **not** of copies someone recorded earlier.
-2. **Ingest pins for rotation.** A rotated suite-3 key is re-confirmed through the tab automatically; token machines need a new `--pq-pin`. A signed rotation statement would smooth that, ideally with an ML-DSA key so the statement is post-quantum too.
+2. **Ingest pins for rotation.** A rotated suite-3 key is re-confirmed through the tab automatically, but token machines need a new `--pq-pin`. The fix is to extend the rotation statements in [ROTATION.md](ROTATION.md) to suite-3 keys. Those statements are HMACs under each follower's hand-off key, so they are already post-quantum safe and need no ML-DSA key.
 3. **Make it the default.** `POST /api/account/keys` with `makeDefault: true` for existing accounts, and `defaultSuite` / `DEFAULT_SUITE` = 3 for new ones. The suite-2 key stays active so older uploaders keep working.
 4. **WebCrypto ML-KEM.** Once browsers ship it, hold the ML-KEM half as a non-extractable `CryptoKey` and drop the cache compromise.
 

@@ -112,6 +112,9 @@ func OpenStore(path string) (*Store, error) {
 	if err := migrateKeyring(db); err != nil {
 		return nil, err
 	}
+	if err := migrateRotation(db); err != nil { // rotation.go
+		return nil, err
+	}
 	return &Store{db}, nil
 }
 
@@ -344,6 +347,16 @@ func (s *Store) AddAccountKey(userID int64, suite byte, pub, wrappedPriv []byte,
 		return 0, err
 	}
 	defer tx.Rollback()
+	kid, err := addAccountKeyTx(tx, userID, suite, pub, wrappedPriv, makeDefault)
+	if err != nil {
+		return 0, err
+	}
+	return kid, tx.Commit()
+}
+
+// addAccountKeyTx is AddAccountKey inside a transaction the caller commits
+// (RotateAccountKey adds the rotation statement in the same one).
+func addAccountKeyTx(tx *sql.Tx, userID int64, suite byte, pub, wrappedPriv []byte, makeDefault bool) (int64, error) {
 	var current byte
 	var hasKey bool
 	if err := tx.QueryRow(`SELECT account_suite, account_pub IS NOT NULL FROM users WHERE id = ?`, userID).Scan(&current, &hasKey); err != nil {
@@ -370,7 +383,7 @@ func (s *Store) AddAccountKey(userID int64, suite byte, pub, wrappedPriv []byte,
 			return 0, err
 		}
 	}
-	return kid, tx.Commit()
+	return kid, nil
 }
 
 func (s *Store) SetRecovery(userID int64, slot, auth []byte) error {
@@ -573,10 +586,12 @@ type TokenRow struct {
 	ID        string `json:"id"`
 	Label     string `json:"label"`
 	CreatedAt int64  `json:"createdAt"`
+	ExpiresAt int64  `json:"expiresAt,omitempty"` // 0: never (rotation.go)
+	LastUsed  int64  `json:"lastUsed,omitempty"`
 }
 
 func (s *Store) Tokens(userID int64) ([]TokenRow, error) {
-	rows, err := s.db.Query(`SELECT hex(substr(hash,1,6)), label, created_at FROM ingest_tokens WHERE user_id = ? ORDER BY created_at`, userID)
+	rows, err := s.db.Query(`SELECT hex(substr(hash,1,6)), label, created_at, coalesce(expires_at, 0), coalesce(last_used, 0) FROM ingest_tokens WHERE user_id = ? ORDER BY created_at`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -584,7 +599,7 @@ func (s *Store) Tokens(userID int64) ([]TokenRow, error) {
 	out := []TokenRow{}
 	for rows.Next() {
 		var t TokenRow
-		if err := rows.Scan(&t.ID, &t.Label, &t.CreatedAt); err != nil {
+		if err := rows.Scan(&t.ID, &t.Label, &t.CreatedAt, &t.ExpiresAt, &t.LastUsed); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
@@ -644,6 +659,7 @@ func (s *Store) RawRows(userID int64) (map[string]any, error) {
 		"ingest_tokens": tokens,
 		"blobs":         blobs,
 		"blobCount":     blobCount,
+		"settings":      settingsRow(s, userID), // settings.go: sealed, so only its size means anything
 		"sessions":      sessions,
 	}, nil
 }

@@ -34,10 +34,7 @@ var installScript []byte
 
 type b64 = protocol.URLEncodedBase64
 
-// prfSalt is the PRF input every client evaluates. Salts are not secret; they
-// just domain-separate this app's PRF output. Bump the version to rotate
-// (evaluate old+new as first/second in one ceremony, re-wrap, done).
-var prfSalt = func() []byte { h := sha256.Sum256([]byte("prfect/v1/prf-salt")); return h[:] }()
+// The PRF salts, and their rotation, are in rotation.go (prfSalts).
 
 type ceremony struct {
 	data    webauthn.SessionData
@@ -112,6 +109,8 @@ func (s *Server) Routes() http.Handler {
 
 	s.pairRoutes(mux)
 	s.deviceRoutes(mux)
+	s.rotationRoutes(mux)
+	s.settingsRoutes(mux)
 	s.runRoutes(mux)
 	mux.HandleFunc("GET /install", serveInstall)
 	mux.HandleFunc("GET /install.sh", serveInstall)
@@ -186,9 +185,15 @@ func (s *Server) tokenOrSession(r *http.Request) (*User, string, error) {
 		return u, t.label, err
 	}
 	if tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+		if err := checkTokenShape(tok); err != nil {
+			return nil, "", err
+		}
 		uid, label, err := s.store.TokenUser(tok)
 		if err != nil {
 			return nil, "", errors.New("bad token")
+		}
+		if exp, err := s.store.tokenUse(tok); err != nil {
+			return nil, "", fmt.Errorf("this upload token expired on %s: make a new one in the vault", time.Unix(exp, 0).UTC().Format("2 Jan 2006"))
 		}
 		u, err := s.store.UserByID(uid)
 		return u, label, err
@@ -226,7 +231,8 @@ func (s *Server) takeCeremony(r *http.Request) (*ceremony, bool) {
 	return c, true
 }
 
-func prfValues() protocol.PRFValues { return protocol.PRFValues{First: prfSalt} }
+// prfValues: registration wraps the new slot under the current salt.
+func prfValues() protocol.PRFValues { return protocol.PRFValues{First: prfSalts[prfSaltVersion]} }
 
 // ---- WebAuthn ceremonies ----
 
@@ -284,7 +290,7 @@ func (s *Server) registerBegin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.data = *data
-	writeJSON(w, 200, map[string]any{"ceremony": s.putCeremony(c), "options": opts})
+	writeJSON(w, 200, map[string]any{"ceremony": s.putCeremony(c), "options": opts, "prfSaltVersion": prfSaltVersion})
 }
 
 func (s *Server) registerFinish(w http.ResponseWriter, r *http.Request) {
@@ -320,14 +326,21 @@ func (s *Server) loginBegin(w http.ResponseWriter, r *http.Request) {
 		Username     string `json:"username"`     // optional: offer only this account's passkeys
 	}
 	_ = readJSON(r, &req)
+	var known *User
+	if len(req.CredentialID) == 0 && req.Username != "" {
+		known, _ = s.store.UserByName(req.Username)
+	}
+	// PRF first is the current salt; second is the other one, while a slot
+	// that may answer still uses it (rotation.go).
+	salts := s.loginPRF(req.CredentialID, known)
 	opts := []webauthn.LoginOption{
 		webauthn.WithUserVerification(protocol.VerificationRequired),
-		webauthn.WithAssertionExtensions(webauthn.WithExtensionPRF(prfValues())),
+		webauthn.WithAssertionExtensions(webauthn.WithExtensionPRF(protocol.PRFValues{First: salts.first, Second: salts.second})),
 	}
 	var allow []protocol.CredentialDescriptor
 	if len(req.CredentialID) > 0 {
 		allow = append(allow, protocol.CredentialDescriptor{Type: protocol.PublicKeyCredentialType, CredentialID: req.CredentialID})
-	} else if u, err := s.store.UserByName(req.Username); req.Username != "" && err == nil {
+	} else if u := known; u != nil {
 		// Remembered user: the browser can go straight to their passkey. (This
 		// reveals which credential ids an account has, as allowCredentials always does.)
 		for _, c := range u.WebAuthnCredentials() {
@@ -342,7 +355,7 @@ func (s *Server) loginBegin(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ceremony": s.putCeremony(&ceremony{data: *data}), "options": assertion})
+	writeJSON(w, 200, map[string]any{"ceremony": s.putCeremony(&ceremony{data: *data}), "options": assertion, "prfSaltVersion": prfSaltVersion})
 }
 
 // accountKeys is "account" in /api/me, login and recovery. Suite, PublicKey
@@ -389,7 +402,7 @@ func (s *Server) loginFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{
 		"user": u.Name, "credentialId": b64(cred.ID), "label": row.Label,
-		"slot": slot, "account": account(u),
+		"slot": slot, "saltVersion": s.store.CredentialSaltVersion(cred.ID), "account": account(u),
 	})
 }
 
@@ -440,6 +453,7 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request, u *User) {
 		cs = append(cs, map[string]any{
 			"id": b64(c.ID), "label": c.Label, "createdAt": c.CreatedAt, "hasSlot": c.Slot != nil,
 			"synced": c.Cred.Flags.BackupState, "aaguid": b64(c.Cred.Authenticator.AAGUID),
+			"saltVersion": s.store.CredentialSaltVersion(c.ID),
 		})
 	}
 	tokens, _ := s.store.Tokens(u.ID)
@@ -451,6 +465,8 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request, u *User) {
 	if u.AccountPub != nil {
 		resp["fingerprint"] = fingerprint(u.AccountPub)
 	}
+	resp["prfSaltVersion"] = prfSaltVersion
+	resp["rotations"], _ = s.store.Rotations(u.ID, "") // rotation.go
 	writeJSON(w, 200, resp)
 }
 
@@ -463,9 +479,15 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request, u *User) {
 		Slot         b64  `json:"slot"`
 		RecoverySlot b64  `json:"recoverySlot"`
 		RecoveryAuth b64  `json:"recoveryAuth"`
+		SaltVersion  int  `json:"saltVersion"` // the PRF salt the slot is wrapped under (0: current)
 	}
 	if err := readJSON(r, &req); err != nil {
 		fail(w, 400, "bad request")
+		return
+	}
+	saltVersion, err := slotSaltVersion(req.SaltVersion)
+	if err != nil {
+		fail(w, 400, err.Error())
 		return
 	}
 	if req.Suite == 0 {
@@ -489,6 +511,7 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request, u *User) {
 		fail(w, 400, "unknown credential")
 		return
 	}
+	s.store.SetSlotVersion(u.ID, req.CredentialID, saltVersion)
 	writeJSON(w, 200, map[string]any{"fingerprint": fingerprint(req.PublicKey)})
 }
 
@@ -501,10 +524,11 @@ const minWrappedPriv = 12 + 16 + 1
 // Like the other session POSTs it relies on the SameSite=Strict cookie.
 func (s *Server) addAccountKey(w http.ResponseWriter, r *http.Request, u *User) {
 	var req struct {
-		Suite       byte `json:"suite"`
-		Pub         b64  `json:"pub"`
-		WrappedPriv b64  `json:"wrappedPriv"`
-		MakeDefault bool `json:"makeDefault"`
+		Suite       byte         `json:"suite"`
+		Pub         b64          `json:"pub"`
+		WrappedPriv b64          `json:"wrappedPriv"`
+		MakeDefault bool         `json:"makeDefault"`
+		Rotation    *rotationReq `json:"rotation"` // optional: the statement followers verify (rotation.go)
 	}
 	if err := readJSON(r, &req); err != nil {
 		fail(w, 400, "bad request")
@@ -519,7 +543,16 @@ func (s *Server) addAccountKey(w http.ResponseWriter, r *http.Request, u *User) 
 		fail(w, 400, "malformed keys")
 		return
 	}
-	kid, err := s.store.AddAccountKey(u.ID, suite.ID, req.Pub, req.WrappedPriv, req.MakeDefault)
+	var kid int64
+	if req.Rotation != nil {
+		if !req.MakeDefault && suite.ID != u.AccountSuite {
+			fail(w, 400, "a rotation statement is for a key that becomes the default")
+			return
+		}
+		kid, err = s.store.RotateAccountKey(u.ID, suite.ID, req.Pub, req.WrappedPriv, req.Rotation)
+	} else {
+		kid, err = s.store.AddAccountKey(u.ID, suite.ID, req.Pub, req.WrappedPriv, req.MakeDefault)
+	}
 	if err != nil {
 		fail(w, 409, err.Error())
 		return
@@ -527,19 +560,28 @@ func (s *Server) addAccountKey(w http.ResponseWriter, r *http.Request, u *User) 
 	writeJSON(w, 200, map[string]any{"kid": kid, "fingerprint": fingerprint(req.Pub)})
 }
 
+// addSlot stores a passkey's slot: a new passkey's, or one re-wrapped under
+// the current PRF salt during sign-in (rotation.go).
 func (s *Server) addSlot(w http.ResponseWriter, r *http.Request, u *User) {
 	var req struct {
 		CredentialID b64 `json:"credentialId"`
 		Slot         b64 `json:"slot"`
+		SaltVersion  int `json:"saltVersion"` // 0: current
 	}
 	if err := readJSON(r, &req); err != nil || len(req.Slot) != 40 {
 		fail(w, 400, "bad request")
+		return
+	}
+	saltVersion, err := slotSaltVersion(req.SaltVersion)
+	if err != nil {
+		fail(w, 400, err.Error())
 		return
 	}
 	if err := s.store.SetSlot(u.ID, req.CredentialID, req.Slot); err != nil {
 		fail(w, 404, "unknown credential")
 		return
 	}
+	s.store.SetSlotVersion(u.ID, req.CredentialID, saltVersion)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
@@ -612,8 +654,14 @@ func (s *Server) pubkey(w http.ResponseWriter, r *http.Request) {
 			keys = append(keys, pubKey{k.KID, k.Suite, k.Pub})
 		}
 	}
-	writeJSON(w, 200, map[string]any{"user": u.Name, "suite": u.AccountSuite,
-		"publicKey": b64(u.AccountPub), "fingerprint": fingerprint(u.AccountPub), "keys": keys})
+	resp := map[string]any{"user": u.Name, "suite": u.AccountSuite,
+		"publicKey": b64(u.AccountPub), "fingerprint": fingerprint(u.AccountPub), "keys": keys}
+	if tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && strings.HasPrefix(tok, "prf_") {
+		if exp, _ := s.store.tokenUse(tok); exp > 0 {
+			resp["tokenExpires"] = exp // so the CLI can warn before the token stops working
+		}
+	}
+	writeJSON(w, 200, resp)
 }
 
 // writeSuite is the suite of a box (or label) that u may store: one the
@@ -885,17 +933,27 @@ func (s *Server) deleteBlob(w http.ResponseWriter, r *http.Request, u *User) {
 func (s *Server) createToken(w http.ResponseWriter, r *http.Request, u *User) {
 	var req struct {
 		Label string `json:"label"`
+		Days  *int   `json:"days"` // absent: 1 year; 0: never expires (rotation.go)
 	}
 	_ = readJSON(r, &req)
 	if strings.TrimSpace(req.Label) == "" {
 		req.Label = "ingest"
 	}
+	days := tokenDefaultDays
+	if req.Days != nil {
+		days = *req.Days
+	}
+	if days < 0 || days > 3650 {
+		fail(w, 400, "days must be 0 (never) to 3650")
+		return
+	}
 	tok := "prf_" + randID()
-	if err := s.store.AddToken(u.ID, strings.TrimSpace(req.Label), tok); err != nil {
+	if err := s.store.AddTokenTTL(u.ID, strings.TrimSpace(req.Label), tok, time.Duration(days)*24*time.Hour); err != nil {
 		fail(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]string{"token": tok})
+	// id names the token's rotation hand-off key, which the tab appends after a dot.
+	writeJSON(w, 200, map[string]string{"token": tok, "id": tokenID(tok)})
 }
 
 func (s *Server) deleteToken(w http.ResponseWriter, r *http.Request, u *User) {

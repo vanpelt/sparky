@@ -127,6 +127,10 @@ type pairWire struct {
 	CT  string `json:"ct,omitempty"`
 	Pub string `json:"pub,omitempty"`
 	MAC string `json:"mac,omitempty"`
+	// Caps (hello only) is what the tab supports beyond the base protocol:
+	// "pin" (confirmPin). It isn't authenticated; a relay that strips it only
+	// costs the device a hand-off key, never a wrong pin.
+	Caps []string `json:"caps,omitempty"`
 }
 
 func (c *pairCipher) seal(v any) pairWire {
@@ -281,11 +285,12 @@ type pairMsg struct {
 	ID     int64   `json:"id,omitempty"`
 	Suite  byte    `json:"suite,omitempty"`
 	Secret string  `json:"secret,omitempty"`
-	Pub    string  `json:"pub,omitempty"` // pqkey: the suite-3 public key (pq.go)
+	Pub    string  `json:"pub,omitempty"` // pqkey: the suite-3 public key (pq.go); pin: the current default account key
 	Reason string  `json:"reason,omitempty"`
 	Cmd    string  `json:"cmd,omitempty"`
 	IDs    []int64 `json:"ids,omitempty"`
-	TTL    int64   `json:"ttl,omitempty"` // open, for credentials: seconds the run asks for (0: until its command exits)
+	TTL    int64   `json:"ttl,omitempty"`    // open, for credentials: seconds the run asks for (0: until its command exits)
+	Follow string  `json:"follow,omitempty"` // pin: this device's rotation hand-off key (follow.go)
 }
 
 // tabLink is an approved, end-to-end encrypted channel to the open tab.
@@ -305,8 +310,26 @@ func (e errDenied) Error() string { return "denied in the browser" + suffix(e.re
 // key, and waits for a tab's hello, which only the account key can produce.
 // cmd is what the tab shows as the command asking.
 func startPairing(srv, cmd string, ids []int64, browser bool) (*tabLink, error) {
+	return startPairingWith(srv, cmd, ids, pairOpts{browser: browser, wait: 5 * time.Minute})
+}
+
+type pairOpts struct {
+	browser bool          // open prfect in the browser if no tab is listening
+	wait    time.Duration // for the tab's hello
+	online  bool          // only if a tab is already listening (else errNoTab)
+}
+
+var errNoTab = errors.New("no unlocked prfect tab is open")
+
+func startPairingWith(srv, cmd string, ids []int64, o pairOpts) (*tabLink, error) {
 	dev, key, token, err := deviceSession(srv)
-	if err != nil {
+	var moved *errPinMoved
+	if errors.As(err, &moved) {
+		// The key was rotated and no statement verified (no hand-off key yet).
+		// Pair with the key we pinned: only a tab holding it can answer, and
+		// that tab confirms the new key over the channel (confirmPin).
+		notef("The account key changed since this device pinned it. Asking your prfect tab to confirm the new one…")
+	} else if err != nil {
 		return nil, err
 	}
 	c := &pairClient{server: srv, token: token}
@@ -325,21 +348,26 @@ func startPairing(srv, cmd string, ids []int64, browser bool) (*tabLink, error) 
 		ID        string
 		TabOnline bool `json:"tabOnline"`
 	}
-	if err := c.do("POST", "/api/pair", map[string]string{"pub": b64u(cliPub), "sig": b64u(sig)}, &created); err != nil {
+	// pinned tells the tab which keyring key to answer with (a device that
+	// hasn't followed a rotation yet pinned a retired one).
+	if err := c.do("POST", "/api/pair", map[string]string{"pub": b64u(cliPub), "sig": b64u(sig), "pinned": dev.AccountPub}, &created); err != nil {
 		return nil, err
 	}
 	c.id = created.ID
 	s := &tabLink{c: c, dev: dev}
 	fail := func(err error) (*tabLink, error) { c.do("DELETE", "/api/pair/"+c.id+"/cli", nil, nil); return nil, err }
-	if created.TabOnline {
+	switch {
+	case o.online && !created.TabOnline:
+		return fail(errNoTab)
+	case created.TabOnline:
 		notef("Waiting for your prfect tab to answer…")
-	} else if browser && launchBrowser(srv+"/") == nil {
+	case o.browser && launchBrowser(srv+"/") == nil:
 		notef("Opened prfect in your browser: sign in or unlock it to answer.")
-	} else {
+	default:
 		notef("Open %s in your browser and unlock it to answer.", srv)
 	}
 
-	w, err := c.next(time.Now().Add(5 * time.Minute))
+	w, err := c.next(time.Now().Add(o.wait))
 	if err != nil {
 		return fail(err)
 	}
@@ -374,8 +402,77 @@ func startPairing(srv, cmd string, ids []int64, browser bool) (*tabLink, error) 
 	if err := s.send(pairMsg{Type: "info", Cmd: cmd, IDs: ids}); err != nil {
 		return fail(err)
 	}
+	// A tab that offers "pin" tells this device the current account key and
+	// its rotation hand-off key (follow.go). Ask when we lack either.
+	if slicesContains(w.Caps, "pin") && (moved != nil || dev.Follow == "") {
+		if err := s.confirmPin(srv, moved); err != nil {
+			return fail(err)
+		}
+	} else if moved != nil {
+		return fail(moved)
+	}
 	return s, nil
 }
+
+func slicesContains(v []string, x string) bool {
+	for _, s := range v {
+		if s == x {
+			return true
+		}
+	}
+	return false
+}
+
+// confirmPin asks the tab, which just proved it holds the pinned account key,
+// for the current default key and this device's hand-off key, and re-pins.
+// moved (if set) is what the server claims the key is now: the tab must agree.
+func (s *tabLink) confirmPin(srv string, moved *errPinMoved) error {
+	if err := s.send(pairMsg{Type: "pin"}); err != nil {
+		return err
+	}
+	w, err := s.c.next(time.Now().Add(time.Minute))
+	if err != nil {
+		return err
+	}
+	var reply pairMsg
+	if err := s.in.open(w, &reply); err != nil {
+		return err
+	}
+	if reply.Type != "pin" {
+		return fmt.Errorf("unexpected reply %q to a pin request", reply.Type)
+	}
+	pub, err := unb64u(reply.Pub)
+	if err != nil {
+		return err
+	}
+	suite, err := suiteByID(reply.Suite)
+	if err != nil {
+		return fmt.Errorf("%v: the account moved to a newer format, so update prfect (prfect upgrade)", err)
+	}
+	if _, err := suite.PublicKey(pub); err != nil {
+		return err
+	}
+	if fk, err := unb64u(reply.Follow); err != nil || len(fk) != 32 {
+		return errors.New("the tab sent a malformed hand-off key")
+	}
+	if moved != nil && reply.Pub != moved.server {
+		return fmt.Errorf("REFUSING: your tab says the account key is %s, but the server says %s", fingerprint(pub), fingerprint(mustB64(moved.server)))
+	}
+	d := s.dev
+	changed := reply.Pub != d.AccountPub
+	d.AccountPub, d.Suite, d.Follow = reply.Pub, reply.Suite, reply.Follow
+	devs := loadDevices()
+	devs[srv] = d
+	if err := saveDevices(devs); err != nil {
+		return err
+	}
+	if changed {
+		okf("re-pinned the new account key %s %s", boldStyle.Render(fingerprint(pub)), dimStyle.Render("(confirmed by your tab, which proved it holds the old one)"))
+	}
+	return nil
+}
+
+func mustB64(s string) []byte { b, _ := unb64u(s); return b }
 
 func (s *tabLink) send(m pairMsg) error {
 	return s.c.do("POST", "/api/pair/"+s.c.id+"/cli", s.out.seal(m), nil)
