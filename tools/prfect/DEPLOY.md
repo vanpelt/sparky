@@ -50,7 +50,7 @@ Live logs: `npx wrangler tail prfect` shows the Worker. The Durable Object's own
 `.github/workflows/prfect-deploy.yml` runs when `tools/prfect/` changes (Markdown aside):
 
 - **Pull requests:** `go test`, a Worker type-check, and `cf deploy --dry-run`, which builds the container image. No secrets.
-- **Pushes to `main`:** the same, then `cf deploy` from the `cloudflare` environment, **after you approve it** (Actions → the run → Review deployments). It then waits up to 6 minutes for prfect.cvp.sh to serve this commit's `index.html`.
+- **Pushes to `main`:** the same, then `cf deploy` from the `cloudflare` environment, **after you approve it** (Actions → the run → Review deployments). The approval request appears as soon as the run starts, so you can approve while the tests run. The deploy job then waits for the `check` job and deploys only if it passed. It then waits up to 6 minutes for prfect.cvp.sh to serve this commit's `index.html`.
 
 That last check only notices a stale deploy when `index.html` changed; for Go-only changes it passes immediately.
 

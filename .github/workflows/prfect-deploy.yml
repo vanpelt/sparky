@@ -59,10 +59,16 @@ jobs:
         working-directory: tools/prfect/cloud
         run: npx -y pnpm@10 exec cf deploy --dry-run
 
+  # No `needs: check`: this job starts with the check, so its approval request
+  # shows up right away and can be granted while the check runs. Its first
+  # step then waits for the check and stops unless it passed, so nothing
+  # deploys without both an approval and a green check.
   deploy:
-    needs: check
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # to read the check job's result
     environment:
       name: cloudflare
       url: https://prfect.cvp.sh
@@ -73,6 +79,22 @@ jobs:
       run:
         working-directory: tools/prfect/cloud
     steps:
+      - name: Wait for the check job to pass
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs"
+          for i in $(seq 1 120); do
+            state=$(gh api "$jobs" --jq '.jobs[] | select(.name == "check") | .status + " " + (.conclusion // "")')
+            case "$state" in
+              "completed success") echo "check passed"; exit 0 ;;
+              completed*) echo "::error::check finished as '${state#completed }': not deploying"; exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "::error::check didn't finish within 20 minutes: not deploying"
+          exit 1
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
         with:
