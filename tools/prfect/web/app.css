@@ -9,6 +9,7 @@
   :root { --bg: #151514; --card: #1e1e1c; --ink: #ecebe6; --muted: #9a968d; --line: #33322f; --accent: #7aa2ff; --code: #262623; }
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; } /* rules that set display (#who, buttons) must not unhide things */
 body { margin: 0; font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif; background: var(--bg); color: var(--ink); }
 header { display: flex; align-items: center; gap: 16px; padding: 18px 28px; border-bottom: 1px solid var(--line); }
 .logo { font-weight: 750; font-size: 20px; letter-spacing: -.02em; }
@@ -188,3 +189,41 @@ body > main { flex: 1 0 auto; width: 100%; }
   backdrop-filter: blur(6px); }
 .disclaimer strong { color: var(--warn); }
 .disclaimer a { color: var(--ink); font-weight: 600; }
+
+/* Phones. The header keeps the logo and "How it works" on one line and moves
+   the account controls to a row of their own; padding shrinks so cards get the
+   width; rows that hold a title and several buttons wrap instead of overflowing. */
+.grid { grid-template-columns: repeat(auto-fit, minmax(min(330px, 100%), 1fr)); }
+.pv-head { flex-wrap: wrap; row-gap: 8px; }
+@media (max-width: 640px) {
+  header { flex-wrap: wrap; gap: 8px 12px; padding: 12px 16px; }
+  .tag { display: none; }
+  #who { margin-left: 0; flex: 1 0 100%; flex-wrap: wrap; gap: 8px; }
+  #who-name { margin-right: auto; }
+  main { padding: 16px 12px; }
+  .card { padding: 16px; }
+  .hero { margin-bottom: 18px; }
+  .hero h1 { font-size: 24px; }
+  /* sign-up: the field takes the row, the button goes under it */
+  form:has(> input:not([type=checkbox])) { flex-wrap: wrap; }
+  form:has(> input:not([type=checkbox])) > input { flex: 1 0 100%; }
+  form:has(> input:not([type=checkbox])) > button { flex: 1 0 auto; }
+  input[type=text], input:not([type]), textarea { font-size: 16px; } /* below 16px, iOS zooms in on focus */
+  ol.cmds li { grid-template-columns: minmax(0, 1fr) auto; }
+  ol.cmds .step { display: none; }
+  .pv-head .muted { flex: 1 0 100%; order: 1; }
+  .sqlrow { flex-direction: column; align-items: stretch; }
+  ul.dbtables { border-right: none; border-bottom: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 4px; padding-bottom: 8px; }
+  ul.dbtables li { margin-right: 0; }
+  /* server view: the one-row users table reads as field + value, note below */
+  .sv table.kv tr { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); border-bottom: 1px solid var(--line); }
+  .sv table.kv td { border-bottom: none; }
+  .sv table.kv td.note { grid-column: 1 / -1; padding-top: 0; }
+  dialog { padding: 18px; }
+  #modal .m-title { padding: 16px 18px 12px; }
+  #modal .m-body { padding: 0 18px; }
+  #modal .m-actions { padding: 14px 18px 18px; }
+  #modal .m-actions button { white-space: normal; height: auto; min-height: var(--ctl); padding: 8px 14px; flex: 1 0 auto; text-align: center; }
+  .facts { grid-template-columns: minmax(0, max-content) minmax(0, 1fr); gap: 6px 10px; }
+  .disclaimer { font-size: 11.5px; padding: 6px 12px; }
+}

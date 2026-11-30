@@ -1,5 +1,6 @@
 // End-to-end test of the real UI: headless Chrome + a PRF-capable virtual authenticator.
 //   go build -o /tmp/prfect . && node e2e.mjs /tmp/prfect
+// E2E_SHOTS=dir saves screenshots of key screens; add E2E_WIDTH=390 to see them at phone size.
 // Starts its own server (temp DB, :8799) and Chrome (:9333), and cleans up after.
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -53,8 +54,9 @@ const waitFor = async (expr, what, ms = 8000) => {
 const trace = () => js(`[...document.querySelectorAll('#trace li')].reverse().map(l=>l.textContent).join('\\n')`);
 const shot = async (name, selector) => { // E2E_SHOTS=dir saves screenshots of the key screens
   if (!process.env.E2E_SHOTS) return;
-  await cdp("Emulation.setDeviceMetricsOverride", { width: 1200, height: 900, deviceScaleFactor: 1, mobile: false });
-  if (selector) await js(`document.querySelector(${JSON.stringify(selector)}).scrollIntoView({ block: "start" })`);
+  const w = +(process.env.E2E_WIDTH || 1200); // E2E_WIDTH=390 for a phone
+  await cdp("Emulation.setDeviceMetricsOverride", { width: w, height: w < 700 ? 844 : 900, deviceScaleFactor: w < 700 ? 2 : 1, mobile: w < 700 });
+  await js(selector ? `document.querySelector(${JSON.stringify(selector)}).scrollIntoView({ block: "start" })` : `scrollTo(0, 0)`);
   await sleep(150);
   writeFileSync(join(process.env.E2E_SHOTS, `${name}.png`), Buffer.from((await cdp("Page.captureScreenshot", { format: "png" })).data, "base64"));
 };
@@ -70,6 +72,7 @@ const { authenticatorId } = await cdp("WebAuthn.addVirtualAuthenticator", { opti
 } });
 await cdp("Page.navigate", { url: ORIGIN });
 await waitFor(`!document.querySelector('#signed-out').hidden`, "signed-out view");
+await shot("signed-out");
 const how = await fetch(ORIGIN + "/how.html");
 ok(how.ok && (await how.text()).includes("Your passkey is the key."), "How it works page is served");
 console.log("1. create account");
@@ -87,6 +90,7 @@ ok((await js(`document.querySelector('#recovery-check').textContent`)).includes(
 const toast1 = await js(`[document.querySelector('#toast').className, document.querySelector('#toast').textContent]`);
 ok(!toast1[0].includes("bad"), `no error toast after creating an account${toast1[0].includes("bad") ? ": " + toast1[1] : ""}`);
 await shot("recovery-check", "#recovery-check");
+await shot("signed-in");
 console.log("2. upload from browser + ingest from CLI");
 await js(`(async()=>{const dt=new DataTransfer(); dt.items.add(new File(['secret browser note'],'note.txt',{type:'text/plain'}));
   document.querySelector('#drop').dispatchEvent(new DragEvent('drop',{dataTransfer:dt,bubbles:true}));})()`);
@@ -147,7 +151,8 @@ console.log("3b. trusted device: prfect login, then prfect download through this
   const m = await modalText();
   ok(m.includes(fp) && m.includes("same network as this browser") && m.includes("software key file"), `enrollment modal shows the terminal's fingerprint (${fp}), network and key storage`);
   if (process.env.E2E_SHOTS) {
-    await cdp("Emulation.setDeviceMetricsOverride", { width: 1200, height: 900, deviceScaleFactor: 1, mobile: false });
+    const w = +(process.env.E2E_WIDTH || 1200); // E2E_WIDTH=390 for a phone
+  await cdp("Emulation.setDeviceMetricsOverride", { width: w, height: w < 700 ? 844 : 900, deviceScaleFactor: w < 700 ? 2 : 1, mobile: w < 700 });
     writeFileSync(join(process.env.E2E_SHOTS, "enroll.png"), Buffer.from((await cdp("Page.captureScreenshot", { format: "png" })).data, "base64"));
   }
   await click("Approve with passkey");

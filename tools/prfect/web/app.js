@@ -1044,7 +1044,7 @@ async function renderServerView() {
   if (!rows) return;
   const sections = [];
   // users: one row, so show it as field / value / what it is
-  sections.push(h("h3", {}, "users"), h("div", { class: "scroll" }, h("table", {}, h("tbody", {},
+  sections.push(h("h3", {}, "users"), h("div", { class: "scroll" }, h("table", { class: "kv" }, h("tbody", {},
     ...Object.entries(FIELDS.user).map(([f, [kind, note]]) => h("tr", {},
       h("td", { class: "f" }, kindDot(kind), " ", f),
       h("td", {}, cell("user", f, rows.user[f])),
