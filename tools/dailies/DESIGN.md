@@ -129,7 +129,7 @@ coverage, estimated from audio (Milestone 4).
 
 | Camera | Proxy | Work |
 |---|---|---|
-| DJI | `.LRF` from Drive, **frame-doubled** | The LRF has half the original's frames (29.97 vs 59.94), so Resolve refuses it as a proxy. Re-time it to the original's rate with duplicated frames (VideoToolbox HEVC, ~6 s and ~50 MB per minute of footage). AVFoundation doesn't expose the timecode track in DJI's MP4s, so the proxy has none; Resolve links it anyway (M1). Duplicated frames are fine for cutting; renders use the original. No DJI original is downloaded. |
+| DJI | `.LRF` from Drive, **frame-doubled** | The LRF has half the original's frames (29.97 vs 59.94), so Resolve refuses it as a proxy. Re-time it to the original's rate with duplicated frames (VideoToolbox HEVC, ~6 s and ~50 MB per minute of footage). AVFoundation doesn't expose the timecode track in DJI's MP4s, so the proxy has none; whether Resolve links it without one is still to be confirmed (the M0 test proxy had timecode). Duplicated frames are fine for cutting; renders use the original. No DJI original is downloaded. |
 | Sony | `S03.MP4` from Drive | Copy (frame rate to be checked as for DJI). |
 | iPhone | **made by Dailies** | VideoToolbox → 1920×1080 HEVC Main10, ~15 Mbit/s, **still Apple Log**: `AVVideoLogTransferFunctionKey = AppleLog` (macOS 27) with BT.2020 primaries and matrix, the `LogTransferFunction` attachment on every buffer, the track's rotation (`preferredTransform`) carried over, same frame count and timing, first (stereo) audio track kept. |
 
