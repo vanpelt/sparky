@@ -12,6 +12,11 @@ dailies-cli: catalogue camera footage on the Google Drive mount, make proxies, h
                                                one at a time and evicted again
   dailies-cli manifest YYYY-MM-DD [--gap MIN]  write ~/Movies/Dailies/<day>/manifest.json for
                                                `resolve.py import-shoot`
+  dailies-cli selects YYYY-MM-DD [--length SEC] [--preset blend|people|action|scenery]
+                     [--query TEXT] [--reanalyze] [--verbose]
+                                               cut the shoot down to its best moments (analysed
+                                               from the proxies) and write selects.json for
+                                               `resolve.py selects`; default length 15% of footage
   dailies-cli evict YYYY-MM-DD                 drop the day's originals from Drive's local cache
 
 Drive mount: ~/Library/CloudStorage/GoogleDrive-*/My Drive (override with DAILIES_DRIVE).
@@ -146,6 +151,53 @@ func makeProxies(_ shoot: Shoot, only: Camera?, force: Bool) async throws {
           + (failures > 0 ? ", \(failures) failed" : ""))
 }
 
+func makeSelects(_ shoot: Shoot, preset: InterestWeights.Preset, query: String?, length: Double?,
+                 reanalyze: Bool, verbose: Bool) async throws {
+    var encoder: CLIPEncoder?
+    do { encoder = try CLIPEncoder.shared() } catch { print("MobileCLIP not available, picking without it: \(error)") }
+    if query != nil && encoder == nil { fail("--query needs the MobileCLIP models") }
+    var analyses: [String: ClipAnalysis] = [:]
+    let t0 = Date()
+    for c in shoot.clips {
+        guard Shoot.hasProxy(c) else { print("  \(c.name): no proxy, skipped (run `dailies-cli proxy \(shoot.day)`)"); continue }
+        let proxy = URL(fileURLWithPath: Shoot.proxyPath(c))
+        let fresh = reanalyze || Analyzer.cached(proxy: proxy) == nil || (encoder != nil && !(Analyzer.cached(proxy: proxy)?.hasEmbeddings ?? false))
+        let a = try await Analyzer.analyze(c, proxy: proxy, encoder: encoder, useCache: !reanalyze)
+        if fresh { print("  analysed \(pad(c.name, 30)) \(pad(duration(c.duration), 8, right: true)) in \(String(format: "%.1f", a.timings.values.reduce(0, +))) s") }
+        analyses[c.id] = a
+    }
+    let footage = shoot.clips.filter { analyses[$0.id] != nil }.map(\.duration).reduce(0, +)
+    let target = length ?? min(300, max(30, (footage * 0.15).rounded()))
+    var selector = Selector(target: target, preset: preset, query: query)
+    if verbose {
+        // Every clip's own suggestions, before the shoot-wide pick.
+        for c in shoot.clips {
+            guard let a = analyses[c.id] else { continue }
+            let g = a.signals()
+            print("\(c.name):")
+            for s in selector.suggester.suggest(g, weights: selector.weights, duration: c.duration) {
+                print(String(format: "    %6.1f–%6.1f s  %.3f  ", s.inTime, s.outTime, s.score) + s.summary
+                      + "  " + s.contributions.sorted { abs($0.value) > abs($1.value) }.prefix(5)
+                        .map { "\($0.key.rawValue) \(String(format: "%+.2f", $0.value))" }.joined(separator: " "))
+            }
+        }
+    }
+    selector.suggester = ShotSuggester()
+    let sel = try selector.pick(shoot, analyses: analyses, encoder: encoder)
+    let url = Selects.url(shoot.day)
+    try sel.write(to: url)
+    print("\(sel.picks.count) picks, \(duration(sel.total)) of \(duration(sel.footage)) (asked for \(duration(target)))"
+          + (query.map { ", searching \"\($0)\"" } ?? "") + ", preset \(preset.rawValue), in \(String(format: "%.0f", Date().timeIntervalSince(t0))) s")
+    var scene = 0
+    for p in sel.picks {
+        if p.scene != scene { scene = p.scene; print("Scene \(scene)") }
+        let cam = Camera(rawValue: p.camera)?.label ?? p.camera
+        print("  \(p.localTime)  \(pad(cam, 6)) \(pad(p.name, 30)) \(pad(String(format: "%.1f–%.1f s", p.inTime, p.outTime), 14)) "
+              + "\(String(format: "%.2f", p.score))  \(p.summary)" + (p.alternates.isEmpty ? "" : "  (also: \(p.alternates.joined(separator: ", ")))"))
+    }
+    print(url.path)
+}
+
 let command = args.isEmpty ? "help" : args.removeFirst()
 do {
     switch command {
@@ -177,6 +229,15 @@ do {
         let missing = m.clips.filter { $0.proxy == nil }.map(\.name)
         print("\(url.path): \(m.clips.count) clips in \(m.scenes.count) scenes, timeline \(m.frameRate) fps")
         if !missing.isEmpty { print("no proxy yet for: \(missing.joined(separator: ", ")) (run `dailies-cli proxy \(shoot.day)`)") }
+    case "selects":
+        guard let preset = InterestWeights.Preset(rawValue: option("--preset") ?? "blend") else { fail("--preset blend|people|action|scenery") }
+        let query = option("--query")
+        let lengthArg = option("--length")
+        let length = lengthArg.flatMap(Double.init)
+        if lengthArg != nil && length == nil { fail("--length SECONDS") }
+        let reanalyze = flag("--reanalyze"), verbose = flag("--verbose")
+        let (_, shoot) = try await loadShoot(dayArg(), gap: Double(option("--gap") ?? "5") ?? 5)
+        try await makeSelects(shoot, preset: preset, query: query, length: length, reanalyze: reanalyze, verbose: verbose)
     case "evict":
         let (_, shoot) = try await loadShoot(dayArg(), gap: 5)
         var freed: Int64 = 0

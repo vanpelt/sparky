@@ -16,6 +16,7 @@ music swap, place) need --timeline "<its name>" and refuse if Resolve is showing
     uv run resolve.py render --from SEC --to SEC [--out DIR] [--name N] [--frames 0,24,48]
     uv run resolve.py place <audio file> --timeline T --at SEC --in SEC (--length SEC | --until SEC) [--track N] [--db DB] [--fade-in SEC] [--fade-out SEC]
     uv run resolve.py import-shoot <manifest.json> [--project P] [--name TIMELINE] [--switch]
+    uv run resolve.py selects <selects.json> [--name TIMELINE] [--show]
 
 Clips are numbered by the "NNN " prefix conform puts on each file (so numbers survive edits), else by position on video track 1. SPEC is like "1-20,24,31".
 Timeline positions are seconds from the start of the timeline.
@@ -693,6 +694,78 @@ def cmd_import_shoot(a) -> None:
     print("Resolve now shows this timeline. Proxy handling: Prefer Proxies.")
 
 
+def cmd_selects(a) -> None:
+    """A timeline of a shoot's best moments (tools/dailies `dailies-cli selects`), next to the
+    Dailies timeline in the shoot's project. Adds a timeline, never changes or removes one."""
+    import DaVinciResolveScript as dvr  # noqa: E402
+    sel = json.load(open(a.selects))
+    resolve = dvr.scriptapp("Resolve")
+    if not resolve:
+        die("Resolve isn't answering (Studio, External scripting: Local).")
+    project = resolve.GetProjectManager().GetCurrentProject()
+    if not project or project.GetName() != sel["project"]:
+        die(f"open project \"{sel['project']}\" first (resolve.py import-shoot builds it)")
+    mp = project.GetMediaPool()
+
+    def walk(f):
+        for c in f.GetClipList() or []:
+            yield c
+        for sub in f.GetSubFolderList() or []:
+            yield from walk(sub)
+    items = {c.GetClipProperty("File Path"): c for c in walk(mp.GetRootFolder())}
+    missing = sorted({p["name"] for p in sel["picks"] if p["original"] not in items})
+    if missing:
+        die(f"not in the media pool: {', '.join(missing)} (run resolve.py import-shoot first)")
+    if not sel["picks"]:
+        die("no picks in " + a.selects)
+
+    names = {project.GetTimelineByIndex(i).GetName() for i in range(1, project.GetTimelineCount() + 1)}
+    name = a.name or sel["timeline"]
+    if name in names:
+        k = 2
+        while f"{name} ({k})" in names:
+            k += 1
+        name = f"{name} ({k})"
+    previous = project.GetCurrentTimeline()
+    shoot_bin = sub_folder(mp, sub_folder(mp, mp.GetRootFolder(), "Dailies"), sel["shoot"])
+    mp.SetCurrentFolder(shoot_bin)
+    # startFrame/endFrame are frame indexes in the clip's own rate (not timecode); endFrame is inclusive.
+    infos = [{"mediaPoolItem": items[p["original"]], "startFrame": p["inFrame"], "endFrame": p["outFrame"] - 1}
+             for p in sel["picks"]]
+    # CreateTimelineFromClips drops a media item's second appearance, so append picks one at a time.
+    tl = mp.CreateEmptyTimeline(name)
+    if not tl:
+        die("CreateEmptyTimeline failed")
+    project.SetCurrentTimeline(tl)
+    for info in infos:
+        if not mp.AppendToTimeline([info]):
+            print(f"  could not place {info['mediaPoolItem'].GetName()} {info['startFrame']}–{info['endFrame']}")
+    ensure_proxy_mode(project)
+    placed = tl.GetItemListInTrack("video", 1) or []
+    if len(placed) != len(sel["picks"]):
+        print(f"  WARNING: {len(placed)} clips placed for {len(sel['picks'])} picks")
+    base, scene = tl.GetStartFrame(), None
+    for ti, p in zip(placed, sel["picks"]):
+        ti.SetClipColor(CAMERA_COLOR.get(p["camera"], "Blue"))
+        note = (f"Scene {p['scene']} · {p['localTime']} · {p['name']} {p['inTime']:.1f}–{p['outTime']:.1f} s · "
+                f"score {p['score']:.2f} · {', '.join(p['reasons'])}")
+        if p["alternates"]:
+            note += " · also: " + "; ".join(p["alternates"])
+        # One marker per frame: a scene's first pick gets a blue one, the rest green.
+        first = p["scene"] != scene
+        scene = p["scene"]
+        tl.AddMarker(ti.GetStart() - base, "Blue" if first else "Green",
+                     (f"Scene {scene}: " if first else "") + p["summary"], note, 1)
+    secs = sum(p["outTime"] - p["inTime"] for p in sel["picks"])
+    print(f"timeline: {name} · {len(placed)} picks · {secs / 60:.1f} min of {sel['footage'] / 60:.1f} min · "
+          f"preset {sel['preset']}" + (f" · search \"{sel['query']}\"" if sel.get("query") else ""))
+    if a.show:
+        print("Resolve now shows it.")
+    elif previous:
+        project.SetCurrentTimeline(previous)
+        print(f"Resolve still shows \"{previous.GetName()}\"; the selects are in the media pool's {sel['shoot']} bin.")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -728,12 +801,16 @@ def main() -> None:
     p = sub.add_parser("import-shoot", help="build a Dailies shoot (tools/dailies manifest) in its own project")
     p.add_argument("manifest"); p.add_argument("--project"); p.add_argument("--name", help="timeline name")
     p.add_argument("--switch", action="store_true", help="save and leave the project Resolve has open")
+    p = sub.add_parser("selects", help="a timeline of a shoot's best moments (tools/dailies selects.json)")
+    p.add_argument("selects"); p.add_argument("--name", help="timeline name")
+    p.add_argument("--show", action="store_true", help="leave Resolve showing the new timeline")
     a = ap.parse_args()
     if a.cmd == "music":
         {"list": cmd_music_list, None: cmd_music_list, "fades": cmd_music_fades, "swap": cmd_music_swap}[a.mcmd](a)
     else:
         {"status": cmd_status, "dump": cmd_dump, "sheet": cmd_sheet, "frame": cmd_frame,
-         "lut": cmd_lut, "place": cmd_place, "render": cmd_render, "import-shoot": cmd_import_shoot}[a.cmd](a)
+         "lut": cmd_lut, "place": cmd_place, "render": cmd_render, "import-shoot": cmd_import_shoot,
+         "selects": cmd_selects}[a.cmd](a)
 
 
 if __name__ == "__main__":

@@ -91,9 +91,10 @@ already exists.
 tools/dailies/
   Package.swift
   Sources/DailiesKit/     catalog, probing, scenes, proxies, manifest
+  Sources/DailiesKit/Selects/  best-moment analysis, ported from tools/reframe
   Sources/Dailies/        SwiftUI app (M2)
-  Sources/DailiesCLI/     dailies-cli: scan | shoot | proxy | manifest | evict
-tools/resolve/resolve.py  + `import-shoot <manifest.json>`
+  Sources/DailiesCLI/     dailies-cli: scan | shoot | proxy | manifest | selects | evict
+tools/resolve/resolve.py  + `import-shoot <manifest.json>`, `selects <selects.json>`
 ```
 
 ### 1. Sources and scanning
@@ -239,6 +240,52 @@ Learned on the way:
   their proxies were broken). Make proxies first; `import-shoot` warns about any clip without one.
 - Originals Resolve has open can't be evicted (`EBUSY`); evict before importing.
 
+## Selects (2026-11-30)
+
+`dailies-cli selects D` cuts a shoot down to its best moments; `resolve.py selects` lays them
+out as a timeline `Selects <day>` next to the Dailies one. The analysis is ported from
+`tools/reframe`'s interest map (INTEREST_MAP.md there), which was built for 360° footage. The
+parts that don't depend on 360° came across nearly unchanged; the 360° parts were dropped or
+replaced:
+
+| Reframe | Dailies |
+|---|---|
+| Audio: loudness, onsets, Apple's sound classifier (laughter, cheering, speech, wind) | Same code |
+| Heading grid (time × 72 directions), camera path, lens | Dropped: a flat clip has one view |
+| Gyro: shake, jumps, turns | Picture: Vision translational registration at 10 Hz gives the camera's velocity; its 0.5 s smoothing is a *pan*, the jitter around it *shake*, a very fast move a whip (counts as shake) |
+| World-locked frame differencing (motion) | Luma difference left after undoing the camera move |
+| Faces and people on six rendered views | Vision on the frame itself (portrait clips detected the right way up) |
+| Junk: dark, lens covered | Dark; *soft* (texture well below the clip's own sharpest 20%, so focus hunts and motion blur) |
+| MobileCLIP appeal/dull, relative to the other directions at that moment | One centre square a second; good-minus-junk prompt margin centred on the **shoot's** median, so clips compete on one scale. Prompts tuned for everyday footage (skylines, sunsets, people) |
+| Text search | Same: `--query "skyline at sunset"` leads, other signals keep a quarter of their weight |
+| Shot suggester (peaks, hysteresis, snap cuts to calm) | Same, time-only, 2.5–10 s, cuts snap to the steadiest cell |
+| — | **Shoot-wide pick**: every clip's suggestions pooled, best first until the target length (default 15% of the footage); each later pick from the same clip ×0.8, MobileCLIP near-duplicates (similarity > 0.88) discounted, and a moment another camera already covers kept once, the loser listed as an alternate angle |
+
+Everything runs on the local proxies, never the originals: audio and picture decode in
+parallel, signals are cached raw (`~/Library/Application Support/Dailies/analysis/`), so weights
+and thresholds can change without decoding again. MobileCLIP's models are shared with Reframe
+(`~/Library/Application Support/Reframe/models`); without them, selects runs without appeal
+and search.
+
+On 2026-11-29 (17 clips, 13.7 min): analysis **26 s** in all, 18 picks, 2.0 min, both scenes
+covered: the sun on the water, the selfie, the river and the smokestacks, the skyline in
+landscape and portrait, people on the waterfront, then the walk. The DJI vlog footage
+dominates (14 picks to the iPhone's 4) because voices and faces score; the iPhone skyline
+clips win on appeal. One weak pick (0065 at 72.8 s, a head filling half the frame). Building
+the timeline read 0 bytes from Drive.
+
+Learned on the way:
+
+- `CreateTimelineFromClips` drops a media item's second appearance (11 of 18 picks placed);
+  `resolve.py selects` appends picks one at a time instead.
+- `startFrame`/`endFrame` in a clip info are frame indexes at the clip's own rate, not
+  timecode; `endFrame` is inclusive. On a 29.97 timeline a 59.94 source snaps to two-frame
+  steps (1–2 source frames early).
+
+Not done yet: scoring against what the user keeps (Reframe's Evaluation; here the ground truth
+would be what survives in the Selects timeline), and better shot-to-shot variety than the
+near-duplicate discount.
+
 ## Google Drive API (later)
 
 v1 needs only the mount. The Drive API is for what the mount can't do:
@@ -280,6 +327,8 @@ its two scenes. `dailies-cli proxy` makes all eight iPhone proxies.
 `resolve.py import-shoot` builds `Dailies 2026-11-29` in a new project, and the user can play
 and cut it without the originals downloading.
 
+**Selects. Done 2026-11-30**, see Selects: `dailies-cli selects` and `resolve.py selects`.
+
 **M2 — the app.** Sidebar, camera lanes, proxy queue, *Send to Resolve*.
 
 **M3 — Sony.** Add the a7 V adapter, using one of the existing `a7v/` shoots as the test case.
@@ -291,6 +340,12 @@ Needs a shoot where two cameras actually rolled together.
 **M5 — Drive API + Cloudflare.** Change feed, cloud iPhone proxies.
 
 ## Open questions
+
+- Colour: the project outputs Rec.709 (Scene) without tone mapping, so the iPhone's Apple Log
+  looks flat next to Apple's own look. Apple's Apple Log → Rec.709 LUT on the iPhone clips, or
+  DaVinci Wide Gamut with DaVinci tone mapping for the whole project? (Input colour spaces are
+  right: Apple Log v1 in Rec.2020, checked from the files.)
+- Is the Pocket 4 shooting D-Log or D-Log M? The files say `D-Log`; the Moab footage was D-Log M.
 
 - Which iPhone audio track matters (s32 vs f32 LPCM), and should the proxy carry both?
 - Gap rule: is 5 minutes right, or should scenes also break on location (the iPhone records

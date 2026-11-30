@@ -97,12 +97,15 @@ public struct Source: Sendable {
 public struct Catalog: Codable {
     public var clips: [String: Clip] = [:]
 
-    public static var url: URL {
+    /// `~/Library/Application Support/Dailies`
+    public static var supportDirectory: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Dailies")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("catalog.json")
+        return dir
     }
+
+    public static var url: URL { supportDirectory.appendingPathComponent("catalog.json") }
 
     public static func load() -> Catalog {
         guard let data = try? Data(contentsOf: url) else { return Catalog() }
