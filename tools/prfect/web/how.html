@@ -501,7 +501,31 @@
 </figure>
 
 <h3>Post-quantum</h3>
-<p>A future quantum computer threatens only the public-key layer. Data sealed today could be stored and decrypted later ("harvest now, decrypt later"). Everything symmetric in prfect is already fine:</p>
+<p><strong>The short version: nothing in prfect can be broken by a quantum computer today, because no such computer exists.</strong> Most expert estimates put one large enough to break today's public-key cryptography a decade or more away, and none of them are confident. If one does arrive, the exposure is narrow, and progress toward it is public, so the upgrade below can land first.</p>
+<p><strong>What an attacker would need, all three at once:</strong></p>
+<ol>
+  <li><strong>A copy of your sealed boxes, taken now.</strong> That means access to prfect's storage: the operator, someone who breaches it, or a leaked backup. Watching your network traffic doesn't work: browsers, the prfect CLI and Cloudflare already use post-quantum TLS.</li>
+  <li><strong>A large quantum computer later.</strong> It would recover the account private key from the public key, which isn't secret, and use it to open the boxes they kept.</li>
+  <li><strong>Data that's still worth something by then.</strong> A file you need kept secret for ten years or more is exposed. An API key you've rotated since is not.</li>
+</ol>
+<div class="two">
+  <div class="card know">
+    <h3>Would be exposed</h3>
+    <ul>
+      <li>the contents and titles of boxes <em>they had already copied</em>, sealed to the old account key</li>
+      <li>a passkey signature could be forged to sign in, but signing in only gets the same ciphertext the server already has</li>
+    </ul>
+  </div>
+  <div class="card never">
+    <h3>Stays safe</h3>
+    <ul>
+      <li>your passkeys' PRF secret, the master key, slots and recovery code: all symmetric</li>
+      <li>boxes nobody copied</li>
+      <li>everything sealed after an upgrade to a post-quantum suite</li>
+    </ul>
+  </div>
+</div>
+<p><strong>In practice:</strong> rotating long-lived credentials, which is good hygiene anyway, already limits the damage. The upgrade matters most for files that must stay secret for decades, and for sharing, once other people's files are in the mix. Here is where each layer stands:</p>
 <table>
   <thead><tr><th>Layer</th><th>Algorithm</th><th>Against a quantum attacker</th></tr></thead>
   <tbody>
@@ -509,10 +533,10 @@
     <tr><td>KEKs, slots, private key at rest</td><td>HKDF-SHA-256, AES-256-KW, AES-256-GCM</td><td><span class="pill ok">safe</span> 256-bit keys keep 128-bit security against Grover's algorithm</td></tr>
     <tr><td>Passkey signatures</td><td>ECDSA P-256</td><td><span class="pill k">sign-in only</span> forgeable someday, but that can't decrypt data recorded earlier</td></tr>
     <tr><td>Transport</td><td>TLS</td><td><span class="pill ok">browser's job</span> current browsers already negotiate hybrid ML-KEM key exchange</td></tr>
-    <tr><td><strong>Sealed boxes</strong></td><td><strong>HPKE DHKEM(P-256)</strong></td><td><span class="pill warn">exposed</span> this is the one piece to upgrade</td></tr>
+    <tr><td><strong>Sealed boxes</strong></td><td><strong>HPKE DHKEM(P-256)</strong></td><td><span class="pill warn">exposed if copied</span> the one piece to upgrade: boxes someone kept could be opened later</td></tr>
   </tbody>
 </table>
-<p>The upgrade is a hybrid KEM that combines ML-KEM-768 (FIPS 203) with an elliptic curve, so a box stays safe unless <em>both</em> are broken. Go already ships these hybrids (<code>hpke.MLKEM768X25519</code> and <code>hpke.MLKEM768P256</code>). The costs:</p>
+<p><strong>How we'd upgrade.</strong> The fix is a hybrid KEM that combines ML-KEM-768 (FIPS 203) with an elliptic curve, so a box stays safe unless <em>both</em> are broken. Go already ships these hybrids (<code>hpke.MLKEM768X25519</code> and <code>hpke.MLKEM768P256</code>). The costs:</p>
 <ul>
   <li><strong>No ML-KEM in WebCrypto yet,</strong> so the browser would run a JavaScript implementation, and the ML-KEM half of the private key couldn't be a non-extractable <code>CryptoKey</code>. The hybrid limits the damage: a stolen ML-KEM key alone opens nothing without the elliptic-curve half, which stays non-extractable.</li>
   <li><strong>Bigger boxes:</strong> the encapsulation grows from 65 bytes to about 1.1 KB per box and per sharing envelope, and the public key from 65 bytes to about 1.2 KB. That doesn't matter for files, but it adds up for thousands of small envelopes.</li>

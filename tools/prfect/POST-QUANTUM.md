@@ -1,10 +1,27 @@
 # Post-quantum: where prfect stands and how to upgrade
 
-**Status (Nov 2026): not implemented, on purpose.** Today it would cost too much for what it buys: a JavaScript ML-KEM implementation, a curve change, and boxes about 1.1 KB bigger. The format and code are set up so that adding it later is a new suite and a migration, not a redesign. This doc covers what is exposed, the seams that already exist, and the work left to do.
+**Status (Nov 2026): not implemented, on purpose.** Today it would cost too much for what it buys: a JavaScript ML-KEM implementation, a curve change, and boxes about 1.1 KB bigger. The format and code are set up so that adding it later is a new suite and a migration, not a redesign. This doc covers the actual risk, what is exposed, the seams that already exist, and the work left to do.
+
+## The risk, plainly
+
+**Nothing in prfect can be broken by a quantum computer today, because no such computer exists.** Most expert estimates put one capable of breaking P-256 a decade or more away, with wide uncertainty. Until then the risk is zero. After that, an attacker needs all three of these:
+
+1. **A copy of the sealed boxes, taken before the upgrade.** Only someone with access to prfect's storage can get one: the operator, an attacker who breaches the server or R2, or a leaked backup. Watching network traffic doesn't help, because the browser, the Go CLI and Cloudflare negotiate hybrid post-quantum TLS (X25519MLKEM768) by default.
+2. **A large quantum computer.** It runs Shor's algorithm on the account *public* key (which isn't secret) to get the private key, and then opens the copied boxes.
+3. **Data that is still valuable by then.** That covers long-lived secrets: documents, recovery material, keys that are never rotated. Credentials rotated in the meantime are worth nothing.
+
+What stays safe even then:
+- Everything symmetric: the passkey PRF secret, the master key, the slots and the recovery code.
+- Any box nobody copied.
+- Everything sealed after the upgrade below.
+
+A forged passkey signature could sign in, but signing in gets only ciphertext the server already holds.
+
+**What that means in practice:** for most vaults this is a low, distant risk, and rotating credentials limits it further. Upgrade sooner if you store material that must stay secret for decades, and once sharing ships, since sharing adds other people's files to what an attacker could copy.
 
 ## What a quantum computer would break
 
-The worry is "harvest now, decrypt later": someone records ciphertext today and breaks it once a large quantum computer exists. Shor's algorithm breaks elliptic-curve Diffie-Hellman and signatures. Grover's algorithm only halves symmetric key strength, so 256-bit keys stay safe.
+The attack is "harvest now, decrypt later": someone records ciphertext today and breaks it once a large quantum computer exists. Shor's algorithm breaks elliptic-curve Diffie-Hellman and signatures. Grover's algorithm only halves symmetric key strength, so 256-bit keys stay safe.
 
 | Layer | Primitive | Exposed? |
 |---|---|---|
