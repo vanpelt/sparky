@@ -10,6 +10,15 @@ recovery code ──────────────────HKDF──�
 ingest CLI / browser ──HPKE seal(account PUBLIC key)──▶ blob store ◀── account private key (P-256)
 ```
 
+## Install the CLI
+
+```sh
+curl -fsSL https://prfect.cvp.sh/install | sh     # macOS (signed, notarized) and Linux
+prfect upgrade                                    # later: update in place
+```
+
+The script finds the latest `prfect-v*` release, checks the archive against `SHA256SUMS` and, on macOS, checks the Developer ID signature (team QCUUU7QVF7) and notarization of both binaries, then installs to `~/.local/bin` (`PRFECT_INSTALL_DIR` to change it, `PRFECT_VERSION` to pin one). `prfect upgrade` runs the same checks in Go. Vault commands mention a newer release at most once a day, from a cached check that never blocks or fails a command; `PRFECT_NO_UPDATE_CHECK=1` turns it off. `prfect --help` lists everything; help and status lines are colored on a terminal, and plain when piped or with `NO_COLOR`.
+
 ## Run it
 
 ```sh
@@ -22,22 +31,22 @@ Sealed boxes go in `prfect.blobs/` next to the database. SQLite holds only metad
 # Cloudflare R2 (any S3-compatible store works: AWS S3, MinIO, ...)
 S3_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com AWS_REGION=auto \
 AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… \
-go run . serve -blobs s3://my-bucket/prfect
+go run . serve --blobs s3://my-bucket/prfect
 ```
 
 **Deploy to Cloudflare** (prfect.cvp.sh): see [`DEPLOY.md`](DEPLOY.md). The same binary runs in a Cloudflare Container, behind a Worker that gives it R2 through a binding.
 
 For a walkthrough with diagrams of every layer, the standards involved, and what's next (rotation, sharing, post-quantum), open http://localhost:8787/how.html.
 
-Open http://localhost:8787 in Safari 18+ or Chrome and create an account. Your passkey provider must support PRF. iCloud Keychain, Google Password Manager, 1Password and most recent FIDO2 keys do. WebAuthn treats `localhost` as a secure context, so no TLS is needed for local testing. To use a real domain, set `-rp-id example.com -origin https://example.com`.
+Open http://localhost:8787 in Safari 18+ or Chrome and create an account. Your passkey provider must support PRF. iCloud Keychain, Google Password Manager, 1Password and most recent FIDO2 keys do. WebAuthn treats `localhost` as a secure context, so no TLS is needed for local testing. To use a real domain, set `--rp-id example.com --origin https://example.com`.
 
 **Make this machine a trusted device.** One time, from a terminal:
 
 ```sh
-go run . login                 # add -touchid to require Touch ID for every use
+go run . login                 # add --touchid to require Touch ID for every use
 ```
 
-The CLI talks to **https://prfect.cvp.sh** by default. For a local server, `export PRFECT_SERVER=http://localhost:8787` (or pass `-server`). Signed macOS builds come from GitHub Releases; see [`RELEASING.md`](RELEASING.md).
+The CLI talks to **https://prfect.cvp.sh** by default. For a local server, `export PRFECT_SERVER=http://localhost:8787` (or pass `--server`). Signed macOS builds come from GitHub Releases; see [`RELEASING.md`](RELEASING.md).
 
 - **Where the device key lives.** On a Mac, `login` creates the device key in the **Secure Enclave**: a P-256 signing key that can't be exported. `se.swift` is embedded in the binary and compiled with `swiftc` the first time it's needed. Elsewhere, the key goes in a 0600 software key file, and the UI warns about it.
 - **What you see.** The CLI prints the key's fingerprint and opens the vault, which shows a full-screen warning listing:
@@ -51,8 +60,8 @@ The CLI talks to **https://prfect.cvp.sh** by default. For a local server, `expo
 **Upload.** The uploading side only ever has the account **public** key. It can seal files and folders, but it can't open anything, including what it uploaded itself:
 
 ```sh
-go run . upload file… folder/…                          # as this trusted device; -title "…" for one path
-go run . upload -token prf_… -pin <fingerprint> file…   # or with an upload-only token, for scripts and servers
+go run . upload file… folder/…                          # as this trusted device; --title "…" for one path
+go run . upload --token prf_… --pin <fingerprint> file… # or with an upload-only token, for scripts and servers
 ```
 
 A trusted device pins the account key when it's approved. Token-based ingest pins it on first use (`~/Library/Application Support/prfect/pins.json`). Either way, it refuses to seal if the server ever returns a different key, which is what stops a malicious server from quietly swapping in its own.
@@ -60,7 +69,7 @@ A trusted device pins the account key when it's approved. Token-based ingest pin
 **Decrypt from the command line, without the key.** `prfect download` borrows your unlocked browser tab instead of holding the private key:
 
 ```sh
-go run . download 42 43        # writes the files to -dir (default .)
+go run . download 42 43        # writes the files to --dir (default .)
 ```
 
 - **How it connects.** Unlocked prfect tabs listen for trusted devices. If none is open, the CLI opens one, and you unlock it with your passkey.
@@ -104,7 +113,7 @@ The protocol is documented at the top of `pair.go`. Enrollment and device sign-i
 
 - `server.go`: HTTP API and WebAuthn ceremonies (go-webauthn). `store.go`: SQLite metadata (modernc, pure Go). `blobstore.go`: directory and S3 (minio-go) blob stores. `seal.go`: the sealed-box format.
 - `web/crypto.js`: all key handling (WebCrypto, plus hpke-js for the box format). `web/webauthn.js`: ceremonies plus PRF. `web/app.js`: UI. `web/how.html`: the How it works page.
-- `main.go`: `serve`, `upload`, `download`, `login`, `logout`, `selftest`. `folder.go` + `web/tar.js`: folders as .tar.gz, and item labels. `web/db.js`: the database editor's SQLite layer (`web/vendor/sqlite`, rebuilt with `sqlite-build/`).
+- `cli.go`: the commands and their help (cobra, styled by fang); `ui.go`: terminal colors, dropped when output isn't a terminal or `NO_COLOR` is set. `main.go`: `serve`, `upload`, `selftest`. `update.go` + `install.sh`: the release check, `prfect upgrade`, and the installer served at `/install`. `folder.go` + `web/tar.js`: folders as .tar.gz, and item labels. `web/db.js`: the database editor's SQLite layer (`web/vendor/sqlite`, rebuilt with `sqlite-build/`).
 - Trusted devices:
   - `login.go`: the CLI side (key storage, enrollment, device sign-in).
   - `se.swift`: the Secure Enclave helper.

@@ -26,6 +26,12 @@ import (
 //go:embed web
 var webFS embed.FS
 
+// installScript is served at /install (curl -fsSL https://prfect.cvp.sh/install | sh).
+// On Cloudflare the Worker serves the same file itself (cloud/worker.ts).
+//
+//go:embed install.sh
+var installScript []byte
+
 type b64 = protocol.URLEncodedBase64
 
 // prfSalt is the PRF input every client evaluates. Salts are not secret; they
@@ -104,6 +110,8 @@ func (s *Server) Routes() http.Handler {
 
 	s.pairRoutes(mux)
 	s.deviceRoutes(mux)
+	mux.HandleFunc("GET /install", serveInstall)
+	mux.HandleFunc("GET /install.sh", serveInstall)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
 	return logRequests(s.securityHeaders(mux))
 }
@@ -784,4 +792,9 @@ func (s *Server) rawRows(w http.ResponseWriter, r *http.Request, u *User) {
 	}
 	rows["blobStore"] = s.blobs.String()
 	writeJSON(w, 200, rows)
+}
+
+func serveInstall(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Write(installScript)
 }

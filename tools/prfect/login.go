@@ -11,7 +11,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"log"
 	"net/http"
@@ -22,12 +21,14 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/spf13/cobra"
 )
 
 // The CLI side of trusted devices (the server side is devices.go).
 //
-//	prfect login  -server URL   enroll this machine: approve it once in the browser
-//	prfect logout -server URL   forget it here (remove it in the web UI to revoke)
+//	prfect login    enroll this machine: approve it once in the browser
+//	prfect logout   forget it here (remove it in the web UI to revoke)
 //
 // The device key lives in the Secure Enclave when there is one (se.swift,
 // compiled on first use), otherwise in a 0600 file. The server records which,
@@ -104,7 +105,7 @@ func seHelper() (string, error) {
 		return "", err
 	}
 	defer os.Remove(src)
-	fmt.Fprintln(os.Stderr, "building the Secure Enclave helper (once, ~15s)…")
+	notef("building the Secure Enclave helper (once, ~15s)…")
 	if out, err := exec.Command("xcrun", "swiftc", "-O", "-o", bin, src).CombinedOutput(); err != nil {
 		return "", fmt.Errorf("swiftc: %v\n%s", err, out)
 	}
@@ -190,10 +191,10 @@ func newDeviceKey(keystore string, touchID bool) (deviceKey, keyFile, error) {
 		if keystore == "secure-enclave" {
 			return nil, keyFile{}, err
 		}
-		fmt.Fprintf(os.Stderr, "no Secure Enclave key (%v); using a software key file instead\n", err)
+		warnf("no Secure Enclave key (%v); using a software key file instead", err)
 	}
 	if touchID {
-		return nil, keyFile{}, errors.New("-touchid needs the Secure Enclave")
+		return nil, keyFile{}, errors.New("--touchid needs the Secure Enclave")
 	}
 	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -302,105 +303,128 @@ func jsonDo(method, url, bearer string, body, out any) error {
 	return nil
 }
 
-func loginCmd(args []string) {
-	fs := flag.NewFlagSet("login", flag.ExitOnError)
-	server := fs.String("server", defaultServer(), "prfect server URL (or $PRFECT_SERVER)")
-	keystore := fs.String("keystore", keystoreDefault(), "auto | secure-enclave | file")
-	touchID := fs.Bool("touchid", false, "require Touch ID for every use of the device key (Secure Enclave only)")
-	browser := fs.Bool("browser", true, "open the approval page in the default browser")
-	force := fs.Bool("force", false, "enroll again even if this machine is already enrolled")
-	fs.Parse(args)
-	srv := strings.TrimRight(*server, "/")
+func loginCommand() *cobra.Command {
+	c := &cobra.Command{
+		Use:   "login",
+		Short: "Make this machine a trusted device",
+		Long: `Create a device key (in the Secure Enclave on Macs) and approve it in your
+browser. After that, upload and download work from this machine.`,
+		Example: `prfect login
+prfect login --touchid`,
+		GroupID: "vault",
+		Args:    cobra.NoArgs,
+	}
+	f := c.Flags()
+	server := serverFlag(c)
+	keystore := f.String("keystore", keystoreDefault(), "where to keep the device key: auto, secure-enclave or file")
+	touchID := f.Bool("touchid", false, "require Touch ID each time the key is used (Secure Enclave only)")
+	browser := f.Bool("browser", true, "open the approval page in your browser")
+	force := f.Bool("force", false, "enroll again, even if already enrolled")
+	c.Run = func(*cobra.Command, []string) {
+		srv := strings.TrimRight(*server, "/")
 
-	devs := loadDevices()
-	if d := devs[srv]; d != nil && !*force {
-		fmt.Printf("already enrolled with %s as %q (%s key, account %s). Use -force to enroll again.\n", srv, d.Label, d.Storage, d.User)
-		return
-	}
-
-	key, kf, err := newDeviceKey(*keystore, *touchID)
-	if err != nil {
-		log.Fatal(err)
-	}
-	var started struct{ ID, Fingerprint string }
-	if err := jsonDo("POST", srv+"/api/enroll", "", map[string]any{
-		"pub": b64u(key.Public()), "storage": key.Storage(), "info": deviceInfo(),
-	}, &started); err != nil {
-		log.Fatal(err)
-	}
-	fp := fingerprint(key.Public()) // computed here, never taken from the server
-	link := fmt.Sprintf("%s/#enroll=%s.%s", srv, started.ID, fp)
-	where := map[string]string{"secure-enclave": "in the Secure Enclave", "file": "in a software key file"}[key.Storage()]
-	fmt.Fprintf(os.Stderr, "Device key created %s.\n\n  fingerprint  %s\n\nApprove this device in your browser and check it shows the same fingerprint.\n", where, spaced(fp))
-	if *browser && launchBrowser(link) == nil {
-		fmt.Fprintf(os.Stderr, "If no tab opened, visit:\n  %s\n", link)
-	} else {
-		fmt.Fprintf(os.Stderr, "enroll-url: %s\n", link)
-	}
-
-	var st struct {
-		Status     string
-		User       string
-		DeviceID   string `json:"deviceId"`
-		AccountPub string `json:"accountPub"`
-		Suite      byte
-	}
-	for deadline := time.Now().Add(enrollTTL); ; time.Sleep(time.Second) {
-		if time.Now().After(deadline) {
-			log.Fatal("timed out waiting for approval")
+		devs := loadDevices()
+		if d := devs[srv]; d != nil && !*force {
+			okf("already enrolled with %s as %q (%s key, account %s)", srv, d.Label, d.Storage, d.User)
+			notef("%s", dimStyle.Render("To enroll again: "+cmdLine("login --force", srv)))
+			return
 		}
-		if err := jsonDo("GET", srv+"/api/enroll/"+started.ID+"/status", "", nil, &st); err != nil {
+
+		key, kf, err := newDeviceKey(*keystore, *touchID)
+		if err != nil {
 			log.Fatal(err)
 		}
-		if st.Status != "pending" {
-			break
+		var started struct{ ID, Fingerprint string }
+		if err := jsonDo("POST", srv+"/api/enroll", "", map[string]any{
+			"pub": b64u(key.Public()), "storage": key.Storage(), "info": deviceInfo(),
+		}, &started); err != nil {
+			log.Fatal(err)
 		}
-	}
-	if st.Status != "approved" {
-		log.Fatal("denied in the browser")
-	}
+		fp := fingerprint(key.Public()) // computed here, never taken from the server
+		link := fmt.Sprintf("%s/#enroll=%s.%s", srv, started.ID, fp)
+		where := map[string]string{"secure-enclave": "in the Secure Enclave", "file": "in a software key file"}[key.Storage()]
+		notef("Device key created %s.\n\n  fingerprint  %s\n\nApprove this device in your browser, and check it shows the same fingerprint.", where, boldStyle.Render(spaced(fp)))
+		if *browser && launchBrowser(link) == nil {
+			notef("If no tab opened, visit:\n  %s", link)
+		} else {
+			notef("enroll-url: %s", link)
+		}
 
-	keyPath := filepath.Join(configDir(), "device-"+st.DeviceID[:12]+".key")
-	b, _ := json.Marshal(kf)
-	if err := os.WriteFile(keyPath, b, 0o600); err != nil {
-		log.Fatal(err)
+		var st struct {
+			Status     string
+			User       string
+			DeviceID   string `json:"deviceId"`
+			AccountPub string `json:"accountPub"`
+			Suite      byte
+		}
+		for deadline := time.Now().Add(enrollTTL); ; time.Sleep(time.Second) {
+			if time.Now().After(deadline) {
+				log.Fatal("timed out waiting for approval")
+			}
+			if err := jsonDo("GET", srv+"/api/enroll/"+started.ID+"/status", "", nil, &st); err != nil {
+				log.Fatal(err)
+			}
+			if st.Status != "pending" {
+				break
+			}
+		}
+		if st.Status != "approved" {
+			log.Fatal("denied in the browser")
+		}
+
+		keyPath := filepath.Join(configDir(), "device-"+st.DeviceID[:12]+".key")
+		b, _ := json.Marshal(kf)
+		if err := os.WriteFile(keyPath, b, 0o600); err != nil {
+			log.Fatal(err)
+		}
+		devs[srv] = &deviceConfig{ID: st.DeviceID, User: st.User, Label: deviceInfo().Host, Storage: key.Storage(),
+			KeyFile: keyPath, AccountPub: st.AccountPub, Suite: st.Suite}
+		if err := saveDevices(devs); err != nil {
+			log.Fatal(err)
+		}
+		pub, _ := unb64u(st.AccountPub)
+		okf("enrolled: this machine is a trusted device of %s %s", st.User, dimStyle.Render("(account key "+fingerprint(pub)+")"))
+		notef("Next: %s or %s", cmdStyle.Render(cmdLine("upload <file>", srv)), cmdStyle.Render(cmdLine("download <id>", srv)))
 	}
-	devs[srv] = &deviceConfig{ID: st.DeviceID, User: st.User, Label: deviceInfo().Host, Storage: key.Storage(),
-		KeyFile: keyPath, AccountPub: st.AccountPub, Suite: st.Suite}
-	if err := saveDevices(devs); err != nil {
-		log.Fatal(err)
-	}
-	pub, _ := unb64u(st.AccountPub)
-	fmt.Printf("enrolled: this machine is a trusted device of %s (account key %s).\n", st.User, fingerprint(pub))
-	fmt.Println("Try: prfect download <id>   or   prfect upload <file>")
+	return c
 }
 
-func logoutCmd(args []string) {
-	fs := flag.NewFlagSet("logout", flag.ExitOnError)
-	server := fs.String("server", defaultServer(), "prfect server URL (or $PRFECT_SERVER)")
-	fs.Parse(args)
-	srv := strings.TrimRight(*server, "/")
-	devs := loadDevices()
-	d := devs[srv]
-	if d == nil {
-		fmt.Println("not enrolled with", srv)
-		return
+func logoutCommand() *cobra.Command {
+	c := &cobra.Command{
+		Use:   "logout",
+		Short: "Forget this machine's device key",
+		Long: `Delete this machine's device key. Also remove the device under
+Trusted devices in the web vault.`,
+		GroupID: "vault",
+		Args:    cobra.NoArgs,
 	}
-	os.Remove(d.KeyFile)
-	delete(devs, srv)
-	saveDevices(devs)
-	fmt.Printf("forgot this device's key for %s. Also remove %q under Trusted devices in the web UI.\n", srv, d.Label)
+	server := serverFlag(c)
+	c.Run = func(*cobra.Command, []string) {
+		srv := strings.TrimRight(*server, "/")
+		devs := loadDevices()
+		d := devs[srv]
+		if d == nil {
+			notef("not enrolled with %s", srv)
+			return
+		}
+		os.Remove(d.KeyFile)
+		delete(devs, srv)
+		saveDevices(devs)
+		okf("forgot this device's key for %s", srv)
+		notef("To revoke it, also remove %q under Trusted devices in the web vault.", d.Label)
+	}
+	return c
 }
 
 // deviceSession signs in with the device key and returns a short-lived token.
 func deviceSession(srv string) (*deviceConfig, deviceKey, string, error) {
 	d := loadDevices()[srv]
 	if d == nil {
-		return nil, nil, "", fmt.Errorf("this machine isn't a trusted device of %s yet: run `prfect login -server %s`", srv, srv)
+		return nil, nil, "", fmt.Errorf("this machine isn't a trusted device of %s yet: run `%s`", srv, cmdLine("login", srv))
 	}
 	key, err := loadDeviceKey(d.KeyFile)
 	if err != nil {
-		return nil, nil, "", fmt.Errorf("device key: %v (run `prfect login -force`)", err)
+		return nil, nil, "", fmt.Errorf("device key: %v (run `%s`)", err, cmdLine("login --force", srv))
 	}
 	var ch struct{ Nonce string }
 	if err := jsonDo("POST", srv+"/api/devices/challenge", "", nil, &ch); err != nil {

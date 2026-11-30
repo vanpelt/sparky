@@ -10,6 +10,9 @@
 // container has no Internet access and no storage credentials; R2 is reached
 // only through the R2Gateway entrypoint below.
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+// The CLI installer, served from the edge so `curl … | sh` never waits for the
+// container to start. The Go server embeds the same file for local use.
+import installScript from "../install.sh?raw";
 
 interface Env {
   VAULT: R2Bucket;
@@ -26,6 +29,18 @@ export default {
     if (url.protocol !== "https:") {
       url.protocol = "https:";
       return Response.redirect(url.toString(), 308);
+    }
+    if (url.pathname === "/install" || url.pathname === "/install.sh") {
+      if (request.method !== "GET" && request.method !== "HEAD") return new Response(null, { status: 405 });
+      return new Response(request.method === "HEAD" ? null : installScript, {
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+          "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "public, max-age=300",
+          "Strict-Transport-Security": "max-age=63072000; includeSubDomains",
+        },
+      });
     }
     // The client's address, for the device-approval screen. Only this Worker
     // can reach the container, so the server can trust this header; anything a
@@ -126,9 +141,9 @@ export class Prfect extends DurableObject<Env> {
         image: c.images.base,
         instance: "basic", // 1 GiB: items are up to 64 MB and handled in memory
         enableInternet: false,
-        entrypoint: ["/prfect", "serve", "-addr", `:${PORT}`, "-db", "/tmp/prfect.db",
-          "-blobs", "http://r2.internal", "-backup-db", "-client-ip-header", "X-Prfect-Client-IP",
-          "-rp-id", HOST, "-origin", `https://${HOST}`],
+        entrypoint: ["/prfect", "serve", "--addr", `:${PORT}`, "--db", "/tmp/prfect.db",
+          "--blobs", "http://r2.internal", "--backup-db", "--client-ip-header", "X-Prfect-Client-IP",
+          "--rp-id", HOST, "--origin", `https://${HOST}`],
       });
     }
     this.watch();
