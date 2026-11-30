@@ -106,7 +106,7 @@ http://127.0.0.1:PORT/<run password>/<host>/<path>   →   https://<host>/<path>
 
 ## Limits
 
-- **Your approval hands the secret to the device.** The tab gives the secret to `prfect` on that device for the run. A modified `prfect` binary could keep it, so the tab's trust in the device is what matters, as it is for downloads. For the same reason, `--for` is enforced by `prfect` itself, not by the tab. The **Trust for 15 min** window auto-approves credentials too, whatever length the run asks for.
+- **Your approval hands the secret to the device.** The tab gives the secret to `prfect` on that device for the run. A modified `prfect` binary could keep it, so the tab's trust in the device is what matters, as it is for downloads. For the same reason, `--for` is enforced by `prfect` itself, not by the tab. The **Allow & auto-approve for 15 min** window approves credentials too, whatever length the run asks for. Its 15 minutes is how long the device's requests skip the dialog, not how long a run lasts.
 - **Only HTTP over TLS.** No SSH, database connections or other protocols.
 - **HTTP/1.1 only towards the command.** Upstream can use HTTP/2.
 - **Only headers and the query string are rewritten.** The placeholder isn't replaced in request bodies (e.g. an OAuth form post). Echoed secrets are only scrubbed from response headers, not bodies.

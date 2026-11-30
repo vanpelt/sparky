@@ -862,7 +862,7 @@ function modal({ tone = "", title, body, actions, cancel = false, onOpen, skip }
       h("h2", { class: "m-title" }, title),
       h("div", { class: "m-body" }, body),
       h("div", { class: "m-actions" }, ...actions.map((a) => h("button", {
-        class: a.kind ?? "ghost", autofocus: a.focus || false, // kind "" = the filled primary button
+        class: a.kind ?? "ghost", autofocus: a.focus || false, title: a.title || false, // kind "" = the filled primary button
         onclick: async (e) => {
           if (!a.run) return done(a.value);
           e.target.disabled = true;
@@ -961,7 +961,7 @@ function renderDevices() {
     return item(live ? "ok" : "", d.label,
       `${d.storage === "secure-enclave" ? "Secure Enclave" : "software key ⚠"} · ${d.info.os || "?"} · ${live ? "connected" : `seen ${d.lastSeen ? ago(d.lastSeen) : "never"}`}`,
       until > Date.now() && h("button", { class: "small ghost", title: "Stop auto-approving", onclick: () => { localStorage.removeItem(trustKey(d.id)); renderDevices(); } },
-        `trusted until ${new Date(until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} ✕`),
+        `auto-approving until ${new Date(until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} ✕`),
       h("button", { class: "x", title: "Remove device (click twice)", onclick: (e) => confirmThen(e.target, async () => {
         await send("DELETE", `/api/devices/${d.id}`);
         localStorage.removeItem(trustKey(d.id));
@@ -1068,7 +1068,7 @@ async function pairOpen(pair, id, ttl) {
     trace(`Gave #${id} to “${pair.device.label}” as part of a set you approved`);
   } else if (trustedUntil(pair.device.id) > Date.now()) {
     ok = true;
-    trace(`Auto-approved #${id} for “${pair.device.label}” (trusted until ${new Date(trustedUntil(pair.device.id)).toLocaleTimeString()})`);
+    trace(`Auto-approved #${id} for “${pair.device.label}” (auto-approving until ${new Date(trustedUntil(pair.device.id)).toLocaleTimeString()})`);
   } else {
     ok = await askToOpen(pair, req, ttl);
   }
@@ -1105,7 +1105,7 @@ function askToOpen(pair, req, ttl) {
         ["Command", h("code", {}, pair.info?.cmd || "prfect download")],
         creds && !req.set && ["Sent only to", h("strong", {}, creds[0].hosts.join(", "))],
         req.set && ["Credentials", h("ul", { class: "credlist" }, ...creds.map((c) => h("li", {}, h("strong", {}, `🔑 ${c.name}`), h("span", { class: "muted" }, ` #${c.id} → `), c.hosts.join(", "))))],
-        creds && ["Usable", h("strong", {}, usableFor(ttl))],
+        creds && ["This run", h("strong", {}, `can use ${creds.length > 1 ? "them" : "it"} ${usableFor(ttl)}`)],
         ["Device", [d.info.host, d.info.os].filter(Boolean).join(" · "), `trusted since ${new Date(d.createdAt * 1000).toLocaleDateString()}`],
         ["Key", storageChip(d.storage)],
         ["Network", h("span", {}, h("code", {}, pair.ip), " ", netChip(pair.sameIP))],
@@ -1116,7 +1116,8 @@ function askToOpen(pair, req, ttl) {
     ],
     actions: [
       { label: "Deny", value: false },
-      { label: `Trust ${d.label} for 15 min`, value: "trust" },
+      { label: "Allow & auto-approve for 15 min", value: "trust",
+        title: `Allows this, and approves ${d.label}'s requests for the next 15 minutes without asking. It doesn't change how long this run lasts.` },
       { label: "Allow once", value: true, kind: "", focus: true },
     ],
     onOpen: (dlg) => { req.dismiss = dlg.dismiss; },

@@ -74,7 +74,7 @@ go run . download 42 43        # writes the files to --dir (default .)
 
 - **How it connects.** Unlocked prfect tabs listen for trusted devices. If none is open, the CLI opens one, and you unlock it with your passkey.
 - **Handshake.** The CLI signs a fresh ephemeral key with its device key. The tab checks that signature and the device's MAC, then answers with a key exchange that only the holder of the account private key can complete. Neither the relay nor anyone else can impersonate either end, and everything after the handshake is end-to-end encrypted.
-- **Approval.** For each file, the tab decrypts the box locally and asks in a modal: **Deny**, **Allow once**, or **Trust this device for 15 min**. Trusting means later `prfect download` runs, including new ones, go through without a prompt until the window ends.
+- **Approval.** For each file, the tab decrypts the box locally and asks in a modal: **Deny**, **Allow once**, or **Allow & auto-approve for 15 min**. Auto-approving means later `prfect download` runs, including new ones, go through without a prompt until the window ends.
 - **What the CLI gets.** On Allow, the tab hands the CLI only that box's HPKE shared secret, and the server lets the pairing download that box once. The CLI runs the rest of the HPKE key schedule itself (`hpkeKeyNonce` in `pair.go`). The secret opens no other box, the private key never leaves the tab, and the plaintext never crosses the server.
 
 **Use an API key without handing it over (prototype).** `prfect run` gives a command a credential from the vault as a placeholder. A proxy on 127.0.0.1 swaps in the real secret, but only on HTTPS requests to the hosts the credential names. Make one with **+ New credential**. See [RUN.md](RUN.md).

@@ -180,7 +180,7 @@ console.log("3b. trusted device: prfect login, then prfect download through this
   // Reconnect, and trust the device for a while.
   const o2 = open("2");
   await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('e2e.mjs')`, "request #2 again");
-  await click("Trust ");
+  await click("Allow & auto-approve");
   ok((await o2.exited) === 0 && readdirSync(outDir).includes("e2e.mjs"), "a second `prfect download` reconnects on its own; trusted for 15 minutes");
   const o3 = open("1");
   const c3 = await o3.exited;
@@ -293,7 +293,7 @@ console.log("3b. trusted device: prfect login, then prfect download through this
   await openItem("note.txt");
   const r2 = run(["run", "--server", ORIGIN, "--browser=false", "--cred", "1", "--", "true"]);
   await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('note.txt')`, "non-credential request");
-  await click("Trust "); // back to trusted: the steps below expect no prompts
+  await click("Allow & auto-approve"); // back to trusted: the steps below expect no prompts
   ok((await r2.exited) === 1 && r2.stderr.includes("isn't a credential"), "prfect run refuses an item that isn't a credential");
 }
 
