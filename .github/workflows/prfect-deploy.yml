@@ -1,0 +1,95 @@
+# Deploy prfect to Cloudflare (prfect.cvp.sh) when it changes on main.
+# See tools/prfect/DEPLOY.md.
+#
+#   pull request touching prfect  -> tests + a dry-run deploy, no secrets
+#   push to main touching prfect  -> tests, deploy, then wait for the new build
+#
+# The deploy job reads CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID from the
+# `cloudflare` environment, which only main may use.
+name: prfect deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "tools/prfect/**"
+      - "!tools/prfect/**/*.md"
+      - ".github/workflows/prfect-deploy.yml"
+  pull_request:
+    paths:
+      - "tools/prfect/**"
+      - "!tools/prfect/**/*.md"
+      - ".github/workflows/prfect-deploy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CF_SEND_TELEMETRY: "false"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tools/prfect
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/prfect/go.mod
+          cache-dependency-path: tools/prfect/go.sum
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Go tests
+        run: go test ./...
+      - name: Install the Cloudflare tooling
+        working-directory: tools/prfect/cloud
+        run: npx -y pnpm@10 install --frozen-lockfile
+      - name: Type-check the Worker
+        working-directory: tools/prfect/cloud
+        run: npx -y -p typescript tsc --noEmit -p .
+      - name: Dry-run deploy (builds the container image; no credentials)
+        working-directory: tools/prfect/cloud
+        run: npx -y pnpm@10 exec cf deploy --dry-run
+
+  deploy:
+    needs: check
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: cloudflare
+      url: https://prfect.cvp.sh
+    concurrency:
+      group: prfect-deploy
+      cancel-in-progress: false # never interrupt a deploy halfway
+    defaults:
+      run:
+        working-directory: tools/prfect/cloud
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Install the Cloudflare tooling
+        run: npx -y pnpm@10 install --frozen-lockfile
+      - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx -y pnpm@10 run deploy
+      # A new version reaches the Durable Object within a minute or two; it
+      # then swaps in the new container (worker.ts). Wait until the site
+      # serves this commit's web files.
+      - name: Wait for the new build to serve
+        run: |
+          want=$(sha256sum ../web/index.html | cut -d' ' -f1)
+          for i in $(seq 1 36); do
+            got=$(curl -fsS "https://prfect.cvp.sh/?deploy=$GITHUB_SHA-$i" | sha256sum | cut -d' ' -f1) || got=
+            if [ "$got" = "$want" ]; then echo "live after ~$((i * 10))s"; exit 0; fi
+            sleep 10
+          done
+          echo "::error::prfect.cvp.sh still serves an older index.html after 6 minutes"
+          exit 1

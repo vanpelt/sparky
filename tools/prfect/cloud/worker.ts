@@ -127,6 +127,7 @@ export class Prfect extends DurableObject<Env> {
     // container start and restore it, so the two never overlap.
     if (c.running) {
       const info = await c.inspect();
+      console.log(`container running ${info?.image ?? "?"}; this version wants ${c.images.base}`);
       if (info?.image && info.image !== c.images.base) {
         console.log(`new image: replacing ${info.image}`);
         const exited = c.monitor().catch(() => {});
