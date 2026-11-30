@@ -29,7 +29,7 @@ Drive for desktop mounts My Drive at
 | Camera | Folder | Original | Proxy | Clock |
 |---|---|---|---|---|
 | DJI Pocket 4 | `DJI Device/OsmoPocket4JP/<yyyymmdd>/` | `DJI_<local yyyymmddhhmmss>_<nnnn>_D.MP4`, 3840×2160 **59.94p** H.265 10-bit, tagged `ColorGammaSxS=D-Log` | `…_D.LRF`: 1280×720 HEVC + AAC at **29.97p** (half the frames), ~8 % of the original; present for every clip in all 9 day folders | Filename = local start time; `creation_time` = same instant in UTC. Embedded timecode free-runs (was ~2 min off) — **don't sync on it**. |
-| iPhone 17 Pro | `IPhone ProRes/` | `IMG_####.MOV`: ProRes 422 HQ (`apch`) 3840×2160 29.97, **Apple Log**, BT.2020; two LPCM tracks (s32, f32); ~4.7 GB/min | **None** | `com.apple.quicktime.creationdate` with UTC offset, e.g. `2026-11-29T16:34:40-0500`. |
+| iPhone 17 Pro | `IPhone ProRes/` | `IMG_####.MOV`: ProRes 422 HQ (`apch`) 3840×2160 **30 fps** (Resolve reads 30.0; ffprobe sometimes guesses 29.97), **Apple Log**, BT.2020; two LPCM tracks (s32, f32); ~4.7 GB/min | **None** | `com.apple.quicktime.creationdate` with UTC offset, e.g. `2026-11-29T16:34:40-0500`. |
 | Sony a7 V | `a7v/` (flat; stills mixed in) | `a7V_####.MP4` | `a7V_####S03.MP4` | `creation_time`; XML sidecar if present (not seen in Drive yet). |
 
 Also in Drive and to be ignored: `UniFi/` security-camera clips (also `video/mp4`).
@@ -91,8 +91,8 @@ already exists.
 tools/dailies/
   Package.swift
   Sources/DailiesKit/     catalog, probing, scenes, proxies, manifest
-  Sources/Dailies/        SwiftUI app
-  Sources/dailies-cli/    scan | scenes | proxy | manifest | (later) drive …
+  Sources/Dailies/        SwiftUI app (M2)
+  Sources/DailiesCLI/     dailies-cli: scan | shoot | proxy | manifest | evict
 tools/resolve/resolve.py  + `import-shoot <manifest.json>`
 ```
 
@@ -105,7 +105,8 @@ probes new files through the mount with AVFoundation for: capture start (UTC + o
 duration, frame rate, resolution, codec, colour (log profile), audio tracks, camera
 model/serial. Probe cost is recorded per file so a bad read pattern shows up immediately.
 
-Stored in SQLite at `~/Library/Application Support/Dailies/catalog.sqlite`, keyed by Drive
+Stored as JSON at `~/Library/Application Support/Dailies/catalog.json` (SQLite once the app needs
+queries), keyed by Drive
 item id (the `com.google.drivefs.item-id` xattr on every mounted file), so renames and moves
 in Drive don't break anything.
 
@@ -128,11 +129,11 @@ coverage, estimated from audio (Milestone 4).
 
 | Camera | Proxy | Work |
 |---|---|---|
-| DJI | `.LRF` from Drive, **frame-doubled** | The LRF has half the original's frames (29.97 vs 59.94), so Resolve refuses it as a proxy. Re-time it to the original's rate with duplicated frames and the original's start timecode (VideoToolbox HEVC, ~2 s and ~17 MB per clip). Duplicated frames are fine for cutting; renders use the original. No DJI original is downloaded. |
+| DJI | `.LRF` from Drive, **frame-doubled** | The LRF has half the original's frames (29.97 vs 59.94), so Resolve refuses it as a proxy. Re-time it to the original's rate with duplicated frames (VideoToolbox HEVC, ~6 s and ~50 MB per minute of footage). AVFoundation doesn't expose the timecode track in DJI's MP4s, so the proxy has none; Resolve links it anyway (M1). Duplicated frames are fine for cutting; renders use the original. No DJI original is downloaded. |
 | Sony | `S03.MP4` from Drive | Copy (frame rate to be checked as for DJI). |
 | iPhone | **made by Dailies** | VideoToolbox → 1920×1080 HEVC Main10, ~15 Mbit/s, **still Apple Log**: `AVVideoLogTransferFunctionKey = AppleLog` (macOS 27) with BT.2020 primaries and matrix, the `LogTransferFunction` attachment on every buffer, the track's rotation (`preferredTransform`) carried over, same frame count and timing, first (stereo) audio track kept. |
 
-Proxies live in `~/Movies/Dailies/Proxies/<shoot>/<camera>/`. Making an iPhone proxy means
+Proxies live in `~/Movies/Dailies/<day>/<camera>/`, next to the shoot's `manifest.json`. Making an iPhone proxy means
 downloading the original once (16.8 GB for 3.3 minutes today), but nothing big stays on disk.
 Per clip: ask Drive for the whole file (`startDownloadingUbiquitousItem`), transcode the local
 copy, then evict it (`evictUbiquitousItem`). Do **not** decode straight through the mount: Drive
