@@ -1,4 +1,5 @@
 :root {
+  --ctl: 38px; --ctl-sm: 28px; /* one height for inputs and buttons, one for small buttons */
   --bg: #f6f5f1; --card: #fff; --ink: #1c1b19; --muted: #77736b; --line: #e4e1d9;
   --accent: #2d5bd7; --ok: #1f8a4c; --warn: #b7791f; --bad: #c0392b; --code: #f1efe9;
   color-scheme: light dark;
@@ -30,12 +31,14 @@ li.item button.x { margin-left: 0; }
 h2 { font-size: 15px; margin: 0 0 4px; }
 .sub { color: var(--muted); font-size: 13.5px; margin: 0 0 14px; }
 .muted { color: var(--muted); font-size: 13.5px; }
-input[type=text], input:not([type]) { font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); min-width: 0; flex: 1; }
+input[type=text], input:not([type]) { font: inherit; height: var(--ctl); padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); min-width: 0; flex: 1; }
 form, .row { display: flex; gap: 8px; align-items: center; }
-button, .btn { font: inherit; font-weight: 550; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; text-decoration: none; white-space: nowrap; }
+button, .btn { font: inherit; font-weight: 550; height: var(--ctl); padding: 0 14px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; line-height: 1; border-radius: 8px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; text-decoration: none; white-space: nowrap; }
 button.ghost, .btn.ghost { background: transparent; color: var(--accent); }
 button:disabled { opacity: .5; cursor: progress; }
-.btn.small, button.small { padding: 3px 10px; font-size: 13px; }
+.btn.small, button.small { height: var(--ctl-sm); padding: 0 10px; font-size: 13px; }
+/* text-like buttons keep their natural size */
+button.x, button.linkish { height: auto; display: inline; line-height: inherit; }
 button.x { margin-left: auto; background: none; border: none; color: var(--muted); font-size: 18px; padding: 0 6px; }
 button.x:hover, button.x.armed { color: var(--bad); }
 button.x.armed { font-size: 13px; font-weight: 650; }
@@ -70,7 +73,7 @@ details summary { cursor: pointer; color: var(--accent); font-weight: 550; margi
 dialog { border: 1px solid var(--line); border-radius: 14px; padding: 24px; max-width: 460px; background: var(--card); color: var(--ink); }
 dialog::backdrop { background: rgb(0 0 0 / .45); }
 #rc-code { font-size: 19px; letter-spacing: .06em; text-align: center; padding: 16px; margin: 14px 0; user-select: all; }
-#toast { position: fixed; bottom: 20px; left: 50%; transform: translate(-50%, 30px); opacity: 0; background: var(--ink); color: var(--bg); padding: 10px 16px; border-radius: 10px; transition: .2s; max-width: 90vw; pointer-events: none; }
+#toast { position: fixed; bottom: 64px; z-index: 6; left: 50%; transform: translate(-50%, 30px); opacity: 0; background: var(--ink); color: var(--bg); padding: 10px 16px; border-radius: 10px; transition: .2s; max-width: 90vw; pointer-events: none; }
 #toast.show { opacity: 1; transform: translate(-50%, 0); }
 #toast.bad { background: var(--bad); color: #fff; }
 .stack > * + * { margin-top: 12px; }
@@ -133,7 +136,7 @@ ul.list li.item.vault { grid-template-columns: 22px minmax(0, 1fr) auto; }
 li.item .icon { font-size: 16px; text-align: center; }
 li.item button.linkish { text-align: left; overflow-wrap: anywhere; }
 button.x.edit { font-size: 15px; }
-input.rename { font: inherit; font-weight: 600; padding: 2px 6px; border: 1px solid var(--accent); border-radius: 6px; background: var(--bg); color: var(--ink); width: 100%; }
+input.rename { font: inherit; height: auto; font-weight: 600; padding: 2px 6px; border: 1px solid var(--accent); border-radius: 6px; background: var(--bg); color: var(--ink); width: 100%; }
 ul.files { margin: 10px 0 0; max-height: 320px; overflow: auto; }
 ul.files li.item { padding: 4px 0; }
 .pv-file > * { margin-top: 10px; }
@@ -151,7 +154,7 @@ table.dbgrid th, table.dbgrid td { padding: 5px 9px; border-bottom: 1px solid va
 table.dbgrid td { cursor: default; }
 table.dbgrid td.rowdel { width: 1%; }
 table.dbgrid .null { color: var(--muted); font-style: italic; }
-input.cell { font: inherit; width: 100%; min-width: 80px; padding: 2px 4px; border: 1px solid var(--accent); border-radius: 4px; background: var(--bg); color: var(--ink); }
+input.cell { font: inherit; height: auto; width: 100%; min-width: 80px; padding: 2px 4px; border: 1px solid var(--accent); border-radius: 4px; background: var(--bg); color: var(--ink); }
 .sqlrow { margin-top: 12px; align-items: flex-end; }
 textarea.sql { flex: 1; font: 12.5px/1.5 ui-monospace, "SF Mono", Menlo, monospace; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--code); color: var(--ink); resize: vertical; }
 pre.err { color: var(--bad); }
@@ -164,8 +167,15 @@ pre.err { color: var(--bad); }
 .mt12 { margin-top: 12px; } .mt14 { margin-top: 14px; } .mt6 { margin-top: 6px; } .mt-4 { margin-top: -4px; }
 .mb12 { margin-bottom: 12px; } .mb4 { margin-bottom: 4px; } .my16 { margin-top: 16px; margin-bottom: 16px; }
 
-/* The disclaimer: not a decoration, so it is never hidden. */
-.disclaimer { margin: 0; padding: 10px 16px; background: color-mix(in srgb, var(--warn) 18%, var(--bg));
-  border-bottom: 1px solid color-mix(in srgb, var(--warn) 45%, transparent); font-size: 13.5px; line-height: 1.45; text-align: center; }
+/* The disclaimer: not a decoration, so it is never hidden. A footer that
+   sticks to the bottom of the window; the body is a column so it also sits at
+   the bottom of short pages. */
+body { min-height: 100vh; display: flex; flex-direction: column; }
+body > main { flex: 1 0 auto; width: 100%; }
+.disclaimer { position: sticky; bottom: 0; z-index: 5; margin: 0; padding: 8px 16px;
+  background: color-mix(in srgb, var(--warn) 14%, var(--bg));
+  border-top: 1px solid color-mix(in srgb, var(--warn) 40%, transparent);
+  font-size: 12.5px; line-height: 1.45; text-align: center; color: var(--muted);
+  backdrop-filter: blur(6px); }
 .disclaimer strong { color: var(--warn); }
-.disclaimer a { color: inherit; font-weight: 600; }
+.disclaimer a { color: var(--ink); font-weight: 600; }
