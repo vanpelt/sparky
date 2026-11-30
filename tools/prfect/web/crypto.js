@@ -127,7 +127,7 @@ export async function fingerprint(pub) {
 // ---- sealed boxes: RFC 9180 HPKE, must match boxSuites in seal.go ----
 // suite id (1 byte) || enc || ct. Each account records its suite (account.suite);
 // seal with that one, and open whatever the first byte says. A new suite (the
-// post-quantum one in POST-QUANTUM.md) is a new entry here, not a format change.
+// post-quantum one in docs/POST-QUANTUM.md) is a new entry here, not a format change.
 
 export const SUITES = {
   2: { // DHKEM(P-256, HKDF-SHA256) / HKDF-SHA256 / AES-256-GCM

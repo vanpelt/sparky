@@ -34,7 +34,7 @@ AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… \
 go run . serve --blobs s3://my-bucket/prfect
 ```
 
-**Deploy to Cloudflare** (prfect.cvp.sh): see [`DEPLOY.md`](DEPLOY.md). The same binary runs in a Cloudflare Container, behind a Worker that gives it R2 through a binding.
+**Deploy to Cloudflare** (prfect.cvp.sh): see [`DEPLOY.md`](docs/DEPLOY.md). The same binary runs in a Cloudflare Container, behind a Worker that gives it R2 through a binding.
 
 For a walkthrough with diagrams of every layer, the standards involved, and what's next (rotation, sharing, post-quantum), open http://localhost:8787/how.html.
 
@@ -46,9 +46,9 @@ Open http://localhost:8787 in Safari 18+ or Chrome and create an account. Your p
 go run . login                 # add --touchid to require Touch ID for every use
 ```
 
-The CLI talks to **https://prfect.cvp.sh** by default. For a local server, `export PRFECT_SERVER=http://localhost:8787` (or pass `--server`). Signed macOS builds come from GitHub Releases; see [`RELEASING.md`](RELEASING.md).
+The CLI talks to **https://prfect.cvp.sh** by default. For a local server, `export PRFECT_SERVER=http://localhost:8787` (or pass `--server`). Signed macOS builds come from GitHub Releases; see [`RELEASING.md`](docs/RELEASING.md).
 
-- **Where the device key lives.** On a Mac, `login` creates the device key in the **Secure Enclave**: a P-256 signing key that can't be exported. `se.swift` is embedded in the binary and compiled with `swiftc` the first time it's needed. Elsewhere, the key goes in a 0600 software key file, and the UI warns about it. [`DEVICE-KEYS.md`](DEVICE-KEYS.md) has the plan for doing better: a required passphrase, and TPM-held keys on Linux.
+- **Where the device key lives.** On a Mac, `login` creates the device key in the **Secure Enclave**: a P-256 signing key that can't be exported. `se.swift` is embedded in the binary and compiled with `swiftc` the first time it's needed. Elsewhere, the key goes in a 0600 software key file, and the UI warns about it. [`DEVICE-KEYS.md`](docs/DEVICE-KEYS.md) has the plan for doing better: a required passphrase, and TPM-held keys on Linux.
 - **What you see.** The CLI prints the key's fingerprint and opens the vault, which shows a full-screen warning listing:
   - that fingerprint, to compare with your terminal
   - the computer, OS and user the device reports
@@ -77,7 +77,7 @@ go run . download 42 43        # writes the files to --dir (default .)
 - **Approval.** For each file, the tab decrypts the box locally and asks in a modal: **Deny**, **Allow once**, or **Allow & auto-approve for 15 min**. Auto-approving means later `prfect download` runs, including new ones, go through without a prompt until the window ends.
 - **What the CLI gets.** On Allow, the tab hands the CLI only that box's HPKE shared secret, and the server lets the pairing download that box once. The CLI runs the rest of the HPKE key schedule itself (`hpkeKeyNonce` in `pair.go`). The secret opens no other box, the private key never leaves the tab, and the plaintext never crosses the server.
 
-**Use an API key without handing it over (prototype).** `prfect run` gives a command a credential from the vault as a placeholder. A proxy on 127.0.0.1 swaps in the real secret, but only on HTTPS requests to the hosts the credential names. Make one with **+ New credential**. See [RUN.md](RUN.md).
+**Use an API key without handing it over (prototype).** `prfect run` gives a command a credential from the vault as a placeholder. A proxy on 127.0.0.1 swaps in the real secret, but only on HTTPS requests to the hosts the credential names. Make one with **+ New credential**. See [RUN.md](docs/RUN.md).
 
 ```sh
 prfect run --cred 12 -- gh api user
@@ -87,6 +87,18 @@ prfect run --cred 14 --docker -- docker run --rm my-image   # 14: a credential s
 Credentials work until the command exits, or for `--for` (`6h`, `2d`); with no command they serve for 1 hour. `prfect runs` lists the runs on a machine, and `prfect runs stop` ends them. They also show under each trusted device in the vault, with a **Stop** button. **+ Credential set** groups several so they're approved in one dialog.
 
 The protocol is documented at the top of `pair.go`. Enrollment and device sign-in are in `devices.go` and `login.go`, and the relay is `relay.go`.
+
+## Docs
+
+Design notes and runbooks live in [`docs/`](docs/):
+
+- [DEPLOY.md](docs/DEPLOY.md): running it on Cloudflare (Container, Worker, R2)
+- [RELEASING.md](docs/RELEASING.md): signed, notarized CLI releases
+- [RUN.md](docs/RUN.md): `prfect run`, the credential proxy
+- [DATABASES.md](docs/DATABASES.md): the in-browser SQLite editor, and the sync design
+- [POST-QUANTUM.md](docs/POST-QUANTUM.md): the quantum risk and the upgrade plan
+- [DEVICE-KEYS.md](docs/DEVICE-KEYS.md): protecting device keys off the Secure Enclave (not built)
+- [SSH.md](docs/SSH.md): Secure Enclave SSH keys (not built)
 
 ## Design
 
@@ -108,14 +120,14 @@ The protocol is documented at the top of `pair.go`. Enrollment and device sign-i
 - **PRF at registration.** Some platforms return PRF results from `create()` and others only report `enabled`. When there are no results, the client runs one immediate `get()` pinned to the new credential.
 - **HPKE on both sides.** Go uses the standard library's `crypto/hpke`. The browser uses [hpke-js](https://github.com/dajiaji/hpke-js), vendored unminified at `web/vendor/hpke.js` (rebuild it with `hpke-build/`). hpke-js does the work with WebCrypto and gets the key pair, so it uses the cached private key only for ECDH `deriveBits`, and that key stays non-extractable. Both implementations are tested against the RFC 9180 test vector for this ciphersuite (`testdata/`).
 - **Blob storage.** `BlobStore` is a small interface (`Put`/`Get`/`Delete`) with directory and S3-compatible implementations. Uploads stream through the server into the store, and they need a `Content-Length`. Object keys are random, so listing the bucket shows nothing about who owns what. A leaked bucket exposes only ciphertext, sizes and timestamps. Delete removes the row before the object, so a failure leaves an orphaned ciphertext object, never a dangling row.
-- **Swappable box suites.** The first byte of a box names its suite (`boxSuites` in `seal.go`, `SUITES` in `crypto.js`, kept identical by a test). Each account records its suite (`users.account_suite`), and the server and ingest CLI refuse suites they don't know. That makes the post-quantum upgrade a new suite rather than a new format. See [POST-QUANTUM.md](POST-QUANTUM.md).
+- **Swappable box suites.** The first byte of a box names its suite (`boxSuites` in `seal.go`, `SUITES` in `crypto.js`, kept identical by a test). Each account records its suite (`users.account_suite`), and the server and ingest CLI refuse suites they don't know. That makes the post-quantum upgrade a new suite rather than a new format. See [POST-QUANTUM.md](docs/POST-QUANTUM.md).
 - **Items are files or folders, each with a title.**
   - A folder is sealed as **one** item: a gzipped tar (`folder.go`, `web/tar.js`). The server then learns a single size, not how many files the folder has or how big each one is.
   - `prfect download` extracts a folder into a new directory and refuses paths that would escape it. Extraction stops past 2 GB, so a tiny "gzip bomb" sealed by a token holder can't fill the disk.
   - Single files aren't compressed, since they usually already are. Compressing before encrypting is safe here: the CRIME/BREACH attacks need repeated sealing of data an attacker can influence.
   - Each item's **title** is its own small sealed box (`blobs.label`). The vault lists titles as soon as you unlock, and renaming replaces only that box. Anyone with the public key can set a title at upload (`upload -title`), but only the vault holder can read one.
   - Limit: the server could swap labels between items (cosmetic, not a leak). Binding a label to its item is future work.
-- **Databases.** A SQLite file in the vault opens in an in-browser editor running SQLite's official WebAssembly build, in memory only. You get a table grid and a SQL console. **Save** re-seals the whole file as a new version, and `If-Match` stops two tabs from silently overwriting each other. See [DATABASES.md](DATABASES.md) for this (Stage 1) and the encrypted sync design (Stages 2–3).
+- **Databases.** A SQLite file in the vault opens in an in-browser editor running SQLite's official WebAssembly build, in memory only. You get a table grid and a SQL console. **Save** re-seals the whole file as a new version, and `If-Match` stops two tabs from silently overwriting each other. See [DATABASES.md](docs/DATABASES.md) for this (Stage 1) and the encrypted sync design (Stages 2–3).
 - **Versioned everything.** HKDF info strings (`prfect/v1/…`), the PRF salt and the box format all carry `v1`, so they can be rotated. To rotate the PRF salt, evaluate `first` (old) and `second` (new) in one ceremony and re-wrap.
 
 ## Files
@@ -129,13 +141,13 @@ The protocol is documented at the top of `pair.go`. Enrollment and device sign-i
   - `devices.go`: the server side.
 - Pairing:
   - `pair.go`: the CLI side of pairing and remote open.
-  - `run.go`: `prfect run`, the credential proxy and the per-run CA (RUN.md). `runs.go`: `prfect runs`, and the reports the tab lists. `runreg.go`: the server's in-memory registry of runs, for the tab's Stop.
+  - `run.go`: `prfect run`, the credential proxy and the per-run CA ([docs/RUN.md](docs/RUN.md)). `runs.go`: `prfect runs`, and the reports the tab lists. `runreg.go`: the server's in-memory registry of runs, for the tab's Stop.
   - `relay.go`: the server's relay.
   - `web/pair.js`: the tab side.
-- Hosting: `security.go` (the CSP and other headers; client IP behind a proxy), `backup.go` (the database copy kept in the blob store), `Dockerfile`, and `cloud/` (the Worker, the Durable Object that owns the container, and `cloudflare.config.ts`). Notes in `DEPLOY.md`.
-- `SSH.md`: design notes (not built) for Secure Enclave SSH keys: SSH-signed uploads, keys vouching for account keys, an ssh-agent that can decrypt, scp through a relay, an SSH CA.
-- `DEVICE-KEYS.md`: design notes (not built) for protecting device keys off the Secure Enclave: a required passphrase, TPM-held keys, and what each stops.
-- `POST-QUANTUM.md`: what is exposed to quantum attacks, the upgrade seams, and the checklist for a hybrid ML-KEM suite.
+- Hosting: `security.go` (the CSP and other headers; client IP behind a proxy), `backup.go` (the database copy kept in the blob store), `Dockerfile`, and `cloud/` (the Worker, the Durable Object that owns the container, and `cloudflare.config.ts`). Notes in [docs/DEPLOY.md](docs/DEPLOY.md).
+- [`docs/SSH.md`](docs/SSH.md): design notes (not built) for Secure Enclave SSH keys: SSH-signed uploads, keys vouching for account keys, an ssh-agent that can decrypt, scp through a relay, an SSH CA.
+- [`docs/DEVICE-KEYS.md`](docs/DEVICE-KEYS.md): design notes (not built) for protecting device keys off the Secure Enclave: a required passphrase, TPM-held keys, and what each stops.
+- [`docs/POST-QUANTUM.md`](docs/POST-QUANTUM.md): what is exposed to quantum attacks, the upgrade seams, and the checklist for a hybrid ML-KEM suite.
 
 ## Tests
 

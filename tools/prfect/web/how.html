@@ -310,7 +310,7 @@
 
 <h3>Enrolling a computer: <code>prfect login</code></h3>
 <ul>
-  <li><strong>A device key that can't leave the machine.</strong> On a Mac it's a P-256 key in the Secure Enclave; elsewhere, a key file only you can read (<a href="https://github.com/vanpelt/sparky/blob/main/tools/prfect/DEVICE-KEYS.md">plans to harden that</a>). The CLI prints its fingerprint and opens the vault.</li>
+  <li><strong>A device key that can't leave the machine.</strong> On a Mac it's a P-256 key in the Secure Enclave; elsewhere, a key file only you can read (<a href="https://github.com/vanpelt/sparky/blob/main/tools/prfect/docs/DEVICE-KEYS.md">plans to harden that</a>). The CLI prints its fingerprint and opens the vault.</li>
   <li><strong>The tab checks the fingerprint in its own URL against the key the server returned,</strong> so the server can't swap in a key of its own. A full-screen warning shows the computer, OS, user, key storage, and whether its IP matches your network.</li>
   <li><strong>Approving takes a fresh Touch ID.</strong> That unlock derives a device-MAC key from the master key, and the tab MACs the device record. The server stores the MAC but can't compute one, so it can't add a device of its own, and every tab re-checks the MAC before trusting a device.</li>
   <li><strong>The device pins the account public key</strong> when it's approved, and refuses to seal to any other key the server later offers.</li>
@@ -439,7 +439,7 @@
   <li><strong>The server serves the code.</strong> Every web app has this problem: the page that receives the PRF output comes from the server, so a compromised server could serve code that leaks it. The CSP stops injected script, not a malicious server. A signed native app, or code-transparency efforts like WEBCAT, close that gap. The CLI is safer here: releases are signed and attested, and it never holds the private key.</li>
   <li><strong>Metadata isn't hidden.</strong> The server sees sizes, times, which device or token uploaded what, when you sign in, and when a device asks to download something.</li>
   <li><strong>Losing every way to unlock means losing the data.</strong> That's the point of end-to-end encryption: nobody can reset it for you. That's why sign-up insists on a recovery code, and why more than one passkey is a good idea.</li>
-  <li><strong>Device keys off the Secure Enclave are files.</strong> On Linux, or a Mac without one, malware that can read your files can copy the device key. That key still can't decrypt anything without an approval in your tab, but a passphrase or a TPM would stop the copy: see <a href="https://github.com/vanpelt/sparky/blob/main/tools/prfect/DEVICE-KEYS.md"><code>DEVICE-KEYS.md</code></a>.</li>
+  <li><strong>Device keys off the Secure Enclave are files.</strong> On Linux, or a Mac without one, malware that can read your files can copy the device key. That key still can't decrypt anything without an approval in your tab, but a passphrase or a TPM would stop the copy: see <a href="https://github.com/vanpelt/sparky/blob/main/tools/prfect/docs/DEVICE-KEYS.md"><code>DEVICE-KEYS.md</code></a>.</li>
   <li><strong>Not independently audited.</strong> This is an experimental prototype, as the banner says.</li>
   <li><strong>Passkey providers matter.</strong> PRF works with iCloud Keychain, Google Password Manager, 1Password and most recent security keys. A passkey without PRF can sign in but can't unlock.</li>
 </ul>
@@ -550,7 +550,7 @@
   <li><strong>The server and the upload command refuse suites they don't know,</strong> so nothing falls back to the weaker format without anyone noticing.</li>
   <li><strong>A test keeps the Go and browser suite tables identical.</strong></li>
 </ul>
-<p>Adding X-Wing would be "suite 3" plus a key migration. The checklist is in <a href="https://github.com/vanpelt/sparky/blob/main/tools/prfect/POST-QUANTUM.md"><code>POST-QUANTUM.md</code></a>.</p>
+<p>Adding X-Wing would be "suite 3" plus a key migration. The checklist is in <a href="https://github.com/vanpelt/sparky/blob/main/tools/prfect/docs/POST-QUANTUM.md"><code>POST-QUANTUM.md</code></a>.</p>
 
 <footer>prfect is a prototype in <a href="https://github.com/vanpelt/sparky/tree/main/tools/prfect">vanpelt/sparky</a>. Read <code>web/crypto.js</code>: all the browser's key handling is in about 260 lines.</footer>
 </main>

@@ -18,7 +18,7 @@ import (
 // The first byte names a BoxSuite: the whole HPKE ciphersuite plus the info
 // string. Each account records the suite its key belongs to
 // (users.account_suite), so a new suite, such as the post-quantum one in
-// POST-QUANTUM.md, is a new entry in boxSuites and in SUITES in crypto.js,
+// docs/POST-QUANTUM.md, is a new entry in boxSuites and in SUITES in crypto.js,
 // not a format change. Readers dispatch on the byte and keep old suites
 // readable forever; writers seal with the recipient account's suite.
 //
@@ -51,7 +51,7 @@ var boxSuites = map[byte]*BoxSuite{
 		KEM: hpke.DHKEM(ecdh.P256()), KDF: hpke.HKDFSHA256(), AEAD: hpke.AES256GCM(),
 		Info: []byte("prfect/v2/box"), PubLen: 65, EncLen: 65,
 	},
-	// 3 is reserved for the hybrid post-quantum suite; see POST-QUANTUM.md:
+	// 3 is reserved for the hybrid post-quantum suite; see docs/POST-QUANTUM.md:
 	// hpke.MLKEM768X25519() (X-Wing, 0x647a), PubLen 1216, EncLen 1120.
 }
 

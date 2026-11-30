@@ -1,7 +1,7 @@
 package main
 
 // `prfect run`: use a credential from the vault without handing it to the
-// command that needs it. See RUN.md.
+// command that needs it. See docs/RUN.md.
 //
 //  1. The tab approves the credential item, like any `prfect download`, and
 //     this process decrypts it into memory only.
@@ -887,7 +887,8 @@ CA bundle added; other tools can use $PRFECT_DOCKER_ENV and
 $PRFECT_DOCKER_CA_BUNDLE. A detached container (docker run -d) keeps the
 proxy up for --for, 1h by default.
 
-Make credentials with “+ New credential” in the vault. See RUN.md.`,
+Make credentials with “+ New credential” in the vault. See
+https://github.com/vanpelt/sparky/blob/main/tools/prfect/docs/RUN.md.`,
 		Example: `prfect run --cred 12 -- gh api user
 prfect run --cred 14 -- python agent.py              # 14: a credential set
 prfect run --cred 12 --docker -- docker run --rm my-image
