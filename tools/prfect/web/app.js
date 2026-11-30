@@ -27,6 +27,7 @@ const state = {
   dbEdit: null, // the open database: { b, db, title, name, version, saved (mark), table }
   macKey: null,      // HMAC key from the master key: vouches for trusted devices
   pairs: new Map(),  // live CLI connections, by pairing id
+  runs: [],          // `prfect run`s reported by trusted devices (runreg.go), decrypted
   enroll: null,      // a pending `prfect login` approval from the URL
   listening: false,  // long-polling /api/pair/incoming
   autofill: null,    // AbortController for the passkey-autofill request
@@ -286,6 +287,16 @@ async function sealItem(item) {
     const name = `${item.title.replace(/[\/:]/g, "-")}.sqlite`;
     return { title: item.title, content: item.bytes, meta: { name, type: SQLITE_TYPE, size: item.bytes.length, kind: "database", source: "browser", modified: Math.floor(Date.now() / 1000) }, label: { title: item.title, kind: "database" }, pub };
   }
+  if (item.kind === "credset") {
+    const content = new TextEncoder().encode(JSON.stringify({ v: 1, members: item.members }));
+    const meta = { name: item.title, type: CRED_SET_TYPE, size: content.length, kind: CRED_SET_KIND, source: "browser", modified: Math.floor(Date.now() / 1000) };
+    return { title: item.title, content, meta, label: { title: item.title, kind: CRED_SET_KIND, files: item.members.length }, pub };
+  }
+  if (item.kind === "cred") {
+    const content = new TextEncoder().encode(JSON.stringify(item.cred));
+    const meta = { name: item.title, type: CRED_TYPE, size: content.length, kind: "credential", source: "browser", modified: Math.floor(Date.now() / 1000) };
+    return { title: item.title, content, meta, label: { title: item.title, kind: "credential" }, pub };
+  }
   if (item.kind === "folder") {
     const files = [];
     for (const f of item.files) files.push({ path: f.path, data: new Uint8Array(await f.file.arrayBuffer()), mtime: f.file.lastModified / 1000 });
@@ -366,6 +377,8 @@ async function openBlob(b) {
   state.openId = b.id;
   const pv = $("#preview");
   if (meta.kind === "database") return openDatabase(b, meta, content, title, version);
+  if (meta.kind === "credential") return openCredential(b, content, title);
+  if (meta.kind === CRED_SET_KIND) return openCredentialSet(b, content, title, version);
   if (meta.kind === "folder") {
     const files = await readTarAny(content);
     const total = files.reduce((n, f) => n + f.data.length, 0);
@@ -406,6 +419,188 @@ function closePreview() {
   for (const u of state.openUrls) URL.revokeObjectURL(u);
   state.openUrls = [];
   state.openId = null;
+}
+
+// ---- credentials: secrets `prfect run` adds to requests (run.go) ----
+
+const CRED_TYPE = "application/vnd.prfect.credential+json";
+const HOST_RE = /^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:[0-9]{1,5})?$/;
+const ENV_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const CRED_PRESETS = {
+  // header: for requests that carry no key (plain curl). gh and the SDKs send
+  // their own, with the placeholder, so it's never added on top of theirs.
+  GitHub: { hosts: "api.github.com, github.com, uploads.github.com", env: "GH_TOKEN", header: "Authorization: Bearer {secret}" },
+  OpenAI: { hosts: "api.openai.com", env: "OPENAI_API_KEY", header: "Authorization: Bearer {secret}" },
+  Anthropic: { hosts: "api.anthropic.com", env: "ANTHROPIC_API_KEY", header: "x-api-key: {secret}" },
+};
+
+/** The same checks as parseCredential in run.go, so mistakes show up here. */
+function checkCredential(c) {
+  if (!c.secret) throw new Error("Paste the secret");
+  if (/[\r\n\0]/.test(c.secret)) throw new Error("The secret can't contain line breaks");
+  if (!c.hosts.length) throw new Error("Add at least one host the secret may be sent to");
+  for (const host of c.hosts) {
+    if (!HOST_RE.test(host) || /^[0-9.]+(:\d+)?$/.test(host)) throw new Error(`“${host}” isn't a host name: no https://, path or IP address`);
+  }
+  if (c.env && !ENV_RE.test(c.env)) throw new Error(`“${c.env}” isn't a variable name`);
+  if (c.header && !/^[A-Za-z0-9-]+:.*\{secret\}/.test(c.header)) throw new Error("A header looks like “Authorization: Bearer {secret}”");
+  if (!c.env && !c.header) throw new Error("Give an env variable, a header, or both");
+  return c;
+}
+
+async function newCredential() {
+  const field = (label, input, hint) => h("label", { class: "field" }, h("span", {}, label), input, hint && h("span", { class: "muted" }, hint));
+  const name = h("input", { placeholder: "e.g. GitHub (work)", maxlength: 120 });
+  const secret = h("input", { type: "password", autocomplete: "off", spellcheck: "false", placeholder: "the API key or token" });
+  const hosts = h("input", { placeholder: "api.example.com, *.example.com", spellcheck: "false" });
+  const env = h("input", { placeholder: "e.g. GH_TOKEN", spellcheck: "false" });
+  const header = h("input", { placeholder: "optional, e.g. Authorization: Bearer {secret}", spellcheck: "false" });
+  const presets = h("div", { class: "row wrap" }, h("span", { class: "muted" }, "Presets:"),
+    ...Object.entries(CRED_PRESETS).map(([k, v]) => h("button", { type: "button", class: "small ghost", onclick: () => {
+      hosts.value = v.hosts; env.value = v.env; header.value = v.header;
+      if (!name.value) name.value = k;
+    } }, k)));
+  const cred = await modal({
+    title: "New credential",
+    body: [
+      h("p", { class: "muted" }, "Sealed into your vault like any item. ", h("code", {}, "prfect run"), " gives the command a placeholder, and adds the real secret only to HTTPS requests to these hosts."),
+      presets,
+      field("Name", name),
+      field("Secret", secret),
+      field("Hosts", hosts, "Where the secret may go. Nowhere else ever gets it."),
+      field("Env variable", env, "The command reads its key from here; it gets the placeholder."),
+      field("Header", header, "Optional. Added only when a request has no such header, so plain curl works too. Tools that read the env variable send their own."),
+    ],
+    actions: [{ label: "Cancel", value: null }, { label: "Seal credential", kind: "", run: async () => {
+      const c = { v: 1, secret: secret.value.trim(), hosts: hosts.value.toLowerCase().split(/[\s,]+/).filter(Boolean) };
+      if (env.value.trim()) c.env = env.value.trim();
+      if (header.value.trim()) c.header = header.value.trim();
+      return { title: name.value.trim() || c.hosts[0] || "Credential", cred: checkCredential(c) };
+    } }],
+    onOpen: () => name.focus(),
+    cancel: null,
+  });
+  if (!cred) return;
+  const item = { kind: "cred", ...cred };
+  await upload([item]);
+  toast(`Sealed. Use it with: prfect run --cred ${item.id} -- <command>`);
+}
+
+function openCredential(b, content, title) {
+  let c;
+  try { c = JSON.parse(dec.decode(content)); } catch { throw new Error(`“${title}” isn't a valid credential`); }
+  const shown = h("code", {}, "•".repeat(Math.min(24, c.secret.length)));
+  let revealed = false;
+  const cmd = h("code", { id: "cred-cmd" }, `prfect run${serverFlag()} --cred ${b.id} -- ${c.env === "GH_TOKEN" ? "gh api user" : "your-command"}`);
+  $("#preview").replaceChildren(
+    h("div", { class: "pv-head" }, h("strong", {}, `🔑 ${title}`), h("span", { class: "muted" }, ` credential #${b.id}`),
+      h("button", { class: "small ghost push", onclick: closePreview }, "Close")),
+    facts([
+      ["Sent only to", c.hosts.join(", ")],
+      c.env && ["Env variable", h("code", {}, c.env), "gets a placeholder"],
+      c.header && ["Header", h("code", {}, c.header)],
+      ["Secret", h("span", {}, shown, " ", h("button", { class: "linkish", onclick: (e) => {
+        revealed = !revealed;
+        shown.textContent = revealed ? c.secret : "•".repeat(Math.min(24, c.secret.length));
+        e.target.textContent = revealed ? "Hide" : "Reveal";
+      } }, "Reveal"))],
+    ]),
+    runCmds(b.id, c.env === "GH_TOKEN" ? "gh api user" : "your-command"));
+  $("#preview").hidden = false;
+}
+
+/** The Use and In Docker lines for a credential or set. */
+function runCmds(id, example) {
+  const line = (step, elId, text) => h("li", {}, h("span", { class: "step" }, step), h("code", { id: elId }, text),
+    h("button", { type: "button", class: "small ghost", "data-copy": elId }, "Copy"));
+  return h("ol", { class: "cmds mt12" },
+    line("Use", "cred-cmd", `prfect run${serverFlag()} --cred ${id} -- ${example}`),
+    line("In Docker", "cred-docker", `prfect run${serverFlag()} --cred ${id} --docker -- docker run --rm your-image`));
+}
+
+// A credential set: several credentials approved together (run.go).
+const CRED_SET_KIND = "credential-set";
+const CRED_SET_TYPE = "application/vnd.prfect.credential-set+json";
+
+/** Every credential in the vault, by title. */
+async function vaultCredentials() {
+  const blobs = (await get("/api/blobs")) || [];
+  const out = [];
+  for (const b of blobs) {
+    const label = await labelOf(b);
+    if (label?.kind === "credential") out.push({ id: b.id, title: label.title });
+  }
+  return out;
+}
+
+/** The form for a new set, or for editing one ({ b, title, members, version }). */
+async function credentialSetForm(existing) {
+  const creds = await vaultCredentials();
+  if (!creds.length) throw new Error("Make a credential first: a set groups credentials");
+  const name = h("input", { value: existing?.title || "", placeholder: "e.g. Agent tools", maxlength: 120 });
+  const boxes = creds.map((c) => h("input", { type: "checkbox", value: c.id, checked: !!existing?.members.includes(c.id) }));
+  const missing = existing?.members.filter((m) => !creds.some((c) => c.id === m)) || [];
+  return modal({
+    title: existing ? `Edit “${existing.title}”` : "New credential set",
+    body: [
+      h("p", { class: "muted" }, h("code", {}, "prfect run --cred <set>"), " asks for all of these at once, in one approval. Each secret still goes only to its own hosts."),
+      h("label", { class: "field" }, h("span", {}, "Name"), name),
+      h("div", { class: "field" }, h("span", {}, "Credentials"),
+        h("ul", { class: "checks" }, ...creds.map((c, i) => h("li", {}, h("label", {}, boxes[i], ` 🔑 ${c.title} `, h("span", { class: "muted" }, `#${c.id}`)))))),
+      missing.length > 0 && h("p", { class: "muted" }, `Saving drops ${missing.map((m) => `#${m}`).join(", ")}: no longer in the vault.`),
+    ],
+    actions: [{ label: "Cancel", value: null }, { label: existing ? "Save" : "Seal set", kind: "", run: async () => {
+      const members = boxes.filter((x) => x.checked).map((x) => Number(x.value));
+      if (!members.length) throw new Error("Pick at least one credential");
+      return { title: name.value.trim() || "Credential set", members };
+    } }],
+    onOpen: () => name.focus(),
+    cancel: null,
+  });
+}
+
+async function newCredentialSet() {
+  const set = await credentialSetForm();
+  if (!set) return;
+  const item = { kind: "credset", ...set };
+  await upload([item]);
+  toast(`Sealed. Use it with: prfect run --cred ${item.id} -- <command>`);
+}
+
+async function openCredentialSet(b, content, title, version) {
+  let members;
+  try { members = JSON.parse(dec.decode(content)).members; } catch { throw new Error(`“${title}” isn't a valid credential set`); }
+  const rows = [];
+  for (const m of members) {
+    const o = await openForRequest(m);
+    let c = null;
+    try { c = !o.error && o.meta.kind === "credential" && JSON.parse(dec.decode(o.content)); } catch {}
+    rows.push(c
+      ? h("li", {}, h("strong", {}, `🔑 ${o.meta.name}`), h("span", { class: "muted" }, ` #${m} → `), c.hosts.join(", "))
+      : h("li", { class: "muted" }, `#${m}: missing or not a credential`));
+  }
+  const edit = async () => {
+    const set = await credentialSetForm({ b, title, members, version });
+    if (!set) return;
+    const it = await sealItem({ kind: "credset", ...set });
+    const box = await C.seal(it.pub, it.meta, it.content, suiteId());
+    const r = await fetch(`/api/blobs/${b.id}`, { method: "PUT", body: box, headers: { "Content-Type": "application/octet-stream", "If-Match": String(version) } });
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 409) throw new Error("This set changed in another tab: close it and open it again");
+    if (!r.ok) throw new Error(j.error || `save failed (${r.status})`);
+    await relabel(b.id, it.label);
+    trace(`Re-sealed credential set “${set.title}” (${set.members.length} credentials)`, "key");
+    await renderVault();
+    const fresh = ((await get("/api/blobs")) || []).find((x) => x.id === b.id);
+    if (fresh) await openBlob(fresh);
+  };
+  $("#preview").replaceChildren(
+    h("div", { class: "pv-head" }, h("strong", {}, `🗝️ ${title}`), h("span", { class: "muted" }, ` credential set #${b.id}`),
+      h("button", { class: "small ghost push", onclick: (e) => guard(e.target, edit) }, "Edit"),
+      h("button", { class: "small ghost", onclick: closePreview }, "Close")),
+    h("ul", { class: "credlist" }, ...rows),
+    runCmds(b.id, "your-command"));
+  $("#preview").hidden = false;
 }
 
 // ---- database editor (db.js) ----
@@ -628,14 +823,14 @@ async function renderVault() {
   const list = $("#blobs");
   const rows = await Promise.all(blobs.map(async (b) => {
     const label = await labelOf(b);
-    const icon = !state.priv ? "🔒" : { folder: "📁", database: "🗄️" }[label?.kind] || "📄";
+    const icon = !state.priv ? "🔒" : { folder: "📁", database: "🗄️", credential: "🔑", [CRED_SET_KIND]: "🗝️" }[label?.kind] || "📄";
     const title = label?.title || (state.priv ? `#${b.id} (untitled: open it to name it)` : `Sealed item #${b.id}`);
-    const what = label?.kind === "folder" ? `${label.files} file${label.files === 1 ? "" : "s"} · ` : label?.kind === "database" ? `database · v${b.version} · ` : "";
+    const what = label?.kind === "folder" ? `${label.files} file${label.files === 1 ? "" : "s"} · ` : label?.kind === "database" ? `database · v${b.version} · ` : label?.kind === "credential" ? "credential · " : label?.kind === CRED_SET_KIND ? `credential set · ${label.files} credential${label.files === 1 ? "" : "s"} · ` : "";
     const row = h("li", { class: "item vault" },
       h("span", { class: "icon" }, icon),
       h("div", {},
         h("button", { class: "linkish", onclick: (e) => guard(e.target, () => openBlob(b)) }, title),
-        h("div", { class: "meta" }, `${what}${fmtBytes(b.size)} sealed · via ${b.source} · ${ago(b.createdAt)}`)),
+        h("div", { class: "meta" }, h("span", { class: "id", title: `prfect download ${b.id}` }, `#${b.id}`), ` · ${what}${fmtBytes(b.size)} sealed · via ${b.source} · ${ago(b.createdAt)}`)),
       h("div", { class: "acts" },
         label && h("button", { class: "x edit", title: "Rename", onclick: () => startRename(row, b, label) }, "✎"),
         h("button", { class: "x", title: "Delete (click twice)", onclick: (e) => confirmThen(e.target, async () => {
@@ -668,7 +863,7 @@ function modal({ tone = "", title, body, actions, cancel = false, onOpen, skip }
       h("h2", { class: "m-title" }, title),
       h("div", { class: "m-body" }, body),
       h("div", { class: "m-actions" }, ...actions.map((a) => h("button", {
-        class: a.kind ?? "ghost", autofocus: a.focus || false, // kind "" = the filled primary button
+        class: a.kind ?? "ghost", autofocus: a.focus || false, title: a.title || false, // kind "" = the filled primary button
         onclick: async (e) => {
           if (!a.run) return done(a.value);
           e.target.disabled = true;
@@ -761,24 +956,79 @@ const trustedUntil = (id) => Number(localStorage.getItem(trustKey(id)) || 0);
 
 function renderDevices() {
   const devs = state.me?.devices || [];
-  $("#devices").replaceChildren(...devs.map((d) => {
-    const until = trustedUntil(d.id);
-    const live = [...state.pairs.values()].some((p) => p.device.id === d.id);
-    return item(live ? "ok" : "", d.label,
-      `${d.storage === "secure-enclave" ? "Secure Enclave" : "software key ⚠"} · ${d.info.os || "?"} · ${live ? "connected" : `seen ${d.lastSeen ? ago(d.lastSeen) : "never"}`}`,
-      until > Date.now() && h("button", { class: "small ghost", title: "Stop auto-approving", onclick: () => { localStorage.removeItem(trustKey(d.id)); renderDevices(); } },
-        `trusted until ${new Date(until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} ✕`),
-      h("button", { class: "x", title: "Remove device (click twice)", onclick: (e) => confirmThen(e.target, async () => {
-        await send("DELETE", `/api/devices/${d.id}`);
-        localStorage.removeItem(trustKey(d.id));
-        trace(`Removed trusted device “${d.label}”: its key no longer signs in`);
-        refresh();
-      }) }, "×"));
-  }));
+  $("#devices").replaceChildren(...devs.flatMap((d) => [deviceRow(d), ...state.runs.filter((r) => r.device === d.id).map(runRow)]));
   if (!devs.length) $("#devices").append(h("li", { class: "muted" }, "No trusted devices yet."));
   $("#install-cmd").textContent = `curl -fsSL ${location.origin}/install | sh`;
   $("#login-cmd").textContent = `prfect login${serverFlag()}`;
   renderConnections();
+}
+
+function deviceRow(d) {
+  const until = trustedUntil(d.id);
+  const live = [...state.pairs.values()].some((p) => p.device.id === d.id);
+  return item(live ? "ok" : "", d.label,
+    `${d.storage === "secure-enclave" ? "Secure Enclave" : "software key ⚠"} · ${d.info.os || "?"} · ${live ? "connected" : `seen ${d.lastSeen ? ago(d.lastSeen) : "never"}`}`,
+    until > Date.now() && h("button", { class: "small ghost", title: "Stop auto-approving", onclick: () => { localStorage.removeItem(trustKey(d.id)); renderDevices(); } },
+      `auto-approving until ${new Date(until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} ✕`),
+    h("button", { class: "x", title: "Remove device (click twice)", onclick: (e) => confirmThen(e.target, async () => {
+      await send("DELETE", `/api/devices/${d.id}`);
+      localStorage.removeItem(trustKey(d.id));
+      trace(`Removed trusted device “${d.label}”: its key no longer signs in`);
+      refresh();
+    }) }, "×"));
+}
+
+// ---- runs: `prfect run`s on trusted devices, which the tab can stop ----
+
+const RUN_STALE = 20; // seconds without a check-in before a run reads as "not checking in"
+const runReports = new Map(); // sealed report -> decrypted, so polling doesn't re-decrypt
+
+async function refreshRuns() {
+  if (!state.me) return;
+  const r = await get("/api/runs");
+  if (!r) return;
+  const runs = [];
+  for (const x of r.runs) {
+    let rep = null;
+    if (state.priv) {
+      if (!runReports.has(x.sealed)) {
+        runReports.set(x.sealed, await C.open(state.priv, state.pub, b64u.decode(x.sealed))
+          .then(({ meta, content }) => (meta.kind === "run" ? JSON.parse(dec.decode(content)) : null)).catch(() => null));
+      }
+      rep = runReports.get(x.sealed);
+    }
+    runs.push({ ...x, rep, stale: r.now - x.lastSeen > RUN_STALE });
+  }
+  runs.sort((a, b) => a.created - b.created);
+  const before = JSON.stringify(state.runs.map((x) => [x.id, x.sealed, x.stale, x.stop]));
+  state.runs = runs;
+  if (JSON.stringify(runs.map((x) => [x.id, x.sealed, x.stale, x.stop])) !== before) renderDevices();
+}
+
+function runRow(run) {
+  const rep = run.rep;
+  const used = rep ? Object.values(rep.used || {}).reduce((a, b) => a + b, 0) : 0;
+  const what = !rep ? (state.priv ? "a run (its report didn't open)" : "a run: unlock to see which credentials")
+    : rep.mode === "serve" ? "serving exports (no command)" : rep.command;
+  const until = !rep ? "" : !rep.expires ? "until the command exits" : `until ${new Date(rep.expires).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}${rep.mode === "detached" ? " (detached)" : ""}`;
+  const meta = [
+    rep && rep.creds.map((c) => `${c.name} #${c.id}`).join(", "),
+    until,
+    rep && `${used} request${used === 1 ? "" : "s"}`,
+    `started ${ago(run.created)}`,
+    run.stale && `not checking in (last ${ago(run.lastSeen)})`,
+  ].filter(Boolean).join(" · ");
+  const li = h("li", { class: "item run" },
+    h("span", { class: "dot " + (run.stale ? "warn" : "ok") }),
+    h("div", {}, h("code", { class: "runcmd" }, `▸ ${what}`), h("div", { class: "meta" }, meta)),
+    h("div", { class: "acts" }, run.stop
+      ? h("span", { class: "muted" }, run.stale ? "asked to stop" : "stopping…")
+      : h("button", { class: "small ghost", title: "Stop this run, and the command it wraps", onclick: (e) => guard(e.target, async () => {
+        await send("POST", `/api/runs/${run.id}/stop`);
+        trace(`Asked a run on “${(state.me.devices.find((d) => d.id === run.device) || {}).label}” to stop${rep ? ` (${what})` : ""}`);
+        await refreshRuns();
+      }) }, "Stop")));
+  return li;
 }
 
 // Copy buttons for the commands above (data-copy names the element to copy).
@@ -829,62 +1079,107 @@ async function accept(x) {
   try {
     for await (const m of pair.messages()) {
       if (m.type === "info") { pair.info = m; renderConnections(); }
-      else if (m.type === "open") await pairOpen(pair, m.id);
+      else if (m.type === "open") await pairOpen(pair, m.id, m.ttl);
       else if (m.type === "bye") break;
     }
   } finally { await endPairing(pair); }
 }
 
-async function pairOpen(pair, id) {
+/** Opens a box for the approval dialog, or says why it can't. */
+async function openForRequest(id) {
+  const r = await fetch(`/api/blobs/${id}`);
+  if (!r.ok) return { error: "no such item" };
+  const box = new Uint8Array(await r.arrayBuffer());
+  try { return { box, ...(await C.open(state.priv, state.pub, box)) }; }
+  catch (e) { return { error: e.message }; }
+}
+
+async function pairOpen(pair, id, ttl) {
   const deny = (reason) => { trace(`Denied #${id} to “${pair.device.label}”: ${reason}`, "bad"); return pair.send({ type: "deny", id, reason }); };
   if (!state.priv) return deny("the tab is locked");
-  const r = await fetch(`/api/blobs/${id}`);
-  if (!r.ok) return deny("no such item");
-  const box = new Uint8Array(await r.arrayBuffer());
-  let meta;
-  try { ({ meta } = await C.open(state.priv, state.pub, box)); }
-  catch (e) { return deny(e.message); }
+  const { box, meta, content, error } = await openForRequest(id);
+  if (error) return deny(error);
   if (box[0] === 1) return deny("it's a legacy v1 item: open it in the browser and upload it again");
-  const req = { id, name: meta.kind === "folder" ? `📁 ${meta.name} (folder, ${meta.files} files)` : meta.name, size: meta.size, status: "asking" };
+  const req = { id, name: meta.kind === "folder" ? `📁 ${meta.name} (folder, ${meta.files} files)` : meta.kind === "credential" ? `🔑 ${meta.name}` : meta.kind === CRED_SET_KIND ? `🗝️ ${meta.name}` : meta.name, size: meta.size, status: "asking" };
+  const isCred = meta.kind === "credential" || meta.kind === CRED_SET_KIND;
+  if (meta.kind === "credential") {
+    try { req.creds = [{ id, name: meta.name, ...JSON.parse(dec.decode(content)) }]; } catch { return deny("not a valid credential"); }
+  } else if (meta.kind === CRED_SET_KIND) {
+    // Show every member, with where its secret goes: one approval covers them all.
+    let ids;
+    try { ids = JSON.parse(dec.decode(content)).members; } catch { return deny("not a valid credential set"); }
+    req.set = true;
+    req.creds = [];
+    for (const m of ids) {
+      const o = await openForRequest(m);
+      if (o.error || o.meta.kind !== "credential") return deny(`#${m} in the set isn't a credential${o.error ? `: ${o.error}` : ""}`);
+      req.creds.push({ id: m, name: o.meta.name, ...JSON.parse(dec.decode(o.content)) });
+    }
+  }
   pair.reqs.push(req);
   renderConnections();
-  let ok = trustedUntil(pair.device.id) > Date.now();
-  if (ok) trace(`Auto-approved #${id} for “${pair.device.label}” (trusted until ${new Date(trustedUntil(pair.device.id)).toLocaleTimeString()})`);
-  else ok = await askToOpen(pair, req);
+  let ok;
+  if (pair.approvedViaSet?.has(id) && meta.kind === "credential") {
+    ok = true;
+    trace(`Gave #${id} to “${pair.device.label}” as part of a set you approved`);
+  } else if (trustedUntil(pair.device.id) > Date.now()) {
+    ok = true;
+    trace(`Auto-approved #${id} for “${pair.device.label}” (auto-approving until ${new Date(trustedUntil(pair.device.id)).toLocaleTimeString()})`);
+  } else {
+    ok = await askToOpen(pair, req, ttl);
+  }
   if (ok && !state.priv) ok = false;
   req.status = ok ? "allowed" : "denied";
   renderConnections();
   if (!ok) return deny("denied in the browser");
+  if (req.set) {
+    pair.approvedViaSet ??= new Set();
+    for (const c of req.creds) pair.approvedViaSet.add(c.id);
+  }
   const { suite, secret } = await C.boxSecret(state.priv, state.pub, box);
   await pair.grant(id);
   await pair.send({ type: "key", id, suite, secret: b64u.encode(secret) });
-  trace(`Gave “${pair.device.label}” the secret for #${id} (${meta.name}) only; it downloads and decrypts the box itself`, "key");
+  trace(`Gave “${pair.device.label}” the secret for #${id} (${meta.name}) only${isCred ? `, ${usableFor(ttl)}` : "; it downloads and decrypts the box itself"}`, "key");
 }
 
-function askToOpen(pair, req) {
+/** How long a run asks to use credentials (--for), in words. 0: as long as its command runs. */
+function usableFor(ttl) {
+  if (!ttl) return "until the command exits";
+  const d = Math.floor(ttl / 86400), h = Math.floor((ttl % 86400) / 3600), m = Math.round((ttl % 3600) / 60);
+  return "for " + [d && `${d} day${d === 1 ? "" : "s"}`, h && `${h} hour${h === 1 ? "" : "s"}`, m && `${m} minute${m === 1 ? "" : "s"}`].filter(Boolean).join(" ");
+}
+
+function askToOpen(pair, req, ttl) {
   const d = pair.device;
+  const creds = req.creds;
   return modal({
     tone: "warn",
-    title: `${d.label} wants to decrypt a file`,
+    title: !creds ? `${d.label} wants to decrypt a file` : creds.length > 1 || req.set ? `${d.label} wants to use ${creds.length} credential${creds.length === 1 ? "" : "s"}` : `${d.label} wants to use a credential`,
     body: [
-      h("div", { class: "req" }, h("strong", {}, `#${req.id}`), ` ${req.name} `, h("span", { class: "muted" }, fmtBytes(req.size))),
+      h("div", { class: "req" }, h("strong", {}, `#${req.id}`), ` ${req.name} `, h("span", { class: "muted" }, req.set ? "credential set" : creds ? "credential" : fmtBytes(req.size))),
       facts([
         ["Command", h("code", {}, pair.info?.cmd || "prfect download")],
+        creds && !req.set && ["Sent only to", h("strong", {}, creds[0].hosts.join(", "))],
+        req.set && ["Credentials", h("ul", { class: "credlist" }, ...creds.map((c) => h("li", {}, h("strong", {}, `🔑 ${c.name}`), h("span", { class: "muted" }, ` #${c.id} → `), c.hosts.join(", "))))],
+        creds && ["This run", h("strong", {}, `can use ${creds.length > 1 ? "them" : "it"} ${usableFor(ttl)}`)],
         ["Device", [d.info.host, d.info.os].filter(Boolean).join(" · "), `trusted since ${new Date(d.createdAt * 1000).toLocaleDateString()}`],
         ["Key", storageChip(d.storage)],
         ["Network", h("span", {}, h("code", {}, pair.ip), " ", netChip(pair.sameIP))],
       ]),
-      h("p", { class: "muted" }, "Allowing sends a secret that opens this one file. Your private key never leaves this tab."),
+      creds
+        ? h("p", { class: "muted" }, `Allowing gives prfect on this device ${creds.length > 1 ? "these secrets" : "the secret"}, in memory, for this run. The command it runs gets a placeholder; a secret is added only to HTTPS requests to its hosts, and only ${usableFor(ttl)}.`)
+        : h("p", { class: "muted" }, "Allowing sends a secret that opens this one file. Your private key never leaves this tab."),
     ],
     actions: [
       { label: "Deny", value: false },
-      { label: `Trust ${d.label} for 15 min`, value: "trust" },
+      { label: "Allow & auto-approve for 15 min", value: "trust",
+        title: `Allows this, and approves ${d.label}'s requests for the next 15 minutes without asking. It doesn't change how long this run lasts.` },
       { label: "Allow once", value: true, kind: "", focus: true },
     ],
     onOpen: (dlg) => { req.dismiss = dlg.dismiss; },
     skip: () => pair.closed,
   }).then((v) => {
-    if (v === "trust") { localStorage.setItem(trustKey(d.id), String(Date.now() + 15 * 60e3)); renderDevices(); return true; }
+    if (v === "trust") { localStorage.setItem(trustKey(d.id), String(Date.now() + 15 * 60e3)); renderDevices(); v = true; }
     return v;
   });
 }
@@ -951,6 +1246,7 @@ async function refresh() {
     h("button", { class: "x", title: "Revoke (click twice)", onclick: (e) => confirmThen(e.target, async () => { await send("DELETE", `/api/tokens/${t.id}`); refresh(); }) }, "×"))));
 
   renderDevices();
+  await refreshRuns().catch(() => {});
   await renderVault();
   if ($("#server-details").open) await renderServerView();
   if (state.priv) listen();
@@ -1122,6 +1418,14 @@ $("#server-details").addEventListener("toggle", (e) => { if (e.target.open) guar
 const drop = $("#drop");
 $("#file").addEventListener("change", (e) => guard(null, () => upload([...e.target.files].map((file) => ({ kind: "file", file })))));
 $("#btn-newdb").addEventListener("click", (e) => guard(e.target, newDatabase));
+$("#btn-newcred").addEventListener("click", (e) => guard(e.target, () => {
+  if (!state.priv) throw new Error("Unlock first to add a credential");
+  return newCredential();
+}));
+$("#btn-newset").addEventListener("click", (e) => guard(e.target, () => {
+  if (!state.priv) throw new Error("Unlock first to make a credential set");
+  return newCredentialSet();
+}));
 document.addEventListener("keydown", (e) => {
   if (state.dbEdit && e.key === "s" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); guard($("#db-save"), saveDatabase); }
 });
@@ -1146,4 +1450,5 @@ const refreshVault = () => { if (state.me && !document.hidden && !$("#blobs inpu
 window.addEventListener("focus", refreshVault);
 document.addEventListener("visibilitychange", refreshVault);
 setInterval(refreshVault, 20_000);
+setInterval(() => { if (state.me && !document.hidden) refreshRuns().catch(() => {}); }, 5_000); // runs come and go
 refresh().catch((e) => toast(e.message, true));

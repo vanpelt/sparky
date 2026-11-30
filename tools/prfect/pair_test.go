@@ -183,7 +183,7 @@ func (s *testServer) do(method, path, auth string, body any, out any) int {
 		rd = bytes.NewReader(j)
 	}
 	req, _ := http.NewRequest(method, s.ts.URL+path, rd)
-	if len(auth) > 4 && (auth[:4] == "prf_" || auth[:4] == "dev_") {
+	if len(auth) > 4 && (auth[:4] == "prf_" || auth[:4] == "dev_" || auth[:4] == "run_") {
 		req.Header.Set("Authorization", "Bearer "+auth)
 	} else if auth != "" {
 		req.AddCookie(&http.Cookie{Name: "prfect_sid", Value: auth})

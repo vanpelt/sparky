@@ -279,6 +279,155 @@ type pairMsg struct {
 	Reason string  `json:"reason,omitempty"`
 	Cmd    string  `json:"cmd,omitempty"`
 	IDs    []int64 `json:"ids,omitempty"`
+	TTL    int64   `json:"ttl,omitempty"` // open, for credentials: seconds the run asks for (0: until its command exits)
+}
+
+// tabLink is an approved, end-to-end encrypted channel to the open tab.
+// `prfect download` and `prfect run` both use one.
+type tabLink struct {
+	c       *pairClient
+	in, out *pairCipher
+	dev     *deviceConfig // who we signed in as (run reports seal to its pinned account key)
+}
+
+// errDenied means the tab said no to one item; the session stays usable.
+type errDenied struct{ reason string }
+
+func (e errDenied) Error() string { return "denied in the browser" + suffix(e.reason) }
+
+// startPairing signs in as this device, offers a pairing signed by the device
+// key, and waits for a tab's hello, which only the account key can produce.
+// cmd is what the tab shows as the command asking.
+func startPairing(srv, cmd string, ids []int64, browser bool) (*tabLink, error) {
+	dev, key, token, err := deviceSession(srv)
+	if err != nil {
+		return nil, err
+	}
+	c := &pairClient{server: srv, token: token}
+	accountPub, _ := unb64u(dev.AccountPub)
+	acct, err := ecdh.P256().NewPublicKey(accountPub)
+	if err != nil {
+		return nil, err
+	}
+	priv, _ := ecdh.P256().GenerateKey(rand.Reader)
+	cliPub := priv.PublicKey().Bytes()
+	sig, err := key.Sign(pairCLIMessage(dev.ID, cliPub))
+	if err != nil {
+		return nil, err
+	}
+	var created struct {
+		ID        string
+		TabOnline bool `json:"tabOnline"`
+	}
+	if err := c.do("POST", "/api/pair", map[string]string{"pub": b64u(cliPub), "sig": b64u(sig)}, &created); err != nil {
+		return nil, err
+	}
+	c.id = created.ID
+	s := &tabLink{c: c, dev: dev}
+	fail := func(err error) (*tabLink, error) { c.do("DELETE", "/api/pair/"+c.id+"/cli", nil, nil); return nil, err }
+	if created.TabOnline {
+		notef("Waiting for your prfect tab to answer…")
+	} else if browser && launchBrowser(srv+"/") == nil {
+		notef("Opened prfect in your browser: sign in or unlock it to answer.")
+	} else {
+		notef("Open %s in your browser and unlock it to answer.", srv)
+	}
+
+	w, err := c.next(time.Now().Add(5 * time.Minute))
+	if err != nil {
+		return fail(err)
+	}
+	if w.T == "decline" {
+		return fail(errors.New("declined in the browser"))
+	}
+	tabPub, err := unb64u(w.Pub)
+	if w.T != "hello" || err != nil {
+		return fail(fmt.Errorf("unexpected first message %q", w.T))
+	}
+	tpk, err := ecdh.P256().NewPublicKey(tabPub)
+	if err != nil {
+		return fail(err)
+	}
+	eph, err := priv.ECDH(tpk)
+	if err != nil {
+		return fail(err)
+	}
+	static, err := priv.ECDH(acct)
+	if err != nil {
+		return fail(err)
+	}
+	keys, err := derivePairKeys(c.id, key.Public(), cliPub, tabPub, accountPub, eph, static)
+	if err != nil {
+		return fail(err)
+	}
+	if mac, _ := unb64u(w.MAC); !hmac.Equal(mac, tabProof(keys)) {
+		return fail(errors.New("REFUSING: the answer didn't come from a holder of your account key (relay tampering?)"))
+	}
+	s.out, s.in = newPairCipher(keys.cliToTab, keys.th), newPairCipher(keys.tabToCli, keys.th)
+	notef("%s", dimStyle.Render("connected to your browser over an end-to-end encrypted channel"))
+	if err := s.send(pairMsg{Type: "info", Cmd: cmd, IDs: ids}); err != nil {
+		return fail(err)
+	}
+	return s, nil
+}
+
+func (s *tabLink) send(m pairMsg) error {
+	return s.c.do("POST", "/api/pair/"+s.c.id+"/cli", s.out.seal(m), nil)
+}
+
+// close says goodbye and removes the pairing from the relay.
+func (s *tabLink) close() {
+	if s.out != nil {
+		s.send(pairMsg{Type: "bye"})
+	}
+	s.c.do("DELETE", "/api/pair/"+s.c.id+"/cli", nil, nil)
+}
+
+// open asks the tab for one item. On approval the tab sends that box's HPKE
+// secret; this downloads the box and decrypts it here.
+func (s *tabLink) open(id int64) (SealMeta, []byte, error) {
+	return s.openFor(id, 0)
+}
+
+// openFor is open for credentials: ttl is how long the run asks to use them,
+// for the tab to show (0: until the command exits).
+func (s *tabLink) openFor(id int64, ttl time.Duration) (SealMeta, []byte, error) {
+	if err := s.send(pairMsg{Type: "open", ID: id, TTL: int64(ttl / time.Second)}); err != nil {
+		return SealMeta{}, nil, err
+	}
+	w, err := s.c.next(time.Now().Add(10 * time.Minute))
+	if err != nil {
+		return SealMeta{}, nil, err
+	}
+	var reply pairMsg
+	if err := s.in.open(w, &reply); err != nil {
+		return SealMeta{}, nil, err
+	}
+	switch {
+	case reply.Type == "bye":
+		return SealMeta{}, nil, errors.New("the browser ended the pairing")
+	case reply.Type == "deny" && reply.ID == id:
+		return SealMeta{}, nil, errDenied{reply.Reason}
+	case reply.Type != "key" || reply.ID != id:
+		return SealMeta{}, nil, fmt.Errorf("unexpected reply %q for #%d", reply.Type, reply.ID)
+	}
+	ss, err := unb64u(reply.Secret)
+	if err != nil {
+		return SealMeta{}, nil, err
+	}
+	return s.c.fetchAndOpen(id, reply.Suite, ss)
+}
+
+func parseIDs(args []string) []int64 {
+	var ids []int64
+	for _, a := range args {
+		id, err := strconv.ParseInt(strings.TrimPrefix(a, "#"), 10, 64)
+		if err != nil {
+			log.Fatalf("%q is not an item id (see the numbers in the web vault)", a)
+		}
+		ids = append(ids, id)
+	}
+	return ids
 }
 
 func downloadCommand() *cobra.Command {
@@ -302,123 +451,28 @@ prfect download --dir ~/Desktop 42 43`,
 	force := f.Bool("force", false, "overwrite existing files")
 	browser := f.Bool("browser", true, "open prfect in your browser if no tab is open")
 	c.Run = func(_ *cobra.Command, args []string) {
-		var ids []int64
-		for _, a := range args {
-			id, err := strconv.ParseInt(strings.TrimPrefix(a, "#"), 10, 64)
-			if err != nil {
-				log.Fatalf("%q is not a blob id (see the numbers in the web vault)", a)
-			}
-			ids = append(ids, id)
-		}
-		srv := strings.TrimRight(*server, "/")
-
-		// 1. Sign in as this device, then offer a pairing signed by the device key.
-		dev, key, token, err := deviceSession(srv)
-		if err != nil {
-			log.Fatal(err)
-		}
-		c := &pairClient{server: srv, token: token}
-		accountPub, _ := unb64u(dev.AccountPub)
-		acct, err := ecdh.P256().NewPublicKey(accountPub)
-		if err != nil {
-			log.Fatal(err)
-		}
-		priv, _ := ecdh.P256().GenerateKey(rand.Reader)
-		cliPub := priv.PublicKey().Bytes()
-		sig, err := key.Sign(pairCLIMessage(dev.ID, cliPub))
-		if err != nil {
-			log.Fatal(err)
-		}
-		var created struct {
-			ID        string
-			TabOnline bool `json:"tabOnline"`
-		}
-		if err := c.do("POST", "/api/pair", map[string]string{"pub": b64u(cliPub), "sig": b64u(sig)}, &created); err != nil {
-			log.Fatal(err)
-		}
-		c.id = created.ID
-		defer c.do("DELETE", "/api/pair/"+c.id+"/cli", nil, nil)
-		if created.TabOnline {
-			notef("Waiting for your prfect tab to answer…")
-		} else if *browser && launchBrowser(srv+"/") == nil {
-			notef("Opened prfect in your browser: sign in or unlock it to answer.")
-		} else {
-			notef("Open %s in your browser and unlock it to answer.", srv)
-		}
-
-		// 2. A tab's hello, which only the holder of the account key can produce.
-		w, err := c.next(time.Now().Add(5 * time.Minute))
-		if err != nil {
-			log.Fatal(err)
-		}
-		if w.T == "decline" {
-			log.Fatal("declined in the browser")
-		}
-		tabPub, err := unb64u(w.Pub)
-		if w.T != "hello" || err != nil {
-			log.Fatalf("unexpected first message %q", w.T)
-		}
-		tpk, err := ecdh.P256().NewPublicKey(tabPub)
-		if err != nil {
-			log.Fatal(err)
-		}
-		eph, err := priv.ECDH(tpk)
-		if err != nil {
-			log.Fatal(err)
-		}
-		static, err := priv.ECDH(acct)
-		if err != nil {
-			log.Fatal(err)
-		}
-		keys, err := derivePairKeys(c.id, key.Public(), cliPub, tabPub, accountPub, eph, static)
-		if err != nil {
-			log.Fatal(err)
-		}
-		if mac, _ := unb64u(w.MAC); !hmac.Equal(mac, tabProof(keys)) {
-			log.Fatal("REFUSING: the answer didn't come from a holder of your account key (relay tampering?)")
-		}
-		out, in := newPairCipher(keys.cliToTab, keys.th), newPairCipher(keys.tabToCli, keys.th)
-		send := func(m pairMsg) {
-			if err := c.do("POST", "/api/pair/"+c.id+"/cli", out.seal(m), nil); err != nil {
-				log.Fatal(err)
-			}
-		}
-		defer send(pairMsg{Type: "bye"})
-		notef("%s", dimStyle.Render("connected to your browser over an end-to-end encrypted channel"))
-
+		ids := parseIDs(args)
 		argv := []string{"prfect", "download"}
 		for _, id := range ids {
 			argv = append(argv, strconv.FormatInt(id, 10))
 		}
-		send(pairMsg{Type: "info", Cmd: strings.Join(argv, " "), IDs: ids})
-
-		// 3. One request per blob; each needs the tab's approval.
+		s, err := startPairing(strings.TrimRight(*server, "/"), strings.Join(argv, " "), ids, *browser)
+		if err != nil {
+			log.Fatal(err)
+		}
+		// One request per item; each needs the tab's approval.
 		failed := 0
 		for _, id := range ids {
-			send(pairMsg{Type: "open", ID: id})
-			w, err := c.next(time.Now().Add(10 * time.Minute))
-			if err != nil {
+			meta, content, err := s.open(id)
+			if err != nil && !isItemErr(err) { // the channel itself broke
+				s.close()
 				log.Fatal(err)
-			}
-			var reply pairMsg
-			if err := in.open(w, &reply); err != nil {
-				log.Fatal(err)
-			}
-			switch {
-			case reply.Type == "bye":
-				log.Fatal("the browser ended the pairing")
-			case reply.Type == "deny" && reply.ID == id:
-				warnf("#%d: denied in the browser%s", id, suffix(reply.Reason))
+			} else if err != nil {
+				warnf("#%d: %v", id, err)
 				failed++
 				continue
-			case reply.Type != "key" || reply.ID != id:
-				log.Fatalf("unexpected reply %q for #%d", reply.Type, reply.ID)
 			}
-			ss, err := unb64u(reply.Secret)
-			if err != nil {
-				log.Fatal(err)
-			}
-			path, n, err := c.fetchAndOpen(id, reply.Suite, ss, *dir, *force)
+			path, n, err := writeItem(meta, content, id, *dir, *force)
 			if err != nil {
 				warnf("#%d: %v", id, err)
 				failed++
@@ -430,9 +484,8 @@ prfect download --dir ~/Desktop 42 43`,
 			}
 			okf("opened #%d → %s %s", id, path, dimStyle.Render(fmt.Sprintf("(%d %s)", n, unit)))
 		}
+		s.close()
 		if failed > 0 {
-			send(pairMsg{Type: "bye"})
-			c.do("DELETE", "/api/pair/"+c.id+"/cli", nil, nil)
 			os.Exit(1)
 		}
 	}
@@ -446,29 +499,45 @@ func suffix(reason string) string {
 	return ": " + reason
 }
 
-func (c *pairClient) fetchAndOpen(id int64, suite byte, ss []byte, dir string, force bool) (string, int, error) {
+// boxErr marks a failure fetching or opening one box: that item failed, but
+// the session is fine, so `download` carries on with the rest.
+type boxErr struct{ error }
+
+// isItemErr: this one item failed (denied, or its box wouldn't download or open).
+func isItemErr(err error) bool {
+	var b boxErr
+	var d errDenied
+	return errors.As(err, &b) || errors.As(err, &d)
+}
+
+func (c *pairClient) fetchAndOpen(id int64, suite byte, ss []byte) (SealMeta, []byte, error) {
 	req, _ := http.NewRequest("GET", fmt.Sprintf("%s/api/pair/%s/blobs/%d", c.server, c.id, id), nil)
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("User-Agent", fmt.Sprintf("prfect-cli (%s; %s)", runtime.GOOS, runtime.GOARCH))
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return "", 0, err
+		return SealMeta{}, nil, boxErr{err}
 	}
 	box, err := io.ReadAll(io.LimitReader(resp.Body, maxBlob+1))
 	resp.Body.Close()
 	if err != nil {
-		return "", 0, err
+		return SealMeta{}, nil, boxErr{err}
 	}
 	if resp.StatusCode != 200 {
-		return "", 0, fmt.Errorf("download: %d %s", resp.StatusCode, bytes.TrimSpace(box))
+		return SealMeta{}, nil, boxErr{fmt.Errorf("download: %d %s", resp.StatusCode, bytes.TrimSpace(box))}
 	}
 	if len(box) == 0 || box[0] != suite {
-		return "", 0, errors.New("downloaded box doesn't match what the browser opened")
+		return SealMeta{}, nil, boxErr{errors.New("downloaded box doesn't match what the browser opened")}
 	}
 	meta, content, err := openWithSecret(box, ss)
 	if err != nil {
-		return "", 0, err
+		return SealMeta{}, nil, boxErr{err}
 	}
+	return meta, content, nil
+}
+
+// writeItem saves a decrypted item: a file, or a folder extracted in place.
+func writeItem(meta SealMeta, content []byte, id int64, dir string, force bool) (string, int, error) {
 	path := outputPath(dir, meta.Name, id, force)
 	if meta.Kind == "folder" {
 		// Extract into a fresh directory named after the folder.

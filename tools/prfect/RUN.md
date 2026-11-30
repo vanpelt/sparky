@@ -1,0 +1,151 @@
+# `prfect run`: use a credential without handing it over
+
+**Status: prototype.** A command can use an API key from your vault without ever seeing it. That's handy for scripts, and especially for AI agents: they can call an API while the key stays out of their reach, out of their logs, and out of anything they might send elsewhere.
+
+```sh
+prfect run --cred 12 -- gh api user
+prfect run --cred 14 -- python agent.py                # 14: a credential set
+prfect run --cred 12 --docker -- docker run --rm my-image
+eval "$(prfect run --cred 12 --for 6h)"                # no command: print the variables, serve for 6h
+```
+
+## How it works
+
+1. **You make a credential** in the vault with **+ New credential**. It holds the secret, the **hosts** it may be sent to, and how the tool reads it: an env variable (`GH_TOKEN`), a header (`Authorization: Bearer {secret}`), or both. It's sealed like any other item, so the server learns nothing about it, not even the hosts.
+2. **The tab approves it.** `prfect run` is a trusted device asking over the same channel as `prfect download` (see `pair.go`). The dialog names the command and the hosts. The secret is decrypted into the CLI's memory only, never to disk.
+3. **The command gets a placeholder.** The env variable holds something like `ghp_prfect_placeholder_3f9c…`. It keeps a well-known prefix such as `ghp_` or `sk-ant-` so tools that check it are happy. The placeholder is never part of the real secret.
+4. **A proxy on 127.0.0.1 makes the swap.** `HTTPS_PROXY` points the command at it.
+   - **The credential's hosts:** the proxy answers the TLS connection itself, with a certificate from a CA made for this run. It replaces the placeholder with the secret in headers, Basic auth (for git) and the query string, adds the header if the credential has one, and makes the real HTTPS request, checking the real certificate as usual.
+   - **Every other host:** tunnelled untouched. A placeholder sent anywhere else is worthless.
+   - **Responses:** if an API echoes the key back in a header, it's swapped back to the placeholder.
+5. **It works until the command exits.** That ends everything the run made, because each run gets its own placeholders, proxy password and CA, and none of them work after it. A timer on top would mostly break long jobs.
+   - **`--for` sets a limit when you want one.** It takes `30m`, `6h`, `1h30m` or `2d`. After that, requests to the credential's hosts get `403`, and `prfect run` says so.
+   - **With no command, or for a detached container (`docker run -d`),** nothing else would end the run, so it serves for `--for`, **1 hour** by default, or until Ctrl-C.
+   - **The dialog says which:** "until the command exits" or "for 6 hours". You approve or deny.
+6. **When the command exits,** the proxy stops, and the CA and secret go with the process. `prfect run` prints how many requests each credential went into, and to which hosts.
+
+## Seeing and stopping runs
+
+```
+$ prfect runs
+PID    CREDENTIALS              UNTIL             REQUESTS  COMMAND
+41233  GitHub #4                command exits     12        gh pr list
+41301  GitHub #4, Anthropic #7  16:57 (detached)  3         docker run -d my-agent
+
+$ prfect runs stop 41301      # or --all
+```
+
+- **Each run keeps a record** in the user's cache folder (`prfect/runs/<pid>.json`, mode 0600 in a 0700 folder). It holds which credentials, their hosts, the command, the limit and how many requests each secret went into. It never holds a secret, a placeholder or the proxy password.
+- **The record goes when the run exits.** If a run was killed outright, `prfect runs` notices that the process is gone, or that its pid now belongs to another program, and clears the record.
+- **`prfect runs stop` sends the run SIGTERM.** The run passes it on to the command it wraps, so stopping a run stops its command too. A detached container keeps running, but without the proxy.
+- **`--json`** prints the records for scripts.
+
+### From the tab
+
+Runs also show up in the vault under **Trusted devices**, under the device running them, with a **Stop** button. The listing shows the command, credentials, limit and requests, and works from any browser signed in to the vault.
+
+- **What a run reports:** a run registers with the server and checks in every 5 seconds (`runs.go`; the server's side is `runreg.go`). Its report is the same record as `prfect runs`, plus the machine's name, sealed to the account key. The server learns only that a device has a run and when it last checked in. It keeps that in memory, so after a restart each run registers again.
+- **Its own key:** registering returns a key that only checks this run in or ends it. A long run doesn't need the device key again, so it doesn't prompt for Touch ID. The exception is registering again after a server restart, once its 30-minute device token has expired.
+- **How Stop works:** Stop marks the run on the server. The run sees it at its next check-in, within about 5 seconds, and stops as if `prfect runs stop` had been run: the command it wraps gets SIGTERM.
+- **Stopping is best-effort.** A run that can't reach the server keeps working, since the secret is already in its memory, and shows as **not checking in**. A server could also hold back a Stop. On the machine, `prfect runs stop` is the sure way.
+- **Other limits:** removing a device removes its runs from the list, and a run that's been silent for 10 minutes is dropped.
+
+## Credential sets
+
+**+ Credential set** groups credentials, the way a folder groups files. `prfect run --cred <set>` asks for all of them in **one** dialog. It lists each credential and the hosts it goes to. The tab then hands over each member as the CLI asks, with no more prompts. Each secret still goes only to its own hosts.
+
+- **A set holds references, not copies.** It's a sealed list of credential ids, so one credential can be in several sets, and changing a credential changes every set it's in.
+- **Opening a set** shows its members, and **Edit** re-seals it in place.
+- **Missing members:** if a member was deleted, the request is denied and says which member is missing.
+- **`--cred` repeats,** so sets and single credentials mix.
+
+## Containers (`--docker`)
+
+`--docker` lets containers use the proxy:
+
+- **`docker run …` is rewritten automatically.** That includes `docker container run`, `create`, podman and nerdctl. Two things are added: `--env-file` with the proxy, the placeholders and the CA variables, and a read-only mount of the CA bundle (system roots plus this run's CA) over `/etc/ssl/certs/ca-certificates.crt`. That's the standard bundle on Debian, Ubuntu and Alpine images, and `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS` and friends point at it for everything else. Nothing in the image changes, and nothing is installed into it.
+- **Detached containers (`docker run -d`):** the `docker` CLI exits right away while the container keeps running, so `prfect run` keeps the proxy up for `--for`, 1 hour by default (Ctrl-C to stop sooner). Only the options before the image count, so `docker run img ls -d` isn't treated as detached.
+- **Other tools** (Compose, scripts) get `$PRFECT_DOCKER_ENV`, `$PRFECT_DOCKER_CA_BUNDLE` and `$PRFECT_DOCKER_ARGS` to wire in themselves.
+- **How the container reaches the proxy:**
+  - **Docker Desktop and OrbStack:** containers use `host.docker.internal`, which they forward to the host's 127.0.0.1.
+  - **Linux:** the proxy also listens on `docker0`'s address, still behind the run's password.
+- **What the env file holds:** the proxy password and the placeholders, never a secret. It's mode 0600 and removed with the rest of the run's files.
+
+Checked on OrbStack with a `FROM scratch` image holding only a static Go client, so the mounted bundle is the only way it can trust anything. The secret reached httpbin.org, and the container held only the placeholder (`TestRunInDocker`).
+
+## The run's CA
+
+The CA is generated in memory for each run, and its private key never touches disk. Its certificate is written to a temporary folder that is removed afterwards.
+
+- **Name-constrained.** The CA is valid only for the credential's hosts, and for no IP address, so even a leaked copy can't vouch for any other site.
+- **Added for the command only, not system-wide.** The command trusts it through these variables:
+
+| Variable | Used by |
+| --- | --- |
+| `SSL_CERT_FILE` (system roots + this CA) | OpenSSL, Python `ssl`, Go, Ruby |
+| `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO` | curl, git |
+| `REQUESTS_CA_BUNDLE` | Python requests |
+| `NODE_EXTRA_CA_CERTS`, plus `NODE_USE_ENV_PROXY=1` so Node's `fetch` uses the proxy | Node |
+
+Checked on macOS with curl, Python's urllib, Node's `fetch` and `gh`:
+
+```sh
+PRFECT_TOOLS_TEST=1 go test -run RealTools -v
+```
+
+This test sends a made-up token to httpbin.org and api.github.com. With Docker running, it also runs the container test. Tools that ignore these variables or pin certificates won't work this way. That covers Java, which has its own trust store, and Rust tools that bundle their own roots (webpki).
+
+## Base-URL mode
+
+For tools that take a base URL instead of honoring `HTTPS_PROXY`, the proxy also answers plain HTTP:
+
+```
+http://127.0.0.1:PORT/<run password>/<host>/<path>   →   https://<host>/<path>, with the secret
+```
+
+- `PRFECT_RUN_BASE` holds the address prefix.
+- A credential can set `base_url` and `base_url_env`, e.g. `https://api.openai.com/v1` and `OPENAI_BASE_URL`, and the variable is filled in for you.
+- No certificate is involved, but only hosts the credential names are forwarded.
+
+## Who can use the proxy
+
+- **Your command and its children.** The proxy wants a password made for each run, which is in its `HTTPS_PROXY` (and in the base-URL path).
+- **Not other local users.** Without that password they get `407`.
+- **Not much protection from other programs running as you.** They can read the command's environment, or the CLI's memory. That's the same limit as every local secret (see DEVICE-KEYS.md). What this does stop is the command itself leaking the secret: printing it, logging it, committing it, or sending it to the wrong host.
+
+## Limits
+
+- **Your approval hands the secret to the device.** The tab gives the secret to `prfect` on that device for the run. A modified `prfect` binary could keep it, so the tab's trust in the device is what matters, as it is for downloads. For the same reason, `--for` is enforced by `prfect` itself, not by the tab. The **Allow & auto-approve for 15 min** window approves credentials too, whatever length the run asks for. Its 15 minutes is how long the device's requests skip the dialog, not how long a run lasts.
+- **Only HTTP over TLS.** No SSH, database connections or other protocols.
+- **HTTP/1.1 only towards the command.** Upstream can use HTTP/2.
+- **Only headers and the query string are rewritten.** The placeholder isn't replaced in request bodies (e.g. an OAuth form post). Echoed secrets are only scrubbed from response headers, not bodies.
+- **An existing corporate proxy (`HTTPS_PROXY`) isn't chained.** The CLI connects to the real hosts directly.
+- **Why the per-run CA beats one you trust system-wide:** many tools ignore the system store anyway. Python's requests and pip use certifi's bundle, and Node and Java bundle their own. The per-run CA reaches them through their own variables, lives only as long as the run, and is limited to the credentials' hosts.
+
+## Credential format
+
+The sealed content of an item of kind `credential` (`application/vnd.prfect.credential+json`):
+
+```json
+{
+  "v": 1,
+  "secret": "ghp_…",
+  "hosts": ["api.github.com", "*.githubusercontent.com", "ghe.example.com:8443"],
+  "env": "GH_TOKEN",
+  "header": "Authorization: Bearer {secret}",
+  "base_url": "https://api.openai.com/v1",
+  "base_url_env": "OPENAI_BASE_URL"
+}
+```
+
+- `env` and `header` are each optional, but one is required.
+- **A credential set** (kind `credential-set`, `application/vnd.prfect.credential-set+json`) is `{"v": 1, "members": [12, 13]}`.
+- A bare host means port 443.
+- Anyone who can upload can seal an item, so `run.go` validates everything (`parseCredential`) before it uses anything.
+
+## Next steps
+
+- Body rewriting for form-encoded and JSON bodies.
+- Chaining an existing `HTTPS_PROXY`.
+- Credentials that always ask, ignoring the trust window.
+- Short-lived tokens: the tab exchanges a stored refresh token for a fresh access token, so the long-lived secret never leaves the browser at all.

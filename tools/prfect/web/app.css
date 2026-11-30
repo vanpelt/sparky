@@ -31,18 +31,19 @@ li.item .acts { display: flex; gap: 6px; align-items: center; }
 li.item button.x { margin-left: 0; }
 /* Install + enroll commands: label | command | Copy */
 ol.cmds { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
-ol.cmds li { display: grid; grid-template-columns: 56px minmax(0, 1fr) auto; align-items: center; gap: 10px;
+/* label above, so the command gets the whole width and stays on one line */
+ol.cmds li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0 10px;
   background: var(--code); border-radius: 8px; padding: 6px 6px 6px 12px; }
-ol.cmds .step { color: var(--muted); font-size: 12.5px; }
-ol.cmds code { white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
+ol.cmds .step { grid-column: 1 / -1; color: var(--muted); font-size: 11.5px; line-height: 1.3; }
+ol.cmds code { white-space: pre; overflow-x: auto; scrollbar-width: thin; padding: 2px 0; user-select: all; } /* one line: a wrapped command reads as two */
 h2 { font-size: 15px; margin: 0 0 4px; }
 .sub { color: var(--muted); font-size: 13.5px; margin: 0 0 14px; }
 .muted { color: var(--muted); font-size: 13.5px; }
-input[type=text], input:not([type]) { font: inherit; height: var(--ctl); padding: 0 10px; border: 1px solid var(--field-line); border-radius: 8px; background: var(--bg); color: var(--ink); min-width: 0; flex: 1; }
+input[type=text], input[type=password], input:not([type]) { font: inherit; height: var(--ctl); padding: 0 10px; border: 1px solid var(--field-line); border-radius: 8px; background: var(--bg); color: var(--ink); min-width: 0; flex: 1; }
 form, .row { display: flex; gap: 8px; align-items: center; }
 /* An input and its button: one shared height, even if a font or zoom rounds differently. */
 form:has(> input:not([type=checkbox])) { align-items: stretch; }
-input[type=text]:focus, input:not([type]):focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 25%, transparent); }
+input[type=text]:focus, input[type=password]:focus, input:not([type]):focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 25%, transparent); }
 button, .btn { font: inherit; font-weight: 550; height: var(--ctl); padding: 0 14px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; line-height: 1; border-radius: 8px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; text-decoration: none; white-space: nowrap; }
 button.ghost, .btn.ghost { background: transparent; color: var(--accent); }
 button:disabled { opacity: .5; cursor: progress; }
@@ -208,9 +209,7 @@ body > main { flex: 1 0 auto; width: 100%; }
   form:has(> input:not([type=checkbox])) { flex-wrap: wrap; }
   form:has(> input:not([type=checkbox])) > input { flex: 1 0 100%; }
   form:has(> input:not([type=checkbox])) > button { flex: 1 0 auto; }
-  input[type=text], input:not([type]), textarea { font-size: 16px; } /* below 16px, iOS zooms in on focus */
-  ol.cmds li { grid-template-columns: minmax(0, 1fr) auto; }
-  ol.cmds .step { display: none; }
+  input[type=text], input[type=password], input:not([type]), textarea { font-size: 16px; } /* below 16px, iOS zooms in on focus */
   .pv-head .muted { flex: 1 0 100%; order: 1; }
   .sqlrow { flex-direction: column; align-items: stretch; }
   ul.dbtables { border-right: none; border-bottom: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 4px; padding-bottom: 8px; }
@@ -227,3 +226,19 @@ body > main { flex: 1 0 auto; width: 100%; }
   .facts { grid-template-columns: minmax(0, max-content) minmax(0, 1fr); gap: 6px 10px; }
   .disclaimer { font-size: 11.5px; padding: 6px 12px; }
 }
+
+/* credential form: label over input over hint */
+label.field { display: flex; flex-direction: column; gap: 4px; font-size: 13.5px; font-weight: 600; }
+label.field input { flex: none; width: 100%; font-weight: 400; }
+label.field .muted { font-weight: 400; font-size: 12.5px; }
+.row.wrap { flex-wrap: wrap; }
+li.item .meta .id { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; color: var(--ink); }
+ul.credlist { list-style: none; margin: 0; padding: 0; font-size: 13.5px; }
+ul.credlist li { padding: 3px 0; overflow-wrap: anywhere; }
+ul.checks { list-style: none; margin: 0; padding: 0; max-height: 240px; overflow: auto; font-weight: 400; }
+ul.checks li { padding: 4px 0; }
+ul.checks label { display: flex; gap: 8px; align-items: center; cursor: pointer; }
+div.field { display: flex; flex-direction: column; gap: 4px; font-size: 13.5px; font-weight: 600; }
+/* runs listed under their device */
+li.item.run { padding-left: 18px; }
+li.item.run .runcmd { font-size: 12.5px; background: none; padding: 0; overflow-wrap: anywhere; white-space: normal; }

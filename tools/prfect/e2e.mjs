@@ -131,7 +131,7 @@ console.log("3b. trusted device: prfect login, then prfect download through this
   const env = { ...process.env, HOME: join(tmp, "home"), PRFECT_KEYSTORE: "file" }; // CI has no Secure Enclave
   const run = (args) => {
     const p = spawn(BIN, args, { env });
-    const r = { stdout: "", stderr: "" };
+    const r = { stdout: "", stderr: "", proc: p };
     p.stdout.on("data", (d) => (r.stdout += d));
     p.stderr.on("data", (d) => (r.stderr += d));
     r.exited = new Promise((res) => p.on("exit", res));
@@ -180,13 +180,138 @@ console.log("3b. trusted device: prfect login, then prfect download through this
   // Reconnect, and trust the device for a while.
   const o2 = open("2");
   await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('e2e.mjs')`, "request #2 again");
-  await click("Trust ");
+  await click("Allow & auto-approve");
   ok((await o2.exited) === 0 && readdirSync(outDir).includes("e2e.mjs"), "a second `prfect download` reconnects on its own; trusted for 15 minutes");
   const o3 = open("1");
   const c3 = await o3.exited;
   ok(c3 === 0 && readdirSync(outDir).includes("note (1).txt") && !(await js(`document.querySelector('#modal').open`)), "within the trust window, no prompt at all");
   await waitFor(`document.querySelector('#pair-card').hidden`, "connections close when CLIs exit");
   ok(true, "connections close when the CLI exits");
+
+  console.log("3b2. credentials: prfect run gives the command a placeholder, never the secret");
+  const SECRET = "ghp_e2eSECRETvalue42";
+  const fill = (vals) => js(`(() => { const ins = [...document.querySelectorAll('#modal input')]; ${JSON.stringify(vals)}.forEach((v, i) => { ins[i].value = v; }); })()`);
+  await js(`document.querySelector('#btn-newcred').click()`);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('New credential')`, "credential form");
+  await fill(["GitHub (e2e)", SECRET, "api.github.com", "GH_TOKEN", ""]);
+  await shot("credential-form");
+  await fill(["GitHub (e2e)", SECRET, "https://api.github.com", "GH_TOKEN", ""]);
+  await click("Seal credential");
+  await sleep(300);
+  ok(await js(`document.querySelector('#modal').open && document.querySelector('#toast').textContent.includes("isn't a host name")`), "the form rejects a URL where a host belongs");
+  await fill(["GitHub (e2e)", SECRET, "api.github.com", "GH_TOKEN", ""]);
+  await click("Seal credential");
+  await waitFor(`[...document.querySelectorAll('#blobs .icon')].some(i => i.textContent === '🔑')`, "credential in the vault");
+  const credId = (await js(`document.querySelector('#toast').textContent`)).match(/--cred (\d+)/)[1];
+  ok(true, `credential sealed as #${credId}`);
+  await openItem("GitHub (e2e)");
+  await waitFor(`document.querySelector('#preview #cred-cmd')`, "credential preview"); // (not text: e2e.mjs, open before this, contains it)
+  await shot("credential", "#preview");
+  const pv = await js(`document.querySelector('#preview').textContent`);
+  ok(pv.includes("api.github.com") && pv.includes("GH_TOKEN") && !pv.includes(SECRET) && pv.includes(`--cred ${credId}`), "the preview shows hosts and the run command, and hides the secret");
+
+  await js(`Object.keys(localStorage).filter(k => k.startsWith('prfect.trust.')).forEach(k => localStorage.removeItem(k))`); // ask again
+  const r1 = run(["run", "--server", ORIGIN, "--browser=false", "--cred", credId, "--", "sh", "-c",
+    'printf "%s\\n" "$GH_TOKEN"; env | grep -c "$0" || true; case "$HTTPS_PROXY" in http://prfect:*@127.0.0.1:*) echo proxied;; esac; test -s "$SSL_CERT_FILE" && echo ca', SECRET]);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants to use a credential')`, "credential request");
+  const cm = await modalText();
+  ok(cm.includes("api.github.com") && cm.includes(`prfect run --cred ${credId} -- sh -c`), "the request names the hosts the secret may go to, and the command");
+  if (process.env.E2E_SHOTS) writeFileSync(join(process.env.E2E_SHOTS, "credential-request.png"), Buffer.from((await cdp("Page.captureScreenshot", { format: "png" })).data, "base64"));
+  await click("Allow once");
+  ok((await r1.exited) === 0, "prfect run ran the command: " + r1.stderr.trim().split("\n").pop());
+  const lines = r1.stdout.trim().split("\n");
+  ok(lines[0].startsWith("ghp_prfect_placeholder_") && !r1.stdout.includes(SECRET.slice(4)), `the command got a placeholder (${lines[0].slice(0, 28)}…), not the secret`);
+  ok(lines[1] === "0" && lines[2] === "proxied" && lines[3] === "ca", "the secret is nowhere in its environment; HTTPS_PROXY and a CA bundle are set");
+  ok(cm.includes("until the command exits") && r1.stderr.includes("usable until the command exits"), "a wrapped command can use the credential until it exits");
+
+  console.log("3b3. credential sets: one approval, a length to pick, and --docker");
+  await js(`document.querySelector('#btn-newcred').click()`);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('New credential')`, "credential form");
+  await js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent === 'Anthropic').click()`);
+  const preset = await js(`[...document.querySelectorAll('#modal input')].map(i => i.value)`);
+  ok(preset[2] === "api.anthropic.com" && preset[3] === "ANTHROPIC_API_KEY" && preset[4] === "x-api-key: {secret}", "the Anthropic preset fills hosts, env variable and header");
+  await fill(["Anthropic (e2e)", "sk-ant-e2eSECRET"]);
+  await click("Seal credential");
+  const idOf = (title) => js(`[...document.querySelectorAll('#blobs li')].find(l => l.querySelector('button.linkish')?.textContent === ${JSON.stringify(title)})?.querySelector('.meta .id')?.textContent.slice(1)`);
+  await waitFor(`[...document.querySelectorAll('#blobs button.linkish')].some(b => b.textContent === 'Anthropic (e2e)')`, "second credential");
+  const cred2 = await idOf("Anthropic (e2e)");
+  await js(`document.querySelector('#btn-newset').click()`);
+  await waitFor(`document.querySelector('#modal').open && document.querySelectorAll('#modal ul.checks input').length === 2`, "set form");
+  await js(`(() => { document.querySelector('#modal input').value = 'Agent tools'; document.querySelectorAll('#modal ul.checks input').forEach(b => { b.checked = true; }); })()`);
+  await click("Seal set");
+  await waitFor(`[...document.querySelectorAll('#blobs li')].some(l => l.textContent.includes('Agent tools') && l.textContent.includes('2 credentials'))`, "set in the vault");
+  const setId = await idOf("Agent tools");
+  ok(true, `credential set #${setId} groups #${credId} and #${cred2}`);
+  await openItem("Agent tools");
+  await waitFor(`document.querySelector('#preview').textContent.includes('credential set #' + ${JSON.stringify(setId)}) && document.querySelector('#preview ul.credlist')`, "set preview");
+  ok((await js(`document.querySelector('#preview').textContent`)).includes("api.anthropic.com"), "the set's preview lists its credentials and their hosts");
+
+  await js(`Object.keys(localStorage).filter(k => k.startsWith('prfect.trust.')).forEach(k => localStorage.removeItem(k))`);
+  const r3 = run(["run", "--server", ORIGIN, "--browser=false", "--cred", setId, "--for", "6h", "--docker", "--", "sh", "-c",
+    'printf "%s\\n%s\\n" "$GH_TOKEN" "$ANTHROPIC_API_KEY"; grep -c "^GH_TOKEN=ghp_prfect_placeholder_" "$PRFECT_DOCKER_ENV"; grep -c "$0" "$PRFECT_DOCKER_ENV" || true', SECRET]);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants to use 2 credentials')`, "set request");
+  const sm = await modalText();
+  ok(sm.includes("api.github.com") && sm.includes("api.anthropic.com"), "one dialog lists every credential in the set and where each goes");
+  ok(sm.includes("for 6 hours"), "--for 6h: the dialog says how long the run asks for");
+  if (process.env.E2E_SHOTS) writeFileSync(join(process.env.E2E_SHOTS, "set-request.png"), Buffer.from((await cdp("Page.captureScreenshot", { format: "png" })).data, "base64"));
+  await click("Allow once");
+  ok((await r3.exited) === 0 && !(await js(`document.querySelector('#modal').open`)), "the set's credentials follow without more prompts: " + r3.stderr.trim().split("\n").pop());
+  const l3 = r3.stdout.trim().split("\n");
+  ok(l3[0].startsWith("ghp_prfect_placeholder_") && l3[1].startsWith("sk-ant-prfect_placeholder_"), "both credentials arrive as placeholders");
+  ok(l3[2] === "1" && l3[3] === "0", "--docker writes an env file with the placeholders and never the secret");
+  ok(/usable until \d\d:\d\d \(6h\)/.test(r3.stderr), "--for 6h limits the run to 6 hours");
+
+  // No command: nothing ends the run, so it serves for an hour (or --for).
+  const r4 = run(["run", "--server", ORIGIN, "--browser=false", "--cred", credId]);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants to use a credential')`, "serve request");
+  ok((await modalText()).includes("for 1 hour"), "with no command the dialog asks for 1 hour");
+  await click("Allow once");
+  await waitOut(r4, /Serving until/, "serve mode");
+  ok(/^export HTTPS_PROXY='http:\/\/prfect:[0-9a-f]+@127\.0\.0\.1:\d+'$/m.test(r4.stdout) && r4.stdout.includes("export GH_TOKEN='ghp_prfect_placeholder_") && !r4.stdout.includes(SECRET),
+    "with no command, run prints exports for another shell (placeholder, no secret)");
+  ok(/usable until \d\d:\d\d \(1h\)/.test(r4.stderr), "and serves for 1 hour by default");
+
+  // prfect runs: list them, stop them.
+  const runs = () => JSON.parse(execFileSync(BIN, ["runs", "--json"], { encoding: "utf8", env }));
+  const listed = runs();
+  ok(listed.length === 1 && listed[0].pid === r4.proc.pid && listed[0].mode === "serve" && listed[0].creds[0].hosts.includes("api.github.com"),
+    "`prfect runs` lists the serving run with its credential and hosts");
+  ok(!JSON.stringify(listed).includes(SECRET) && !JSON.stringify(listed).includes("placeholder_"), "the record holds no secret and no placeholder");
+  const stop1 = execFileSync(BIN, ["runs", "stop", String(r4.proc.pid)], { encoding: "utf8", env });
+  ok((await r4.exited) === 0 && stop1.includes(`stopped ${r4.proc.pid}`), "`prfect runs stop <pid>` stops it cleanly");
+
+  const r5 = run(["run", "--server", ORIGIN, "--browser=false", "--cred", credId, "--", "sleep", "30"]);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants to use a credential')`, "wrapped request");
+  await click("Allow once");
+  await waitOut(r5, /usable until the command exits/, "wrapped run");
+  ok(runs().some((r) => r.pid === r5.proc.pid && r.command === "sleep 30" && !r.expires), "a wrapped run is listed with its command and no limit");
+
+  // The tab: runs show up under their device, and Stop ends them.
+  await waitFor(`[...document.querySelectorAll('#devices li.run')].some(l => l.textContent.includes('sleep 30') && l.textContent.includes('until the command exits'))`, "run in the tab", 15000);
+  ok(true, "the tab lists the run under its device, with its command and credentials");
+  await shot("runs", "#devices");
+  const wire = await js(`fetch('/api/runs').then(r => r.text())`);
+  ok(!wire.includes("sleep") && !wire.includes("GitHub") && !wire.includes("api.github.com"), "the server only holds the run's report sealed: no command, credential or host");
+  const t0 = Date.now();
+  await js(`[...document.querySelectorAll('#devices li.run')].find(l => l.textContent.includes('sleep 30')).querySelector('button').click()`);
+  ok((await r5.exited) !== 0 && Date.now() - t0 < 15000 && r5.stderr.includes("stopped from your prfect tab"), `Stop in the tab ends the run and its command (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+  await waitFor(`![...document.querySelectorAll('#devices li.run')].length`, "run gone from the tab", 15000);
+  ok(runs().length === 0, "and it's gone from the tab and from `prfect runs`");
+
+  const r6 = run(["run", "--server", ORIGIN, "--browser=false", "--cred", credId, "--", "sleep", "30"]);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants to use a credential')`, "second wrapped request");
+  await click("Allow once");
+  await waitOut(r6, /usable until the command exits/, "second wrapped run");
+  const t1 = Date.now();
+  execFileSync(BIN, ["runs", "stop", "--all"], { env });
+  ok((await r6.exited) !== 0 && Date.now() - t1 < 5000 && runs().length === 0, "`prfect runs stop --all` stops the run and the command it wraps");
+
+
+  await openItem("note.txt");
+  const r2 = run(["run", "--server", ORIGIN, "--browser=false", "--cred", "1", "--", "true"]);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('note.txt')`, "non-credential request");
+  await click("Allow & auto-approve"); // back to trusted: the steps below expect no prompts
+  ok((await r2.exited) === 1 && r2.stderr.includes("isn't a credential"), "prfect run refuses an item that isn't a credential");
 }
 
 console.log("3c. folders: one sealed .tar.gz item with an editable title");
@@ -221,7 +346,7 @@ console.log("3c. folders: one sealed .tar.gz item with an editable title");
   // prfect download extracts it (the device is still trusted from 3b: no prompt).
   const dest = join(tmp, "opened-folder");
   mkdirSync(dest);
-  const o = spawn(BIN, ["download", "--server", ORIGIN, "--browser=false", "--dir", dest, "3"], { env });
+  const o = spawn(BIN, ["download", "--server", ORIGIN, "--browser=false", "--dir", dest, out.match(/ as #(\d+)/)[1]], { env });
   let ostd = "";
   o.stdout.on("data", (d) => (ostd += d));
   await new Promise((r) => o.on("exit", r));

@@ -336,6 +336,7 @@ func (s *Server) deviceDelete(w http.ResponseWriter, r *http.Request, u *User) {
 	}
 	s.devs.mu.Unlock()
 	s.pairs.endDevice(id)
+	s.runs.endDevice(id)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 

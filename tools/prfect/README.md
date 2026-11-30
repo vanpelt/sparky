@@ -74,8 +74,17 @@ go run . download 42 43        # writes the files to --dir (default .)
 
 - **How it connects.** Unlocked prfect tabs listen for trusted devices. If none is open, the CLI opens one, and you unlock it with your passkey.
 - **Handshake.** The CLI signs a fresh ephemeral key with its device key. The tab checks that signature and the device's MAC, then answers with a key exchange that only the holder of the account private key can complete. Neither the relay nor anyone else can impersonate either end, and everything after the handshake is end-to-end encrypted.
-- **Approval.** For each file, the tab decrypts the box locally and asks in a modal: **Deny**, **Allow once**, or **Trust this device for 15 min**. Trusting means later `prfect download` runs, including new ones, go through without a prompt until the window ends.
+- **Approval.** For each file, the tab decrypts the box locally and asks in a modal: **Deny**, **Allow once**, or **Allow & auto-approve for 15 min**. Auto-approving means later `prfect download` runs, including new ones, go through without a prompt until the window ends.
 - **What the CLI gets.** On Allow, the tab hands the CLI only that box's HPKE shared secret, and the server lets the pairing download that box once. The CLI runs the rest of the HPKE key schedule itself (`hpkeKeyNonce` in `pair.go`). The secret opens no other box, the private key never leaves the tab, and the plaintext never crosses the server.
+
+**Use an API key without handing it over (prototype).** `prfect run` gives a command a credential from the vault as a placeholder. A proxy on 127.0.0.1 swaps in the real secret, but only on HTTPS requests to the hosts the credential names. Make one with **+ New credential**. See [RUN.md](RUN.md).
+
+```sh
+prfect run --cred 12 -- gh api user
+prfect run --cred 14 --docker -- docker run --rm my-image   # 14: a credential set
+```
+
+Credentials work until the command exits, or for `--for` (`6h`, `2d`); with no command they serve for 1 hour. `prfect runs` lists the runs on a machine, and `prfect runs stop` ends them. They also show under each trusted device in the vault, with a **Stop** button. **+ Credential set** groups several so they're approved in one dialog.
 
 The protocol is documented at the top of `pair.go`. Enrollment and device sign-in are in `devices.go` and `login.go`, and the relay is `relay.go`.
 
@@ -120,6 +129,7 @@ The protocol is documented at the top of `pair.go`. Enrollment and device sign-i
   - `devices.go`: the server side.
 - Pairing:
   - `pair.go`: the CLI side of pairing and remote open.
+  - `run.go`: `prfect run`, the credential proxy and the per-run CA (RUN.md). `runs.go`: `prfect runs`, and the reports the tab lists. `runreg.go`: the server's in-memory registry of runs, for the tab's Stop.
   - `relay.go`: the server's relay.
   - `web/pair.js`: the tab side.
 - Hosting: `security.go` (the CSP and other headers; client IP behind a proxy), `backup.go` (the database copy kept in the blob store), `Dockerfile`, and `cloud/` (the Worker, the Durable Object that owns the container, and `cloudflare.config.ts`). Notes in `DEPLOY.md`.
@@ -135,6 +145,7 @@ go test ./...   # RFC 9180 vector (Go + hpke-js), Go ⇄ web/crypto.js interop, 
                 # device enrollment and sign-in, the relay's access rules,
                 # both blob stores (S3 against an in-process gofakes3), HTTP upload/download/delete on S3
 go build -o /tmp/prfect . && node e2e.mjs /tmp/prfect   # E2E_SHOTS=dir also saves the pairing prompt
+PRFECT_TOOLS_TEST=1 go test -run 'RealTools|InDocker' -v   # curl, python, node, gh and a container through prfect run's proxy (network)
 ```
 
 `e2e.mjs` drives the real UI in headless Chrome with a PRF-capable **virtual authenticator** over CDP. It covers:
@@ -152,6 +163,11 @@ go build -o /tmp/prfect . && node e2e.mjs /tmp/prfect   # E2E_SHOTS=dir also sav
   - Allow once, Deny, and a missing item
   - a second run reconnecting by itself
   - "trust for 15 min" skipping the prompt
+- credentials:
+  - the form rejects a URL where a host belongs
+  - the approval dialog names the hosts
+  - `prfect run` gives the command a placeholder, a proxy and a CA bundle, never the secret
+  - a credential set approved in one dialog, the length picked there, and `--docker`'s env file
 - remembering who to unlock as after signing out
 
 ## Known gaps (it's a prototype)
