@@ -28,7 +28,7 @@ Drive for desktop mounts My Drive at
 
 | Camera | Folder | Original | Proxy | Clock |
 |---|---|---|---|---|
-| DJI Pocket 4 | `DJI Device/OsmoPocket4JP/<yyyymmdd>/` | `DJI_<local yyyymmddhhmmss>_<nnnn>_D.MP4`, D-Log M | `…_D.LRF`: 1280×720 HEVC + AAC, ~8 % of the original; present for every clip in all 9 day folders | Filename = local start time; `creation_time` = same instant in UTC. Embedded timecode free-runs (was ~2 min off) — **don't sync on it**. |
+| DJI Pocket 4 | `DJI Device/OsmoPocket4JP/<yyyymmdd>/` | `DJI_<local yyyymmddhhmmss>_<nnnn>_D.MP4`, 3840×2160 **59.94p** H.265 10-bit, tagged `ColorGammaSxS=D-Log` | `…_D.LRF`: 1280×720 HEVC + AAC at **29.97p** (half the frames), ~8 % of the original; present for every clip in all 9 day folders | Filename = local start time; `creation_time` = same instant in UTC. Embedded timecode free-runs (was ~2 min off) — **don't sync on it**. |
 | iPhone 17 Pro | `IPhone ProRes/` | `IMG_####.MOV`: ProRes 422 HQ (`apch`) 3840×2160 29.97, **Apple Log**, BT.2020; two LPCM tracks (s32, f32); ~4.7 GB/min | **None** | `com.apple.quicktime.creationdate` with UTC offset, e.g. `2026-11-29T16:34:40-0500`. |
 | Sony a7 V | `a7v/` (flat; stills mixed in) | `a7V_####.MP4` | `a7V_####S03.MP4` | `creation_time`; XML sidecar if present (not seen in Drive yet). |
 
@@ -43,7 +43,7 @@ Drive for desktop fetches only the byte ranges a reader asks for. So:
 - **Cataloguing needs no Drive API and no sign-in**: read headers/`moov` through the mount
   with AVFoundation, the same way reframe reads Insta360 trailers from the cloud.
 - **Resolve can point at originals on the mount**; whether it stays cheap depends on what
-  Resolve reads while editing (see Risk 1).
+  Resolve reads while editing (see M0 results).
 - Anything that decodes every frame (making an iPhone proxy) still pulls the whole file.
 
 ## The test shoot: 2026-11-29
@@ -128,15 +128,18 @@ coverage, estimated from audio (Milestone 4).
 
 | Camera | Proxy | Work |
 |---|---|---|
-| DJI | `.LRF` from Drive | Copy to the local proxy folder as `.mp4` (Resolve won't take `.LRF` by extension; same trick reframe uses for `.insv`). |
-| Sony | `S03.MP4` from Drive | Copy. |
-| iPhone | **made by Dailies** | Read the ProRes through the mount, VideoToolbox → 1920×1080 HEVC Main10, ~15 Mbit/s, **still Apple Log** (no LUT, colour tags carried over), same frame count, frame rate and start timecode, audio kept. Then evict the original from Drive's local cache. |
+| DJI | `.LRF` from Drive, **frame-doubled** | The LRF has half the original's frames (29.97 vs 59.94), so Resolve refuses it as a proxy. Re-time it to the original's rate with duplicated frames and the original's start timecode (VideoToolbox HEVC, ~2 s and ~17 MB per clip). Duplicated frames are fine for cutting; renders use the original. No DJI original is downloaded. |
+| Sony | `S03.MP4` from Drive | Copy (frame rate to be checked as for DJI). |
+| iPhone | **made by Dailies** | VideoToolbox → 1920×1080 HEVC Main10, ~15 Mbit/s, **still Apple Log**: `AVVideoLogTransferFunctionKey = AppleLog` (macOS 27) with BT.2020 primaries and matrix, the `LogTransferFunction` attachment on every buffer, the track's rotation (`preferredTransform`) carried over, same frame count and timing, first (stereo) audio track kept. |
 
 Proxies live in `~/Movies/Dailies/Proxies/<shoot>/<camera>/`. Making an iPhone proxy means
-downloading the original once (16.8 GB for 3.3 minutes today), but nothing big stays on disk:
-transcode one clip at a time, then evict it (`FileManager.evictUbiquitousItem`, to be verified
-against Drive's File Provider). Proxies are made in the background, oldest shoot first, and the
-app shows per-clip status: *proxy ready / making / original only*.
+downloading the original once (16.8 GB for 3.3 minutes today), but nothing big stays on disk.
+Per clip: ask Drive for the whole file (`startDownloadingUbiquitousItem`), transcode the local
+copy, then evict it (`evictUbiquitousItem`). Do **not** decode straight through the mount: Drive
+serves AVFoundation's reads at ~29 Mbit/s against ~340–590 Mbit/s for a whole-file download
+(M0). Eviction fails with `EBUSY` while any app holds the file open, so proxies are made before
+the shoot goes to Resolve. Proxies are made in the background, oldest shoot first, and the app
+shows per-clip status: *proxy ready / making / original only*.
 
 Later, the same transcode can run in the cloud so the laptop never downloads ProRes at all
 (see Cloudflare).
@@ -147,15 +150,21 @@ Dailies writes a **shoot manifest** (JSON: clips, original paths on the mount, p
 start times, scenes, coverage groups, camera colour profiles) and
 `resolve.py import-shoot manifest.json` builds it:
 
-1. Bins `Dailies/<shoot>/<camera>`. Import the clips and attach proxies (the order depends on
-   Risk 1).
-2. Set each clip's input colour space: Apple Log for iPhone, D-Log M for DJI (or the D-Log M
-   → Rec.709 LUT already in use on the Moab project), S-Log3 for Sony. Exact property names to
-   be checked against Resolve 21.
-3. A new timeline, `Dailies <shoot>`, with clips in capture order on V1/A1, gaps between scenes
+1. Set the project's `perfProxyMediaMode` to **1** (use proxies when available). New projects
+   default to **2** (camera originals), and in that mode Resolve downloaded every iPhone
+   original in full as soon as it was on a timeline (M0). Check it again before every write.
+2. Bins `Dailies/<shoot>/<camera>`. Import the **originals from the mount** and
+   `LinkProxyMedia` each one. Import plus link reads ~8 MB of an original; scrubbing and real
+   playback with audio then read nothing more (M0). Renders read the originals, which is what we
+   want. (Proxy-first, i.e. importing the proxy and calling `LinkFullResolutionMedia`, measured
+   the same, so it's the fallback.)
+3. Input colour space: Resolve sets Apple Log on its own, from the original's tag and from
+   Dailies' proxy tag alike. It labels DJI clips "Rec.709 (Scene)", so set D-Log M explicitly (or
+   the D-Log M → Rec.709 LUT used on the Moab project). Sony: S-Log3, to be checked.
+4. A new timeline, `Dailies <shoot>`, with clips in capture order on V1/A1, gaps between scenes
    collapsed to a marker, overlapping coverage on V2+/A2+ at its true offset, and one marker
    per scene.
-4. Never touch an existing timeline. Creating one switches Resolve's view to it, so the script
+5. Never touch an existing timeline. Creating one switches Resolve's view to it, so the script
    says so (see the "Resolve: user edits live" rule).
 
 From there the `resolve-edit` skill works as it does today.
@@ -173,22 +182,33 @@ One window:
 
 Playback in the app uses the proxies only (AVPlayer).
 
-## Risks and things to measure first
+## M0 results (2026-11-29)
 
-1. **What Resolve reads from originals.** With *proxy linked to an original on the mount*,
-   Resolve may still read the original for audio, waveforms, thumbnails or Smart Cache, and
-   ProRes interleaves audio with 4.7 GB/min of video. The alternative is **proxy-first**:
-   import the proxies as the media and call `LinkFullResolutionMedia(original)` only when
-   finishing. Measure both by watching how much of an original materialises (`du`) while
-   scrubbing and playing a timeline, then pick one.
-2. **Apple Log proxies in Resolve.** Confirm Resolve applies the original clip's input colour
-   space to its proxy, and that a grade made on the proxy matches the original at render.
-3. **Eviction.** Confirm evicting a file from Drive for desktop's cache through the File
-   Provider API works and doesn't need a Drive sign-in.
-4. **Proxy matching.** `LinkProxyMedia` needs matching duration and frame rate; check that
-   VideoToolbox output from 29.97 ProRes links cleanly, including the 5.6 s clip.
-5. **Sony colour and audio.** No a7 V clip probed yet; S-Log3 and the S03 proxy's audio are
-   assumptions.
+Measured on today's clips in a scratch Resolve project ("Dailies M0 spike"), watching how much of
+each original Drive for desktop materialised (`du`, i.e. allocated blocks; Drive reports
+partly cached files as "not downloaded", so `du` is the honest measure).
+
+| Question | Result |
+|---|---|
+| Does Resolve pull originals when editing on proxies? | **Only if proxy mode is off.** New projects default to `perfProxyMediaMode = 2` (camera originals): two iPhone originals were downloaded in full (861 MB, 1034 MB) just from building a timeline. With mode **1**, a fresh import + `LinkProxyMedia` read **8.4 MB**, proxy-first read **4.2 MB**, and 60 s idle, 161 scrub positions and real playback with audio read **0 more bytes**. |
+| Linked proxy or proxy-first? | Both read the same. Use **linked** (original imported, proxy attached): Resolve's normal workflow, the original's metadata (4K, 6 audio channels, Apple Log) is there from the start, and render needs no relink. |
+| Apple Log proxy | 1080p HEVC Main10 tagged with `AVVideoLogTransferFunctionKey` round-trips as `LogTransferFunction = com.apple.rec2020.apple-log`. Resolve set Input Color Space to **Apple Log** from the proxy alone. A pixel comparison of a grade on proxy vs original was not done. |
+| Proxy size and speed | 861 MB original → 20 MB proxy (10.5 s); 15 s of 4K ProRes HQ transcodes in 4.3 s from a local copy. |
+| Reading through the mount | Range reads are cheap for metadata (ffprobe: 4 s, 8.6 MB of a 431 MB file), but decoding through it ran at **~29 Mbit/s** (227 s for 821 MB), and `dd` sequential at 89 Mbit/s, on a 2.3 Gbit/s line. `startDownloadingUbiquitousItem` fetched 1034 MB in ~14 s and 431 MB in ~10 s (both including a few seconds' start-up). |
+| Eviction | `FileManager.evictUbiquitousItem` works with no Drive sign-in, but fails with `EBUSY` while another app (Resolve) holds the file open. |
+| DJI LRF as proxy | Every 2026-11-29 DJI clip is 59.94p, every LRF 29.97p, so `LinkProxyMedia` refuses them. A frame-doubled LRF (ffmpeg `fps=60000/1001`, VideoToolbox HEVC, original start timecode, 1219 = 1219 frames) linked fine, took ~2 s, and scrubbing then read 0 bytes of the original. |
+| DJI colour | Resolve labels DJI clips "Rec.709 (Scene)"; the file says `ColorGammaSxS=D-Log`. Must be set by Dailies. |
+| Rotation | IMG_1050 is portrait (−90°). The first proxy dropped the track transform and played sideways; fixed by copying `preferredTransform`. |
+| iPhone audio | Two LPCM tracks: stereo (s32) and 4-channel spatial (f32, `ngst`/`cina`). Proxies carry the stereo track; Resolve shows 6 channels on the original. |
+
+What this means for today's shoot: ~16.8 GB of iPhone downloads (roughly 4–7 minutes at the
+measured rates) plus ~1 minute of transcoding, leaving ~0.4 GB of iPhone proxies; DJI proxies
+from the LRFs in ~20 s with no DJI original downloaded. After that, editing needs nothing more
+from Drive until render.
+
+Still open: a grade-match check (proxy vs original at render), Sony (S03 frame rate, S-Log3),
+and whether Resolve features such as Smart Cache, transcription or AI analysis read originals
+(assume they do; keep them off during offline editing).
 
 ## Google Drive API (later)
 
@@ -220,9 +240,9 @@ Two uses, neither needed for v1:
 
 ## Milestones
 
-**M0 — spikes (CLI only).** Measure Risk 1 with one iPhone clip and one DJI clip in a scratch
-Resolve project. Make one iPhone proxy and measure the download, time and eviction. Decide
-between linking proxies and proxy-first.
+**M0 — spikes (CLI only). Done 2026-11-29**, see M0 results: linked proxies with proxy mode 1;
+iPhone proxies via whole-file download → VideoToolbox → evict; DJI proxies by frame-doubling the
+LRF.
 
 **M1 — catalog + manifest.** `dailies-cli scan` and `scenes` reproduce the 2026-11-29 table and
 its two scenes. `dailies-cli proxy` makes all eight iPhone proxies.
