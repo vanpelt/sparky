@@ -81,6 +81,15 @@ func seHelper() (string, error) {
 	if runtime.GOOS != "darwin" {
 		return "", errors.New("the Secure Enclave is macOS-only")
 	}
+	// A release ships prfect-se next to prfect, built and signed with it
+	// (.github/workflows/prfect-release.yml). Otherwise compile se.swift once.
+	if exe, err := os.Executable(); err == nil {
+		if exe, err = filepath.EvalSymlinks(exe); err == nil {
+			if bin := filepath.Join(filepath.Dir(exe), "prfect-se"); isFile(bin) {
+				return bin, nil
+			}
+		}
+	}
 	h := sha256.Sum256(seSource)
 	bin := filepath.Join(configDir(), fmt.Sprintf("prfect-se-%x", h[:6]))
 	if _, err := os.Stat(bin); err == nil {
@@ -412,4 +421,9 @@ func deviceSession(srv string) (*deviceConfig, deviceKey, string, error) {
 		return nil, nil, "", errors.New("REFUSING: the server's account key differs from the one pinned at enrollment")
 	}
 	return d, key, auth.Token, nil
+}
+
+func isFile(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.Mode().IsRegular()
 }

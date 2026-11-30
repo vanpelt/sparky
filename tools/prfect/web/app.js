@@ -7,6 +7,9 @@ import { writeTarGz, readTarAny } from "./tar.js";
 import { Database, isSQLite, quote } from "./db.js";
 
 const $ = (s, el = document) => el.querySelector(s);
+// The CLI talks to prfect.cvp.sh unless told otherwise (defaultServer in main.go).
+const serverFlag = () => (location.origin === "https://prfect.cvp.sh" ? "" : ` -server ${location.origin}`);
+
 const h = (tag, attrs = {}, ...kids) => {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
@@ -773,7 +776,7 @@ function renderDevices() {
       }) }, "×"));
   }));
   if (!devs.length) $("#devices").append(h("li", { class: "muted" }, "No trusted devices yet."));
-  $("#login-cmd").textContent = `go run . login -server ${location.origin}`;
+  $("#login-cmd").textContent = `prfect login${serverFlag()}`;
   renderConnections();
 }
 
@@ -1102,7 +1105,7 @@ $("#btn-rotate").addEventListener("click", (e) => guard(e.target, rotateRecovery
 $("#form-token").addEventListener("submit", (e) => { e.preventDefault(); guard(e.submitter, async () => {
   const { token } = await send("POST", "/api/tokens", { label: $("#token-label").value || "ingest" });
   $("#token-out").hidden = false;
-  $("#token-cmd").textContent = `go run . upload -server ${location.origin} -token ${token} -pin ${state.me.fingerprint} ~/some/file.txt`;
+  $("#token-cmd").textContent = `prfect upload${serverFlag()} -token ${token} -pin ${state.me.fingerprint} ~/some/file.txt`;
   trace("Token created: it can fetch the public key and upload sealed boxes, nothing else");
   refresh();
 }); });

@@ -41,12 +41,7 @@ pnpm run deploy                              # cf deploy: builds ../Dockerfile, 
 
 A first deploy can take a few minutes before the container answers.
 
-Once it's up, point the CLI at the deployed server:
-
-```sh
-export PRFECT_SERVER=https://prfect.cvp.sh
-go run . login
-```
+The CLI uses https://prfect.cvp.sh by default (`productionServer` in `main.go`), so `prfect login` just works against it.
 
 Live logs: `npx wrangler tail prfect`, or the Containers page in the dashboard.
 

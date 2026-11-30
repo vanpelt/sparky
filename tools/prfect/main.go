@@ -53,6 +53,8 @@ func main() {
 		logoutCmd(os.Args[2:])
 	case "selftest":
 		selftest()
+	case "version", "-version", "--version":
+		fmt.Println("prfect", version)
 	default:
 		usage()
 	}
@@ -66,7 +68,11 @@ func usage() {
   prfect upload   [-server URL] -token prf_... [-pin FINGERPRINT] file-or-folder...
   prfect download [-server URL] [-dir .] [-force] item-id...    (needs prfect login)
   prfect logout   [-server URL]
-  prfect selftest`)
+  prfect selftest
+  prfect version
+
+The server is $PRFECT_SERVER, or https://prfect.cvp.sh.
+For a local server: PRFECT_SERVER=http://localhost:8787`)
 	os.Exit(2)
 }
 
@@ -327,10 +333,17 @@ func check(err error) {
 	}
 }
 
-// defaultServer is $PRFECT_SERVER, or a local dev server.
+// productionServer is where the CLI goes unless told otherwise.
+const productionServer = "https://prfect.cvp.sh"
+
+// version is set at release time (-ldflags "-X main.version=...").
+var version = "dev"
+
+// defaultServer is $PRFECT_SERVER, or prfect.cvp.sh. For local development:
+// PRFECT_SERVER=http://localhost:8787 (or -server).
 func defaultServer() string {
 	if v := os.Getenv("PRFECT_SERVER"); v != "" {
 		return v
 	}
-	return "http://localhost:8787"
+	return productionServer
 }
