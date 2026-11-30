@@ -455,7 +455,7 @@
     <tr><td>Recovery code</td><td>Re-wrap one slot</td><td><span class="pill ok">built</span></td></tr>
     <tr><td>A trusted device's key</td><td>Remove the device, then <code>prfect login</code> again</td><td><span class="pill ok">built</span></td></tr>
     <tr><td>PRF salt</td><td>Evaluate old and new salts in one ceremony (<code>first</code>/<code>second</code>) and re-wrap. Each passkey upgrades the next time it's used.</td><td><span class="pill warn">planned</span></td></tr>
-    <tr><td>Account key pair</td><td>New key pair. Old private keys stay in a keyring under the AMK, and boxes gain a key id. Uploaders and trusted devices follow a rotation statement signed by the old key.</td><td><span class="pill warn">planned</span></td></tr>
+    <tr><td>Account key pair</td><td>New key pair. Old private keys stay in the keyring under the AMK, so old boxes still open. Boxes keep their format: the tab tries the box's suite's keys, newest first. Uploaders and trusted devices follow a rotation statement signed by the old key.</td><td><span class="pill warn">keyring built, rotation planned</span></td></tr>
     <tr><td>Re-encrypting old data</td><td>With per-file keys (below), re-wrap each small key instead of re-encrypting gigabytes</td><td><span class="pill warn">planned</span></td></tr>
   </tbody>
 </table>

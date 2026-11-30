@@ -108,7 +108,7 @@ Design notes and runbooks live in [`docs/`](docs/):
 | **Passkey slot** | AMK wrapped with AES-KW under `HKDF(PRF(passkey, salt))` | `credentials.slot` |
 | **Recovery slot** | AMK wrapped under `HKDF(code, "…/amk-wrap/recovery")` | `users.recovery_slot` |
 | **Recovery auth** | `sha256(HKDF(code, "…/recovery-auth"))` lets the server check the code without learning the KEK | `users.recovery_auth` |
-| **Account keypair** | P-256 ECDH. P-256 rather than X25519 because it's the Secure Enclave's curve. | public: `users.account_pub`; private: AES-GCM under the AMK |
+| **Account keypair** | P-256 ECDH. P-256 rather than X25519 because it's the Secure Enclave's curve. | `account_keys`, the keyring: public key, and private key AES-GCM under the AMK. `users.account_pub` mirrors the default one. |
 | **Sealed box** | `suite (0x02) ‖ HPKE.Seal(accountPub, info="prfect/v2/box", meta ‖ content)`, RFC 9180 base mode, DHKEM(P-256, HKDF-SHA256) / HKDF-SHA256 / AES-256-GCM; filename and type are inside the ciphertext | `BlobStore` object at a random key; `blobs` row holds key + size |
 
 - **Signing in and unlocking are one ceremony.** The same `navigator.credentials.get()` authenticates to the server and evaluates the PRF. The PRF *results* are stripped before the response is posted (`webauthn.js`).
@@ -116,11 +116,11 @@ Design notes and runbooks live in [`docs/`](docs/):
   - First, passkeys with two *independent* providers. The UI names each passkey's provider from its AAGUID (`web/providers.js`) and nudges you until you have, say, Apple Passwords *and* 1Password or a security key. Registration excludes existing passkeys, so your current provider declines to make a second one.
   - Then, the recovery code, as a last resort. The dialog says where to keep it: a secure note in a *different* password manager, or printed. It also offers it as a downloadable `.txt` with instructions.
 - **Adding a passkey** wraps the same AMK under the new passkey's PRF. No data is re-encrypted. Removing one deletes only its slot. The server refuses to remove the last unlock method. Where supported, it also calls `PublicKeyCredential.signalUnknownCredential`, so the passkey disappears from the user's password manager too.
-- **Device cache.** After unlock, the account private key is re-imported as a **non-extractable** `CryptoKey` and stored in IndexedDB. A reload stays unlocked without another Touch ID, and script on the page can use the key but can't read its bytes. The AMK stays in memory only, so after a reload, adding a passkey or rotating recovery asks for one more Touch ID.
+- **Device cache.** After unlock, the account private keys (the whole keyring) are re-imported as **non-extractable** `CryptoKey`s and stored in IndexedDB (`cache` in `crypto.js`: `{ priv, pub, ring, macKey }`). A reload stays unlocked without another Touch ID, and script on the page can use the keys but can't read their bytes. If the server's default key isn't in the cache, it was rotated elsewhere, and the tab asks to unlock again. The AMK stays in memory only, so after a reload, adding a passkey or rotating recovery asks for one more Touch ID.
 - **PRF at registration.** Some platforms return PRF results from `create()` and others only report `enabled`. When there are no results, the client runs one immediate `get()` pinned to the new credential.
 - **HPKE on both sides.** Go uses the standard library's `crypto/hpke`. The browser uses [hpke-js](https://github.com/dajiaji/hpke-js), vendored unminified at `web/vendor/hpke.js` (rebuild it with `hpke-build/`). hpke-js does the work with WebCrypto and gets the key pair, so it uses the cached private key only for ECDH `deriveBits`, and that key stays non-extractable. Both implementations are tested against the RFC 9180 test vector for this ciphersuite (`testdata/`).
 - **Blob storage.** `BlobStore` is a small interface (`Put`/`Get`/`Delete`) with directory and S3-compatible implementations. Uploads stream through the server into the store, and they need a `Content-Length`. Object keys are random, so listing the bucket shows nothing about who owns what. A leaked bucket exposes only ciphertext, sizes and timestamps. Delete removes the row before the object, so a failure leaves an orphaned ciphertext object, never a dangling row.
-- **Swappable box suites.** The first byte of a box names its suite (`boxSuites` in `seal.go`, `SUITES` in `crypto.js`, kept identical by a test). Each account records its suite (`users.account_suite`), and the server and ingest CLI refuse suites they don't know. That makes the post-quantum upgrade a new suite rather than a new format. See [POST-QUANTUM.md](docs/POST-QUANTUM.md).
+- **Swappable box suites.** The first byte of a box names its suite (`boxSuites` in `seal.go`, `SUITES` in `crypto.js`, kept identical by a test). Each account has a default suite (`users.account_suite`) and a keyring with at most one active key per suite (`account_keys`). A box names its suite but not its key: the tab tries that suite's keys, newest first. The server refuses a box unless the account has an active key for its suite, and the ingest CLI refuses suites it doesn't know. That makes the post-quantum upgrade a new suite rather than a new format. See [POST-QUANTUM.md](docs/POST-QUANTUM.md).
 - **Items are files or folders, each with a title.**
   - A folder is sealed as **one** item: a gzipped tar (`folder.go`, `web/tar.js`). The server then learns a single size, not how many files the folder has or how big each one is.
   - `prfect download` extracts a folder into a new directory and refuses paths that would escape it. Extraction stops past 2 GB, so a tiny "gzip bomb" sealed by a token holder can't fill the disk.
@@ -155,8 +155,10 @@ Design notes and runbooks live in [`docs/`](docs/):
 go test ./...   # RFC 9180 vector (Go + hpke-js), Go ⇄ web/crypto.js interop, slot roundtrips, pairing
                 # channel Go ⇄ web/pair.js (device MACs, signatures, handshake), remote open's key schedule,
                 # device enrollment and sign-in, the relay's access rules,
-                # both blob stores (S3 against an in-process gofakes3), HTTP upload/download/delete on S3
-go build -o /tmp/prfect . && node e2e.mjs /tmp/prfect   # E2E_SHOTS=dir also saves the pairing prompt
+                # both blob stores (S3 against an in-process gofakes3), HTTP upload/download/delete on S3,
+                # the keyring (migration, adding keys, upload rules, opening with a retired key in Go and crypto.js)
+go build -o /tmp/prfect . && node e2e.mjs /tmp/prfect   # E2E_SHOTS=dir also saves the pairing prompt;
+                                                        # E2E_PORT / E2E_CHROME_PORT move it off :8799 / :9333
 PRFECT_TOOLS_TEST=1 go test -run 'RealTools|InDocker' -v   # curl, python, node, gh and a container through prfect run's proxy (network)
 ```
 

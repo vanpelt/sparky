@@ -43,15 +43,18 @@ These were added so the change can be made without breaking old data:
    - Go: `boxSuites` in `seal.go`. Suite 1 is the legacy hand-rolled box, read-only in the browser. Suite 2 is the current HPKE suite.
    - Browser: `SUITES` in `web/crypto.js`.
    - `TestSuitesMatchBrowser` fails if the two registries differ in their KEM, KDF and AEAD ids, `info`, key length or encapsulation length. It also checks that each Go suite seals and opens, and that its declared lengths match what the KEM actually produces.
-2. **Each account records its suite** in `users.account_suite`. The API returns it in three places:
+2. **Each account has a default suite** in `users.account_suite`. The API returns it in three places:
    - `account.suite` from `/api/me`, login and recovery
    - `suite` from `/api/pubkey`
    - `/api/setup` accepts it
-   Writers seal with the account's suite rather than a constant.
-3. **The server enforces the suite on upload.** A box must start with the account's current suite id and be at least that suite's minimum size. An ingest client too old to know about a new suite gets a clear refusal instead of writing data sealed the old way.
-4. **The ingest CLI checks the suite.** If `/api/pubkey` names a suite the binary doesn't know, it stops and says to update prfect. It never falls back to a weaker suite.
-5. **The private-key encoding depends on the suite.** `openAccount(amk, wrappedPriv, suite)` refuses suites it has no format for, and the AAD is versioned (`prfect/v1/account-priv`).
-6. **Everything else is versioned too:** the HKDF info strings, the PRF salt and the box `info`.
+   Writers seal with the default suite rather than a constant.
+3. **Each account has a keyring** (`account_keys`, below): at most one active key per suite, plus retired keys kept to open old boxes.
+   - `account.keys` from `/api/me`, login and recovery lists every key; `keys` from `/api/pubkey` lists the active ones.
+   - `POST /api/account/keys` adds one.
+4. **The server enforces the suite on upload.** A box, and an item's title box, must start with a suite the account has an active key for, and be at least that suite's minimum size. An ingest client too old to know about a new suite gets a clear refusal instead of writing data sealed the old way.
+5. **The ingest CLI checks the suite.** If `/api/pubkey` names a suite the binary doesn't know, it stops and says to update prfect. It never falls back to a weaker suite.
+6. **The private-key encoding depends on the suite.** `openAccount(amk, wrappedPriv, suite)` refuses suites it has no format for, and the AAD is versioned (`prfect/v1/account-priv`).
+7. **Everything else is versioned too:** the HKDF info strings, the PRF salt and the box `info`.
 
 ## What adding suite 3 would take
 
@@ -66,11 +69,15 @@ Go also has `MLKEM768P256`, which would keep the curve the Secure Enclave uses. 
 1. **Browser library.** Add `@hpke/hybridkem-x-wing` in `hpke-build/` (`pnpm add`), re-export it from `entry.js`, and rebuild `web/vendor/hpke.js`.
 2. **Registries.** Add `boxSuites[3]` (`hpke.MLKEM768X25519()`, HKDF-SHA256, AES-256-GCM, info `prfect/v3/box`, PubLen 1216, EncLen 1120) and the matching `SUITES[3]`. `TestSuitesMatchBrowser` keeps them in step.
 3. **Cross-implementation vectors.** Add a suite 3 vector under `testdata/` and check it in both Go and hpke-js, as `TestRFC9180VectorGo/JS` do for suite 2. Then add Go↔JS interop, extending `TestInteropWithBrowserCrypto`. The hybrid KEM's codepoint and combiner come from IETF drafts (draft-ietf-hpke-pq, draft-connolly-cfrg-xwing-kem), so pin the exact versions both libraries implement.
-4. **Private-key format for suite 3.** The private key is a 32-byte X-Wing seed, AES-GCM under the AMK with AAD `prfect/v3/account-priv`. Teach `newAccount` and `openAccount` about it.
-5. **A keyring instead of one key per account.** Move `account_pub` and `wrapped_priv` to an `account_keys(user_id, suite, pub, wrapped_priv, created_at, retired_at)` table. One row is current, and the old rows are kept to open old boxes. `open` picks the key by the box's suite byte (and a key id, once one suite can have several keys). The same table is what ordinary key rotation needs.
+4. **Private-key format for suite 3.** The private key is a 32-byte X-Wing seed, AES-GCM under the AMK with AAD `prfect/v3/account-priv`. Teach `newAccountKey` and `openAccount` about it.
+5. ~~**A keyring instead of one key per account.**~~ **Done.** `account_keys(user_id, kid, suite, pub, wrapped_priv, created_at, retired_at)` in `store.go`.
+   - `kid` counts up from 1 per account. At most one key per suite is active (`retired_at IS NULL`); retired keys are kept to open old boxes.
+   - Accounts from before the keyring got their key as kid 1. `users.account_pub` and `wrapped_priv` remain, as a mirror of the default suite's active key, for older code paths.
+   - Boxes carry no key id. A reader tries the box's suite's keys, active first and then retired, newest first (`openAny` in `crypto.js`, `openKeyring` in `seal.go`). A wrong key fails AEAD authentication at once, and there are only a few keys, so the format didn't change.
+   - The same table is what ordinary key rotation needs. Rotation itself (a UI that makes and posts the new key) is not built yet.
 6. **Upgrade flow.** On the next unlock of an account still on suite 2:
    - the browser generates the X-Wing key, wraps it under the AMK, and posts it
-   - the server makes that key current
+   - `POST /api/account/keys` with `{suite: 3, pub, wrappedPriv, makeDefault: true}` adds it and makes suite 3 the default. The suite 2 key stays active, so uploaders that only know suite 2 keep working until they update.
    No passkey or slot changes. Re-sealing old boxes (open with the old key, seal with the new one, replace the object) is optional and can run in the background. It removes the exposure of data at rest, but **not** of copies someone recorded earlier.
 7. **Ingest pins.** The new key has a new fingerprint, so pinned ingest machines refuse it. That is correct behaviour, but it needs a smooth path. Either re-pin from the fingerprint shown in the UI, or have the old account key vouch for the new one in a signed rotation statement. The latter needs a signing key, because P-256 ECDH keys can't sign. Ideally that signing key is ML-DSA, so the statement itself is post-quantum.
 8. **Flip the default.** Set `defaultSuite` and `DEFAULT_SUITE` to 3.
