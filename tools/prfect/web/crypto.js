@@ -7,7 +7,7 @@
 //
 // Info strings are versioned so any of these can be rotated later.
 
-import { Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256 } from "./vendor/hpke.js";
+import { Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256, XWing } from "./vendor/hpke.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -107,6 +107,7 @@ export async function newAccount() {
  * wrappedPriv to /api/account/keys to add it.
  */
 export async function newAccountKey(amk, suiteId = DEFAULT_SUITE) {
+  if (suiteId === 3) return newXWingKey(amk);
   if (suiteId !== 2) throw new Error(`no private-key format for suite ${suiteId} yet`);
   const kp = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
   const pub = new Uint8Array(await subtle.exportKey("raw", kp.publicKey));
@@ -120,7 +121,8 @@ export async function newAccountKey(amk, suiteId = DEFAULT_SUITE) {
  * Decrypt the account private key with the AMK and import it NON-extractable.
  * Suite 2 stores pkcs8. A new suite brings its own private-key encoding (and AAD).
  */
-export async function openAccount(amk, wrappedPriv, suiteId = DEFAULT_SUITE) {
+export async function openAccount(amk, wrappedPriv, suiteId = DEFAULT_SUITE, pub) {
+  if (suiteId === 3) return openXWing(amk, wrappedPriv, pub);
   if (suiteId !== 2) throw new Error(`no private-key format for suite ${suiteId} yet`);
   const pkcs8 = await subtle.decrypt({ name: "AES-GCM", iv: wrappedPriv.slice(0, 12), additionalData: PRIV_AAD },
     amk, wrappedPriv.slice(12));
@@ -145,7 +147,10 @@ export const SUITES = {
     cs: new CipherSuite({ kem: new DhkemP256HkdfSha256(), kdf: new HkdfSha256(), aead: new Aes256Gcm() }),
     info: enc.encode("prfect/v2/box"), pubLen: 65, encLen: 65,
   },
-  // 3: reserved for X-Wing (ML-KEM-768 + X25519) via @hpke/hybridkem-x-wing.
+  3: { // X-Wing: MLKEM768-X25519 (0x647a) / HKDF-SHA256 / AES-256-GCM. Opt-in per box; see "post-quantum" below.
+    cs: new CipherSuite({ kem: new XWing(), kdf: new HkdfSha256(), aead: new Aes256Gcm() }),
+    info: enc.encode("prfect/v3/box"), pubLen: 1216, encLen: 1120,
+  },
 };
 export const DEFAULT_SUITE = 2;
 export const suite = SUITES[2].cs; // the RFC 9180 vector test uses it directly
@@ -206,7 +211,7 @@ export async function openKeyring(amk, keys, defaultPub) {
   for (const k of keys) {
     const pub = b64u.decode(k.pub);
     try {
-      ring.push({ kid: k.kid, suite: k.suite, pub, retired: k.retired ?? null, priv: await openAccount(amk, b64u.decode(k.wrappedPriv), k.suite) });
+      ring.push({ kid: k.kid, suite: k.suite, pub, retired: k.retired ?? null, priv: await openAccount(amk, b64u.decode(k.wrappedPriv), k.suite, pub) });
     } catch (e) {
       if (defaultPub && sameBytes(pub, defaultPub)) throw e;
       console.warn(`prfect: skipping account key ${k.kid} (suite ${k.suite}): ${e.message}`);
@@ -289,6 +294,88 @@ async function openV1(privateKey, recipientPub, box) {
   return { meta: JSON.parse(dec.decode(pt.slice(4, 4 + n))), content: pt.slice(4 + n) };
 }
 
+// ---- post-quantum: suite 3, X-Wing (docs/POST-QUANTUM.md) ----
+// Opt-in per box. The account gets one suite-3 key next to its P-256 one
+// ("Enable post-quantum boxes"), and each new item can be sealed to either.
+//
+// The private key is the 32-byte X-Wing seed (ML-KEM-768 and X25519 are both
+// expanded from it), stored as iv || AES-GCM(AMK, seed, AAD
+// "prfect/v3/account-priv"). WebCrypto has no ML-KEM, so unlike the P-256
+// key this one can't be a non-extractable CryptoKey: hpke-js holds the seed
+// as bytes in page memory while the vault is unlocked. The device cache wraps
+// it under a non-extractable AES-GCM key instead (cache below).
+
+const XWING_AAD = enc.encode("prfect/v3/account-priv");
+const xwing = () => SUITES[3].cs.kem;
+
+async function newXWingKey(amk) {
+  const seed = crypto.getRandomValues(new Uint8Array(32));
+  const kp = await xwing().generateKeyPairDerand(seed);
+  const pub = new Uint8Array(await xwing().serializePublicKey(kp.publicKey));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const wrappedPriv = concat(iv, await subtle.encrypt({ name: "AES-GCM", iv, additionalData: XWING_AAD }, amk, seed));
+  return { suite: 3, pub, wrappedPriv, privateKey: kp.privateKey };
+}
+
+/**
+ * The X-Wing private key from its wrapped seed. With pub (openKeyring passes
+ * the server's copy) it also checks the seed derives that public key, so the
+ * server can't pair a genuine wrapped seed with a public key of its own: the
+ * tab hands this pub to `prfect upload --pq` as authentic (pq.go).
+ */
+async function openXWing(amk, wrappedPriv, pub) {
+  const seed = new Uint8Array(await subtle.decrypt({ name: "AES-GCM", iv: wrappedPriv.slice(0, 12), additionalData: XWING_AAD },
+    amk, wrappedPriv.slice(12)));
+  if (seed.length !== 32) throw new Error("suite 3 private key must be a 32-byte X-Wing seed");
+  const kp = await xwing().generateKeyPairDerand(seed);
+  if (pub && !sameBytes(new Uint8Array(await xwing().serializePublicKey(kp.publicKey)), pub)) {
+    throw new Error("suite 3 public key doesn't match its private key");
+  }
+  return kp.privateKey;
+}
+
+/** The suite a box (or label) is sealed with. Legacy v1 boxes are P-256, so they count as 2. */
+export const boxSuite = (box) => { const b = new Uint8Array(box)[0]; return b === 1 ? 2 : b; };
+
+/** The active ring key of a suite, or undefined. */
+export const activeKey = (ring, suiteId) => ring?.find((k) => k.suite === suiteId && !k.retired);
+
+// The device cache can't hold an X-Wing key as a CryptoKey (it's a plain
+// object around the seed bytes, which structured clone would copy as-is).
+// So each seed is AES-GCM-wrapped under a non-extractable key generated for
+// the cache record, bound to its public key, and unwrapped on restore. That
+// keeps the seed's bytes out of IndexedDB, but script on this page can
+// still unwrap it, which it can't do with the P-256 key.
+const isXWingKey = (k) => k?.algorithm?.name === "X-Wing";
+const cacheAAD = (pub) => concat(enc.encode("prfect/v3/cache-seed\0"), pub);
+
+async function toCache(v) {
+  if (!v?.ring?.some((k) => isXWingKey(k.priv))) return v;
+  const seedKey = await subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  const ring = [];
+  for (const k of v.ring) {
+    if (!isXWingKey(k.priv)) { ring.push(k); continue; }
+    const seed = new Uint8Array(await xwing().serializePrivateKey(k.priv));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const sealedSeed = concat(iv, await subtle.encrypt({ name: "AES-GCM", iv, additionalData: cacheAAD(k.pub) }, seedKey, seed));
+    ring.push({ ...k, priv: null, sealedSeed });
+  }
+  return { ...v, priv: isXWingKey(v.priv) ? null : v.priv, ring, seedKey };
+}
+
+async function fromCache(v) {
+  if (!v?.seedKey) return v;
+  const ring = [];
+  for (const k of v.ring) {
+    if (!k.sealedSeed) { ring.push(k); continue; }
+    const { sealedSeed, ...rest } = k;
+    const seed = await subtle.decrypt({ name: "AES-GCM", iv: sealedSeed.slice(0, 12), additionalData: cacheAAD(k.pub) }, v.seedKey, sealedSeed.slice(12));
+    ring.push({ ...rest, priv: await xwing().deserializePrivateKey(seed) });
+  }
+  const { seedKey, ...out } = v;
+  return { ...out, ring, priv: out.priv ?? ringKey(ring, out.pub)?.priv };
+}
+
 // ---- trusted devices (devices.go) ----
 // The tab MACs each device record with a key derived from the master key. The
 // server stores the MAC but can't make one, so it can't slip in a device of
@@ -327,10 +414,11 @@ async function tx(mode, fn) {
   });
 }
 export const cache = {
-  put: (user, v) => tx("readwrite", (s) => s.put(v, user)),
-  get: (user) => tx("readonly", (s) => s.get(user)),
+  put: async (user, v) => { const c = await toCache(v); return tx("readwrite", (s) => s.put(c, user)); }, // X-Wing seeds: see toCache
+  get: async (user) => fromCache(await tx("readonly", (s) => s.get(user))),
   del: (user) => tx("readwrite", (s) => s.delete(user)),
 };
+export const cacheCodec = { toCache, fromCache }; // for pq_test.go, which has no IndexedDB
 
 // ---- rotation (docs/ROTATION.md, rotation.go, follow.go) ----
 // When the default account key changes, devices and upload tokens that pinned

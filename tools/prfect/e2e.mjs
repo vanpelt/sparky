@@ -3,7 +3,7 @@
 // E2E_SHOTS=dir saves screenshots of key screens; add E2E_WIDTH=390 to see them at phone size.
 // Starts its own server (temp DB, :8799) and Chrome (:9333), and cleans up after.
 // E2E_PORT and E2E_CHROME_PORT pick other ports, to run beside a server already on them.
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -430,6 +430,105 @@ console.log("3d. databases: SQLite in the tab, saved as sealed versions");
   execFileSync(BIN, ["download", "--server", ORIGIN, "--browser=false", "--dir", dest, String(id)], { env });
   const file = readFileSync(join(dest, "Contacts.sqlite"));
   ok(file.subarray(0, 15).toString() === "SQLite format 3" && file.includes("Linus") && !file.includes("DELETE"), "prfect download writes Contacts.sqlite (v4, with Linus)");
+}
+
+console.log("3e. post-quantum boxes (suite 3, X-Wing): opt-in per item");
+{
+  const env = { ...process.env, HOME: join(tmp, "home"), PRFECT_KEYSTORE: "file" };
+  const runCLI = (args) => { const r = spawnSync(BIN, args, { encoding: "utf8", env }); return { code: r.status, out: r.stdout + r.stderr }; }; // stdout + stderr (notes)
+  const firstByte = (id, which = "box") => js(which === "label"
+    ? `fetch('/api/blobs').then(r => r.json()).then(l => atob(l.find(b => b.id === ${id}).label.replace(/-/g, '+').replace(/_/g, '/')).charCodeAt(0))`
+    : `fetch('/api/blobs/${id}').then(r => r.arrayBuffer()).then(b => new Uint8Array(b)[0])`);
+  const rowOf = (title) => `[...document.querySelectorAll('#blobs li')].find(l => l.querySelector('button.linkish')?.textContent === ${JSON.stringify(title)})`;
+  const idOf = (title) => js(`${rowOf(title)}?.querySelector('.meta .id')?.textContent.slice(1)`).then(Number);
+  const pqf = join(tmp, "will.txt");
+  writeFileSync(pqf, "my post-quantum will");
+
+  const early = runCLI(["upload", "--server", ORIGIN, "--pq", pqf]);
+  ok(early.code !== 0 && early.out.includes("enable post-quantum boxes in your vault first"), "upload --pq refuses before the account has a suite-3 key");
+
+  ok(await js(`!!document.querySelector('#btn-pq-enable')`), "account settings offer “Enable post-quantum boxes”");
+  await js(`document.querySelector('#btn-pq-enable').click()`);
+  await waitFor(`!!document.querySelector('#pq-fp')`, "post-quantum enabled", 15000);
+  const pqFp = await js(`document.querySelector('#pq-fp').textContent`);
+  const me = await js(`fetch('/api/me').then(r => r.json())`);
+  ok(me.account.suite === 2 && me.account.keys.some((k) => k.suite === 3 && !k.retired), `enabling adds a suite-3 key (${pqFp}) and the default stays suite 2`);
+
+  // Upload one file post-quantum from the browser, one classic.
+  await js(`document.querySelector('#pq-upload').checked = true`);
+  await js(`(async()=>{const dt=new DataTransfer(); dt.items.add(new File(['a post-quantum note'],'pq-note.txt',{type:'text/plain'}));
+    document.querySelector('#drop').dispatchEvent(new DragEvent('drop',{dataTransfer:dt,bubbles:true}));})()`);
+  await waitFor(`!!${rowOf("pq-note.txt")}`, "PQ upload listed");
+  await js(`document.querySelector('#pq-upload').checked = false`);
+  const pqId = await idOf("pq-note.txt");
+  ok(await js(`!!${rowOf("pq-note.txt")}.querySelector('.pill.pq') && !${rowOf("note.txt")}.querySelector('.pill.pq')`), "the vault list marks the suite-3 item “PQ”, and only it");
+  ok((await firstByte(pqId)) === 3 && (await firstByte(pqId, "label")) === 3, "its box and its label are both suite 3 on the server");
+  await shot("pq-vault", "#blobs");
+
+  await openItem("pq-note.txt");
+  await waitFor(`document.querySelector('#preview pre')?.textContent === 'a post-quantum note'`, "decrypt PQ note");
+  ok((await js(`document.querySelector('#preview .pv-head').textContent`)).includes("post-quantum · X-Wing"), "opening it works, and its details name the suite");
+  await js(`location.reload()`);
+  await waitFor(`!!${rowOf("pq-note.txt")}`, "PQ item after reload");
+  ok(await js(`document.querySelector('#lock-pill').textContent`) === "unlocked · device cache", "after reload: unlocked from the device cache (X-Wing seed wrapped in IndexedDB)");
+  await openItem("pq-note.txt");
+  await waitFor(`document.querySelector('#preview pre')?.textContent === 'a post-quantum note'`, "decrypt PQ note from the cache");
+  ok(true, "the cached X-Wing key opens it after a reload");
+
+  // A post-quantum database stays suite 3 when saved.
+  await js(`document.querySelector('#btn-newdb').click()`);
+  await waitFor(`document.querySelector('#modal').open && !!document.querySelector('#modal input.pq-box')`, "new database modal with a PQ choice");
+  ok(await js(`!document.querySelector('#modal input.pq-box').checked`), "the post-quantum choice defaults to off");
+  await js(`document.querySelector('#modal input').value = 'PQ ledger'; document.querySelector('#modal input.pq-box').checked = true`);
+  await js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent === 'Create').click()`);
+  await waitFor(`!!document.querySelector('#preview .dbwrap')`, "PQ database editor", 15000);
+  await js(`(() => { const t = document.querySelector('textarea.sql'); t.value = "CREATE TABLE t (x TEXT); INSERT INTO t VALUES ('quantum-safe');"; t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true })); })()`);
+  await waitFor(`document.querySelector('#db-state').textContent === 'unsaved changes'`, "PQ db dirty");
+  await js(`document.querySelector('#db-save').click()`);
+  await waitFor(`document.querySelector('#db-state').textContent === 'saved · v2'`, "PQ db saved v2");
+  const dbId = await idOf("PQ ledger");
+  ok((await firstByte(dbId)) === 3 && (await firstByte(dbId, "label")) === 3 && (await js(`document.querySelector('#preview .pv-head').textContent`)).includes("post-quantum"),
+    "saving a post-quantum database keeps it suite 3 (v2)");
+  const downgrade = await js(`(async () => { const r = await fetch('/api/blobs/${pqId}', { method: 'PUT', body: await (await fetch('/api/blobs/1')).arrayBuffer(), headers: { 'If-Match': '*' } }); return r.status; })()`);
+  ok(downgrade === 400, "the server refuses to replace a suite-3 item with a suite-2 box");
+
+  // The trusted device downloads the PQ file through the tab.
+  const dest = join(tmp, "opened-pq");
+  mkdirSync(dest);
+  const dl = spawn(BIN, ["download", "--server", ORIGIN, "--browser=false", "--dir", dest, String(pqId), String(dbId)], { env });
+  const dlDone = new Promise((r) => dl.on("exit", r));
+  for (let i = 0; i < 100 && dl.exitCode === null; i++) { // auto-approved from 3b unless the window ran out
+    if (await js(`document.querySelector('#modal').open && /pq-note|PQ ledger/.test(document.querySelector('#modal').textContent)`))
+      await js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent.startsWith('Allow once')).click()`);
+    await sleep(100);
+  }
+  ok((await dlDone) === 0 && readFileSync(join(dest, "pq-note.txt"), "utf8") === "a post-quantum note" && readFileSync(join(dest, "PQ ledger.sqlite")).includes("quantum-safe"),
+    "prfect download opens suite-3 items with the X-Wing secret from the tab");
+
+  // CLI ingest with --pq: the trusted device confirms the key with the tab once.
+  const u1 = runCLI(["upload", "--server", ORIGIN, "--pq", pqf]);
+  ok(u1.code === 0 && u1.out.includes("pinned the post-quantum key " + pqFp) && u1.out.includes("post-quantum)"), "upload --pq confirms the suite-3 key with the tab over the pairing channel, pins it, and seals with it");
+  const u2 = runCLI(["upload", "--server", ORIGIN, "--pq", "--title", "will (again)", pqf]);
+  ok(u2.code === 0 && !u2.out.includes("Asking your vault tab"), "a second upload --pq uses the pinned key without asking");
+  const tok1 = runCLI(["upload", "--server", ORIGIN, "--token", token, "--pq", pqf]);
+  ok(tok1.code !== 0 && tok1.out.includes("--pq-pin"), "token upload --pq won't trust the server's key without --pq-pin");
+  const tok2 = runCLI(["upload", "--server", ORIGIN, "--token", token, "--pq", "--pq-pin", pqFp, "--title", "will (token)", pqf]);
+  ok(tok2.code === 0 && tok2.out.includes("post-quantum)"), "token upload --pq --pq-pin <fingerprint> seals post-quantum");
+  await js(`location.reload()`);
+  await waitFor(`!!${rowOf("will (token)")}`, "CLI PQ uploads listed", 10000);
+  ok(await js(`["will.txt", "will (again)", "will (token)"].every(t => !![...document.querySelectorAll('#blobs li')].find(l => l.querySelector('button.linkish')?.textContent === t)?.querySelector('.pill.pq'))`),
+    "CLI --pq items are marked PQ in the vault");
+  await openItem("will (token)");
+  await waitFor(`document.querySelector('#preview pre')?.textContent === 'my post-quantum will'`, "decrypt CLI PQ upload");
+  ok(true, "the tab opens what the CLI sealed post-quantum");
+
+  // Back to the items the later steps expect.
+  await js(`[...document.querySelectorAll('#preview .pv-head button')].find(b => b.textContent === 'Close')?.click()`);
+  for (const t of ["pq-note.txt", "PQ ledger", "will.txt", "will (again)", "will (token)"]) {
+    const del = `${rowOf(t)}.querySelector('button.x:not(.edit)')`;
+    await js(`${del}.click()`); await js(`${del}.click()`);
+    await waitFor(`!${rowOf(t)}`, `delete ${t}`);
+  }
 }
 
 console.log("4. add a second passkey (new authenticator = e.g. a YubiKey)");

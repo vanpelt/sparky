@@ -138,9 +138,14 @@ This machine can add to the vault but can't read it.
 
 By default it signs in as this trusted device (see prfect login).
 With an upload token from the web vault it needs no login, which suits
-scripts and servers; add --pin so the server can't substitute its own key.`,
+scripts and servers; add --pin so the server can't substitute its own key.
+
+--pq seals post-quantum (X-Wing) instead, once post-quantum boxes are
+enabled in the vault. A trusted device confirms that key with your vault
+tab the first time; a token needs --pq-pin.`,
 		Example: `prfect upload notes.md photos/
 prfect upload --title "Board deck" deck.pdf
+prfect upload --pq will.pdf
 prfect upload --token prf_… --pin 3f2a… backup.tar`,
 		GroupID: "vault",
 		Args:    needArgs("file or folder"),
@@ -150,6 +155,8 @@ prfect upload --token prf_… --pin 3f2a… backup.tar`,
 	token := f.String("token", os.Getenv("PRFECT_TOKEN"), "upload token from the web vault (or $PRFECT_TOKEN)")
 	pin := f.String("pin", "", "account key fingerprint to require (default: trust on first use)")
 	title := f.String("title", "", "title in the vault (one path only; default: the file name)")
+	pq := f.Bool("pq", false, "seal post-quantum (X-Wing), to the account's suite-3 key")
+	pqPin := f.String("pq-pin", "", "with --token: the post-quantum key's fingerprint, from the vault (needed the first time)")
 	c.Run = func(_ *cobra.Command, args []string) {
 		if *title != "" && len(args) > 1 {
 			log.Fatal("--title applies to a single file or folder")
@@ -188,12 +195,13 @@ prfect upload --token prf_… --pin 3f2a… backup.tar`,
 			log.Fatal(err)
 		}
 		var pk struct {
-			User        string `json:"user"`
-			Suite       byte   `json:"suite"`
-			PublicKey   string `json:"publicKey"`
-			Fingerprint string `json:"fingerprint"`
-			Expires     int64  `json:"tokenExpires"`
-			Error       string `json:"error"`
+			User        string        `json:"user"`
+			Suite       byte          `json:"suite"`
+			PublicKey   string        `json:"publicKey"`
+			Fingerprint string        `json:"fingerprint"`
+			Keys        []pubKeyEntry `json:"keys"`
+			Expires     int64         `json:"tokenExpires"`
+			Error       string        `json:"error"`
 		}
 		json.NewDecoder(resp.Body).Decode(&pk)
 		resp.Body.Close()
@@ -220,16 +228,16 @@ prfect upload --token prf_… --pin 3f2a… backup.tar`,
 		//    read everything ingested from then on.
 		//    A trusted device pinned at enrollment (and follows rotations in
 		//    deviceSession); a token pins in pins.json and follows here.
+		pins := tokenPins{}
+		if b, err := os.ReadFile(pinPath()); err == nil {
+			json.Unmarshal(b, &pins)
+		}
+		key := *server + "#" + pk.User
 		if dev != nil {
 			if pk.PublicKey != dev.AccountPub {
 				log.Fatalf("REFUSING: the server's account key %s isn't the one this device pinned", fp)
 			}
 		} else {
-			pins := tokenPins{}
-			if b, err := os.ReadFile(pinPath()); err == nil {
-				json.Unmarshal(b, &pins)
-			}
-			key := *server + "#" + pk.User
 			first := pins[key] == "" && *pin == ""
 			changed, n, err := checkTokenPin(pins, key, *pin, fp, raw, followKey, func() ([]Rotation, error) {
 				l, err := fetchRotations(*server, *token)
@@ -257,6 +265,42 @@ prfect upload --token prf_… --pin 3f2a… backup.tar`,
 					warnf("this upload token expires in %s (%s): make a new one in the vault", left.Round(time.Hour), time.Unix(pk.Expires, 0).Format("2 Jan 2006"))
 				}
 			}
+		}
+
+		// 2b. --pq: seal to the suite-3 key instead, once it's authenticated (pq.go).
+		if *pq {
+			listed := listedKey(pk.Keys, pqSuite)
+			var pub []byte
+			var changed bool
+			if dev != nil {
+				pub, changed, err = pqKeyForDevice(dev, listed, func() ([]byte, error) {
+					notef("Asking your vault tab to confirm the post-quantum key (once per key)…")
+					link, err := startPairing(*server, "prfect upload --pq (confirming the post-quantum key)", nil, true)
+					if err != nil {
+						return nil, err
+					}
+					defer link.close()
+					return link.pqKey()
+				})
+				if err == nil && changed {
+					devs := loadDevices()
+					devs[*server].PQPub = dev.PQPub
+					err = saveDevices(devs)
+				}
+			} else {
+				pub, changed, err = pqKeyForToken(pins, key+"#3", *pqPin, listed)
+				if err == nil && changed {
+					b, _ := json.MarshalIndent(pins, "", "  ")
+					err = os.WriteFile(pinPath(), b, 0o600)
+				}
+			}
+			if err != nil {
+				log.Fatal(err)
+			}
+			if changed {
+				notef("pinned the post-quantum key %s", boldStyle.Render(fingerprint(pub)))
+			}
+			suite, raw = boxSuites[pqSuite], pub
 		}
 
 		// 3. Seal and upload each file. After this the plaintext only exists on
@@ -319,7 +363,11 @@ prfect upload --token prf_… --pin 3f2a… backup.tar`,
 			}
 			var made struct{ ID int64 }
 			json.Unmarshal(body, &made)
-			okf("sealed %s as #%d %s", what, made.ID, dimStyle.Render(fmt.Sprintf("(%s → %s sealed)", humanBytes(len(content)), humanBytes(len(box)))))
+			pqNote := ""
+			if suite.ID == pqSuite {
+				pqNote = ", post-quantum"
+			}
+			okf("sealed %s as #%d %s", what, made.ID, dimStyle.Render(fmt.Sprintf("(%s → %s sealed%s)", humanBytes(len(content)), humanBytes(len(box)), pqNote)))
 		}
 	}
 	return c

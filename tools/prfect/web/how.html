@@ -425,6 +425,7 @@
     <tr><td><a href="https://www.rfc-editor.org/rfc/rfc3394">AES Key Wrap</a> (RFC 3394)</td><td>Key slots: the AMK wrapped under each KEK.</td></tr>
     <tr><td><a href="https://csrc.nist.gov/pubs/sp/800/38/d/final">AES-GCM</a> (NIST SP 800-38D)</td><td>Encrypts the private key under the AMK, and is the AEAD inside HPKE.</td></tr>
     <tr><td><a href="https://www.rfc-editor.org/rfc/rfc9180">HPKE</a> (RFC 9180)</td><td>Sealed boxes, via Go <code>crypto/hpke</code> and <a href="https://github.com/dajiaji/hpke-js">hpke-js</a>.</td></tr>
+    <tr><td>X-Wing (<a href="https://datatracker.ietf.org/doc/draft-ietf-hpke-pq/">draft-ietf-hpke-pq</a>, <a href="https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/">draft-connolly-cfrg-xwing-kem</a>), ML-KEM (FIPS 203)</td><td>Opt-in <a href="#pq">post-quantum items</a> (box suite 3).</td></tr>
     <tr><td>ECDH on P-256 (NIST SP 800-56A, FIPS 186-5)</td><td>The account key pair, on the same curve as the Secure Enclave.</td></tr>
     <tr><td><a href="https://www.w3.org/TR/WebCryptoAPI/">Web Crypto API</a> (W3C)</td><td>All browser crypto, including keys marked non-extractable.</td></tr>
     <tr><td><a href="https://www.w3.org/TR/CSP3/">Content Security Policy 3</a> and <a href="https://www.w3.org/TR/trusted-types/">Trusted Types</a> (W3C)</td><td>Only the site's own code runs on the page, and no string can become HTML or script.</td></tr>
@@ -504,19 +505,19 @@
   <figcaption>Adding a reader costs one ~115-byte envelope, however large the file. Unsharing deletes Bob's envelope, but can't make him forget a file he already opened. The hard part is making sure "Bob's public key" really is Bob's: a dishonest server could substitute its own. The fixes are the same as for upload pinning: compare fingerprints, pin keys on first use, or publish keys in a key-transparency log.</figcaption>
 </figure>
 
-<h3>Post-quantum</h3>
-<p><strong>The short version: nothing in prfect can be broken by a quantum computer today, because no such computer exists.</strong> Most expert estimates put one large enough to break today's public-key cryptography a decade or more away, and none of them are confident. If one does arrive, the exposure is narrow, and progress toward it is public, so the upgrade below can land first.</p>
+<h3 id="pq">Post-quantum</h3>
+<p><strong>The short version: nothing in prfect can be broken by a quantum computer today, because no such computer exists.</strong> Most expert estimates put one large enough to break today's public-key cryptography a decade or more away, and none of them are confident. If one does arrive, the exposure is narrow, and progress toward it is public. If you don't want to wait and see, you can already seal chosen items post-quantum (below).</p>
 <p><strong>What an attacker would need, all three at once:</strong></p>
 <ol>
   <li><strong>A copy of your sealed boxes, taken now.</strong> That means access to prfect's storage: the operator, someone who breaches it, or a leaked backup. Watching your network traffic doesn't work: browsers, the prfect CLI and Cloudflare already use post-quantum TLS.</li>
-  <li><strong>A large quantum computer later.</strong> It would recover the account private key from the public key, which isn't secret, and use it to open the boxes they kept.</li>
+  <li><strong>A large quantum computer later.</strong> It would recover the account private key from the public key, which isn't secret, and use it to open the P-256 boxes they kept.</li>
   <li><strong>Data that's still worth something by then.</strong> A file you need kept secret for ten years or more is exposed. An API key you've rotated since is not.</li>
 </ol>
 <div class="two">
   <div class="card know">
     <h3>Would be exposed</h3>
     <ul>
-      <li>the contents and titles of boxes <em>they had already copied</em>, sealed to the old account key</li>
+      <li>the contents and titles of P-256 boxes <em>they had already copied</em></li>
       <li>a passkey signature could be forged to sign in, but signing in only gets the same ciphertext the server already has</li>
     </ul>
   </div>
@@ -525,36 +526,32 @@
     <ul>
       <li>your passkeys' PRF secret, the master key, slots and recovery code: all symmetric</li>
       <li>boxes nobody copied</li>
-      <li>everything sealed after an upgrade to a post-quantum suite</li>
+      <li><strong>post-quantum (suite 3) items</strong>, even if someone copied them today</li>
     </ul>
   </div>
 </div>
-<p><strong>In practice:</strong> rotating long-lived credentials, which is good hygiene anyway, already limits the damage. The upgrade matters most for files that must stay secret for decades, and for sharing, once other people's files are in the mix. Here is where each layer stands:</p>
+<p><strong>In practice:</strong> rotating long-lived credentials, which is good hygiene anyway, already limits the damage. Post-quantum items matter most for files that must stay secret for decades, and for sharing, once other people's files are in the mix. Here is where each layer stands:</p>
 <table>
   <thead><tr><th>Layer</th><th>Algorithm</th><th>Against a quantum attacker</th></tr></thead>
   <tbody>
     <tr><td>Passkey PRF</td><td>HMAC-SHA-256</td><td><span class="pill ok">safe</span> symmetric</td></tr>
-    <tr><td>KEKs, slots, private key at rest</td><td>HKDF-SHA-256, AES-256-KW, AES-256-GCM</td><td><span class="pill ok">safe</span> 256-bit keys keep 128-bit security against Grover's algorithm</td></tr>
+    <tr><td>KEKs, slots, private keys at rest</td><td>HKDF-SHA-256, AES-256-KW, AES-256-GCM</td><td><span class="pill ok">safe</span> 256-bit keys keep 128-bit security against Grover's algorithm</td></tr>
     <tr><td>Passkey signatures</td><td>ECDSA P-256</td><td><span class="pill k">sign-in only</span> forgeable someday, but that can't decrypt data recorded earlier</td></tr>
     <tr><td>Transport</td><td>TLS</td><td><span class="pill ok">browser's job</span> current browsers already negotiate hybrid ML-KEM key exchange</td></tr>
-    <tr><td><strong>Sealed boxes</strong></td><td><strong>HPKE DHKEM(P-256)</strong></td><td><span class="pill warn">exposed if copied</span> the one piece to upgrade: boxes someone kept could be opened later</td></tr>
+    <tr><td><strong>Sealed boxes, suite 2 (the default)</strong></td><td><strong>HPKE DHKEM(P-256)</strong></td><td><span class="pill warn">exposed if copied</span> boxes someone kept could be opened later</td></tr>
+    <tr><td><strong>Sealed boxes, suite 3 (opt-in)</strong></td><td><strong>HPKE X-Wing: ML-KEM-768 + X25519</strong></td><td><span class="pill ok">safe</span> opening one takes breaking ML-KEM <em>and</em> X25519, so harvest-now-decrypt-later gets nothing</td></tr>
   </tbody>
 </table>
-<p><strong>How we'd upgrade.</strong> The fix is a hybrid KEM that combines ML-KEM-768 (FIPS 203) with an elliptic curve, so a box stays safe unless <em>both</em> are broken. Go already ships these hybrids (<code>hpke.MLKEM768X25519</code> and <code>hpke.MLKEM768P256</code>). The costs:</p>
+<p><strong>Post-quantum items, opt-in.</strong> Under <em>Post-quantum boxes</em> in the vault, <strong>Enable post-quantum boxes</strong> adds a second account key, once: an X-Wing key (HPKE KEM <code>0x647a</code>), wrapped under your master key like the P-256 one. After that, every place you make an item offers <strong>Post-quantum (X-Wing)</strong>, off by default: uploads, new databases, credentials and credential sets. The item's first byte is then suite 3. Saving a database, editing a set or renaming keeps the item's suite, and the server checks that, so nothing slips back to P-256. <code>prfect download</code> works the same way, and <code>prfect upload --pq</code> seals post-quantum from the command line. Your default stays P-256, so older CLIs keep working.</p>
+<p><strong>How the CLI knows the post-quantum key is yours.</strong> Upload machines pin the P-256 account key. A P-256 ECDH key can't sign, so it can't vouch for the new key in a statement checked offline. Instead, a trusted device asks your open tab over the pairing channel, whose handshake already proves the tab holds your pinned account key. The tab answers with the X-Wing public key from its own keyring, which it decrypted with your master key and checked against the key's seed. The CLI pins that key and refuses if the server ever names another one. An upload token has no channel to the tab, so the first <code>--pq</code> upload needs <code>--pq-pin</code> with the fingerprint the vault shows.</p>
+<p><strong>What it costs:</strong></p>
 <ul>
-  <li><strong>No ML-KEM in WebCrypto yet,</strong> so the browser would run a JavaScript implementation, and the ML-KEM half of the private key couldn't be a non-extractable <code>CryptoKey</code>. The hybrid limits the damage: a stolen ML-KEM key alone opens nothing without the elliptic-curve half, which stays non-extractable.</li>
-  <li><strong>Bigger boxes:</strong> the encapsulation grows from 65 bytes to about 1.1 KB per box and per sharing envelope, and the public key from 65 bytes to about 1.2 KB. That doesn't matter for files, but it adds up for thousands of small envelopes.</li>
-  <li><strong>The curve changes.</strong> The only hybrid that both Go and hpke-js support today is X-Wing (ML-KEM-768 + X25519), not P-256, so the account key would no longer match the Secure Enclave's curve.</li>
-  <li><strong>Hybrid HPKE codepoints are still IETF drafts.</strong> The box's version byte is what makes a later change survivable.</li>
+  <li><strong>No ML-KEM in WebCrypto yet,</strong> so the browser runs hpke-js's JavaScript ML-KEM, and the X-Wing key is 32 bytes in page memory while the vault is unlocked, not a non-extractable <code>CryptoKey</code>. On this device the cache keeps it wrapped under a non-extractable AES key in IndexedDB, so its bytes aren't stored in the clear, but script on the page could still unwrap it. The P-256 key keeps its stronger protection.</li>
+  <li><strong>Bigger items:</strong> each box and its title grow by about 1.05 KB (a 1120-byte encapsulation instead of 65), and the key is 1216 bytes instead of 65. That doesn't matter for files.</li>
+  <li><strong>The curve is X25519, not P-256.</strong> X-Wing is the only hybrid both Go and hpke-js support today, so this key won't match the Secure Enclave's curve.</li>
+  <li><strong>Hybrid HPKE is still an IETF draft</strong> (draft-ietf-hpke-pq; X-Wing is draft-connolly-cfrg-xwing-kem). Both sides are pinned to the same draft vector, and if the final RFC changes anything, that becomes suite 4 while suite 3 stays readable.</li>
 </ul>
-<p><strong>Status: deferred, but upgradable.</strong> Today the cost isn't worth it, so the groundwork is in place instead:</p>
-<ul>
-  <li><strong>The box's first byte is a suite id.</strong> Readers dispatch on it and keep old suites readable.</li>
-  <li><strong>Each account records its suite.</strong> Writers seal with that suite.</li>
-  <li><strong>The server and the upload command refuse suites they don't know,</strong> so nothing falls back to the weaker format without anyone noticing.</li>
-  <li><strong>A test keeps the Go and browser suite tables identical.</strong></li>
-</ul>
-<p>Adding X-Wing would be "suite 3" plus a key migration. The checklist is in <a href="https://github.com/vanpelt/sparky/blob/main/tools/prfect/docs/POST-QUANTUM.md"><code>POST-QUANTUM.md</code></a>.</p>
+<p><strong>Still to come:</strong> making post-quantum the default for new accounts, re-sealing old items in the background, and moving the ML-KEM key into WebCrypto once browsers ship it. The plan and checklist are in <a href="https://github.com/vanpelt/sparky/blob/main/tools/prfect/docs/POST-QUANTUM.md"><code>POST-QUANTUM.md</code></a>.</p>
 
 <footer>prfect is a prototype in <a href="https://github.com/vanpelt/sparky/tree/main/tools/prfect">vanpelt/sparky</a>. Read <code>web/crypto.js</code>: all the browser's key handling is in about 260 lines.</footer>
 </main>

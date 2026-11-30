@@ -51,6 +51,7 @@ type deviceConfig struct {
 	KeyFile    string `json:"keyFile"`
 	AccountPub string `json:"accountPub"` // pinned when the enrollment was approved
 	Suite      byte   `json:"suite"`
+	PQPub      string `json:"pqPub,omitempty"` // the suite-3 key, as the tab confirmed it (pq.go)
 	// Follow is this device's rotation hand-off key, from the tab over the
 	// pairing channel: it verifies the statements that let the pin follow a
 	// key rotation (follow.go). Empty until the first pairing.

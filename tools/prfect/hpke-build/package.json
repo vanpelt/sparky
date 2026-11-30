@@ -1,10 +1,15 @@
 {
   "name": "prfect-vendor",
   "private": true,
-  "description": "Rebuilds web/vendor/hpke.js. Pin versions; review the diff of the output before committing.",
+  "description": "Rebuilds web/vendor/hpke.js. Versions are pinned exactly, and pnpm-lock.yaml pins the transitive ones (mlkem, @hpke/common); review the diff of the output before committing.",
   "scripts": {
-    "build": "esbuild entry.js --bundle --format=esm --target=es2022 --legal-comments=inline --outfile=hpke.out.js && node -e \"const fs=require('fs');fs.writeFileSync('../web/vendor/hpke.js','// @hpke/core '+require('@hpke/core/package.json').version+', MIT, https://github.com/dajiaji/hpke-js\\n// Unmodified bundle of: export { CipherSuite, DhkemP256HkdfSha256, HkdfSha256, Aes256Gcm } from \\\"@hpke/core\\\";\\n// Rebuild: see tools/prfect/hpke-build/ (pnpm install && pnpm run build)\\n'+fs.readFileSync('hpke.out.js'));fs.unlinkSync('hpke.out.js')\""
+    "build": "esbuild entry.js --bundle --format=esm --target=es2022 --legal-comments=inline --outfile=hpke.out.js && node -e \"const fs=require('fs');const v=(n)=>require(n+'/package.json').version;fs.writeFileSync('../web/vendor/hpke.js','// @hpke/core '+v('@hpke/core')+', @hpke/hybridkem-x-wing '+v('@hpke/hybridkem-x-wing')+' (mlkem '+require(require.resolve('mlkem/package.json',{paths:[require.resolve('@hpke/hybridkem-x-wing')]})).version+'), MIT, https://github.com/dajiaji/hpke-js\\n// Unmodified bundle of hpke-build/entry.js: CipherSuite, DhkemP256HkdfSha256, HkdfSha256, Aes256Gcm from @hpke/core; XWing from @hpke/hybridkem-x-wing\\n// Rebuild: see tools/prfect/hpke-build/ (pnpm install --frozen-lockfile && pnpm run build)\\n'+fs.readFileSync('hpke.out.js'));fs.unlinkSync('hpke.out.js')\""
   },
-  "dependencies": { "@hpke/core": "1.10.1" },
-  "devDependencies": { "esbuild": "^0.25.0" }
+  "dependencies": {
+    "@hpke/core": "1.10.1",
+    "@hpke/hybridkem-x-wing": "0.7.1"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12"
+  }
 }

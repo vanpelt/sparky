@@ -694,7 +694,7 @@ func (s *Server) uploadBlob(w http.ResponseWriter, r *http.Request) {
 		fail(w, 401, err.Error())
 		return
 	}
-	key, size, label, ok := s.storeBox(w, r, u)
+	key, size, label, ok := s.storeBox(w, r, u, 0)
 	if !ok {
 		return
 	}
@@ -709,7 +709,9 @@ func (s *Server) uploadBlob(w http.ResponseWriter, r *http.Request) {
 
 // storeBox checks a request body is a sealed box for u's account and streams
 // it into the BlobStore under a fresh random key. It writes the error itself.
-func (s *Server) storeBox(w http.ResponseWriter, r *http.Request, u *User) (key string, size int64, label []byte, ok bool) {
+// want, if not 0, is the suite the box must have: a new version of an item
+// keeps its suite (see itemSuite).
+func (s *Server) storeBox(w http.ResponseWriter, r *http.Request, u *User, want byte) (key string, size int64, label []byte, ok bool) {
 	size = r.ContentLength
 	switch {
 	case size < 0:
@@ -740,8 +742,16 @@ func (s *Server) storeBox(w http.ResponseWriter, r *http.Request, u *User) (key 
 		fail(w, 400, "short box")
 		return
 	}
+	if want != 0 && suite.ID != want {
+		fail(w, 400, fmt.Sprintf("this item is sealed with suite %d: a new version must keep it (got suite %d)", want, suite.ID))
+		return
+	}
 	if label, err = parseLabel(u, r.Header.Get("X-Prfect-Label")); err != nil {
 		fail(w, 400, err.Error())
+		return
+	}
+	if label != nil && label[0] != suite.ID {
+		fail(w, 400, "the label must be sealed with the same suite as its item")
 		return
 	}
 	key = newObjectKey()
@@ -771,11 +781,12 @@ func (s *Server) replaceBlob(w http.ResponseWriter, r *http.Request, u *User) {
 		}
 		expect = v
 	}
-	if _, _, err := s.store.BlobKey(u.ID, id); err != nil {
+	want, err := s.itemSuite(r, u.ID, id)
+	if err != nil {
 		fail(w, 404, "not found")
 		return
 	}
-	key, size, label, ok := s.storeBox(w, r, u)
+	key, size, label, ok := s.storeBox(w, r, u, want)
 	if !ok {
 		return
 	}
@@ -830,11 +841,43 @@ func (s *Server) relabelBlob(w http.ResponseWriter, r *http.Request, u *User) {
 		fail(w, 400, "label must be a small sealed box for this account")
 		return
 	}
+	if want, err := s.itemSuite(r, u.ID, id); err != nil {
+		fail(w, 404, "not found")
+		return
+	} else if label[0] != want {
+		fail(w, 400, "the label must be sealed with the same suite as its item")
+		return
+	}
 	if err := s.store.SetBlobLabel(u.ID, id, label); err != nil {
 		fail(w, 404, "not found")
 		return
 	}
 	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+// itemSuite is the suite an item is sealed with: its object's first byte
+// (legacy v1 boxes count as 2, the suite that replaced them). Saves and
+// labels keep it, so a buggy or old client can't quietly move a
+// post-quantum item back to P-256, or the other way. Re-sealing an item
+// with another suite on purpose would need its own request.
+func (s *Server) itemSuite(r *http.Request, userID, id int64) (byte, error) {
+	key, _, err := s.store.BlobKey(userID, id)
+	if err != nil {
+		return 0, err
+	}
+	obj, err := s.blobs.Get(r.Context(), key)
+	if err != nil {
+		return 0, err
+	}
+	defer obj.Close()
+	var b [1]byte
+	if _, err := io.ReadFull(obj, b[:]); err != nil {
+		return 0, err
+	}
+	if b[0] == 1 {
+		return 2, nil
+	}
+	return b[0], nil
 }
 
 func (s *Server) listBlobs(w http.ResponseWriter, r *http.Request, u *User) {
