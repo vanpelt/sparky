@@ -24,6 +24,23 @@ eval "$(prfect run --cred 12 --for 6h)"                # no command: print the v
    - **The dialog says which:** "until the command exits" or "for 6 hours". You approve or deny.
 6. **When the command exits,** the proxy stops, and the CA and secret go with the process. `prfect run` prints how many requests each credential went into, and to which hosts.
 
+## Seeing and stopping runs
+
+```
+$ prfect runs
+PID    CREDENTIALS              UNTIL             REQUESTS  COMMAND
+41233  GitHub #4                command exits     12        gh pr list
+41301  GitHub #4, Anthropic #7  16:57 (detached)  3         docker run -d my-agent
+
+$ prfect runs stop 41301      # or --all
+```
+
+- **Each run keeps a record** in the user's cache folder (`prfect/runs/<pid>.json`, mode 0600 in a 0700 folder). It holds which credentials, their hosts, the command, the limit and how many requests each secret went into. It never holds a secret, a placeholder or the proxy password.
+- **The record goes when the run exits.** If a run was killed outright, `prfect runs` notices that the process is gone, or that its pid now belongs to another program, and clears the record.
+- **`prfect runs stop` sends the run SIGTERM.** The run passes it on to the command it wraps, so stopping a run stops its command too. A detached container keeps running, but without the proxy.
+- **`--json`** prints the records for scripts.
+- **Not yet:** seeing and stopping runs from the tab, for every device. Each run would report in, encrypted to the account key, and the tab would get a **Stop** button the run checks for.
+
 ## Credential sets
 
 **+ Credential set** groups credentials, the way a folder groups files. `prfect run --cred <set>` asks for all of them in **one** dialog. It lists each credential and the hosts it goes to. The tab then hands over each member as the CLI asks, with no more prompts. Each secret still goes only to its own hosts.

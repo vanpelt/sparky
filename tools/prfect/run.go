@@ -598,6 +598,7 @@ type runSession struct {
 	dir    string // CA files and the Docker env file; removed at the end
 	env    []string
 	docker *dockerSetup
+	track  *runTracker // the record `prfect runs` reads
 }
 
 // dockerSetup is what `docker run` needs to use the proxy from a container.
@@ -720,6 +721,7 @@ func startRunSession(creds []*credential, expires time.Time, verbose, docker boo
 }
 
 func (s *runSession) close() {
+	s.track.close()
 	for _, ln := range s.lns {
 		ln.Close()
 	}
@@ -982,6 +984,20 @@ eval "$(prfect run --cred 12 --for 6h)"              # no command: print exports
 			log.Fatal(err)
 		}
 		defer s.close()
+		rec := runRecord{Expires: expires, Mode: "command", Command: strings.Join(args, " "), Server: strings.TrimRight(*server, "/")}
+		switch {
+		case len(args) == 0:
+			rec.Mode = "serve"
+		case detached:
+			rec.Mode = "detached"
+		}
+		if len(rec.Command) > 200 {
+			rec.Command = rec.Command[:200] + "…"
+		}
+		for _, cr := range creds {
+			rec.Creds = append(rec.Creds, runCred{ID: cr.id, Name: cr.name, Hosts: cr.Hosts})
+		}
+		s.track = trackRun(s.proxy, rec)
 		for _, cr := range creds {
 			notef("%s %s for %s %s", okStyle.Render("✓"), boldStyle.Render(cr.name), strings.Join(cr.Hosts, ", "),
 				dimStyle.Render(map[bool]string{true: "as $" + cr.Env, false: "as a header"}[cr.Env != ""]))

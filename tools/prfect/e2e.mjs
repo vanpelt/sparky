@@ -270,8 +270,24 @@ console.log("3b. trusted device: prfect login, then prfect download through this
   ok(/^export HTTPS_PROXY='http:\/\/prfect:[0-9a-f]+@127\.0\.0\.1:\d+'$/m.test(r4.stdout) && r4.stdout.includes("export GH_TOKEN='ghp_prfect_placeholder_") && !r4.stdout.includes(SECRET),
     "with no command, run prints exports for another shell (placeholder, no secret)");
   ok(/usable until \d\d:\d\d \(1h\)/.test(r4.stderr), "and serves for 1 hour by default");
-  r4.proc.kill("SIGINT");
-  ok((await r4.exited) === 0, "Ctrl-C stops it cleanly");
+
+  // prfect runs: list them, stop them.
+  const runs = () => JSON.parse(execFileSync(BIN, ["runs", "--json"], { encoding: "utf8", env }));
+  const listed = runs();
+  ok(listed.length === 1 && listed[0].pid === r4.proc.pid && listed[0].mode === "serve" && listed[0].creds[0].hosts.includes("api.github.com"),
+    "`prfect runs` lists the serving run with its credential and hosts");
+  ok(!JSON.stringify(listed).includes(SECRET) && !JSON.stringify(listed).includes("placeholder_"), "the record holds no secret and no placeholder");
+  const stop1 = execFileSync(BIN, ["runs", "stop", String(r4.proc.pid)], { encoding: "utf8", env });
+  ok((await r4.exited) === 0 && stop1.includes(`stopped ${r4.proc.pid}`), "`prfect runs stop <pid>` stops it cleanly");
+
+  const r5 = run(["run", "--server", ORIGIN, "--browser=false", "--cred", credId, "--", "sleep", "30"]);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants to use a credential')`, "wrapped request");
+  await click("Allow once");
+  await waitOut(r5, /usable until the command exits/, "wrapped run");
+  const t0 = Date.now();
+  ok(runs().some((r) => r.pid === r5.proc.pid && r.command === "sleep 30" && !r.expires), "a wrapped run is listed with its command and no limit");
+  execFileSync(BIN, ["runs", "stop", "--all"], { env });
+  ok((await r5.exited) !== 0 && Date.now() - t0 < 5000 && runs().length === 0, "`prfect runs stop --all` stops the run and the command it wraps");
 
 
   await openItem("note.txt");
