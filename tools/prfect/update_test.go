@@ -64,10 +64,13 @@ func fakeReleases(t *testing.T, v string, files map[string][]byte, corrupt bool)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 
-	oldAPI, oldDL, oldVerify := releasesAPI, releaseDownload, verifyBinary
+	oldAPI, oldDL, oldVerify, oldArchive := releasesAPI, releaseDownload, verifyBinary, verifyArchive
 	releasesAPI, releaseDownload = srv.URL+"/releases", srv.URL+"/dl"
 	verifyBinary = func(string) error { return nil } // the fake files aren't signed
-	t.Cleanup(func() { releasesAPI, releaseDownload, verifyBinary = oldAPI, oldDL, oldVerify })
+	verifyArchive = func(string, string) error { return nil } // nor attested
+	t.Cleanup(func() {
+		releasesAPI, releaseDownload, verifyBinary, verifyArchive = oldAPI, oldDL, oldVerify, oldArchive
+	})
 }
 
 func makeArchive(t *testing.T, name string, files map[string][]byte) []byte {
@@ -158,5 +161,24 @@ func TestUpgradeRejectsMissingFile(t *testing.T) {
 	fakeReleases(t, "0.2.0", map[string][]byte{"README": []byte("x")}, false)
 	if err := upgradeTo(context.Background(), "0.2.0", t.TempDir(), "prfect"); err == nil {
 		t.Fatal("upgrade accepted an archive without prfect")
+	}
+}
+
+func TestUpgradeRejectsBadProvenance(t *testing.T) {
+	fakeReleases(t, "0.2.0", releaseFiles(), false)
+	verifyArchive = func(string, string) error { return fmt.Errorf("build provenance check failed") }
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "prfect"), []byte("old"), 0o755)
+	if err := upgradeTo(context.Background(), "0.2.0", dir, "prfect"); err == nil {
+		t.Fatal("upgrade accepted an archive whose provenance failed")
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "prfect")); string(b) != "old" {
+		t.Fatal("binary changed despite failed provenance")
+	}
+}
+
+func TestProvenanceSkipsOldReleases(t *testing.T) {
+	if err := verifyProvenance("/nonexistent", "0.1.0"); err != nil {
+		t.Fatalf("0.1.0 predates attestations, got %v", err)
 	}
 }

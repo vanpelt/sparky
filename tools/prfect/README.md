@@ -17,7 +17,7 @@ curl -fsSL https://prfect.cvp.sh/install | sh     # macOS (signed, notarized) an
 prfect upgrade                                    # later: update in place
 ```
 
-The script finds the latest `prfect-v*` release, checks the archive against `SHA256SUMS` and, on macOS, checks the Developer ID signature (team QCUUU7QVF7) and notarization of both binaries, then installs to `~/.local/bin` (`PRFECT_INSTALL_DIR` to change it, `PRFECT_VERSION` to pin one). `prfect upgrade` runs the same checks in Go. Vault commands mention a newer release at most once a day, from a cached check that never blocks or fails a command; `PRFECT_NO_UPDATE_CHECK=1` turns it off. `prfect --help` lists everything; help and status lines are colored on a terminal, and plain when piped or with `NO_COLOR`.
+The script finds the latest `prfect-v*` release, checks the archive against `SHA256SUMS`, checks its build provenance attestation when the GitHub CLI is installed and signed in, and, on macOS, checks the Developer ID signature (team QCUUU7QVF7) and notarization of both binaries, then installs to `~/.local/bin` (`PRFECT_INSTALL_DIR` to change it, `PRFECT_VERSION` to pin one). `prfect upgrade` runs the same checks in Go. Vault commands mention a newer release at most once a day, from a cached check that never blocks or fails a command; `PRFECT_NO_UPDATE_CHECK=1` turns it off. `prfect --help` lists everything; help and status lines are colored on a terminal, and plain when piped or with `NO_COLOR`.
 
 ## Run it
 
@@ -48,7 +48,7 @@ go run . login                 # add --touchid to require Touch ID for every use
 
 The CLI talks to **https://prfect.cvp.sh** by default. For a local server, `export PRFECT_SERVER=http://localhost:8787` (or pass `--server`). Signed macOS builds come from GitHub Releases; see [`RELEASING.md`](RELEASING.md).
 
-- **Where the device key lives.** On a Mac, `login` creates the device key in the **Secure Enclave**: a P-256 signing key that can't be exported. `se.swift` is embedded in the binary and compiled with `swiftc` the first time it's needed. Elsewhere, the key goes in a 0600 software key file, and the UI warns about it.
+- **Where the device key lives.** On a Mac, `login` creates the device key in the **Secure Enclave**: a P-256 signing key that can't be exported. `se.swift` is embedded in the binary and compiled with `swiftc` the first time it's needed. Elsewhere, the key goes in a 0600 software key file, and the UI warns about it. [`DEVICE-KEYS.md`](DEVICE-KEYS.md) has the plan for doing better: a required passphrase, and TPM-held keys on Linux.
 - **What you see.** The CLI prints the key's fingerprint and opens the vault, which shows a full-screen warning listing:
   - that fingerprint, to compare with your terminal
   - the computer, OS and user the device reports
@@ -124,6 +124,7 @@ The protocol is documented at the top of `pair.go`. Enrollment and device sign-i
   - `web/pair.js`: the tab side.
 - Hosting: `security.go` (the CSP and other headers; client IP behind a proxy), `backup.go` (the database copy kept in the blob store), `Dockerfile`, and `cloud/` (the Worker, the Durable Object that owns the container, and `cloudflare.config.ts`). Notes in `DEPLOY.md`.
 - `SSH.md`: design notes (not built) for Secure Enclave SSH keys: SSH-signed uploads, keys vouching for account keys, an ssh-agent that can decrypt, scp through a relay, an SSH CA.
+- `DEVICE-KEYS.md`: design notes (not built) for protecting device keys off the Secure Enclave: a required passphrase, TPM-held keys, and what each stops.
 - `POST-QUANTUM.md`: what is exposed to quantum attacks, the upgrade seams, and the checklist for a hybrid ML-KEM suite.
 
 ## Tests

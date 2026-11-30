@@ -9,11 +9,14 @@
 #
 # What it checks:
 #   - the archive's SHA-256 against the release's SHA256SUMS (catches a
-#     corrupt or truncated download), and
+#     corrupt or truncated download);
+#   - its build provenance, when the GitHub CLI (gh) is installed and signed
+#     in: a Sigstore-signed attestation that the release workflow built these
+#     exact bytes from this tag (releases from 0.2.0 on);
 #   - on macOS, that both binaries carry a valid Developer ID signature from
 #     team QCUUU7QVF7 (Dolores Labs) and pass Gatekeeper's notarization check.
-#     That one is what proves they came from us: SHA256SUMS sits next to the
-#     archive, so on its own it can't.
+#   SHA256SUMS sits next to the archive, so on its own it proves nothing about
+#   who built it; the last two checks do.
 #
 # prfect is an experimental prototype that hasn't been reviewed by an
 # independent third party. Use it at your own risk.
@@ -70,6 +73,7 @@ main() {
 	got=$(sha256 "$tmp/$asset")
 	[ "$got" = "$want" ] || die "checksum mismatch for $asset (got $got, want $want)"
 	say "checksum ok"
+	provenance "$tmp/$asset"
 
 	mkdir "$tmp/x"
 	if [ "$os" = macos ]; then
@@ -119,6 +123,32 @@ verify_mac() {
 			die "$(basename "$1"): Gatekeeper rejected it (not notarized?)"
 		fi
 	fi
+}
+
+# provenance checks the archive's build attestation with gh, if it can.
+provenance() {
+	workflow="$repo/.github/workflows/prfect-release.yml"
+	if ver_lt "$version" 0.2.0; then
+		return # released before attestations
+	fi
+	if ! command -v gh >/dev/null 2>&1 || ! gh auth status >/dev/null 2>&1; then
+		say "provenance not checked (needs gh, signed in). To check it yourself:"
+		say "  gh attestation verify $(basename "$1") --repo $repo --signer-workflow $workflow"
+		return
+	fi
+	gh attestation verify "$1" --repo "$repo" --signer-workflow "$workflow" \
+		--source-ref "refs/tags/prfect-v$version" --deny-self-hosted-runners >/dev/null 2>&1 ||
+		die "build provenance check failed: $(basename "$1") wasn't built by $workflow at prfect-v$version"
+	say "provenance ok: built by prfect-release.yml at prfect-v$version"
+}
+
+# ver_lt A B: is version A older than B?
+ver_lt() {
+	awk -v a="$1" -v b="$2" 'BEGIN {
+		split(a, x, "."); split(b, y, ".")
+		for (i = 1; i <= 3; i++) { if (x[i] + 0 != y[i] + 0) exit !(x[i] + 0 < y[i] + 0) }
+		exit 1
+	}'
 }
 
 sha256() {

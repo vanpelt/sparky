@@ -58,7 +58,14 @@ Locally, `release/build.sh 0.1.0` builds the same archives into `dist/`. It sign
 
 ## Installing and upgrading
 
-- **`curl -fsSL https://prfect.cvp.sh/install | sh`.** The Worker serves `install.sh` from the edge, so it doesn't wait for the container; `prfect serve` serves the same file locally. The script checks `SHA256SUMS` (integrity) and, on macOS, the team ID and notarization (authenticity: `SHA256SUMS` sits next to the archive, so on its own it proves nothing about who built it). Linux builds get the checksum only; signing them (cosign, or GitHub artifact attestations) is the gap to close.
+- **`curl -fsSL https://prfect.cvp.sh/install | sh`.** The Worker serves `install.sh` from the edge, so it doesn't wait for the container; `prfect serve` serves the same file locally. The script checks `SHA256SUMS` (integrity) and, on macOS, the team ID and notarization (authenticity: `SHA256SUMS` sits next to the archive, so on its own it proves nothing about who built it). Every archive (Linux and macOS) also gets a **build provenance attestation** (`actions/attest-build-provenance`): a Sigstore-signed statement, logged publicly in Rekor, that `prfect-release.yml` built those bytes from that tag. The installer and `prfect upgrade` check it with `gh attestation verify` (pinned to the workflow, the tag, and GitHub-hosted runners) when `gh` is installed and signed in, and say they skipped it otherwise. Releases before 0.2.0 have none. To check by hand:
+
+  ```sh
+  gh attestation verify prfect-0.2.0-linux-amd64.tar.gz --repo vanpelt/sparky \
+    --signer-workflow vanpelt/sparky/.github/workflows/prfect-release.yml --source-ref refs/tags/prfect-v0.2.0
+  ```
+
+  Both checks rest on the GitHub account and the `release` environment's approval: the attestation names the workflow, and the Apple certificate lives in that environment's secrets.
 - **`prfect upgrade`** does the same in Go (`update.go`), staging next to the binary and renaming into place only after every check passes. Development builds refuse unless `--force`.
 - **The update notice** reads a cache (`~/Library/Caches/prfect/update.json`, or `$XDG_CACHE_HOME`), refreshed at most daily (hourly after a failure) in the background, and only for interactive vault commands. `PRFECT_NO_UPDATE_CHECK=1` turns it off.
 - Releases are found by tag (`prfect-vX.Y.Z`, not drafts or pre-releases), since the repository holds other tools' releases too.

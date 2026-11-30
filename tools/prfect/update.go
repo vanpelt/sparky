@@ -51,7 +51,11 @@ var (
 	releasesAPI     = "https://api.github.com/repos/" + releaseRepo + "/releases?per_page=50"
 	releaseDownload = "https://github.com/" + releaseRepo + "/releases/download"
 	verifyBinary    = verifyMacSignature
+	verifyArchive   = verifyProvenance
 )
+
+// firstAttested is the first release with build provenance attestations.
+const firstAttested = "0.2.0"
 
 // --- versions ---
 
@@ -352,6 +356,14 @@ func upgradeTo(ctx context.Context, v, dir, exeName string) error {
 		return err
 	}
 	defer os.RemoveAll(stage)
+	archivePath := filepath.Join(stage, asset)
+	if err := os.WriteFile(archivePath, archive, 0o600); err != nil {
+		return err
+	}
+	if err := verifyArchive(archivePath, v); err != nil {
+		return err
+	}
+	os.Remove(archivePath)
 	if err := extract(archive, asset, stage, files); err != nil {
 		return err
 	}
@@ -494,6 +506,30 @@ func verifyMacSignature(path string) error {
 		}
 		return fmt.Errorf("Gatekeeper rejected it: %s", bytes.TrimSpace(out))
 	}
+	return nil
+}
+
+// verifyProvenance checks the archive's build attestation with the GitHub CLI:
+// a Sigstore-signed statement that prfect-release.yml built these bytes from
+// tag prfect-v<v>. Without gh (or signed out) it says so and carries on; the
+// checksum and, on macOS, the signature checks still apply.
+func verifyProvenance(path, v string) error {
+	if newer(firstAttested, v) {
+		return nil // released before attestations
+	}
+	workflow := releaseRepo + "/.github/workflows/prfect-release.yml"
+	gh, err := exec.LookPath("gh")
+	if err != nil || exec.Command(gh, "auth", "status").Run() != nil {
+		warnf("provenance not checked (needs the GitHub CLI, signed in)")
+		return nil
+	}
+	out, err := exec.Command(gh, "attestation", "verify", path, "--repo", releaseRepo,
+		"--signer-workflow", workflow, "--source-ref", "refs/tags/prfect-v"+v,
+		"--deny-self-hosted-runners").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("build provenance check failed: not built by %s at prfect-v%s\n%s", workflow, v, bytes.TrimSpace(out))
+	}
+	notef("provenance ok: built by prfect-release.yml at prfect-v%s", v)
 	return nil
 }
 
