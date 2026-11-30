@@ -505,10 +505,10 @@
 <ol>
   <li><strong>Your tab's memory while unlocked.</strong>
     <ul>
-      <li>The master key is an <em>extractable</em> WebCrypto key, kept from a passkey or recovery unlock until you lock, sign out or leave the page. It has to be extractable to wrap new slots.</li>
-      <li>Once per unlock it's also exported as raw bytes, to derive the device-check key, and those bytes aren't wiped.</li>
-      <li>Any script running in the page can read it.</li>
-      <li>A reload drops it.</li>
+      <li>The master key is an <em>extractable</em> WebCrypto key, kept from a passkey or recovery unlock until you lock, sign out, reload or leave the page. It has to be extractable to wrap new slots.</li>
+      <li>Leaving the page drops it, including when the browser keeps the page in its back/forward cache. Coming back, you're "unlocked · device cache", and anything that needs the master key asks for your passkey first.</li>
+      <li>Once per unlock it's exported as raw bytes, to derive the device-check key. Those bytes, the derived key's bytes and the PRF outputs are zeroed right after use. That's best effort: JavaScript can't rule out other copies in the browser's own memory.</li>
+      <li>While you're unlocked, any script running in the page can still read it.</li>
     </ul></li>
   <li><strong>The recovery code,</strong> wherever you wrote, printed, downloaded or copied it (clipboard managers keep copies). Together with the recovery slot on the server, it gives the master key.</li>
   <li><strong>A PRF output during a sign-in.</strong> It's in the page briefly. Combined with that passkey's slot, it gives the master key.</li>

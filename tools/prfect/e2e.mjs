@@ -800,6 +800,27 @@ console.log("9. rotation: PRF salt, account key, re-sealing, and devices and tok
   await js(`location.reload()`);
   await waitFor(`document.querySelector('#auto-rotate')?.checked && document.querySelector('#pq-default')?.checked`, "settings open after rotation", 10000);
   ok(true, "and still opens after a reload");
+
+  // Secrets don't linger: the master key's raw export, the MAC key's bytes and the PRF output are zeroed after use.
+  await js(`window.__prfectWiped = []`);
+  await relock();
+  const wiped = await js(`window.__prfectWiped.map(a => [a.length, a.every(b => b === 0)])`);
+  ok(wiped.length >= 3 && wiped.every(([n, z]) => n > 0 && z), `after an unlock, ${wiped.length} secret byte arrays (master key export, MAC key, PRF output) are zeroed`);
+
+  // Leaving the page drops the master key, and the back/forward cache brings the tab back without it.
+  const signIns = async () => (await trace()).split("\n").filter((l) => l.includes("Signed in as")).length;
+  await js(`window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })); window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))`);
+  await waitFor(`document.querySelector('#lock-pill').textContent === 'unlocked · device cache'`, "device-cache unlock after pagehide");
+  ok((await trace()).includes("dropped the master key from memory"), "pagehide drops the master key; the tab comes back as “unlocked · device cache”");
+  await openItem("note.txt");
+  await waitFor(`document.querySelector('#preview pre')?.textContent.includes('secret browser note')`, "item opens from the cache");
+  ok(true, "items still open from the device cache, with no Touch ID");
+  const n0 = await signIns(), fpB = (await me()).fingerprint;
+  await js(`document.querySelector('#btn-rotate-key').click()`);
+  await waitFor(`document.querySelector('#modal').open`, "rotate confirmation");
+  await js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent === 'Rotate now').click()`);
+  await waitFor(`document.querySelector('#fp')?.textContent !== ${JSON.stringify(fpB)}`, "rotation after pagehide", 15000);
+  ok((await signIns()) === n0 + 1, "rotating then asked for the passkey first (the master key was gone), instead of failing");
   await cdp("WebAuthn.removeVirtualAuthenticator", { authenticatorId: third.authenticatorId });
 }
 

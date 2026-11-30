@@ -76,11 +76,16 @@ So yearly rotation is cheap hygiene against a narrow set of leaks. It runs by it
 Each of these was checked against the code (`web/crypto.js`, `web/app.js`, `web/webauthn.js`).
 
 1. **Tab memory while unlocked.**
-   - **Where it lives.** The AMK is an **extractable** WebCrypto `CryptoKey` (AES-GCM) in `state.amk`. It is kept from the passkey or recovery unlock until **Lock**, sign-out, or the page going away. `unwrapAMK` and `newAccount` create it extractable on purpose: `wrapKey("raw")`, which makes new slots, refuses a non-extractable key.
-   - **Raw bytes in JavaScript.** Once per unlock, `deviceMacKey` exports the AMK to a `Uint8Array` to derive the device-MAC key. Those bytes, and the derived MAC key's bytes, sit in a JavaScript array until garbage collection; nothing zeroes them.
-   - **Consequence.** Any script running in the page while it's unlocked can call `exportKey` and read the AMK.
-   - **The back/forward cache.** Navigating away doesn't clear `state.amk` (there's no `pagehide` cleanup for it), so the browser's back/forward cache can keep it in memory.
-   - **A reload drops it.** Only the device cache survives a reload, and that holds no AMK.
+   - **Where it lives.** The AMK is an **extractable** WebCrypto `CryptoKey` (AES-GCM) in `state.amk`. `unwrapAMK` and `newAccount` create it extractable on purpose: `wrapKey("raw")`, which makes new slots, refuses a non-extractable key.
+   - **How long it stays.** From the passkey or recovery unlock until one of these:
+     - **Lock** or sign-out, which also drop the ring and the device cache
+     - the page going away, through `pagehide`: closing the tab, navigating away, or going into the back/forward cache. That drops only the AMK and keeps the device cache.
+     - a reload
+   - **Coming back.** A page restored from the back/forward cache, or reloaded, is "unlocked · device cache". Anything that needs the AMK then asks for the passkey first, instead of failing. That covers rotating, adding a passkey, enabling post-quantum boxes and a new recovery code.
+   - **A countdown in progress.** A yearly-rotation countdown sees the key gone and waits for the next unlock.
+   - **Raw bytes in JavaScript.** Once per unlock, `deviceMacKey` exports the AMK to a `Uint8Array` to derive the device-MAC key. That array, and the derived key's bytes, are zeroed in a `finally` as soon as the MAC key is imported (`wipe` in `crypto.js`).
+   - **Best effort.** JavaScript can't guarantee no other copy exists: the browser's own buffers and the garbage collector are out of reach. It only keeps these arrays from holding the secret for the life of the page. The e2e checks the arrays are zero after an unlock.
+   - **Consequence.** Any script running in the page while it's unlocked can still call `exportKey` and read the AMK.
 2. **The device cache (IndexedDB, `prfect`/`keys`).**
    - **What's in it:**
      - the account private keys: P-256 as non-extractable `CryptoKey`s, X-Wing seeds AES-GCM-wrapped under a non-extractable key stored next to them
@@ -97,7 +102,7 @@ Each of these was checked against the code (`web/crypto.js`, `web/app.js`, `web/
      - written down or photographed
    - `recovery_auth` is a hash that lets the server check the code. The code is 160 bits, so neither the hash nor the slot can be brute-forced.
 4. **A PRF output during a ceremony.**
-   - **Where it lives.** The PRF output, and the second output while a salt is upgrading, arrive in the page as `Uint8Array`s (`webauthn.js`). They are kept in the sign-in result until garbage collection.
+   - **Where it lives.** The PRF output, and the second output while a salt is upgrading, arrive in the page as `Uint8Array`s (`webauthn.js`). Both are zeroed once the slot is unwrapped, and a new passkey's output once its slot is wrapped. That is best effort, as above: the browser's own copy of the extension results is out of reach.
    - **What it unlocks.** Combined with that passkey's slot from the server, a PRF output gives the AMK.
    - **What's verified.** `webauthn.js` strips PRF results before posting the assertion, so the server never receives them.
    - **The salt doesn't save you.** Rotating the PRF salt makes a leaked output useless against the *new* slot, but whoever had it may have unwrapped the AMK already.
@@ -267,10 +272,12 @@ A few choices should follow you between browsers: yearly rotation, and "default 
     - a device without F re-pinning through the tab
     - settings: sealed on the server, surviving a reload, and the localStorage migration
     - the yearly notice: Not now, Turn off, and the countdown rotating; then the settings re-sealed and still opening
+    - after an unlock, the master key's raw export, the MAC key's bytes and the PRF output are zeroed (through a test hook, `globalThis.__prfectWiped`)
+    - after `pagehide` and a back/forward-cache `pageshow`, the tab is "unlocked · device cache", items still open, and Rotate now asks for the passkey before rotating
 
 ## Next steps
 
 - **Convert to post-quantum.** A per-item (or "all items") button that re-seals suite-2 items to the suite-3 key. Re-sealing deliberately keeps each item's suite today.
 - **Per-file keys** (sharing, in How it works) would cut re-sealing from re-encrypting each item to re-wrapping a small key.
 - **Rotating non-default suites from the UI.** An account's active suite-3 key rotates by posting a new suite-3 key the same way (no `rotation` needed: devices confirm suite-3 keys over the pairing channel, `pq.go`). There's no button yet.
-- **Clearing the master key sooner,** for example on `pagehide`, or after some idle time, at the cost of a Touch ID more often.
+- **Clearing the master key sooner,** for example after some idle time, at the cost of a Touch ID more often. (It is already dropped when the page goes away.)

@@ -382,9 +382,27 @@ async function fromCache(v) {
 // its own: every tab checks the MAC before letting a device pair.
 
 export async function deviceMacKey(amk) {
-  const raw = new Uint8Array(await subtle.exportKey("raw", amk));
-  const bits = await hkdfBits(raw, new Uint8Array(), "prfect/v1/device-mac", 256);
-  return subtle.importKey("raw", bits, { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+  const raw = new Uint8Array(await subtle.exportKey("raw", amk)); // the master key's bytes, briefly
+  let bits;
+  try {
+    bits = await hkdfBits(raw, new Uint8Array(), "prfect/v1/device-mac", 256);
+    return await subtle.importKey("raw", bits, { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+  } finally { wipe(raw, bits); }
+}
+
+/**
+ * Zero secret bytes once they've been used (the master key's raw export, the
+ * MAC key's bytes, PRF outputs). Best effort: JavaScript can't promise there
+ * is no other copy (the browser's own buffers, the garbage collector), but it
+ * keeps these arrays from holding a usable secret for the life of the page.
+ * A test can set globalThis.__prfectWiped = [] to see what was wiped.
+ */
+export function wipe(...arrays) {
+  for (const a of arrays) {
+    if (!(a instanceof Uint8Array)) continue;
+    a.fill(0);
+    if (Array.isArray(globalThis.__prfectWiped)) globalThis.__prfectWiped.push(a);
+  }
 }
 
 const deviceMacInput = (d) => concat(enc.encode(`prfect/v1/device\0${d.id}\0${d.label}\0${d.storage}\0`), d.pub);

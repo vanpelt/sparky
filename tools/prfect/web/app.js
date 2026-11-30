@@ -93,7 +93,8 @@ async function createAccount(username) {
   const acct = await C.newAccount();
   const code = C.newRecoveryCode();
   const rk = await C.recoveryKeys(code);
-  const slot = await C.wrapAMK(acct.amk, await C.kekFromPRF(prf));
+  const kek = await C.kekFromPRF(prf).finally(() => C.wipe(prf));
+  const slot = await C.wrapAMK(acct.amk, kek);
   const recoverySlot = await C.wrapAMK(acct.amk, rk.kek);
   trace("Generated master key + P-256 account keypair; wrapped master key twice (passkey slot, recovery slot)", "key");
 
@@ -148,17 +149,19 @@ function renderSignedOut() {
 
 async function finishUnlock(res) {
   trace(`Signed in as ${res.user} with “${res.label}”`);
-  if (!res.prf) throw new Error("Signed in, but this passkey returned no PRF output, so it can't unlock.");
-  trace(`PRF evaluated: ${res.prf.length} secret bytes`, "key");
-  if (!res.account) {
-    // Created the passkey but never finished setup (e.g. tab closed). Finish now.
-    trace("Account has no keys yet — finishing setup");
-    return finishSetup(res);
-  }
-  if (!res.slot) throw new Error(`“${res.label}” is registered but holds no key slot. Unlock with another method and re-add it.`);
-  const amk = await unwrapSlot(res); // upgrades a slot on an older PRF salt (rotation, below)
-  trace("Master key unwrapped with the passkey's PRF", "key");
-  await adopt(res.user, amk, await openRing(amk, res.account));
+  try {
+    if (!res.prf) throw new Error("Signed in, but this passkey returned no PRF output, so it can't unlock.");
+    trace(`PRF evaluated: ${res.prf.length} secret bytes`, "key");
+    if (!res.account) {
+      // Created the passkey but never finished setup (e.g. tab closed). Finish now.
+      trace("Account has no keys yet — finishing setup");
+      return await finishSetup(res);
+    }
+    if (!res.slot) throw new Error(`“${res.label}” is registered but holds no key slot. Unlock with another method and re-add it.`);
+    const amk = await unwrapSlot(res); // upgrades a slot on an older PRF salt (rotation, below)
+    trace("Master key unwrapped with the passkey's PRF", "key");
+    await adopt(res.user, amk, await openRing(amk, res.account));
+  } finally { C.wipe(res.prf, res.prfSecond); } // both PRF outputs: done with once the slot is open
   maybeAutoRotate(); // not awaited: its notice counts down while you carry on
 }
 
@@ -244,7 +247,8 @@ async function addPasskey(label) {
     await refresh();
     throw e.message.includes("PRF") ? new Error(W.NO_PRF) : e;
   }
-  const slot = await C.wrapAMK(state.amk, await C.kekFromPRF(prf));
+  const kek = await C.kekFromPRF(prf).finally(() => C.wipe(prf));
+  const slot = await C.wrapAMK(state.amk, kek);
   await send("POST", "/api/slots", { credentialId: reg.credentialId, slot: b64u.encode(slot) });
   trace(`Added key slot for “${label}”: same master key, wrapped under a new PRF`, "key");
   await refresh();
@@ -1754,6 +1758,24 @@ function rotationNotice(ageDays) {
     $("#signed-in .grid").prepend(el);
   });
 }
+
+// ---- the master key leaves with the page ----
+// Leaving the page (closing it, navigating away, or the browser keeping it in
+// its back/forward cache) drops the master key from memory. The device cache
+// stays, so coming back, or a reload, is still unlocked without a Touch ID,
+// the same as after a reload. Anything that needs the master key (rotating,
+// a new passkey, post-quantum, a new recovery code) asks for the passkey
+// again, as those already do when state.amk is empty. A yearly-rotation
+// countdown that was running sees the key gone and waits for the next unlock.
+
+window.addEventListener("pagehide", () => {
+  if (!state.amk) return;
+  state.amk = null; // Lock also drops the ring and the cache; this keeps them
+  trace("Left the page: dropped the master key from memory (the device cache stays)");
+});
+window.addEventListener("pageshow", (e) => {
+  if (e.persisted && state.me) refresh().catch(() => {}); // back from the back/forward cache: show "unlocked · device cache"
+});
 
 async function setAutoRotate(on) {
   await saveSettings({ autoRotate: on });
