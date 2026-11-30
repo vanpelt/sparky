@@ -192,7 +192,7 @@ export async function openLabel(privateKey, recipientPub, box) {
 }
 
 /**
- * The HPKE shared secret for one box, for `prfect open` (pair.go). The CLI
+ * The HPKE shared secret for one box, for `prfect download` (pair.go). The CLI
  * runs the rest of the key schedule itself. The secret opens this box only:
  * every box has its own ephemeral key, so it says nothing about any other.
  */

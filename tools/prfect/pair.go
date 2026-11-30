@@ -27,7 +27,7 @@ import (
 	"time"
 )
 
-// CLI <-> browser pairing: `prfect open` decrypts files without ever holding
+// CLI <-> browser pairing: `prfect download` decrypts files without ever holding
 // the account private key. The user's unlocked browser tab does the one step
 // that needs the key, and only after the user approves it there.
 //
@@ -212,7 +212,7 @@ func openWithSecret(box, sharedSecret []byte) (SealMeta, []byte, error) {
 	return parsePlaintext(pt)
 }
 
-// ---- `prfect open` ----
+// ---- `prfect download` ----
 
 type pairClient struct {
 	server, token, id string
@@ -280,8 +280,8 @@ type pairMsg struct {
 	IDs    []int64 `json:"ids,omitempty"`
 }
 
-func openCmd(args []string) {
-	fs := flag.NewFlagSet("open", flag.ExitOnError)
+func downloadCmd(args []string) {
+	fs := flag.NewFlagSet("download", flag.ExitOnError)
 	server := fs.String("server", "http://localhost:8787", "prfect server URL")
 	dir := fs.String("dir", ".", "where to write decrypted files")
 	force := fs.Bool("force", false, "overwrite existing files")
@@ -374,7 +374,7 @@ func openCmd(args []string) {
 	defer send(pairMsg{Type: "bye"})
 	fmt.Fprintln(os.Stderr, "connected to your browser over an end-to-end encrypted channel")
 
-	argv := []string{"prfect", "open"}
+	argv := []string{"prfect", "download"}
 	for _, id := range ids {
 		argv = append(argv, strconv.FormatInt(id, 10))
 	}

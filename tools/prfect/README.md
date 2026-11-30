@@ -44,24 +44,24 @@ go run . login -server http://localhost:8787     # add -touchid to require Touch
 - **Approving takes a fresh passkey Touch ID.** That unlock gives the tab a device-check key derived from the master key, and the tab uses it to MAC the device record. The server stores the MAC but can't make one, so it can't add a device of its own: every tab checks the MAC before talking to a device.
 - **After that, the device signs in by itself** (a challenge-response with its key, giving a 30-minute token). There's nothing to copy around. Remove a device under **Trusted devices** to revoke it.
 
-**Ingest.** The ingest side only ever has the account **public** key. It can seal files and folders, but it can't open anything, including what it uploaded itself:
+**Upload.** The uploading side only ever has the account **public** key. It can seal files and folders, but it can't open anything, including what it uploaded itself:
 
 ```sh
-go run . ingest file… folder/…                          # as this trusted device; -title "…" for one path
-go run . ingest -token prf_… -pin <fingerprint> file…   # or with an upload-only token, for scripts and servers
+go run . upload file… folder/…                          # as this trusted device; -title "…" for one path
+go run . upload -token prf_… -pin <fingerprint> file…   # or with an upload-only token, for scripts and servers
 ```
 
 A trusted device pins the account key when it's approved. Token-based ingest pins it on first use (`~/Library/Application Support/prfect/pins.json`). Either way, it refuses to seal if the server ever returns a different key, which is what stops a malicious server from quietly swapping in its own.
 
-**Decrypt from the command line, without the key.** `prfect open` borrows your unlocked browser tab instead of holding the private key:
+**Decrypt from the command line, without the key.** `prfect download` borrows your unlocked browser tab instead of holding the private key:
 
 ```sh
-go run . open 42 43        # writes the files to -dir (default .)
+go run . download 42 43        # writes the files to -dir (default .)
 ```
 
 - **How it connects.** Unlocked prfect tabs listen for trusted devices. If none is open, the CLI opens one, and you unlock it with your passkey.
 - **Handshake.** The CLI signs a fresh ephemeral key with its device key. The tab checks that signature and the device's MAC, then answers with a key exchange that only the holder of the account private key can complete. Neither the relay nor anyone else can impersonate either end, and everything after the handshake is end-to-end encrypted.
-- **Approval.** For each file, the tab decrypts the box locally and asks in a modal: **Deny**, **Allow once**, or **Trust this device for 15 min**. Trusting means later `prfect open` runs, including new ones, go through without a prompt until the window ends.
+- **Approval.** For each file, the tab decrypts the box locally and asks in a modal: **Deny**, **Allow once**, or **Trust this device for 15 min**. Trusting means later `prfect download` runs, including new ones, go through without a prompt until the window ends.
 - **What the CLI gets.** On Allow, the tab hands the CLI only that box's HPKE shared secret, and the server lets the pairing download that box once. The CLI runs the rest of the HPKE key schedule itself (`hpkeKeyNonce` in `pair.go`). The secret opens no other box, the private key never leaves the tab, and the plaintext never crosses the server.
 
 The protocol is documented at the top of `pair.go`. Enrollment and device sign-in are in `devices.go` and `login.go`, and the relay is `relay.go`.
@@ -89,9 +89,9 @@ The protocol is documented at the top of `pair.go`. Enrollment and device sign-i
 - **Swappable box suites.** The first byte of a box names its suite (`boxSuites` in `seal.go`, `SUITES` in `crypto.js`, kept identical by a test). Each account records its suite (`users.account_suite`), and the server and ingest CLI refuse suites they don't know. That makes the post-quantum upgrade a new suite rather than a new format. See [POST-QUANTUM.md](POST-QUANTUM.md).
 - **Items are files or folders, each with a title.**
   - A folder is sealed as **one** item: a gzipped tar (`folder.go`, `web/tar.js`). The server then learns a single size, not how many files the folder has or how big each one is.
-  - `prfect open` extracts a folder into a new directory and refuses paths that would escape it. Extraction stops past 2 GB, so a tiny "gzip bomb" sealed by a token holder can't fill the disk.
+  - `prfect download` extracts a folder into a new directory and refuses paths that would escape it. Extraction stops past 2 GB, so a tiny "gzip bomb" sealed by a token holder can't fill the disk.
   - Single files aren't compressed, since they usually already are. Compressing before encrypting is safe here: the CRIME/BREACH attacks need repeated sealing of data an attacker can influence.
-  - Each item's **title** is its own small sealed box (`blobs.label`). The vault lists titles as soon as you unlock, and renaming replaces only that box. Anyone with the public key can set a title at upload (`ingest -title`), but only the vault holder can read one.
+  - Each item's **title** is its own small sealed box (`blobs.label`). The vault lists titles as soon as you unlock, and renaming replaces only that box. Anyone with the public key can set a title at upload (`upload -title`), but only the vault holder can read one.
   - Limit: the server could swap labels between items (cosmetic, not a leak). Binding a label to its item is future work.
 - **Databases.** A SQLite file in the vault opens in an in-browser editor running SQLite's official WebAssembly build, in memory only. You get a table grid and a SQL console. **Save** re-seals the whole file as a new version, and `If-Match` stops two tabs from silently overwriting each other. See [DATABASES.md](DATABASES.md) for this (Stage 1) and the encrypted sync design (Stages 2–3).
 - **Versioned everything.** HKDF info strings (`prfect/v1/…`), the PRF salt and the box format all carry `v1`, so they can be rotated. To rotate the PRF salt, evaluate `first` (old) and `second` (new) in one ceremony and re-wrap.
@@ -100,7 +100,7 @@ The protocol is documented at the top of `pair.go`. Enrollment and device sign-i
 
 - `server.go`: HTTP API and WebAuthn ceremonies (go-webauthn). `store.go`: SQLite metadata (modernc, pure Go). `blobstore.go`: directory and S3 (minio-go) blob stores. `seal.go`: the sealed-box format.
 - `web/crypto.js`: all key handling (WebCrypto, plus hpke-js for the box format). `web/webauthn.js`: ceremonies plus PRF. `web/app.js`: UI. `web/how.html`: the How it works page.
-- `main.go`: `serve`, `ingest`, `login`, `logout`, `open`, `selftest`. `folder.go` + `web/tar.js`: folders as .tar.gz, and item labels. `web/db.js`: the database editor's SQLite layer (`web/vendor/sqlite`, rebuilt with `sqlite-build/`).
+- `main.go`: `serve`, `upload`, `download`, `login`, `logout`, `selftest`. `folder.go` + `web/tar.js`: folders as .tar.gz, and item labels. `web/db.js`: the database editor's SQLite layer (`web/vendor/sqlite`, rebuilt with `sqlite-build/`).
 - Trusted devices:
   - `login.go`: the CLI side (key storage, enrollment, device sign-in).
   - `se.swift`: the Secure Enclave helper.
@@ -133,7 +133,7 @@ go build -o /tmp/prfect . && node e2e.mjs /tmp/prfect   # E2E_SHOTS=dir also sav
 - `prfect login`:
   - the enrollment modal shows the terminal's fingerprint
   - a passkey approves the device
-- `prfect open` through the tab:
+- `prfect download` through the tab:
   - Allow once, Deny, and a missing item
   - a second run reconnecting by itself
   - "trust for 15 min" skipping the prompt

@@ -50,7 +50,7 @@ The agent protocol allows vendor extensions. The app adds one, `decrypt@prfect`,
 
 ```
 laptop:    ssh -A build-box
-build-box: prfect open 42 -o report.pdf
+build-box: prfect download 42 -o report.pdf
              └─ request goes back over the forwarded agent socket ─▶ Mac app
                   Touch ID: "build-box wants to open #42 (1.2 MB)" ─▶ secret for box 42 only
 ```

@@ -6,7 +6,7 @@
 
 A database is a vault item whose content is a plain SQLite file (`kind: "database"`).
 
-- **Creating.** **+ New database** in the vault makes one. Dropping a `.sqlite`/`.db` file, or `prfect ingest`-ing one, also works: it's recognised by the `SQLite format 3\0` header.
+- **Creating.** **+ New database** in the vault makes one. Dropping a `.sqlite`/`.db` file, or `prfect upload`-ing one, also works: it's recognised by the `SQLite format 3\0` header.
 - **Editing happens in the tab.**
   - It runs on SQLite's official WebAssembly build (`@sqlite.org/sqlite-wasm`, vendored in `web/vendor/sqlite/` by `sqlite-build/`), loaded only when a database is opened.
   - The database lives **in memory only** (`sqlite3_deserialize`). Nothing goes to OPFS or anywhere else on disk, so no plaintext copy is left behind.
@@ -16,7 +16,7 @@ A database is a vault item whose content is a plain SQLite file (`kind: "databas
   - **Versions.** `If-Match: <version>` makes the save compare-and-swap. A stale save gets `409` with the current version, and the UI offers *Save as a copy* or *Overwrite theirs*.
   - **Failure-safe.** The server stores the new object, swaps the row in one transaction, and only then deletes the old object, so a failed save never loses the last good version.
 - **Leaving with unsaved changes.** Closing, locking or switching items asks first, and reloading the page warns.
-- **The CLI gets a plain `.sqlite` file.** `prfect open <id>` works through the paired tab, like any other item.
+- **The CLI gets a plain `.sqlite` file.** `prfect download <id>` works through the paired tab, like any other item.
 
 **Limits.** Every save re-uploads the whole database, which is fine up to tens of MB (the item limit is 64 MB). There's one writer at a time, with no merging: the version check only stops silent overwrites.
 

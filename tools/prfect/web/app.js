@@ -643,7 +643,7 @@ async function renderVault() {
     return row;
   }));
   list.replaceChildren(...rows);
-  if (!blobs.length) list.append(h("li", { class: "muted" }, "Nothing yet. Drop files or folders here, or use prfect ingest."));
+  if (!blobs.length) list.append(h("li", { class: "muted" }, "Nothing yet. Drop files or folders here, or use prfect upload."));
   $("#blob-hint").textContent = state.priv ? "Click an item to decrypt it in this tab. ✎ renames it." : "Locked: titles and contents are sealed. Uploading still works.";
 }
 
@@ -858,7 +858,7 @@ function askToOpen(pair, req) {
     body: [
       h("div", { class: "req" }, h("strong", {}, `#${req.id}`), ` ${req.name} `, h("span", { class: "muted" }, fmtBytes(req.size))),
       facts([
-        ["Command", h("code", {}, pair.info?.cmd || "prfect open")],
+        ["Command", h("code", {}, pair.info?.cmd || "prfect download")],
         ["Device", [d.info.host, d.info.os].filter(Boolean).join(" · "), `trusted since ${new Date(d.createdAt * 1000).toLocaleDateString()}`],
         ["Key", storageChip(d.storage)],
         ["Network", h("span", {}, h("code", {}, pair.ip), " ", netChip(pair.sameIP))],
@@ -1101,7 +1101,7 @@ $("#btn-rotate").addEventListener("click", (e) => guard(e.target, rotateRecovery
 $("#form-token").addEventListener("submit", (e) => { e.preventDefault(); guard(e.submitter, async () => {
   const { token } = await send("POST", "/api/tokens", { label: $("#token-label").value || "ingest" });
   $("#token-out").hidden = false;
-  $("#token-cmd").textContent = `go run . ingest -server ${location.origin} -token ${token} -pin ${state.me.fingerprint} ~/some/file.txt`;
+  $("#token-cmd").textContent = `go run . upload -server ${location.origin} -token ${token} -pin ${state.me.fingerprint} ~/some/file.txt`;
   trace("Token created: it can fetch the public key and upload sealed boxes, nothing else");
   refresh();
 }); });
@@ -1128,7 +1128,7 @@ takeEnrollLink();
 window.addEventListener("hashchange", () => { takeEnrollLink(); reviewEnrollment(); });
 // Closing the tab ends its pairings, so CLIs stop waiting.
 window.addEventListener("pagehide", () => { for (const id of state.pairs.keys()) fetch(`/api/pair/${id}/tab`, { method: "DELETE", keepalive: true }); });
-// Items can arrive from other devices (prfect ingest): refresh the list when the
+// Items can arrive from other devices (prfect upload): refresh the list when the
 // tab comes back into view, and now and then while it's visible.
 const refreshVault = () => { if (state.me && !document.hidden && !$("#blobs input.rename")) renderVault().catch(() => {}); };
 // (a background refresh never touches an open database: renderVault only redraws the list)

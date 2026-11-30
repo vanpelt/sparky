@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// The pairing relay connects a trusted device's CLI (`prfect open`) with the
+// The pairing relay connects a trusted device's CLI (`prfect download`) with the
 // user's unlocked browser tab, which holds the account key. The server only
 // passes messages along. The CLI and the tab encrypt everything between them
 // (see pair.go), so the relay sees only sealed JSON envelopes.

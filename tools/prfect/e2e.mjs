@@ -89,9 +89,9 @@ await js(`document.querySelector('#token-label').value='studio-mac'; document.qu
 await waitFor(`!document.querySelector('#token-out').hidden`, "token");
 const cmd = await js(`document.querySelector('#token-cmd').textContent`);
 const token = cmd.match(/-token (\S+)/)[1], pin = cmd.match(/-pin (\S+)/)[1];
-const out = execFileSync(BIN, ["ingest", "-server", ORIGIN, "-token", token, "-pin", pin, new URL(import.meta.url).pathname], { encoding: "utf8", env: { ...process.env, HOME: join(tmp, "home") } });
+const out = execFileSync(BIN, ["upload", "-server", ORIGIN, "-token", token, "-pin", pin, new URL(import.meta.url).pathname], { encoding: "utf8", env: { ...process.env, HOME: join(tmp, "home") } });
 ok(out.includes("sealed e2e.mjs"), "ingest CLI sealed a file: " + out.trim().split("\n").pop());
-const bad = (() => { try { execFileSync(BIN, ["ingest", "-server", ORIGIN, "-token", token, "-pin", "deadbeef", "/etc/hosts"], { stdio: "pipe" }); return false; } catch (e) { return String(e.stderr).includes("REFUSING"); } })();
+const bad = (() => { try { execFileSync(BIN, ["upload", "-server", ORIGIN, "-token", token, "-pin", "deadbeef", "/etc/hosts"], { stdio: "pipe" }); return false; } catch (e) { return String(e.stderr).includes("REFUSING"); } })();
 ok(bad, "ingest refuses a mismatched key pin");
 ok(await js(`!document.querySelector('#server-details').open`), "server view starts collapsed");
 await js(`document.querySelector('#server-details').open = true`);
@@ -116,7 +116,7 @@ await js(`document.querySelector('#blobs li button.x:not(.edit)').click()`);
 await sleep(400);
 ok(await js(`document.querySelectorAll('#blobs li button.linkish').length`) === 2, "a single click on × does not delete");
 
-console.log("3b. trusted device: prfect login, then prfect open through this tab");
+console.log("3b. trusted device: prfect login, then prfect download through this tab");
 {
   const env = { ...process.env, HOME: join(tmp, "home"), PRFECT_KEYSTORE: "file" }; // CI has no Secure Enclave
   const run = (args) => {
@@ -153,10 +153,10 @@ console.log("3b. trusted device: prfect login, then prfect open through this tab
   // Open: no token, no link. The tab is listening and the device connects itself.
   const outDir = join(tmp, "opened");
   mkdirSync(outDir);
-  const open = (...ids) => run(["open", "-server", ORIGIN, "-browser=false", "-dir", outDir, ...ids]);
+  const open = (...ids) => run(["download", "-server", ORIGIN, "-browser=false", "-dir", outDir, ...ids]);
   const o1 = open("1", "2", "99");
   await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('note.txt')`, "request #1");
-  ok((await modalText()).includes("prfect open 1 2 99"), "file request is a modal naming the device, command and file");
+  ok((await modalText()).includes("prfect download 1 2 99"), "file request is a modal naming the device, command and file");
   if (process.env.E2E_SHOTS) writeFileSync(join(process.env.E2E_SHOTS, "request.png"), Buffer.from((await cdp("Page.captureScreenshot", { format: "png" })).data, "base64"));
   await click("Allow once");
   await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('e2e.mjs')`, "request #2");
@@ -170,7 +170,7 @@ console.log("3b. trusted device: prfect login, then prfect open through this tab
   const o2 = open("2");
   await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('e2e.mjs')`, "request #2 again");
   await click("Trust ");
-  ok((await o2.exited) === 0 && readdirSync(outDir).includes("e2e.mjs"), "a second `prfect open` reconnects on its own; trusted for 15 minutes");
+  ok((await o2.exited) === 0 && readdirSync(outDir).includes("e2e.mjs"), "a second `prfect download` reconnects on its own; trusted for 15 minutes");
   const o3 = open("1");
   const c3 = await o3.exited;
   ok(c3 === 0 && readdirSync(outDir).includes("note (1).txt") && !(await js(`document.querySelector('#modal').open`)), "within the trust window, no prompt at all");
@@ -186,7 +186,7 @@ console.log("3c. folders: one sealed .tar.gz item with an editable title");
   writeFileSync(join(dir, "readme.md"), "# project readme");
   writeFileSync(join(dir, "docs", "plan.txt"), "the secret plan");
   writeFileSync(join(dir, "docs", "deep", "x.json"), JSON.stringify({ a: 1 }));
-  const out = execFileSync(BIN, ["ingest", "-server", ORIGIN, "-title", "Project notes", dir], { encoding: "utf8", env });
+  const out = execFileSync(BIN, ["upload", "-server", ORIGIN, "-title", "Project notes", dir], { encoding: "utf8", env });
   ok(out.includes("Project/ (3 files)"), "ingest seals a folder as one item (as the trusted device, no token): " + out.trim().split("\n").pop());
   await js(`location.reload()`);
   await waitFor(`document.querySelector('#blobs').textContent.includes('Project notes')`, "folder listed", 10000);
@@ -207,14 +207,14 @@ console.log("3c. folders: one sealed .tar.gz item with an editable title");
   await waitFor(`document.querySelector('#blobs').textContent.includes('Q4 plans')`, "rename after reload");
   ok(true, "rename persists (re-sealed label only)");
 
-  // prfect open extracts it (the device is still trusted from 3b: no prompt).
+  // prfect download extracts it (the device is still trusted from 3b: no prompt).
   const dest = join(tmp, "opened-folder");
   mkdirSync(dest);
-  const o = spawn(BIN, ["open", "-server", ORIGIN, "-browser=false", "-dir", dest, "3"], { env });
+  const o = spawn(BIN, ["download", "-server", ORIGIN, "-browser=false", "-dir", dest, "3"], { env });
   let ostd = "";
   o.stdout.on("data", (d) => (ostd += d));
   await new Promise((r) => o.on("exit", r));
-  ok(readFileSync(join(dest, "Project", "docs", "plan.txt"), "utf8") === "the secret plan" && ostd.includes("(3 files)"), "prfect open extracts the folder: " + ostd.trim());
+  ok(readFileSync(join(dest, "Project", "docs", "plan.txt"), "utf8") === "the secret plan" && ostd.includes("(3 files)"), "prfect download extracts the folder: " + ostd.trim());
 
   // A folder chosen in the browser (<input webkitdirectory>).
   const { root } = await cdp("DOM.getDocument");
@@ -286,9 +286,9 @@ console.log("3d. databases: SQLite in the tab, saved as sealed versions");
   // The CLI gets a plain SQLite file through the trusted device.
   const dest = join(tmp, "opened-db");
   mkdirSync(dest);
-  execFileSync(BIN, ["open", "-server", ORIGIN, "-browser=false", "-dir", dest, String(id)], { env });
+  execFileSync(BIN, ["download", "-server", ORIGIN, "-browser=false", "-dir", dest, String(id)], { env });
   const file = readFileSync(join(dest, "Contacts.sqlite"));
-  ok(file.subarray(0, 15).toString() === "SQLite format 3" && file.includes("Linus") && !file.includes("DELETE"), "prfect open writes Contacts.sqlite (v4, with Linus)");
+  ok(file.subarray(0, 15).toString() === "SQLite format 3" && file.includes("Linus") && !file.includes("DELETE"), "prfect download writes Contacts.sqlite (v4, with Linus)");
 }
 
 console.log("4. add a second passkey (new authenticator = e.g. a YubiKey)");

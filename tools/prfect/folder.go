@@ -28,7 +28,7 @@ import (
 const folderType = "application/gzip"
 
 // maxExtract caps what one folder may expand to, so a small "gzip bomb"
-// sealed by any token holder can't fill the disk on `prfect open`.
+// sealed by any token holder can't fill the disk on `prfect download`.
 var maxExtract int64 = 2 << 30
 
 // ItemLabel is an item's title, sealed as its own small box (blobs.label) so

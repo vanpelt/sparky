@@ -1,9 +1,9 @@
 // prfect: end-to-end encryption where the passkey *is* the key.
 //
-//	prfect serve   [-addr :8787] [-db prfect.db] [-blobs DIR|s3://bucket/prefix] [-rp-id localhost] [-origin http://localhost:8787]
-//	prfect ingest  -server URL -token TOKEN file...   (encrypt-only: never holds a decryption key)
-//	prfect login   -server URL                        (enroll this machine as a trusted device; login.go)
-//	prfect open    -server URL id...                  (decrypts via your browser tab; see pair.go)
+//	prfect serve    [-addr :8787] [-db prfect.db] [-blobs DIR|s3://bucket/prefix] [-rp-id localhost] [-origin http://localhost:8787]
+//	prfect login    -server URL           (enroll this machine as a trusted device; login.go)
+//	prfect upload   -server URL path...   (encrypt-only: never holds a decryption key)
+//	prfect download -server URL id...     (decrypts via your browser tab; see pair.go)
 //	prfect selftest
 package main
 
@@ -33,10 +33,17 @@ func main() {
 	switch os.Args[1] {
 	case "serve":
 		serve(os.Args[2:])
-	case "ingest":
-		ingest(os.Args[2:])
-	case "open":
-		openCmd(os.Args[2:])
+	case "upload":
+		uploadCmd(os.Args[2:])
+	case "download":
+		downloadCmd(os.Args[2:])
+	case "ingest", "open": // the old names, for a while
+		fmt.Fprintf(os.Stderr, "note: `prfect %s` is now `prfect %s`\n", os.Args[1], map[string]string{"ingest": "upload", "open": "download"}[os.Args[1]])
+		if os.Args[1] == "ingest" {
+			uploadCmd(os.Args[2:])
+		} else {
+			downloadCmd(os.Args[2:])
+		}
 	case "login":
 		loginCmd(os.Args[2:])
 	case "logout":
@@ -51,10 +58,10 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   prfect serve    [-addr :8787] [-db prfect.db] [-blobs DIR|s3://bucket/prefix] [-rp-id localhost] [-origin http://localhost:8787]
-  prfect ingest   -server http://localhost:8787 -token prf_... [-pin FINGERPRINT] file...
   prfect login    -server http://localhost:8787 [-touchid] [-keystore auto|secure-enclave|file]
-  prfect open     -server http://localhost:8787 [-dir .] [-force] blob-id...      (needs prfect login)
-  prfect ingest   -server http://localhost:8787 file...                          (as a trusted device)
+  prfect upload   -server http://localhost:8787 [-title T] file-or-folder...    (as this trusted device)
+  prfect upload   -server http://localhost:8787 -token prf_... [-pin FINGERPRINT] file-or-folder...
+  prfect download -server http://localhost:8787 [-dir .] [-force] item-id...    (needs prfect login)
   prfect logout   -server http://localhost:8787
   prfect selftest`)
 	os.Exit(2)
@@ -96,15 +103,15 @@ func serve(args []string) {
 	log.Fatal(http.ListenAndServe(*addr, srv.Routes()))
 }
 
-// ---- ingest ----
+// ---- upload ----
 
 func pinPath() string {
 	dir, _ := os.UserConfigDir()
 	return filepath.Join(dir, "prfect", "pins.json")
 }
 
-func ingest(args []string) {
-	fs := flag.NewFlagSet("ingest", flag.ExitOnError)
+func uploadCmd(args []string) {
+	fs := flag.NewFlagSet("upload", flag.ExitOnError)
 	server := fs.String("server", "http://localhost:8787", "prfect server URL")
 	token := fs.String("token", os.Getenv("PRFECT_TOKEN"), "ingest token (or $PRFECT_TOKEN); default: this machine's trusted device")
 	pin := fs.String("pin", "", "expected account key fingerprint (default: trust on first use)")

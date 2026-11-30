@@ -363,7 +363,7 @@ func loginCmd(args []string) {
 	}
 	pub, _ := unb64u(st.AccountPub)
 	fmt.Printf("enrolled: this machine is a trusted device of %s (account key %s).\n", st.User, fingerprint(pub))
-	fmt.Println("Try: prfect open <id>   or   prfect ingest <file>")
+	fmt.Println("Try: prfect download <id>   or   prfect upload <file>")
 }
 
 func logoutCmd(args []string) {
