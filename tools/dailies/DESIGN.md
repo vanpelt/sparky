@@ -339,12 +339,19 @@ Needs a shoot where two cameras actually rolled together.
 
 **M5 — Drive API + Cloudflare.** Change feed, cloud iPhone proxies.
 
+## Colour output (2026-11-30)
+
+The first Dailies project used Resolve's default managed setup: timeline and output Rec.709
+(Scene), no tone mapping. Input colour spaces were right (Apple Log v1 in Rec.2020, checked from
+the files' `LogTransferFunction`; DJI D-Gamut/D-Log), but with no DRT the log highlights clipped on
+output: blown skies and sun, hot faces in the DJI selfies. Now: timeline **DaVinci WG/Intermediate**,
+output **Rec.709 Gamma 2.4**, input and output DRT **DaVinci**, working luminance **SDR 100**.
+Highlights roll off and skies keep their detail on both cameras; the look is a little flatter,
+which is the neutral base a creative grade starts from. `import-shoot` sets this on new projects.
+Apple's Apple Log → Rec.709 LUT was the alternative; it fixes only the iPhone and works per clip.
+
 ## Open questions
 
-- Colour: the project outputs Rec.709 (Scene) without tone mapping, so the iPhone's Apple Log
-  looks flat next to Apple's own look. Apple's Apple Log → Rec.709 LUT on the iPhone clips, or
-  DaVinci Wide Gamut with DaVinci tone mapping for the whole project? (Input colour spaces are
-  right: Apple Log v1 in Rec.2020, checked from the files.)
 - Is the Pocket 4 shooting D-Log or D-Log M? The files say `D-Log`; the Moab footage was D-Log M.
 
 - Which iPhone audio track matters (s32 vs f32 LPCM), and should the proxy carry both?

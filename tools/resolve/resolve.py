@@ -614,7 +614,11 @@ def cmd_import_shoot(a) -> None:
     if created:
         for k, v in [("timelineFrameRate", m["frameRate"]), ("timelineResolutionWidth", str(m["width"])),
                      ("timelineResolutionHeight", str(m["height"])),
-                     ("colorScienceMode", "davinciYRGBColorManagedv2")]:
+                     ("colorScienceMode", "davinciYRGBColorManagedv2"),
+                     # Log footage in DaVinci Wide Gamut, tone-mapped to Rec.709 Gamma 2.4: without
+                     # the DRT, Apple Log and D-Log highlights (skies, sun, faces) clip on output.
+                     ("colorSpaceTimeline", "DaVinci WG/Intermediate"), ("colorSpaceOutput", "Rec.709 Gamma 2.4"),
+                     ("inputDRT", "DaVinci"), ("outputDRT", "DaVinci"), ("timelineWorkingLuminanceMode", "SDR 100")]:
             if not project.SetSetting(k, v):
                 print(f"  could not set {k} = {v}")
         print(f"  {m['frameRate']} fps, {m['width']}x{m['height']}, colour science {project.GetSetting('colorScienceMode')}")
