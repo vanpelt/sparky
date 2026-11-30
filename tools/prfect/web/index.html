@@ -8,7 +8,6 @@
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<p class="disclaimer" role="note"><strong>Experimental prototype.</strong> This code has not been reviewed or audited by an independent third party. Don't store anything here you can't afford to lose or have exposed; use is entirely at your own risk. <a href="https://github.com/vanpelt/sparky/tree/main/tools/prfect">Read the source</a>.</p>
 <header>
   <div class="logo">pr<span>f</span>ect</div>
   <div class="tag">the passkey is the key</div>
@@ -29,7 +28,7 @@
       <h1>End-to-end encryption with nothing to remember.</h1>
       <p>Your passkey's PRF extension derives the key that unwraps your vault. It syncs wherever the passkey syncs, and the server only ever stores ciphertext.</p>
     </div>
-    <div class="grid">
+    <div class="grid two">
       <div class="card stack">
         <h2>New here</h2>
         <p class="sub">Creates a passkey, a master key, and an account keypair. You'll get one recovery code to keep somewhere safe.</p>
@@ -60,7 +59,7 @@ recovery code ──────────────────────
 SE / device key (next)  ───────────────────ECDH──▶ KEK ─┘                 │
                                                                     AES-GCM
                                                                           ▼
-ingest CLI / browser ──seal(account PUBLIC key)──▶ server ◀── account private key (P-256)
+upload CLI / browser ──seal(account PUBLIC key)──▶ server ◀── account private key (P-256)
               (encrypt-only, holds no secret)     stores only: public key, wrapped keys, ciphertext</div>
       </div>
     </div>
@@ -132,6 +131,7 @@ ingest CLI / browser ──seal(account PUBLIC key)──▶ server ◀── ac
     </div>
   </section>
 </main>
+<footer class="disclaimer" role="note"><strong>Experimental prototype.</strong> This code has not been reviewed or audited by an independent third party. Don't store anything here you can't afford to lose or have exposed; use is entirely at your own risk. <a href="https://github.com/vanpelt/sparky/tree/main/tools/prfect">Read the source</a>.</footer>
 
 <dialog id="recovery-dialog">
   <h2 id="rc-title">Save your recovery code</h2>

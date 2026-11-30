@@ -43,11 +43,43 @@ A first deploy can take a few minutes before the container answers.
 
 The CLI uses https://prfect.cvp.sh by default (`productionServer` in `main.go`), so `prfect login` just works against it.
 
-Live logs: `npx wrangler tail prfect`, or the Containers page in the dashboard.
+Live logs: `npx wrangler tail prfect` shows the Worker. The Durable Object's own lines (container start, image swaps) show up in `cf observability tail --worker prfect`, or on the Containers page in the dashboard.
+
+### From GitHub Actions
+
+`.github/workflows/prfect-deploy.yml` runs when `tools/prfect/` changes (Markdown aside):
+
+- **Pull requests:** `go test`, a Worker type-check, and `cf deploy --dry-run`, which builds the container image. No secrets.
+- **Pushes to `main`:** the same, then `cf deploy` from the `cloudflare` environment, **after you approve it** (Actions → the run → Review deployments). It then waits up to 6 minutes for prfect.cvp.sh to serve this commit's `index.html`.
+
+That last check only notices a stale deploy when `index.html` changed; for Go-only changes it passes immediately.
+
+One-time setup:
+
+1. **Create an API token** at dash.cloudflare.com → My Profile → API Tokens. Start from the **Edit Cloudflare Workers** template, which covers Workers scripts, routes, R2 and account settings. Add **Containers: Edit**, and scope it to this account and the `cvp.sh` zone, which the custom domain needs.
+2. **Store it** in the `cloudflare` environment. That environment already exists: only `main` can deploy from it, and each deploy needs a required reviewer (you) to approve it. To recreate it:
+
+   ```sh
+   gh api -X PUT repos/vanpelt/sparky/environments/cloudflare --input - <<<'{
+     "reviewers": [{"type": "User", "id": 17}],
+     "deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}}'
+   gh api -X POST repos/vanpelt/sparky/environments/cloudflare/deployment-branch-policies -f name=main -f type=branch
+   gh secret set CLOUDFLARE_API_TOKEN --env cloudflare -R vanpelt/sparky        # paste the token
+   gh secret set CLOUDFLARE_ACCOUNT_ID --env cloudflare -R vanpelt/sparky --body <account id>
+   ```
+
+**Why an outside contributor can't trigger a deploy.** Several things would each have to give:
+
+- **The deploy job only runs for pushes to `main`.** Only you can push or merge there.
+- **Pull requests never get the secrets.** A fork's PR runs the workflow from its own branch, so it could edit the `if:`. But GitHub withholds secrets from fork PRs, and the environment's branch rule rejects any ref but `main`.
+- **Every deploy waits for your approval,** which also covers a mistaken merge.
+- **First-time contributors' PR workflows wait for approval** (the repository's current fork setting). The `check` job runs with no secrets either way. "Require approval for all outside collaborators" would gate every outside PR, not just first-timers.
+
+Manual `pnpm run deploy` keeps working; the workflow's `concurrency` group only serializes CI deploys.
 
 ## Trade-offs
 
 - **Cold starts.** The container stops 15 minutes after the last request (`IDLE_MS` in `cloud/worker.ts`). The next request waits a few seconds while it boots and restores the database. An open, unlocked tab long-polls for pairings, so it keeps the container warm.
 - **Why not Litestream?** It ships WAL frames to S3 every second. That's also asynchronous, so the window for losing data is about the same. It would also need R2 S3 credentials and Internet access inside the container. The database is a few hundred KB of metadata, so a whole-file snapshot per change costs about the same, and it goes through the binding. If the database grows into the tens of MB, or point-in-time restore matters, switch to Litestream with a bucket-scoped R2 token.
-- **Rollouts.** A deploy restarts the Durable Object, but the old container keeps running. The first request afterwards notices the outdated image and sends `SIGTERM`, so the server uploads its final snapshot. Only after it exits does the new container start and restore that snapshot, so the two never overlap. That request waits a few seconds.
+- **Rollouts.** A new Worker version reaches the Durable Object within a minute or two of a deploy, so requests in that window still go to the old version. When the object restarts, the old container keeps running. The first request afterwards notices the outdated image (it logs both image names) and sends `SIGTERM`, so the server uploads its final snapshot. Only after it exits does the new container start and restore that snapshot, so the two never overlap. That request waits a few seconds.
 - **Why not Workers WebAssembly?** The pure-Go SQLite driver doesn't build for Wasm. The rest of the server (webauthn, HPKE, net/http) builds to about 15 MB, 4 MB gzipped. A port would run the Go code inside the Durable Object, with its built-in SQLite storage and the R2 binding. It's feasible, but it needs a JS↔Go bridge, a second storage backend, and streaming large items through JS under the 128 MB memory cap.

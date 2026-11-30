@@ -14,6 +14,8 @@ on:
 
 permissions:
   contents: write # create the release
+  id-token: write # sign attestations with this workflow's identity (Sigstore)
+  attestations: write # record them on GitHub
 
 concurrency:
   group: prfect-release-${{ github.ref }}
@@ -56,6 +58,9 @@ jobs:
           security set-keychain-settings -lut 3600 "$kc"
           security unlock-keychain -p "$kcpw" "$kc"
           security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          # the Developer ID G2 intermediate, in case the runner image lacks it
+          curl -fsSL https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "$RUNNER_TEMP/g2.cer"
+          security import "$RUNNER_TEMP/g2.cer" -k "$kc" > /dev/null || true
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kcpw" "$kc" > /dev/null
           security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
           rm "$RUNNER_TEMP/cert.p12"
@@ -87,6 +92,18 @@ jobs:
         run: |
           codesign -dv --verbose=2 dist/macos/prfect 2>&1 | grep -E "Authority|TeamIdentifier|flags"
           spctl --assess --type install --verbose dist/macos/prfect || true # CLI binaries assess as "install"; informational
+
+      # Build provenance for every archive: a Sigstore-signed statement that
+      # this workflow, at this tag, built these exact bytes. Logged publicly in
+      # Rekor. install.sh and `prfect upgrade` check it with
+      # `gh attestation verify` when gh is installed.
+      - name: Attest build provenance
+        if: startsWith(github.ref, 'refs/tags/prfect-v')
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            tools/prfect/dist/*.zip
+            tools/prfect/dist/*.tar.gz
 
       - uses: actions/upload-artifact@v7
         with:

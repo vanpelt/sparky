@@ -7,3 +7,4 @@
 !web/**
 web/vendor/sqlite/node_modules
 *_test.go
+!install.sh

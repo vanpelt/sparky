@@ -13,7 +13,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -25,6 +24,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/spf13/cobra"
 )
 
 // CLI <-> browser pairing: `prfect download` decrypts files without ever holding
@@ -280,149 +281,162 @@ type pairMsg struct {
 	IDs    []int64 `json:"ids,omitempty"`
 }
 
-func downloadCmd(args []string) {
-	fs := flag.NewFlagSet("download", flag.ExitOnError)
-	server := fs.String("server", defaultServer(), "prfect server URL (or $PRFECT_SERVER)")
-	dir := fs.String("dir", ".", "where to write decrypted files")
-	force := fs.Bool("force", false, "overwrite existing files")
-	browser := fs.Bool("browser", true, "open prfect in the default browser if no tab is listening")
-	fs.Parse(args)
-	if fs.NArg() == 0 {
-		usage()
+func downloadCommand() *cobra.Command {
+	c := &cobra.Command{
+		Use:     "download [flags] <id>...",
+		Aliases: []string{"open"},
+		Short:   "Decrypt items from your vault",
+		Long: `Decrypt items through your open prfect tab. The tab decrypts with your
+passkey and hands the files to this trusted device over an encrypted
+channel; the passkey never leaves the browser.
+
+Item ids are the numbers shown in the vault. Folders are restored as folders.`,
+		Example: `prfect download 42
+prfect download --dir ~/Desktop 42 43`,
+		GroupID: "vault",
+		Args:    needArgs("item id"),
 	}
-	var ids []int64
-	for _, a := range fs.Args() {
-		id, err := strconv.ParseInt(strings.TrimPrefix(a, "#"), 10, 64)
-		if err != nil {
-			log.Fatalf("%q is not a blob id (see the numbers in the web vault)", a)
+	f := c.Flags()
+	server := serverFlag(c)
+	dir := f.String("dir", ".", "write files here")
+	force := f.Bool("force", false, "overwrite existing files")
+	browser := f.Bool("browser", true, "open prfect in your browser if no tab is open")
+	c.Run = func(_ *cobra.Command, args []string) {
+		var ids []int64
+		for _, a := range args {
+			id, err := strconv.ParseInt(strings.TrimPrefix(a, "#"), 10, 64)
+			if err != nil {
+				log.Fatalf("%q is not a blob id (see the numbers in the web vault)", a)
+			}
+			ids = append(ids, id)
 		}
-		ids = append(ids, id)
-	}
-	srv := strings.TrimRight(*server, "/")
+		srv := strings.TrimRight(*server, "/")
 
-	// 1. Sign in as this device, then offer a pairing signed by the device key.
-	dev, key, token, err := deviceSession(srv)
-	if err != nil {
-		log.Fatal(err)
-	}
-	c := &pairClient{server: srv, token: token}
-	accountPub, _ := unb64u(dev.AccountPub)
-	acct, err := ecdh.P256().NewPublicKey(accountPub)
-	if err != nil {
-		log.Fatal(err)
-	}
-	priv, _ := ecdh.P256().GenerateKey(rand.Reader)
-	cliPub := priv.PublicKey().Bytes()
-	sig, err := key.Sign(pairCLIMessage(dev.ID, cliPub))
-	if err != nil {
-		log.Fatal(err)
-	}
-	var created struct {
-		ID        string
-		TabOnline bool `json:"tabOnline"`
-	}
-	if err := c.do("POST", "/api/pair", map[string]string{"pub": b64u(cliPub), "sig": b64u(sig)}, &created); err != nil {
-		log.Fatal(err)
-	}
-	c.id = created.ID
-	defer c.do("DELETE", "/api/pair/"+c.id+"/cli", nil, nil)
-	if created.TabOnline {
-		fmt.Fprintln(os.Stderr, "Waiting for your prfect tab to answer…")
-	} else if *browser && launchBrowser(srv+"/") == nil {
-		fmt.Fprintln(os.Stderr, "Opened prfect in your browser: sign in or unlock there to answer.")
-	} else {
-		fmt.Fprintf(os.Stderr, "Open %s in your browser and unlock to answer.\n", srv)
-	}
-
-	// 2. A tab's hello, which only the holder of the account key can produce.
-	w, err := c.next(time.Now().Add(5 * time.Minute))
-	if err != nil {
-		log.Fatal(err)
-	}
-	if w.T == "decline" {
-		log.Fatal("declined in the browser")
-	}
-	tabPub, err := unb64u(w.Pub)
-	if w.T != "hello" || err != nil {
-		log.Fatalf("unexpected first message %q", w.T)
-	}
-	tpk, err := ecdh.P256().NewPublicKey(tabPub)
-	if err != nil {
-		log.Fatal(err)
-	}
-	eph, err := priv.ECDH(tpk)
-	if err != nil {
-		log.Fatal(err)
-	}
-	static, err := priv.ECDH(acct)
-	if err != nil {
-		log.Fatal(err)
-	}
-	keys, err := derivePairKeys(c.id, key.Public(), cliPub, tabPub, accountPub, eph, static)
-	if err != nil {
-		log.Fatal(err)
-	}
-	if mac, _ := unb64u(w.MAC); !hmac.Equal(mac, tabProof(keys)) {
-		log.Fatal("REFUSING: the answer didn't come from a holder of your account key (relay tampering?)")
-	}
-	out, in := newPairCipher(keys.cliToTab, keys.th), newPairCipher(keys.tabToCli, keys.th)
-	send := func(m pairMsg) {
-		if err := c.do("POST", "/api/pair/"+c.id+"/cli", out.seal(m), nil); err != nil {
-			log.Fatal(err)
-		}
-	}
-	defer send(pairMsg{Type: "bye"})
-	fmt.Fprintln(os.Stderr, "connected to your browser over an end-to-end encrypted channel")
-
-	argv := []string{"prfect", "download"}
-	for _, id := range ids {
-		argv = append(argv, strconv.FormatInt(id, 10))
-	}
-	send(pairMsg{Type: "info", Cmd: strings.Join(argv, " "), IDs: ids})
-
-	// 3. One request per blob; each needs the tab's approval.
-	failed := 0
-	for _, id := range ids {
-		send(pairMsg{Type: "open", ID: id})
-		w, err := c.next(time.Now().Add(10 * time.Minute))
+		// 1. Sign in as this device, then offer a pairing signed by the device key.
+		dev, key, token, err := deviceSession(srv)
 		if err != nil {
 			log.Fatal(err)
 		}
-		var reply pairMsg
-		if err := in.open(w, &reply); err != nil {
-			log.Fatal(err)
-		}
-		switch {
-		case reply.Type == "bye":
-			log.Fatal("the browser ended the pairing")
-		case reply.Type == "deny" && reply.ID == id:
-			fmt.Fprintf(os.Stderr, "#%d: denied in the browser%s\n", id, suffix(reply.Reason))
-			failed++
-			continue
-		case reply.Type != "key" || reply.ID != id:
-			log.Fatalf("unexpected reply %q for #%d", reply.Type, reply.ID)
-		}
-		ss, err := unb64u(reply.Secret)
+		c := &pairClient{server: srv, token: token}
+		accountPub, _ := unb64u(dev.AccountPub)
+		acct, err := ecdh.P256().NewPublicKey(accountPub)
 		if err != nil {
 			log.Fatal(err)
 		}
-		path, n, err := c.fetchAndOpen(id, reply.Suite, ss, *dir, *force)
+		priv, _ := ecdh.P256().GenerateKey(rand.Reader)
+		cliPub := priv.PublicKey().Bytes()
+		sig, err := key.Sign(pairCLIMessage(dev.ID, cliPub))
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "#%d: %v\n", id, err)
-			failed++
-			continue
+			log.Fatal(err)
 		}
-		unit := "bytes"
-		if strings.HasSuffix(path, string(os.PathSeparator)) {
-			unit = "files"
+		var created struct {
+			ID        string
+			TabOnline bool `json:"tabOnline"`
 		}
-		fmt.Printf("opened #%d -> %s (%d %s)\n", id, path, n, unit)
+		if err := c.do("POST", "/api/pair", map[string]string{"pub": b64u(cliPub), "sig": b64u(sig)}, &created); err != nil {
+			log.Fatal(err)
+		}
+		c.id = created.ID
+		defer c.do("DELETE", "/api/pair/"+c.id+"/cli", nil, nil)
+		if created.TabOnline {
+			notef("Waiting for your prfect tab to answer…")
+		} else if *browser && launchBrowser(srv+"/") == nil {
+			notef("Opened prfect in your browser: sign in or unlock it to answer.")
+		} else {
+			notef("Open %s in your browser and unlock it to answer.", srv)
+		}
+
+		// 2. A tab's hello, which only the holder of the account key can produce.
+		w, err := c.next(time.Now().Add(5 * time.Minute))
+		if err != nil {
+			log.Fatal(err)
+		}
+		if w.T == "decline" {
+			log.Fatal("declined in the browser")
+		}
+		tabPub, err := unb64u(w.Pub)
+		if w.T != "hello" || err != nil {
+			log.Fatalf("unexpected first message %q", w.T)
+		}
+		tpk, err := ecdh.P256().NewPublicKey(tabPub)
+		if err != nil {
+			log.Fatal(err)
+		}
+		eph, err := priv.ECDH(tpk)
+		if err != nil {
+			log.Fatal(err)
+		}
+		static, err := priv.ECDH(acct)
+		if err != nil {
+			log.Fatal(err)
+		}
+		keys, err := derivePairKeys(c.id, key.Public(), cliPub, tabPub, accountPub, eph, static)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if mac, _ := unb64u(w.MAC); !hmac.Equal(mac, tabProof(keys)) {
+			log.Fatal("REFUSING: the answer didn't come from a holder of your account key (relay tampering?)")
+		}
+		out, in := newPairCipher(keys.cliToTab, keys.th), newPairCipher(keys.tabToCli, keys.th)
+		send := func(m pairMsg) {
+			if err := c.do("POST", "/api/pair/"+c.id+"/cli", out.seal(m), nil); err != nil {
+				log.Fatal(err)
+			}
+		}
+		defer send(pairMsg{Type: "bye"})
+		notef("%s", dimStyle.Render("connected to your browser over an end-to-end encrypted channel"))
+
+		argv := []string{"prfect", "download"}
+		for _, id := range ids {
+			argv = append(argv, strconv.FormatInt(id, 10))
+		}
+		send(pairMsg{Type: "info", Cmd: strings.Join(argv, " "), IDs: ids})
+
+		// 3. One request per blob; each needs the tab's approval.
+		failed := 0
+		for _, id := range ids {
+			send(pairMsg{Type: "open", ID: id})
+			w, err := c.next(time.Now().Add(10 * time.Minute))
+			if err != nil {
+				log.Fatal(err)
+			}
+			var reply pairMsg
+			if err := in.open(w, &reply); err != nil {
+				log.Fatal(err)
+			}
+			switch {
+			case reply.Type == "bye":
+				log.Fatal("the browser ended the pairing")
+			case reply.Type == "deny" && reply.ID == id:
+				warnf("#%d: denied in the browser%s", id, suffix(reply.Reason))
+				failed++
+				continue
+			case reply.Type != "key" || reply.ID != id:
+				log.Fatalf("unexpected reply %q for #%d", reply.Type, reply.ID)
+			}
+			ss, err := unb64u(reply.Secret)
+			if err != nil {
+				log.Fatal(err)
+			}
+			path, n, err := c.fetchAndOpen(id, reply.Suite, ss, *dir, *force)
+			if err != nil {
+				warnf("#%d: %v", id, err)
+				failed++
+				continue
+			}
+			unit := "bytes"
+			if strings.HasSuffix(path, string(os.PathSeparator)) {
+				unit = "files"
+			}
+			okf("opened #%d → %s %s", id, path, dimStyle.Render(fmt.Sprintf("(%d %s)", n, unit)))
+		}
+		if failed > 0 {
+			send(pairMsg{Type: "bye"})
+			c.do("DELETE", "/api/pair/"+c.id+"/cli", nil, nil)
+			os.Exit(1)
+		}
 	}
-	if failed > 0 {
-		send(pairMsg{Type: "bye"})
-		c.do("DELETE", "/api/pair/"+c.id+"/cli", nil, nil)
-		os.Exit(1)
-	}
+	return c
 }
 
 func suffix(reason string) string {

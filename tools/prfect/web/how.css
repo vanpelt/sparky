@@ -75,11 +75,11 @@ tr:last-child td { border-bottom: none; }
 /* PRF playground */
 .play { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 20px 22px; margin: 22px 0; }
 .play .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-.play input { font: inherit; font-family: ui-monospace, monospace; font-size: 14px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); flex: 1; min-width: 200px; }
-.play button { font: inherit; font-size: 14px; font-weight: 600; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; }
+.play input { font: inherit; font-family: ui-monospace, monospace; font-size: 14px; height: 38px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); flex: 1; min-width: 200px; }
+.play button { font: inherit; font-size: 14px; font-weight: 600; height: 38px; padding: 0 14px; line-height: 1; border-radius: 8px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; }
 .play button.ghost { background: transparent; color: var(--accent); }
 .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
-.seg button { border: none; border-radius: 0; background: transparent; color: var(--muted); }
+.seg button { height: 36px; border: none; border-radius: 0; /* + the group's 1px border = 38px */ background: transparent; color: var(--muted); }
 .seg button.on { background: var(--accent); color: #fff; }
 .out { font-family: ui-monospace, monospace; font-size: 13.5px; word-break: break-all; background: var(--code); padding: 12px 14px; border-radius: 8px; margin: 14px 0 6px; min-height: 46px; color: var(--accent); }
 .hist { list-style: none; padding: 0; margin: 10px 0 0; font-family: ui-monospace, monospace; font-size: 12.5px; }
@@ -93,8 +93,15 @@ footer { color: var(--muted); font-size: 13.5px; border-top: 1px solid var(--lin
 text.cap.ok { fill: var(--ok); }
 text.fs12 { font-size: 12px; }
 
-/* The disclaimer: not a decoration, so it is never hidden. */
-.disclaimer { margin: 0; padding: 10px 16px; background: color-mix(in srgb, var(--warn) 18%, var(--bg));
-  border-bottom: 1px solid color-mix(in srgb, var(--warn) 45%, transparent); font-size: 13.5px; line-height: 1.45; text-align: center; }
+/* The disclaimer: not a decoration, so it is never hidden. A footer that
+   sticks to the bottom of the window; the body is a column so it also sits at
+   the bottom of short pages. */
+body { min-height: 100vh; display: flex; flex-direction: column; }
+body > main { flex: 1 0 auto; width: 100%; }
+.disclaimer { position: sticky; bottom: 0; z-index: 5; margin: 0; padding: 8px 16px;
+  background: color-mix(in srgb, var(--warn) 14%, var(--bg));
+  border-top: 1px solid color-mix(in srgb, var(--warn) 40%, transparent);
+  font-size: 12.5px; line-height: 1.45; text-align: center; color: var(--muted);
+  backdrop-filter: blur(6px); }
 .disclaimer strong { color: var(--warn); }
-.disclaimer a { color: inherit; font-weight: 600; }
+.disclaimer a { color: var(--ink); font-weight: 600; }
