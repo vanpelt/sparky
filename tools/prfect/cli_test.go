@@ -11,6 +11,10 @@ func TestNormalizeFlags(t *testing.T) {
 	if got := normalizeFlags(in); !slices.Equal(got, want) {
 		t.Fatalf("normalizeFlags\n got %q\nwant %q", got, want)
 	}
+	run := []string{"run", "--cred", "3", "curl", "-fsSL", "https://x"}
+	if got := normalizeFlags(run); !slices.Equal(got, run) {
+		t.Fatalf("normalizeFlags rewrote the command run runs: %q", got)
+	}
 }
 
 func TestEveryCommandHasHelp(t *testing.T) {

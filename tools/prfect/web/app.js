@@ -286,6 +286,11 @@ async function sealItem(item) {
     const name = `${item.title.replace(/[\/:]/g, "-")}.sqlite`;
     return { title: item.title, content: item.bytes, meta: { name, type: SQLITE_TYPE, size: item.bytes.length, kind: "database", source: "browser", modified: Math.floor(Date.now() / 1000) }, label: { title: item.title, kind: "database" }, pub };
   }
+  if (item.kind === "cred") {
+    const content = new TextEncoder().encode(JSON.stringify(item.cred));
+    const meta = { name: item.title, type: CRED_TYPE, size: content.length, kind: "credential", source: "browser", modified: Math.floor(Date.now() / 1000) };
+    return { title: item.title, content, meta, label: { title: item.title, kind: "credential" }, pub };
+  }
   if (item.kind === "folder") {
     const files = [];
     for (const f of item.files) files.push({ path: f.path, data: new Uint8Array(await f.file.arrayBuffer()), mtime: f.file.lastModified / 1000 });
@@ -366,6 +371,7 @@ async function openBlob(b) {
   state.openId = b.id;
   const pv = $("#preview");
   if (meta.kind === "database") return openDatabase(b, meta, content, title, version);
+  if (meta.kind === "credential") return openCredential(b, content, title);
   if (meta.kind === "folder") {
     const files = await readTarAny(content);
     const total = files.reduce((n, f) => n + f.data.length, 0);
@@ -406,6 +412,93 @@ function closePreview() {
   for (const u of state.openUrls) URL.revokeObjectURL(u);
   state.openUrls = [];
   state.openId = null;
+}
+
+// ---- credentials: secrets `prfect run` adds to requests (run.go) ----
+
+const CRED_TYPE = "application/vnd.prfect.credential+json";
+const HOST_RE = /^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:[0-9]{1,5})?$/;
+const ENV_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const CRED_PRESETS = {
+  GitHub: { hosts: "api.github.com, github.com, uploads.github.com", env: "GH_TOKEN" },
+  OpenAI: { hosts: "api.openai.com", env: "OPENAI_API_KEY" },
+  Anthropic: { hosts: "api.anthropic.com", env: "ANTHROPIC_API_KEY" },
+};
+
+/** The same checks as parseCredential in run.go, so mistakes show up here. */
+function checkCredential(c) {
+  if (!c.secret) throw new Error("Paste the secret");
+  if (/[\r\n\0]/.test(c.secret)) throw new Error("The secret can't contain line breaks");
+  if (!c.hosts.length) throw new Error("Add at least one host the secret may be sent to");
+  for (const host of c.hosts) {
+    if (!HOST_RE.test(host) || /^[0-9.]+(:\d+)?$/.test(host)) throw new Error(`“${host}” isn't a host name: no https://, path or IP address`);
+  }
+  if (c.env && !ENV_RE.test(c.env)) throw new Error(`“${c.env}” isn't a variable name`);
+  if (c.header && !/^[A-Za-z0-9-]+:.*\{secret\}/.test(c.header)) throw new Error("A header looks like “Authorization: Bearer {secret}”");
+  if (!c.env && !c.header) throw new Error("Give an env variable, a header, or both");
+  return c;
+}
+
+async function newCredential() {
+  const field = (label, input, hint) => h("label", { class: "field" }, h("span", {}, label), input, hint && h("span", { class: "muted" }, hint));
+  const name = h("input", { placeholder: "e.g. GitHub (work)", maxlength: 120 });
+  const secret = h("input", { type: "password", autocomplete: "off", spellcheck: "false", placeholder: "the API key or token" });
+  const hosts = h("input", { placeholder: "api.example.com, *.example.com", spellcheck: "false" });
+  const env = h("input", { placeholder: "e.g. GH_TOKEN", spellcheck: "false" });
+  const header = h("input", { placeholder: "optional, e.g. Authorization: Bearer {secret}", spellcheck: "false" });
+  const presets = h("div", { class: "row wrap" }, h("span", { class: "muted" }, "Presets:"),
+    ...Object.entries(CRED_PRESETS).map(([k, v]) => h("button", { type: "button", class: "small ghost", onclick: () => {
+      hosts.value = v.hosts; env.value = v.env;
+      if (!name.value) name.value = k;
+    } }, k)));
+  const cred = await modal({
+    title: "New credential",
+    body: [
+      h("p", { class: "muted" }, "Sealed into your vault like any item. ", h("code", {}, "prfect run"), " gives the command a placeholder, and adds the real secret only to HTTPS requests to these hosts."),
+      presets,
+      field("Name", name),
+      field("Secret", secret),
+      field("Hosts", hosts, "Where the secret may go. Nowhere else ever gets it."),
+      field("Env variable", env, "The command reads its key from here; it gets the placeholder."),
+      field("Header", header, "For tools that take no key: added when a request lacks it."),
+    ],
+    actions: [{ label: "Cancel", value: null }, { label: "Seal credential", kind: "", run: async () => {
+      const c = { v: 1, secret: secret.value.trim(), hosts: hosts.value.toLowerCase().split(/[\s,]+/).filter(Boolean) };
+      if (env.value.trim()) c.env = env.value.trim();
+      if (header.value.trim()) c.header = header.value.trim();
+      return { title: name.value.trim() || c.hosts[0] || "Credential", cred: checkCredential(c) };
+    } }],
+    onOpen: () => name.focus(),
+    cancel: null,
+  });
+  if (!cred) return;
+  const item = { kind: "cred", ...cred };
+  await upload([item]);
+  toast(`Sealed. Use it with: prfect run --cred ${item.id} -- <command>`);
+}
+
+function openCredential(b, content, title) {
+  let c;
+  try { c = JSON.parse(dec.decode(content)); } catch { throw new Error(`“${title}” isn't a valid credential`); }
+  const shown = h("code", {}, "•".repeat(Math.min(24, c.secret.length)));
+  let revealed = false;
+  const cmd = h("code", { id: "cred-cmd" }, `prfect run${serverFlag()} --cred ${b.id} -- ${c.env === "GH_TOKEN" ? "gh api user" : "your-command"}`);
+  $("#preview").replaceChildren(
+    h("div", { class: "pv-head" }, h("strong", {}, `🔑 ${title}`), h("span", { class: "muted" }, ` credential #${b.id}`),
+      h("button", { class: "small ghost push", onclick: closePreview }, "Close")),
+    facts([
+      ["Sent only to", c.hosts.join(", ")],
+      c.env && ["Env variable", h("code", {}, c.env), "gets a placeholder"],
+      c.header && ["Header", h("code", {}, c.header)],
+      ["Secret", h("span", {}, shown, " ", h("button", { class: "linkish", onclick: (e) => {
+        revealed = !revealed;
+        shown.textContent = revealed ? c.secret : "•".repeat(Math.min(24, c.secret.length));
+        e.target.textContent = revealed ? "Hide" : "Reveal";
+      } }, "Reveal"))],
+    ]),
+    h("ol", { class: "cmds mt12" }, h("li", {}, h("span", { class: "step" }, "Use"), cmd,
+      h("button", { type: "button", class: "small ghost", "data-copy": "cred-cmd" }, "Copy"))));
+  $("#preview").hidden = false;
 }
 
 // ---- database editor (db.js) ----
@@ -628,9 +721,9 @@ async function renderVault() {
   const list = $("#blobs");
   const rows = await Promise.all(blobs.map(async (b) => {
     const label = await labelOf(b);
-    const icon = !state.priv ? "🔒" : { folder: "📁", database: "🗄️" }[label?.kind] || "📄";
+    const icon = !state.priv ? "🔒" : { folder: "📁", database: "🗄️", credential: "🔑" }[label?.kind] || "📄";
     const title = label?.title || (state.priv ? `#${b.id} (untitled: open it to name it)` : `Sealed item #${b.id}`);
-    const what = label?.kind === "folder" ? `${label.files} file${label.files === 1 ? "" : "s"} · ` : label?.kind === "database" ? `database · v${b.version} · ` : "";
+    const what = label?.kind === "folder" ? `${label.files} file${label.files === 1 ? "" : "s"} · ` : label?.kind === "database" ? `database · v${b.version} · ` : label?.kind === "credential" ? `credential · #${b.id} · ` : "";
     const row = h("li", { class: "item vault" },
       h("span", { class: "icon" }, icon),
       h("div", {},
@@ -841,11 +934,14 @@ async function pairOpen(pair, id) {
   const r = await fetch(`/api/blobs/${id}`);
   if (!r.ok) return deny("no such item");
   const box = new Uint8Array(await r.arrayBuffer());
-  let meta;
-  try { ({ meta } = await C.open(state.priv, state.pub, box)); }
+  let meta, content;
+  try { ({ meta, content } = await C.open(state.priv, state.pub, box)); }
   catch (e) { return deny(e.message); }
   if (box[0] === 1) return deny("it's a legacy v1 item: open it in the browser and upload it again");
-  const req = { id, name: meta.kind === "folder" ? `📁 ${meta.name} (folder, ${meta.files} files)` : meta.name, size: meta.size, status: "asking" };
+  const req = { id, name: meta.kind === "folder" ? `📁 ${meta.name} (folder, ${meta.files} files)` : meta.kind === "credential" ? `🔑 ${meta.name}` : meta.name, size: meta.size, status: "asking" };
+  if (meta.kind === "credential") {
+    try { req.cred = JSON.parse(dec.decode(content)); } catch { return deny("not a valid credential"); }
+  }
   pair.reqs.push(req);
   renderConnections();
   let ok = trustedUntil(pair.device.id) > Date.now();
@@ -865,16 +961,19 @@ function askToOpen(pair, req) {
   const d = pair.device;
   return modal({
     tone: "warn",
-    title: `${d.label} wants to decrypt a file`,
+    title: req.cred ? `${d.label} wants to use a credential` : `${d.label} wants to decrypt a file`,
     body: [
-      h("div", { class: "req" }, h("strong", {}, `#${req.id}`), ` ${req.name} `, h("span", { class: "muted" }, fmtBytes(req.size))),
+      h("div", { class: "req" }, h("strong", {}, `#${req.id}`), ` ${req.name} `, h("span", { class: "muted" }, req.cred ? "credential" : fmtBytes(req.size))),
       facts([
         ["Command", h("code", {}, pair.info?.cmd || "prfect download")],
+        req.cred && ["Sent only to", h("strong", {}, req.cred.hosts.join(", "))],
         ["Device", [d.info.host, d.info.os].filter(Boolean).join(" · "), `trusted since ${new Date(d.createdAt * 1000).toLocaleDateString()}`],
         ["Key", storageChip(d.storage)],
         ["Network", h("span", {}, h("code", {}, pair.ip), " ", netChip(pair.sameIP))],
       ]),
-      h("p", { class: "muted" }, "Allowing sends a secret that opens this one file. Your private key never leaves this tab."),
+      req.cred
+        ? h("p", { class: "muted" }, "Allowing gives prfect on this device the secret, in memory, for this run. The command it runs gets a placeholder; the secret is added only to HTTPS requests to the hosts above.")
+        : h("p", { class: "muted" }, "Allowing sends a secret that opens this one file. Your private key never leaves this tab."),
     ],
     actions: [
       { label: "Deny", value: false },
@@ -1122,6 +1221,10 @@ $("#server-details").addEventListener("toggle", (e) => { if (e.target.open) guar
 const drop = $("#drop");
 $("#file").addEventListener("change", (e) => guard(null, () => upload([...e.target.files].map((file) => ({ kind: "file", file })))));
 $("#btn-newdb").addEventListener("click", (e) => guard(e.target, newDatabase));
+$("#btn-newcred").addEventListener("click", (e) => guard(e.target, () => {
+  if (!state.priv) throw new Error("Unlock first to add a credential");
+  return newCredential();
+}));
 document.addEventListener("keydown", (e) => {
   if (state.dbEdit && e.key === "s" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); guard($("#db-save"), saveDatabase); }
 });

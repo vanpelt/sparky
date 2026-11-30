@@ -187,6 +187,46 @@ console.log("3b. trusted device: prfect login, then prfect download through this
   ok(c3 === 0 && readdirSync(outDir).includes("note (1).txt") && !(await js(`document.querySelector('#modal').open`)), "within the trust window, no prompt at all");
   await waitFor(`document.querySelector('#pair-card').hidden`, "connections close when CLIs exit");
   ok(true, "connections close when the CLI exits");
+
+  console.log("3b2. credentials: prfect run gives the command a placeholder, never the secret");
+  const SECRET = "ghp_e2eSECRETvalue42";
+  const fill = (vals) => js(`(() => { const ins = [...document.querySelectorAll('#modal input')]; ${JSON.stringify(vals)}.forEach((v, i) => { ins[i].value = v; }); })()`);
+  await js(`document.querySelector('#btn-newcred').click()`);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('New credential')`, "credential form");
+  await fill(["GitHub (e2e)", SECRET, "api.github.com", "GH_TOKEN", ""]);
+  await shot("credential-form");
+  await fill(["GitHub (e2e)", SECRET, "https://api.github.com", "GH_TOKEN", ""]);
+  await click("Seal credential");
+  await sleep(300);
+  ok(await js(`document.querySelector('#modal').open && document.querySelector('#toast').textContent.includes("isn't a host name")`), "the form rejects a URL where a host belongs");
+  await fill(["GitHub (e2e)", SECRET, "api.github.com", "GH_TOKEN", ""]);
+  await click("Seal credential");
+  await waitFor(`[...document.querySelectorAll('#blobs .icon')].some(i => i.textContent === '🔑')`, "credential in the vault");
+  const credId = (await js(`document.querySelector('#toast').textContent`)).match(/--cred (\d+)/)[1];
+  ok(true, `credential sealed as #${credId}`);
+  await openItem("GitHub (e2e)");
+  await waitFor(`document.querySelector('#preview #cred-cmd')`, "credential preview"); // (not text: e2e.mjs, open before this, contains it)
+  await shot("credential", "#preview");
+  const pv = await js(`document.querySelector('#preview').textContent`);
+  ok(pv.includes("api.github.com") && pv.includes("GH_TOKEN") && !pv.includes(SECRET) && pv.includes(`--cred ${credId}`), "the preview shows hosts and the run command, and hides the secret");
+
+  await js(`Object.keys(localStorage).filter(k => k.startsWith('prfect.trust.')).forEach(k => localStorage.removeItem(k))`); // ask again
+  const r1 = run(["run", "--server", ORIGIN, "--browser=false", "--cred", credId, "--", "sh", "-c",
+    'printf "%s\\n" "$GH_TOKEN"; env | grep -c "$0" || true; case "$HTTPS_PROXY" in http://prfect:*@127.0.0.1:*) echo proxied;; esac; test -s "$SSL_CERT_FILE" && echo ca', SECRET]);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants to use a credential')`, "credential request");
+  const cm = await modalText();
+  ok(cm.includes("api.github.com") && cm.includes(`prfect run --cred ${credId} -- sh -c`), "the request names the hosts the secret may go to, and the command");
+  if (process.env.E2E_SHOTS) writeFileSync(join(process.env.E2E_SHOTS, "credential-request.png"), Buffer.from((await cdp("Page.captureScreenshot", { format: "png" })).data, "base64"));
+  await click("Allow once");
+  ok((await r1.exited) === 0, "prfect run ran the command: " + r1.stderr.trim().split("\n").pop());
+  const lines = r1.stdout.trim().split("\n");
+  ok(lines[0].startsWith("ghp_prfect_placeholder_") && !r1.stdout.includes(SECRET.slice(4)), `the command got a placeholder (${lines[0].slice(0, 28)}…), not the secret`);
+  ok(lines[1] === "0" && lines[2] === "proxied" && lines[3] === "ca", "the secret is nowhere in its environment; HTTPS_PROXY and a CA bundle are set");
+  await openItem("note.txt");
+  const r2 = run(["run", "--server", ORIGIN, "--browser=false", "--cred", "1", "--", "true"]);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('note.txt')`, "non-credential request");
+  await click("Trust "); // back to trusted: the steps below expect no prompts
+  ok((await r2.exited) === 1 && r2.stderr.includes("isn't a credential"), "prfect run refuses an item that isn't a credential");
 }
 
 console.log("3c. folders: one sealed .tar.gz item with an editable title");
@@ -221,7 +261,7 @@ console.log("3c. folders: one sealed .tar.gz item with an editable title");
   // prfect download extracts it (the device is still trusted from 3b: no prompt).
   const dest = join(tmp, "opened-folder");
   mkdirSync(dest);
-  const o = spawn(BIN, ["download", "--server", ORIGIN, "--browser=false", "--dir", dest, "3"], { env });
+  const o = spawn(BIN, ["download", "--server", ORIGIN, "--browser=false", "--dir", dest, out.match(/ as #(\d+)/)[1]], { env });
   let ostd = "";
   o.stdout.on("data", (d) => (ostd += d));
   await new Promise((r) => o.on("exit", r));

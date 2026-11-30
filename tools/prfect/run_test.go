@@ -1,0 +1,254 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+)
+
+const testSecret = "ghp_REALsecretVALUE123"
+
+// echo is the "real" API: it reports what it received, and echoes the
+// Authorization header back the way some APIs do.
+func echoUpstream(t *testing.T) *httptest.Server {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Echo", r.Header.Get("Authorization"))
+		json.NewEncoder(w).Encode(map[string]string{
+			"auth": r.Header.Get("Authorization"), "key": r.Header.Get("X-Api-Key"),
+			"query": r.URL.RawQuery, "path": r.URL.Path, "host": r.Host,
+		})
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+type rig struct {
+	p        *credProxy
+	proxy    *httptest.Server
+	cred     *credential
+	upstream *httptest.Server
+	port     string
+}
+
+// newRig: credential hosts *.example.test resolve to the echo server.
+func newRig(t *testing.T, mod func(*credential)) *rig {
+	up := echoUpstream(t)
+	_, port, _ := net.SplitHostPort(up.Listener.Addr().String())
+	content := map[string]any{"v": 1, "secret": testSecret, "hosts": []string{"api.example.test:" + port}, "env": "GH_TOKEN"}
+	b, _ := json.Marshal(content)
+	cred, err := parseCredential(7, SealMeta{Name: "github", Kind: credentialKind}, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mod != nil {
+		mod(cred)
+	}
+	p, err := newCredProxy([]*credential{cred}, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", up.Listener.Addr().String())
+	}
+	upRoots := up.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	p.dial = dial
+	p.upstream = expiredTransport{&http.Transport{DialContext: dial, TLSClientConfig: &tls.Config{RootCAs: upRoots, ServerName: "example.com"}}}
+	ps := httptest.NewServer(p)
+	t.Cleanup(ps.Close)
+	return &rig{p: p, proxy: ps, cred: cred, upstream: up, port: port}
+}
+
+// client is the command run under the proxy: it trusts the run's CA (and,
+// for tunnelled hosts, the echo server's own certificate).
+func (r *rig) client(password string) *http.Client {
+	pool := x509.NewCertPool()
+	pool.AddCert(r.p.ca.cert)
+	pool.AddCert(r.upstream.Certificate())
+	pu, _ := url.Parse(r.proxy.URL)
+	if password != "" {
+		pu.User = url.UserPassword("prfect", password)
+	}
+	return &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pu), TLSClientConfig: &tls.Config{RootCAs: pool}}}
+}
+
+func (r *rig) get(t *testing.T, c *http.Client, rawURL string, hdr map[string]string) (int, map[string]string, http.Header) {
+	t.Helper()
+	req, _ := http.NewRequest("GET", rawURL, nil)
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", rawURL, err)
+	}
+	defer resp.Body.Close()
+	var out map[string]string
+	b, _ := io.ReadAll(resp.Body)
+	json.Unmarshal(b, &out)
+	if out == nil {
+		out = map[string]string{"body": string(b)}
+	}
+	return resp.StatusCode, out, resp.Header
+}
+
+func TestRunSwapsPlaceholderOnCredentialHost(t *testing.T) {
+	r := newRig(t, nil)
+	c := r.client(r.p.nonce)
+	_, got, hdr := r.get(t, c, "https://api.example.test:"+r.port+"/user?key="+r.cred.placeholder,
+		map[string]string{"Authorization": "token " + r.cred.placeholder})
+	if got["auth"] != "token "+testSecret {
+		t.Fatalf("upstream got Authorization %q, want the real secret", got["auth"])
+	}
+	if got["query"] != "key="+testSecret {
+		t.Fatalf("upstream got query %q", got["query"])
+	}
+	if e := hdr.Get("X-Echo"); strings.Contains(e, testSecret) || !strings.Contains(e, r.cred.placeholder) {
+		t.Fatalf("an echoed secret reached the command: X-Echo %q", e)
+	}
+	if r.p.used["github → api.example.test:"+r.port] != 1 {
+		t.Fatalf("usage not counted: %v", r.p.used)
+	}
+}
+
+func TestRunSwapsInsideBasicAuth(t *testing.T) { // git over https
+	r := newRig(t, nil)
+	req, _ := http.NewRequest("GET", "https://api.example.test:"+r.port+"/repo.git/info/refs", nil)
+	req.SetBasicAuth("x-access-token", r.cred.placeholder)
+	resp, err := r.client(r.p.nonce).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]string
+	json.NewDecoder(resp.Body).Decode(&got)
+	u, pw, _ := parseBasic(got["auth"])
+	if u != "x-access-token" || pw != testSecret {
+		t.Fatalf("upstream got basic %q:%q", u, pw)
+	}
+}
+
+func TestRunAddsHeader(t *testing.T) {
+	r := newRig(t, func(c *credential) { c.Header = "X-Api-Key: {secret}" })
+	_, got, _ := r.get(t, r.client(r.p.nonce), "https://api.example.test:"+r.port+"/", nil)
+	if got["key"] != testSecret {
+		t.Fatalf("header not added: %v", got)
+	}
+}
+
+func TestRunOtherHostsGetNothing(t *testing.T) {
+	r := newRig(t, nil)
+	// Not a credential host: tunnelled, so the client talks TLS to the echo
+	// server itself, and the placeholder arrives unchanged.
+	_, got, _ := r.get(t, r.client(r.p.nonce), "https://example.com:"+r.port+"/",
+		map[string]string{"Authorization": "token " + r.cred.placeholder})
+	if got["auth"] != "token "+r.cred.placeholder {
+		t.Fatalf("a non-credential host got %q", got["auth"])
+	}
+	// Right host, wrong port: also not the credential's.
+	if r.cred.matches("api.example.test:1") || r.cred.matches("api.example.test") {
+		t.Fatal("matched a different port")
+	}
+}
+
+func TestRunProxyNeedsPassword(t *testing.T) {
+	r := newRig(t, nil)
+	for _, pw := range []string{"", "wrong"} {
+		_, err := r.client(pw).Get("https://api.example.test:" + r.port + "/")
+		if err == nil || !strings.Contains(err.Error(), "Proxy Authentication Required") {
+			t.Fatalf("password %q: want 407, got %v", pw, err)
+		}
+	}
+}
+
+func TestRunBaseURLMode(t *testing.T) {
+	r := newRig(t, nil)
+	plain := &http.Client{}
+	base := r.proxy.URL + "/" + r.p.nonce + "/"
+	_, got, _ := r.get(t, plain, base+"api.example.test:"+r.port+"/v1/models", map[string]string{"Authorization": "Bearer " + r.cred.placeholder})
+	if got["auth"] != "Bearer "+testSecret || got["path"] != "/v1/models" {
+		t.Fatalf("base URL mode: %v", got)
+	}
+	if code, _, _ := r.get(t, plain, base+"evil.test/steal", nil); code != http.StatusForbidden {
+		t.Fatalf("base URL mode forwarded to a non-credential host: %d", code)
+	}
+	if code, _, _ := r.get(t, plain, r.proxy.URL+"/wrongnonce/api.example.test:"+r.port+"/", nil); code != http.StatusNotFound {
+		t.Fatalf("wrong nonce: %d", code)
+	}
+}
+
+func TestRunExpires(t *testing.T) {
+	r := newRig(t, nil)
+	r.p.expires = time.Now().Add(-time.Second)
+	code, got, _ := r.get(t, r.client(r.p.nonce), "https://api.example.test:"+r.port+"/",
+		map[string]string{"Authorization": "token " + r.cred.placeholder})
+	if code != http.StatusForbidden || strings.Contains(got["auth"], testSecret) {
+		t.Fatalf("after expiry: %d %v", code, got)
+	}
+}
+
+func TestRunCAIsNameConstrained(t *testing.T) {
+	r := newRig(t, nil)
+	pool := x509.NewCertPool()
+	pool.AddCert(r.p.ca.cert)
+	for host, ok := range map[string]bool{"api.example.test": true, "github.com": false, "example.test.evil.com": false} {
+		leaf, err := r.p.ca.leaf(host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, _ := x509.ParseCertificate(leaf.Certificate[0])
+		_, err = cert.Verify(x509.VerifyOptions{Roots: pool, DNSName: host})
+		if (err == nil) != ok {
+			t.Errorf("%s: verify err = %v, want ok=%v", host, err, ok)
+		}
+	}
+}
+
+func TestParseCredential(t *testing.T) {
+	meta := SealMeta{Name: "x", Kind: credentialKind}
+	good := `{"v":1,"secret":"sk-ant-abc","hosts":["API.anthropic.com"],"env":"ANTHROPIC_API_KEY"}`
+	c, err := parseCredential(1, meta, []byte(good))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Hosts[0] != "api.anthropic.com" || !strings.HasPrefix(c.placeholder, "sk-ant-prfect_placeholder_") {
+		t.Fatalf("parsed %+v", c)
+	}
+	if p := newPlaceholder("abcdef-123"); strings.HasPrefix(p, "abcdef") {
+		t.Fatalf("placeholder copied part of an unknown secret: %s", p)
+	}
+	for name, bad := range map[string]string{
+		"not a credential":   "",
+		"no hosts":           `{"v":1,"secret":"s","env":"K"}`,
+		"scheme in host":     `{"v":1,"secret":"s","hosts":["https://x.com"],"env":"K"}`,
+		"path in host":       `{"v":1,"secret":"s","hosts":["x.com/a"],"env":"K"}`,
+		"ip host":            `{"v":1,"secret":"s","hosts":["10.0.0.1"],"env":"K"}`,
+		"newline":            `{"v":1,"secret":"s\r\nX: y","hosts":["x.com"],"env":"K"}`,
+		"bad env":            `{"v":1,"secret":"s","hosts":["x.com"],"env":"A B"}`,
+		"no env or header":   `{"v":1,"secret":"s","hosts":["x.com"]}`,
+		"header no secret":   `{"v":1,"secret":"s","hosts":["x.com"],"header":"Authorization: Bearer"}`,
+		"host header":        `{"v":1,"secret":"s","hosts":["x.com"],"header":"Host: {secret}"}`,
+		"base url elsewhere": `{"v":1,"secret":"s","hosts":["x.com"],"env":"K","base_url":"https://y.com/v1","base_url_env":"B"}`,
+		"base url http":      `{"v":1,"secret":"s","hosts":["x.com"],"env":"K","base_url":"http://x.com/v1","base_url_env":"B"}`,
+	} {
+		m := meta
+		if name == "not a credential" {
+			m.Kind = "file"
+			bad = good
+		}
+		if _, err := parseCredential(1, m, []byte(bad)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	w := &credential{Hosts: []string{"*.github.com"}}
+	if !w.matches("uploads.github.com") || w.matches("github.com") || w.matches("evilgithub.com") {
+		t.Error("wildcard matching is wrong")
+	}
+}

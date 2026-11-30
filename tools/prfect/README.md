@@ -77,6 +77,12 @@ go run . download 42 43        # writes the files to --dir (default .)
 - **Approval.** For each file, the tab decrypts the box locally and asks in a modal: **Deny**, **Allow once**, or **Trust this device for 15 min**. Trusting means later `prfect download` runs, including new ones, go through without a prompt until the window ends.
 - **What the CLI gets.** On Allow, the tab hands the CLI only that box's HPKE shared secret, and the server lets the pairing download that box once. The CLI runs the rest of the HPKE key schedule itself (`hpkeKeyNonce` in `pair.go`). The secret opens no other box, the private key never leaves the tab, and the plaintext never crosses the server.
 
+**Use an API key without handing it over (prototype).** `prfect run` gives a command a credential from the vault as a placeholder. A proxy on 127.0.0.1 swaps in the real secret, but only on HTTPS requests to the hosts the credential names. Make one with **+ New credential**. See [RUN.md](RUN.md).
+
+```sh
+prfect run --cred 12 -- gh api user
+```
+
 The protocol is documented at the top of `pair.go`. Enrollment and device sign-in are in `devices.go` and `login.go`, and the relay is `relay.go`.
 
 ## Design
@@ -120,6 +126,7 @@ The protocol is documented at the top of `pair.go`. Enrollment and device sign-i
   - `devices.go`: the server side.
 - Pairing:
   - `pair.go`: the CLI side of pairing and remote open.
+  - `run.go`: `prfect run`, the credential proxy and the per-run CA (RUN.md).
   - `relay.go`: the server's relay.
   - `web/pair.js`: the tab side.
 - Hosting: `security.go` (the CSP and other headers; client IP behind a proxy), `backup.go` (the database copy kept in the blob store), `Dockerfile`, and `cloud/` (the Worker, the Durable Object that owns the container, and `cloudflare.config.ts`). Notes in `DEPLOY.md`.
@@ -135,6 +142,7 @@ go test ./...   # RFC 9180 vector (Go + hpke-js), Go ⇄ web/crypto.js interop, 
                 # device enrollment and sign-in, the relay's access rules,
                 # both blob stores (S3 against an in-process gofakes3), HTTP upload/download/delete on S3
 go build -o /tmp/prfect . && node e2e.mjs /tmp/prfect   # E2E_SHOTS=dir also saves the pairing prompt
+PRFECT_TOOLS_TEST=1 go test -run RealTools -v           # curl, python, node and gh through prfect run's proxy (network)
 ```
 
 `e2e.mjs` drives the real UI in headless Chrome with a PRF-capable **virtual authenticator** over CDP. It covers:
@@ -152,6 +160,10 @@ go build -o /tmp/prfect . && node e2e.mjs /tmp/prfect   # E2E_SHOTS=dir also sav
   - Allow once, Deny, and a missing item
   - a second run reconnecting by itself
   - "trust for 15 min" skipping the prompt
+- credentials:
+  - the form rejects a URL where a host belongs
+  - the approval dialog names the hosts
+  - `prfect run` gives the command a placeholder, a proxy and a CA bundle, never the secret
 - remembering who to unlock as after signing out
 
 ## Known gaps (it's a prototype)

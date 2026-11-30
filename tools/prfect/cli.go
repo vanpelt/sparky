@@ -42,7 +42,7 @@ prfect download 42`,
 		&cobra.Group{ID: "host", Title: "Hosting"},
 	)
 	root.AddCommand(
-		loginCommand(), uploadCommand(), downloadCommand(), logoutCommand(),
+		loginCommand(), uploadCommand(), downloadCommand(), runCommand(), logoutCommand(),
 		upgradeCommand(), versionCommand(),
 		serveCommand(), selftestCommand(),
 	)
@@ -100,6 +100,9 @@ func selftestCommand() *cobra.Command {
 // use, by rewriting them to --server. Single letters (-h) are left alone, and
 // so is everything after "--".
 func normalizeFlags(args []string) []string {
+	if len(args) > 0 && args[0] == "run" {
+		return args // new, so no legacy flags; and the command it runs has flags of its own
+	}
 	out := make([]string, 0, len(args))
 	for i, a := range args {
 		if a == "--" {
