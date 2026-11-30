@@ -97,6 +97,7 @@ Design notes and runbooks live in [`docs/`](docs/):
 - [RUN.md](docs/RUN.md): `prfect run`, the credential proxy
 - [DATABASES.md](docs/DATABASES.md): the in-browser SQLite editor, and the sync design
 - [POST-QUANTUM.md](docs/POST-QUANTUM.md): the quantum risk and the upgrade plan
+- [ROTATION.md](docs/ROTATION.md): what rotates and when (PRF salt, account key, re-sealing, tokens), and how pinned devices follow a new key
 - [DEVICE-KEYS.md](docs/DEVICE-KEYS.md): protecting device keys off the Secure Enclave (not built)
 - [SSH.md](docs/SSH.md): Secure Enclave SSH keys (not built)
 
@@ -128,7 +129,7 @@ Design notes and runbooks live in [`docs/`](docs/):
   - Each item's **title** is its own small sealed box (`blobs.label`). The vault lists titles as soon as you unlock, and renaming replaces only that box. Anyone with the public key can set a title at upload (`upload -title`), but only the vault holder can read one.
   - Limit: the server could swap labels between items (cosmetic, not a leak). Binding a label to its item is future work.
 - **Databases.** A SQLite file in the vault opens in an in-browser editor running SQLite's official WebAssembly build, in memory only. You get a table grid and a SQL console. **Save** re-seals the whole file as a new version, and `If-Match` stops two tabs from silently overwriting each other. See [DATABASES.md](docs/DATABASES.md) for this (Stage 1) and the encrypted sync design (Stages 2–3).
-- **Versioned everything.** HKDF info strings (`prfect/v1/…`), the PRF salt and the box format all carry `v1`, so they can be rotated. To rotate the PRF salt, evaluate `first` (old) and `second` (new) in one ceremony and re-wrap.
+- **Versioned everything.** HKDF info strings (`prfect/v1/…`), the PRF salt and the box format all carry `v1`, so they can be rotated. The PRF salt is on v2: a passkey still on v1 evaluates both salts (`first` new, `second` old) in one ceremony and re-wraps its slot. **Rotate now** (and a yearly automatic rotation) replaces the account key, devices and tokens follow it, and **Re-seal** moves old items to it: see [ROTATION.md](docs/ROTATION.md).
 
 ## Files
 
@@ -198,4 +199,3 @@ PRFECT_TOOLS_TEST=1 go test -run 'RealTools|InDocker' -v   # curl, python, node,
 - **Next steps:**
   - a Swift ingest agent whose Secure Enclave key (`SecureEnclave.P256.KeyAgreement`) gets its own slot
   - per-object data keys, so items can be shared by wrapping a key to another account's public key
-  - PRF salt rotation in the UI

@@ -454,11 +454,15 @@
     <tr><td>A passkey (add / remove)</td><td>One ceremony, one 40-byte slot</td><td><span class="pill ok">built</span></td></tr>
     <tr><td>Recovery code</td><td>Re-wrap one slot</td><td><span class="pill ok">built</span></td></tr>
     <tr><td>A trusted device's key</td><td>Remove the device, then <code>prfect login</code> again</td><td><span class="pill ok">built</span></td></tr>
-    <tr><td>PRF salt</td><td>Evaluate old and new salts in one ceremony (<code>first</code>/<code>second</code>) and re-wrap. Each passkey upgrades the next time it's used.</td><td><span class="pill warn">planned</span></td></tr>
-    <tr><td>Account key pair</td><td>New key pair. Old private keys stay in the keyring under the AMK, so old boxes still open. Boxes keep their format: the tab tries the box's suite's keys, newest first. Uploaders and trusted devices follow a rotation statement signed by the old key.</td><td><span class="pill warn">keyring built, rotation planned</span></td></tr>
-    <tr><td>Re-encrypting old data</td><td>With per-file keys (below), re-wrap each small key instead of re-encrypting gigabytes</td><td><span class="pill warn">planned</span></td></tr>
+    <tr><td>PRF salt</td><td>Sign-in evaluates the new and old salts in one ceremony (<code>first</code>/<code>second</code>) and re-wraps that passkey's slot. No extra prompt. It only matters if a PRF output ever leaked.</td><td><span class="pill ok">built</span></td></tr>
+    <tr><td>Account key pair</td><td><strong>Rotate now</strong>, or automatically at the first unlock after a year. Old keys stay in the keyring, retired, so old boxes still open. Devices and upload tokens follow a statement MAC'd with a hand-off key only your vault can make.</td><td><span class="pill ok">built</span></td></tr>
+    <tr><td>Re-encrypting old data</td><td><strong>Re-seal N older items</strong>: open each with its retired key, seal it to the active key of the same suite, in the background. With per-file keys (below), this would re-wrap a small key instead.</td><td><span class="pill ok">built</span></td></tr>
+    <tr><td>Upload tokens</td><td>Never expire by default (cron jobs), with an optional expiry. The vault shows each token's age and last use.</td><td><span class="pill ok">built</span></td></tr>
   </tbody>
 </table>
+
+<h3 id="rotation">How a pinned device follows a new key</h3>
+<p>Devices and upload tokens <em>pin</em> the account key, so a dishonest server can't slip in its own. When you rotate, the tab writes a statement, "old key → new key", and MACs it once for each device and token. It uses a hand-off key derived from your master key, so the server can't make one. A device got its hand-off key over the encrypted pairing channel, and a token carries it after a dot. Either way it never reaches the server. The CLI checks the chain of statements from its pin to the server's key and re-pins. A forged statement fails the check. It's an HMAC, not a signature, so a future quantum computer can't forge one either. A device that has no hand-off key yet confirms the new key once through your unlocked tab, which answers with the old key it pinned. Re-sealing replaces the stored copies, but it can't recall copies someone already took. The details are in <a href="https://github.com/vanpelt/sparky/blob/main/tools/prfect/docs/ROTATION.md"><code>ROTATION.md</code></a>.</p>
 
 <h3>Sharing with another prfect user</h3>
 <p>Every account already has a public key, so sharing comes down to encrypting each file under its own random key and sealing that small key once per reader:</p>

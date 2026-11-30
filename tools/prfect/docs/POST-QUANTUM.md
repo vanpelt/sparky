@@ -74,7 +74,7 @@ Go also has `MLKEM768P256`, which would keep the curve the Secure Enclave uses. 
    - `kid` counts up from 1 per account. At most one key per suite is active (`retired_at IS NULL`); retired keys are kept to open old boxes.
    - Accounts from before the keyring got their key as kid 1. `users.account_pub` and `wrapped_priv` remain, as a mirror of the default suite's active key, for older code paths.
    - Boxes carry no key id. A reader tries the box's suite's keys, active first and then retired, newest first (`openAny` in `crypto.js`, `openKeyring` in `seal.go`). A wrong key fails AEAD authentication at once, and there are only a few keys, so the format didn't change.
-   - The same table is what ordinary key rotation needs. Rotation itself (a UI that makes and posts the new key) is not built yet.
+   - The same table is what ordinary key rotation uses: see [ROTATION.md](ROTATION.md).
 6. **Upgrade flow.** On the next unlock of an account still on suite 2:
    - the browser generates the X-Wing key, wraps it under the AMK, and posts it
    - `POST /api/account/keys` with `{suite: 3, pub, wrappedPriv, makeDefault: true}` adds it and makes suite 3 the default. The suite 2 key stays active, so uploaders that only know suite 2 keep working until they update.
