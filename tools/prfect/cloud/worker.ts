@@ -69,7 +69,9 @@ export class R2Gateway extends WorkerEntrypoint<Env> {
 
 /** Owns the one container: starts it on demand and forwards requests to it. */
 export class Prfect extends DurableObject<Env> {
+  private ready = false; // checked image, intercept and health since this object started
   private starting?: Promise<void>;
+  private watching = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -78,8 +80,10 @@ export class Prfect extends DurableObject<Env> {
   }
 
   async fetch(request: Request): Promise<Response> {
-    this.starting ??= this.start().finally(() => (this.starting = undefined));
-    await this.starting;
+    if (!this.ready) {
+      this.starting ??= this.start().finally(() => (this.starting = undefined));
+      await this.starting;
+    }
     const url = new URL(request.url);
     url.protocol = "http:";
     url.host = "container";
@@ -92,8 +96,30 @@ export class Prfect extends DurableObject<Env> {
     await c.setInactivityTimeout(IDLE_MS);
   }
 
+  private watch() {
+    if (this.watching) return;
+    this.watching = true;
+    this.ctx.waitUntil(this.ctx.container!.monitor()
+      .then(() => console.log("container exited"), (e) => console.error("container failed:", e))
+      .finally(() => { this.watching = false; this.ready = false; }));
+  }
+
   private async start() {
     const c = this.ctx.container!;
+    // A deploy restarts this object but leaves the old container running. If
+    // it runs an older image, stop it gracefully first: SIGTERM makes the
+    // server upload its final database snapshot, and only then does the new
+    // container start and restore it, so the two never overlap.
+    if (c.running) {
+      const info = await c.inspect();
+      if (info?.image && info.image !== c.images.base) {
+        console.log(`new image: replacing ${info.image}`);
+        const exited = c.monitor().catch(() => {});
+        c.signal(15);
+        await Promise.race([exited, scheduler.wait(20_000)]);
+        if (c.running) await c.destroy("replaced by a new image");
+      }
+    }
     if (!c.running) {
       await c.interceptOutboundHttp("r2.internal", this.ctx.exports.R2Gateway({}));
       c.start({
@@ -104,15 +130,18 @@ export class Prfect extends DurableObject<Env> {
           "-blobs", "http://r2.internal", "-backup-db", "-client-ip-header", "X-Prfect-Client-IP",
           "-rp-id", HOST, "-origin", `https://${HOST}`],
       });
-      this.ctx.waitUntil(c.monitor().then(() => console.log("container exited"), (e) => console.error("container failed:", e)));
     }
+    this.watch();
     await this.configure();
     const port = c.getTcpPort(PORT);
     for (let i = 0; i < 150; i++) {
       try {
         const r = await port.fetch("http://container/healthz", { signal: AbortSignal.timeout(1000) });
         await r.body?.cancel();
-        if (r.ok) return;
+        if (r.ok) {
+          this.ready = true;
+          return;
+        }
       } catch {
         // not listening yet
       }

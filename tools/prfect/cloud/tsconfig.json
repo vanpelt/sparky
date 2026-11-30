@@ -9,5 +9,5 @@
     "lib": ["es2024"],
     "types": []
   },
-  "include": ["*.ts", ".cloudflare/types/**/*.d.ts"]
+  "include": ["worker.ts", ".cloudflare/types/**/*.d.ts"]
 }
