@@ -5,15 +5,99 @@ import (
 	"crypto/ecdh"
 	"crypto/hpke"
 	"crypto/rand"
+	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"path/filepath"
 	"testing"
 )
+
+// The browser side of the keyring: web/crypto.js unmodified, under Node.
+// argv: a Go-sealed box, its key's pkcs8 and its public key.
+const keyringJS = `
+import * as C from "./web/crypto.js";
+const e = C.b64u.encode;
+const acct = await C.newAccount();          // kid 1, retired below
+const k2 = await C.newAccountKey(acct.amk); // kid 2, the default
+const junk = crypto.getRandomValues(new Uint8Array(64));
+const keys = [
+  { kid: 3, suite: 99, pub: e(junk.slice(0, 32)), wrappedPriv: e(junk), retired: null }, // a suite this build can't open
+  { kid: 1, suite: 2, pub: e(acct.pub), wrappedPriv: e(acct.wrappedPriv), retired: 1700000000 },
+  { kid: 2, suite: 2, pub: e(k2.pub), wrappedPriv: e(k2.wrappedPriv), retired: null },
+];
+const warns = [];
+console.warn = (m) => warns.push(m);
+const ring = await C.openKeyring(acct.amk, keys, k2.pub);
+const old = await C.seal(acct.pub, { name: "old.txt" }, new TextEncoder().encode("before rotation"));
+const got = await C.openAny(ring, old);
+const fresh = await C.openAny(ring, await C.seal(k2.pub, { name: "new.txt" }, new Uint8Array()));
+const label = await C.openLabelAny(ring, await C.sealLabel(acct.pub, { title: "old title" }));
+const s1 = await C.boxSecret(got.key.priv, got.key.pub, old);
+const s2 = await C.boxSecret(ring[0].priv, ring[0].pub, old); // the wrong key: a different secret, no error
+let wrongOpened = true;
+try { await C.openAny(ring.filter((k) => k.kid === 2), old); } catch { wrongOpened = false; }
+let defaultMustOpen = false;
+try { await C.openKeyring(acct.amk, keys, junk.slice(0, 32)); } catch { defaultMustOpen = true; }
+const [goBox, pkcs8, goPub] = process.argv.slice(1).map(C.b64u.decode);
+const priv = await crypto.subtle.importKey("pkcs8", pkcs8, { name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+const goRing = C.keyOrder([{ kid: 1, suite: 2, pub: goPub, priv, retired: 5 }, ...ring]);
+const fromGo = await C.openAny(goRing, goBox);
+console.log(JSON.stringify({
+  order: ring.map((k) => k.kid), warned: warns.length === 1 && warns[0].includes("key 3"),
+  oldKid: got.key.kid, oldText: new TextDecoder().decode(got.content), freshKid: fresh.key.kid, label: label.title,
+  secretsDiffer: e(s1.secret) !== e(s2.secret), wrongOpened, defaultMustOpen,
+  goOrder: goRing.map((k) => k.kid), fromGo: fromGo.meta.name,
+}));
+`
+
+func TestBrowserKeyring(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	priv, pub := p256()
+	pkcs8, _ := x509.MarshalPKCS8PrivateKey(priv)
+	box, _ := seal(boxSuites[2], pub, SealMeta{Name: "go-retired.txt"}, []byte("x"))
+	enc := base64.RawURLEncoding.EncodeToString
+	out, err := exec.Command("node", "--input-type=module", "-e", keyringJS, enc(box), enc(pkcs8), enc(pub)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node: %v\n%s", err, out)
+	}
+	var r struct {
+		Order           []int64 `json:"order"`
+		Warned          bool    `json:"warned"`
+		OldKid          int64   `json:"oldKid"`
+		OldText         string  `json:"oldText"`
+		FreshKid        int64   `json:"freshKid"`
+		Label           string  `json:"label"`
+		SecretsDiffer   bool    `json:"secretsDiffer"`
+		WrongOpened     bool    `json:"wrongOpened"`
+		DefaultMustOpen bool    `json:"defaultMustOpen"`
+		GoOrder         []int64 `json:"goOrder"`
+		FromGo          string  `json:"fromGo"`
+	}
+	if err := json.Unmarshal(out, &r); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if ints(r.Order) != "[2,1]" || !r.Warned {
+		t.Fatalf("openKeyring: order %v, warned %v", r.Order, r.Warned)
+	}
+	if r.OldKid != 1 || r.OldText != "before rotation" || r.FreshKid != 2 || r.Label != "old title" {
+		t.Fatalf("openAny: %+v", r)
+	}
+	if !r.SecretsDiffer || r.WrongOpened || !r.DefaultMustOpen {
+		t.Fatalf("wrong-key checks: %+v", r)
+	}
+	if ints(r.GoOrder) != "[2,1,1]" || r.FromGo != "go-retired.txt" {
+		t.Fatalf("Go box to a retired key: %+v", r)
+	}
+}
+
+func ints(v []int64) string { b, _ := json.Marshal(v); return string(b) }
 
 // testSuite stands in for a second suite (post-quantum suite 3 will be the
 // real one): DHKEM(X25519), registered only for the length of a test.

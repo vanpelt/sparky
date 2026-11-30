@@ -98,12 +98,22 @@ const PRIV_AAD = enc.encode("prfect/v1/account-priv");
 
 export async function newAccount() {
   const amk = await subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+  return { amk, ...(await newAccountKey(amk)) };
+}
+
+/**
+ * A new account key pair for the keyring, its private half wrapped under the
+ * AMK: { suite, pub, wrappedPriv, privateKey }. POST suite, pub and
+ * wrappedPriv to /api/account/keys to add it.
+ */
+export async function newAccountKey(amk, suiteId = DEFAULT_SUITE) {
+  if (suiteId !== 2) throw new Error(`no private-key format for suite ${suiteId} yet`);
   const kp = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
   const pub = new Uint8Array(await subtle.exportKey("raw", kp.publicKey));
   const pkcs8 = await subtle.exportKey("pkcs8", kp.privateKey);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const wrappedPriv = concat(iv, await subtle.encrypt({ name: "AES-GCM", iv, additionalData: PRIV_AAD }, amk, pkcs8));
-  return { suite: DEFAULT_SUITE, amk, pub, wrappedPriv, privateKey: await importPriv(pkcs8) };
+  return { suite: suiteId, pub, wrappedPriv, privateKey: await importPriv(pkcs8) };
 }
 
 /**
@@ -125,8 +135,9 @@ export async function fingerprint(pub) {
 }
 
 // ---- sealed boxes: RFC 9180 HPKE, must match boxSuites in seal.go ----
-// suite id (1 byte) || enc || ct. Each account records its suite (account.suite);
-// seal with that one, and open whatever the first byte says. A new suite (the
+// suite id (1 byte) || enc || ct. Each account has a default suite
+// (account.suite); seal with that one, and open with the keyring key of
+// whatever suite the first byte says (openAny). A new suite (the
 // post-quantum one in docs/POST-QUANTUM.md) is a new entry here, not a format change.
 
 export const SUITES = {
@@ -171,6 +182,64 @@ export async function open(privateKey, recipientPub, box) {
     { recipientKey: { privateKey, publicKey }, enc: box.slice(1, 1 + s.encLen), info: s.info }, box.slice(1 + s.encLen)));
   const n = new DataView(pt.buffer).getUint32(0);
   return { meta: JSON.parse(dec.decode(pt.slice(4, 4 + n))), content: pt.slice(4 + n) };
+}
+
+// ---- keyring: every key pair the account has had (account_keys in store.go) ----
+// A box names its suite but not its key: there are only a handful of keys, a
+// wrong one fails AEAD authentication at once, and so the box format stays as
+// it is. A ring entry is { kid, suite, pub, priv, retired }, priv
+// non-extractable.
+
+const sameBytes = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+/** Keys in the order a reader tries them: active first, then retired, newest (highest kid) first. */
+export const keyOrder = (ring) => [...ring].sort((a, b) => (!!a.retired - !!b.retired) || b.kid - a.kid);
+
+/**
+ * Open each keyring private key with the AMK. keys is account.keys from the
+ * API (pub and wrappedPriv base64url). A key that won't open, say for a suite
+ * this build doesn't know, is skipped with a warning: it only matters for old
+ * boxes. Unless it is the default write key (defaultPub): then this throws.
+ */
+export async function openKeyring(amk, keys, defaultPub) {
+  const ring = [];
+  for (const k of keys) {
+    const pub = b64u.decode(k.pub);
+    try {
+      ring.push({ kid: k.kid, suite: k.suite, pub, retired: k.retired ?? null, priv: await openAccount(amk, b64u.decode(k.wrappedPriv), k.suite) });
+    } catch (e) {
+      if (defaultPub && sameBytes(pub, defaultPub)) throw e;
+      console.warn(`prfect: skipping account key ${k.kid} (suite ${k.suite}): ${e.message}`);
+    }
+  }
+  if (defaultPub && !ring.some((k) => sameBytes(k.pub, defaultPub))) throw new Error("the default account key isn't in the keyring");
+  return keyOrder(ring);
+}
+
+/** The ring entry whose public key is pub, or undefined. */
+export const ringKey = (ring, pub) => ring.find((k) => sameBytes(k.pub, pub));
+
+/**
+ * Open a box with whichever ring key sealed it: the keys of the box's suite,
+ * in keyOrder. Legacy v1 boxes are P-256, so suite 2 keys open them.
+ * Returns { meta, content, key }, key being the ring entry that worked.
+ */
+export async function openAny(ring, box) {
+  box = new Uint8Array(box);
+  if (box[0] !== 1) suiteFor(box[0]); // an unknown suite says "reload to update"
+  const want = box[0] === 1 ? 2 : box[0];
+  let err = new Error(`no key for box suite ${box[0]} in this account's keyring`);
+  for (const key of keyOrder(ring).filter((k) => k.suite === want)) {
+    try { return { ...(await open(key.priv, key.pub, box)), key }; }
+    catch (e) { err = e; }
+  }
+  throw err;
+}
+
+export async function openLabelAny(ring, box) {
+  const { meta, content } = await openAny(ring, box);
+  if (meta.name !== LABEL) throw new Error("not a label");
+  return JSON.parse(dec.decode(content));
 }
 
 // ---- item labels: the title (and kind) of a vault item, as its own small box ----
