@@ -29,7 +29,11 @@ ws.onmessage = (m) => {
   const msg = JSON.parse(m.data);
   if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
   if (msg.method === "Runtime.exceptionThrown") console.log("PAGE EXCEPTION", JSON.stringify(msg.params.exceptionDetails).slice(0, 400));
+  // Anything the Content-Security-Policy (security.go) blocks fails the run.
+  const text = msg.method === "Log.entryAdded" ? msg.params.entry.text : msg.method === "Runtime.consoleAPICalled" ? msg.params.args.map((a) => a.value).join(" ") : "";
+  if (/Content.Security.Policy|Trusted Type/i.test(text)) { cspViolations.push(text); console.log("CSP VIOLATION", text.slice(0, 300)); }
 };
+const cspViolations = [];
 const cdp = (method, params = {}) => new Promise((res, rej) => {
   const i = ++id; pending.set(i, (m) => (m.error ? rej(new Error(method + ": " + m.error.message)) : res(m.result)));
   ws.send(JSON.stringify({ id: i, method, params }));
@@ -58,6 +62,7 @@ const openItem = (title) => js(`[...document.querySelectorAll('#blobs li button.
 const ok = (cond, msg) => { if (!cond) throw new Error("FAIL: " + msg); console.log("  ✓", msg); };
 
 await cdp("Runtime.enable");
+await cdp("Log.enable");
 await cdp("WebAuthn.enable");
 const { authenticatorId } = await cdp("WebAuthn.addVirtualAuthenticator", { options: {
   protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true,
@@ -79,7 +84,8 @@ ok(true, "unlocked after setup");
 console.log((await trace()).split("\n").map((l) => "     " + l).join("\n"));
 
 ok((await js(`document.querySelector('#recovery-check').textContent`)).includes("Add a backup passkey"), "recovery check nudges toward a backup passkey from another provider");
-ok(!(await js(`document.querySelector('#toast').className`)).includes("bad"), "no error toast after creating an account");
+const toast1 = await js(`[document.querySelector('#toast').className, document.querySelector('#toast').textContent]`);
+ok(!toast1[0].includes("bad"), `no error toast after creating an account${toast1[0].includes("bad") ? ": " + toast1[1] : ""}`);
 await shot("recovery-check", "#recovery-check");
 console.log("2. upload from browser + ingest from CLI");
 await js(`(async()=>{const dt=new DataTransfer(); dt.items.add(new File(['secret browser note'],'note.txt',{type:'text/plain'}));
@@ -353,6 +359,18 @@ ok(true, "recovery code (typed lowercase) unlocks the vault");
 console.log("7. last-slot guard");
 const del = await js(`fetch('/api/me').then(r=>r.json()).then(async me=>{ let last; for (const c of me.credentials){ const r=await fetch('/api/credentials/'+c.id,{method:'DELETE'}); last=[r.status, await r.json()]; } return last; })`);
 ok(del[0] === 200, "deleting passkeys while a recovery slot remains is allowed");
+
+console.log("8. lockdown: security headers, and nothing the CSP blocked");
+const hdrs = await js(`fetch('/').then(r => Object.fromEntries(['content-security-policy','x-frame-options','cross-origin-opener-policy','x-content-type-options'].map(h => [h, r.headers.get(h)])))`);
+ok(hdrs["content-security-policy"]?.includes("script-src 'self' 'wasm-unsafe-eval'") && hdrs["content-security-policy"].includes("require-trusted-types-for 'script'"), "strict CSP with Trusted Types");
+ok(hdrs["x-frame-options"] === "DENY" && hdrs["cross-origin-opener-policy"] === "same-origin" && hdrs["x-content-type-options"] === "nosniff", "framing and sniffing locked down");
+await cdp("Page.navigate", { url: ORIGIN + "/how.html" });
+await waitFor(`document.querySelector('#eval') && document.querySelector('.disclaimer')`, "how page");
+await js(`document.querySelector('#eval').click()`);
+await waitFor(`document.querySelectorAll('#hist li').length > 0 && document.querySelector('#hist li span').textContent.startsWith('Passkey')`, "PRF playground runs under the CSP");
+ok(true, "How it works page and its playground run under the CSP, with the disclaimer");
+await sleep(300);
+ok(cspViolations.length === 0, `no CSP or Trusted Types violations (${cspViolations.length})`);
 
 await cdp("Page.captureScreenshot", { format: "png" }).then((s) =>
   import("node:fs").then((fs) => fs.writeFileSync(process.env.SCREENSHOT || join(tmp, "e2e.png"), Buffer.from(s.data, "base64"))));

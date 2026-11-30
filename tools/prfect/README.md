@@ -25,6 +25,8 @@ AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… \
 go run . serve -blobs s3://my-bucket/prfect
 ```
 
+**Deploy to Cloudflare** (prfect.cvp.sh): see [`DEPLOY.md`](DEPLOY.md). The same binary runs in a Cloudflare Container, behind a Worker that gives it R2 through a binding.
+
 For a walkthrough with diagrams of every layer, the standards involved, and what's next (rotation, sharing, post-quantum), open http://localhost:8787/how.html.
 
 Open http://localhost:8787 in Safari 18+ or Chrome and create an account. Your passkey provider must support PRF. iCloud Keychain, Google Password Manager, 1Password and most recent FIDO2 keys do. WebAuthn treats `localhost` as a secure context, so no TLS is needed for local testing. To use a real domain, set `-rp-id example.com -origin https://example.com`.
@@ -109,6 +111,7 @@ The protocol is documented at the top of `pair.go`. Enrollment and device sign-i
   - `pair.go`: the CLI side of pairing and remote open.
   - `relay.go`: the server's relay.
   - `web/pair.js`: the tab side.
+- Hosting: `security.go` (the CSP and other headers; client IP behind a proxy), `backup.go` (the database copy kept in the blob store), `Dockerfile`, and `cloud/` (the Worker, the Durable Object that owns the container, and `cloudflare.config.ts`). Notes in `DEPLOY.md`.
 - `SSH.md`: design notes (not built) for Secure Enclave SSH keys: SSH-signed uploads, keys vouching for account keys, an ssh-agent that can decrypt, scp through a relay, an SSH CA.
 - `POST-QUANTUM.md`: what is exposed to quantum attacks, the upgrade seams, and the checklist for a hybrid ML-KEM suite.
 

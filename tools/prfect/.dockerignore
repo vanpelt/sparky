@@ -1,0 +1,9 @@
+*
+!go.mod
+!go.sum
+!*.go
+!se.swift
+!web
+!web/**
+web/vendor/sqlite/node_modules
+*_test.go

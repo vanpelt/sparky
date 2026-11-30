@@ -3,3 +3,5 @@ prfect.blobs/
 /prfect
 hpke-build/node_modules/
 sqlite-build/node_modules/
+cloud/node_modules/
+cloud/.cloudflare/

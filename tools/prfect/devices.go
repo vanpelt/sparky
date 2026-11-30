@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"math/big"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -97,14 +96,6 @@ func (s *Server) deviceRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/devices/challenge", s.deviceChallenge)
 	mux.HandleFunc("POST /api/devices/auth", s.deviceSignIn)
 	mux.HandleFunc("DELETE /api/devices/{id}", s.authed(s.deviceDelete))
-}
-
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
 }
 
 // parseDeviceKey accepts an uncompressed P-256 point.

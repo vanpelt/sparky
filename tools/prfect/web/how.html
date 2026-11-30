@@ -5,99 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>How prfect works</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🔑</text></svg>">
-<style>
-  :root {
-    --bg: #f6f5f1; --card: #fff; --ink: #1c1b19; --muted: #6f6b63; --line: #e4e1d9; --line-strong: #c9c5bb;
-    --accent: #2d5bd7; --ok: #1f8a4c; --warn: #b26a00; --bad: #c0392b; --code: #f1efe9;
-    color-scheme: light dark;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root { --bg: #151514; --card: #1e1e1c; --ink: #ecebe6; --muted: #a29e95; --line: #33322f; --line-strong: #4a4844;
-      --accent: #7aa2ff; --ok: #4cc27f; --warn: #e2a33c; --code: #262623; }
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif; background: var(--bg); color: var(--ink); }
-  header { display: flex; align-items: center; gap: 16px; padding: 18px 28px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: color-mix(in srgb, var(--bg) 92%, transparent); backdrop-filter: blur(8px); z-index: 5; }
-  .logo { font-weight: 750; font-size: 20px; letter-spacing: -.02em; color: inherit; text-decoration: none; }
-  .logo span { color: var(--accent); }
-  nav { margin-left: auto; display: flex; gap: 18px; font-size: 14.5px; }
-  nav a { color: var(--muted); text-decoration: none; } nav a:hover, nav a.on { color: var(--ink); }
-  main { max-width: 980px; margin: 0 auto; padding: 8px 28px 80px; }
-  .hero { padding: 48px 0 28px; }
-  .hero h1 { font-size: 42px; line-height: 1.1; letter-spacing: -.035em; margin: 0 0 14px; }
-  .hero p { font-size: 19px; color: var(--muted); max-width: 720px; margin: 0; }
-  h2 { font-size: 26px; letter-spacing: -.02em; margin: 64px 0 6px; scroll-margin-top: 80px; }
-  h2 .n { color: var(--accent); font-variant-numeric: tabular-nums; margin-right: 10px; }
-  h3 { font-size: 17px; margin: 28px 0 4px; }
-  p, li { max-width: 760px; }
-  .lede { color: var(--muted); margin-top: 0; }
-  a { color: var(--accent); }
-  code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .86em; background: var(--code); padding: 1px 5px; border-radius: 4px; }
-  .toc { display: flex; flex-wrap: wrap; gap: 8px; margin: 22px 0 0; padding: 0; list-style: none; }
-  .toc a { display: block; padding: 5px 12px; border: 1px solid var(--line); border-radius: 99px; font-size: 14px; text-decoration: none; color: var(--ink); background: var(--card); }
-  .toc a:hover { border-color: var(--accent); }
-
-  figure { margin: 22px 0 8px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 22px 22px 14px; }
-  figure svg { width: 100%; height: auto; display: block; }
-  figcaption { color: var(--muted); font-size: 14px; margin-top: 12px; max-width: 760px; }
-  .legend { display: flex; flex-wrap: wrap; gap: 18px; font-size: 13.5px; color: var(--muted); margin: 18px 0 0; }
-  .legend span::before { content: ""; display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; border: 1.5px solid; }
-  .legend .k::before { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
-  .legend .p::before { border-color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
-  .legend .s::before { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); }
-
-  /* diagram vocabulary: k = secret key material, p = public, s = stored on the server */
-  svg text { fill: currentColor; font-family: inherit; font-size: 12.5px; }
-  svg .t { font-weight: 650; font-size: 13.5px; }
-  svg .sub { fill: var(--muted); font-size: 11.5px; }
-  svg .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 11px; }
-  svg .lbl { font-size: 11.5px; fill: var(--muted); }
-  svg .lbl.k { fill: var(--accent); } svg .lbl.p { fill: var(--ok); } svg .lbl.s { fill: var(--warn); }
-  svg .cap { font-size: 11px; font-weight: 700; letter-spacing: .08em; fill: var(--accent); }
-  svg .bx { fill: var(--card); stroke: var(--line-strong); stroke-width: 1.3; }
-  svg .bx.k { stroke: var(--accent); fill: color-mix(in srgb, var(--accent) 9%, var(--card)); }
-  svg .bx.p { stroke: var(--ok); fill: color-mix(in srgb, var(--ok) 9%, var(--card)); }
-  svg .bx.s { stroke: var(--warn); fill: color-mix(in srgb, var(--warn) 9%, var(--card)); }
-  svg .zone { fill: color-mix(in srgb, var(--accent) 3%, transparent); stroke: var(--accent); stroke-dasharray: 6 5; stroke-width: 1.2; }
-  svg .ln { stroke: var(--muted); stroke-width: 1.5; fill: none; }
-  svg .ln.k { stroke: var(--accent); } svg .ln.p { stroke: var(--ok); } svg .ln.s { stroke: var(--warn); }
-  svg .ln.dash, svg .life { stroke-dasharray: 4 4; }
-  svg .life { stroke: var(--line-strong); stroke-width: 1.2; }
-  svg .mk { fill: var(--muted); } svg .mk.k { fill: var(--accent); } svg .mk.p { fill: var(--ok); } svg .mk.s { fill: var(--warn); }
-
-  table { border-collapse: collapse; width: 100%; font-size: 14.5px; margin: 18px 0; background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
-  th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
-  th { font-size: 12.5px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); font-weight: 650; background: color-mix(in srgb, var(--ink) 3%, var(--card)); }
-  tr:last-child td { border-bottom: none; }
-  .pill { display: inline-block; font-size: 11.5px; font-weight: 700; padding: 1px 9px; border-radius: 99px; white-space: nowrap; }
-  .pill.ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
-  .pill.warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 16%, transparent); }
-  .pill.k { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
-  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin: 18px 0; }
-  @media (max-width: 760px) { .two { grid-template-columns: 1fr; } .hero h1 { font-size: 32px; } }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px 20px; }
-  .card h3 { margin-top: 0; }
-  .card ul { margin: 6px 0 0; padding-left: 18px; } .card li { margin: 3px 0; }
-  .card.know { border-top: 3px solid var(--warn); } .card.never { border-top: 3px solid var(--accent); }
-
-  /* PRF playground */
-  .play { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 20px 22px; margin: 22px 0; }
-  .play .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-  .play input { font: inherit; font-family: ui-monospace, monospace; font-size: 14px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); flex: 1; min-width: 200px; }
-  .play button { font: inherit; font-size: 14px; font-weight: 600; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; }
-  .play button.ghost { background: transparent; color: var(--accent); }
-  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
-  .seg button { border: none; border-radius: 0; background: transparent; color: var(--muted); }
-  .seg button.on { background: var(--accent); color: #fff; }
-  .out { font-family: ui-monospace, monospace; font-size: 13.5px; word-break: break-all; background: var(--code); padding: 12px 14px; border-radius: 8px; margin: 14px 0 6px; min-height: 46px; color: var(--accent); }
-  .hist { list-style: none; padding: 0; margin: 10px 0 0; font-family: ui-monospace, monospace; font-size: 12.5px; }
-  .hist li { padding: 4px 0; border-bottom: 1px dashed var(--line); display: grid; grid-template-columns: 90px 1fr 280px; gap: 10px; max-width: none; }
-  .hist .same { color: var(--ok); font-weight: 700; }
-  .note { font-size: 13.5px; color: var(--muted); }
-  footer { color: var(--muted); font-size: 13.5px; border-top: 1px solid var(--line); margin-top: 64px; padding-top: 20px; }
-</style>
+<link rel="stylesheet" href="how.css">
 </head>
 <body>
+<p class="disclaimer" role="note"><strong>Experimental prototype.</strong> This code has not been reviewed or audited by an independent third party. Don't store anything here you can't afford to lose or have exposed; use is entirely at your own risk. <a href="https://github.com/vanpelt/sparky/tree/main/tools/prfect">Read the source</a>.</p>
 <header>
   <a class="logo" href="/">pr<span>f</span>ect</a>
   <nav><a href="/">App</a><a href="/how.html" class="on">How it works</a></nav>
@@ -105,7 +16,7 @@
 
 <main>
 <!-- shared arrowheads -->
-<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+<svg width="0" height="0" class="defs" aria-hidden="true">
   <defs>
     <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0,0 L10,5 L0,10 z"/></marker>
     <marker id="ar-k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk k" d="M0,0 L10,5 L0,10 z"/></marker>
@@ -228,8 +139,8 @@
 </figure>
 
 <div class="play" id="play">
-  <h3 style="margin-top:0">Try it: a simulated authenticator</h3>
-  <p class="note" style="margin-top:2px">This runs the same calculation as a real authenticator, using two random secrets generated in this tab to stand in for two passkeys. Change the salt or switch passkeys and watch which outputs repeat.</p>
+  <h3 class="mt0">Try it: a simulated authenticator</h3>
+  <p class="note mt2">This runs the same calculation as a real authenticator, using two random secrets generated in this tab to stand in for two passkeys. Change the salt or switch passkeys and watch which outputs repeat.</p>
   <div class="row">
     <div class="seg" role="group" aria-label="Passkey"><button data-k="A" class="on">Passkey A</button><button data-k="B">Passkey B</button></div>
     <input id="salt" value="prfect/v1/prf-salt" aria-label="Salt" spellcheck="false">
@@ -309,7 +220,7 @@
 <p class="lede">Files are encrypted to the account <em>public</em> key with <strong>HPKE</strong> (RFC 9180). Anyone holding the public key can seal a file, and only the private key can open it. That's how an ingest machine can upload files it can't read back.</p>
 <figure>
   <svg viewBox="0 0 960 320" role="img" aria-label="HPKE: a fresh ephemeral key pair does ECDH with the account public key; the KEM and key schedule derive an AES-256-GCM key; the box is version byte, ephemeral public key, ciphertext and tag.">
-    <text class="cap" x="20" y="24" style="fill:var(--ok)">SENDER: KNOWS ONLY THE PUBLIC KEY</text>
+    <text class="cap ok" x="20" y="24">SENDER: KNOWS ONLY THE PUBLIC KEY</text>
     <rect class="bx" x="20" y="38" width="200" height="62" rx="9"/>
     <text class="t" x="120" y="64" text-anchor="middle">Ephemeral key pair</text>
     <text class="sub" x="120" y="83" text-anchor="middle">(skE, pkE), fresh per box</text>
@@ -371,7 +282,7 @@
     <line class="ln" x1="480" y1="174" x2="154" y2="174" marker-end="url(#ar)"/>
     <text class="lbl mono" x="315" y="166" text-anchor="middle">③ credentials.get({ prf: { eval } })</text>
     <rect class="bx k" x="90" y="188" width="120" height="28" rx="14"/>
-    <text x="150" y="207" text-anchor="middle" style="font-size:12px">Touch ID</text>
+    <text class="fs12" x="150" y="207" text-anchor="middle">Touch ID</text>
     <line class="ln k" x1="150" y1="246" x2="476" y2="246" marker-end="url(#ar-k)"/>
     <text class="lbl k" x="315" y="238" text-anchor="middle">④ signature + PRF output</text>
     <line class="ln" x1="480" y1="286" x2="806" y2="286" marker-end="url(#ar)"/>
@@ -517,7 +428,7 @@
 <ul>
   <li><strong>The box's first byte is a suite id.</strong> Readers dispatch on it and keep old suites readable.</li>
   <li><strong>Each account records its suite.</strong> Writers seal with that suite.</li>
-  <li><strong>The server and the ingest CLI refuse suites they don't know,</strong> so nothing falls back to the weaker format without anyone noticing.</li>
+  <li><strong>The server and the upload command refuse suites they don't know,</strong> so nothing falls back to the weaker format without anyone noticing.</li>
   <li><strong>A test keeps the Go and browser suite tables identical.</strong></li>
 </ul>
 <p>Adding X-Wing would be "suite 3" plus a key migration. The checklist is in <a href="https://github.com/vanpelt/sparky/blob/main/tools/prfect/POST-QUANTUM.md"><code>POST-QUANTUM.md</code></a>.</p>
@@ -525,42 +436,6 @@
 <footer>prfect is a prototype in <a href="https://github.com/vanpelt/sparky/tree/main/tools/prfect">vanpelt/sparky</a>. Read <code>web/crypto.js</code>: all the key handling is in about 200 lines.</footer>
 </main>
 
-<script type="module">
-// PRF playground: the WebAuthn PRF computation with a simulated authenticator.
-//   input  = SHA-256("WebAuthn PRF" || 0x00 || salt)        (done by the browser)
-//   output = HMAC-SHA-256(credential secret, input)        (done by the authenticator)
-const enc = new TextEncoder();
-const hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
-const secret = () => crypto.subtle.importKey("raw", crypto.getRandomValues(new Uint8Array(32)), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-const keys = { A: await secret(), B: await secret() };
-let current = "A";
-const seen = new Map();
-
-async function prf(key, saltText) {
-  const salt = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(saltText)));
-  const input = new Uint8Array([...enc.encode("WebAuthn PRF"), 0, ...salt]);
-  return hex(await crypto.subtle.sign("HMAC", key, await crypto.subtle.digest("SHA-256", input)));
-}
-
-async function evaluate() {
-  const salt = document.getElementById("salt").value;
-  const out = await prf(keys[current], salt);
-  document.getElementById("out").textContent = out;
-  const prior = seen.get(out);
-  seen.set(out, true);
-  const li = document.createElement("li");
-  li.innerHTML = `<span>Passkey ${current}</span><span></span><span class="${prior ? "same" : ""}">${out.slice(0, 16)}…${prior ? " same as before" : ""}</span>`;
-  li.children[1].textContent = salt.length > 28 ? salt.slice(0, 27) + "…" : salt;
-  document.getElementById("hist").prepend(li);
-}
-
-document.querySelectorAll(".seg button").forEach((b) => b.addEventListener("click", () => {
-  current = b.dataset.k;
-  document.querySelectorAll(".seg button").forEach((x) => x.classList.toggle("on", x === b));
-  evaluate();
-}));
-document.getElementById("eval").addEventListener("click", evaluate);
-document.getElementById("salt").addEventListener("keydown", (e) => e.key === "Enter" && evaluate());
-</script>
+<script type="module" src="how.js"></script>
 </body>
 </html>

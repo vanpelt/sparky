@@ -1,0 +1,100 @@
+:root {
+  --bg: #f6f5f1; --card: #fff; --ink: #1c1b19; --muted: #6f6b63; --line: #e4e1d9; --line-strong: #c9c5bb;
+  --accent: #2d5bd7; --ok: #1f8a4c; --warn: #b26a00; --bad: #c0392b; --code: #f1efe9;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #151514; --card: #1e1e1c; --ink: #ecebe6; --muted: #a29e95; --line: #33322f; --line-strong: #4a4844;
+    --accent: #7aa2ff; --ok: #4cc27f; --warn: #e2a33c; --code: #262623; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif; background: var(--bg); color: var(--ink); }
+header { display: flex; align-items: center; gap: 16px; padding: 18px 28px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: color-mix(in srgb, var(--bg) 92%, transparent); backdrop-filter: blur(8px); z-index: 5; }
+.logo { font-weight: 750; font-size: 20px; letter-spacing: -.02em; color: inherit; text-decoration: none; }
+.logo span { color: var(--accent); }
+nav { margin-left: auto; display: flex; gap: 18px; font-size: 14.5px; }
+nav a { color: var(--muted); text-decoration: none; } nav a:hover, nav a.on { color: var(--ink); }
+main { max-width: 980px; margin: 0 auto; padding: 8px 28px 80px; }
+.hero { padding: 48px 0 28px; }
+.hero h1 { font-size: 42px; line-height: 1.1; letter-spacing: -.035em; margin: 0 0 14px; }
+.hero p { font-size: 19px; color: var(--muted); max-width: 720px; margin: 0; }
+h2 { font-size: 26px; letter-spacing: -.02em; margin: 64px 0 6px; scroll-margin-top: 80px; }
+h2 .n { color: var(--accent); font-variant-numeric: tabular-nums; margin-right: 10px; }
+h3 { font-size: 17px; margin: 28px 0 4px; }
+p, li { max-width: 760px; }
+.lede { color: var(--muted); margin-top: 0; }
+a { color: var(--accent); }
+code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .86em; background: var(--code); padding: 1px 5px; border-radius: 4px; }
+.toc { display: flex; flex-wrap: wrap; gap: 8px; margin: 22px 0 0; padding: 0; list-style: none; }
+.toc a { display: block; padding: 5px 12px; border: 1px solid var(--line); border-radius: 99px; font-size: 14px; text-decoration: none; color: var(--ink); background: var(--card); }
+.toc a:hover { border-color: var(--accent); }
+
+figure { margin: 22px 0 8px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 22px 22px 14px; }
+figure svg { width: 100%; height: auto; display: block; }
+figcaption { color: var(--muted); font-size: 14px; margin-top: 12px; max-width: 760px; }
+.legend { display: flex; flex-wrap: wrap; gap: 18px; font-size: 13.5px; color: var(--muted); margin: 18px 0 0; }
+.legend span::before { content: ""; display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; border: 1.5px solid; }
+.legend .k::before { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.legend .p::before { border-color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
+.legend .s::before { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); }
+
+/* diagram vocabulary: k = secret key material, p = public, s = stored on the server */
+svg text { fill: currentColor; font-family: inherit; font-size: 12.5px; }
+svg .t { font-weight: 650; font-size: 13.5px; }
+svg .sub { fill: var(--muted); font-size: 11.5px; }
+svg .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 11px; }
+svg .lbl { font-size: 11.5px; fill: var(--muted); }
+svg .lbl.k { fill: var(--accent); } svg .lbl.p { fill: var(--ok); } svg .lbl.s { fill: var(--warn); }
+svg .cap { font-size: 11px; font-weight: 700; letter-spacing: .08em; fill: var(--accent); }
+svg .bx { fill: var(--card); stroke: var(--line-strong); stroke-width: 1.3; }
+svg .bx.k { stroke: var(--accent); fill: color-mix(in srgb, var(--accent) 9%, var(--card)); }
+svg .bx.p { stroke: var(--ok); fill: color-mix(in srgb, var(--ok) 9%, var(--card)); }
+svg .bx.s { stroke: var(--warn); fill: color-mix(in srgb, var(--warn) 9%, var(--card)); }
+svg .zone { fill: color-mix(in srgb, var(--accent) 3%, transparent); stroke: var(--accent); stroke-dasharray: 6 5; stroke-width: 1.2; }
+svg .ln { stroke: var(--muted); stroke-width: 1.5; fill: none; }
+svg .ln.k { stroke: var(--accent); } svg .ln.p { stroke: var(--ok); } svg .ln.s { stroke: var(--warn); }
+svg .ln.dash, svg .life { stroke-dasharray: 4 4; }
+svg .life { stroke: var(--line-strong); stroke-width: 1.2; }
+svg .mk { fill: var(--muted); } svg .mk.k { fill: var(--accent); } svg .mk.p { fill: var(--ok); } svg .mk.s { fill: var(--warn); }
+
+table { border-collapse: collapse; width: 100%; font-size: 14.5px; margin: 18px 0; background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-size: 12.5px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); font-weight: 650; background: color-mix(in srgb, var(--ink) 3%, var(--card)); }
+tr:last-child td { border-bottom: none; }
+.pill { display: inline-block; font-size: 11.5px; font-weight: 700; padding: 1px 9px; border-radius: 99px; white-space: nowrap; }
+.pill.ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
+.pill.warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 16%, transparent); }
+.pill.k { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin: 18px 0; }
+@media (max-width: 760px) { .two { grid-template-columns: 1fr; } .hero h1 { font-size: 32px; } }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px 20px; }
+.card h3 { margin-top: 0; }
+.card ul { margin: 6px 0 0; padding-left: 18px; } .card li { margin: 3px 0; }
+.card.know { border-top: 3px solid var(--warn); } .card.never { border-top: 3px solid var(--accent); }
+
+/* PRF playground */
+.play { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 20px 22px; margin: 22px 0; }
+.play .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.play input { font: inherit; font-family: ui-monospace, monospace; font-size: 14px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); flex: 1; min-width: 200px; }
+.play button { font: inherit; font-size: 14px; font-weight: 600; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; }
+.play button.ghost { background: transparent; color: var(--accent); }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.seg button { border: none; border-radius: 0; background: transparent; color: var(--muted); }
+.seg button.on { background: var(--accent); color: #fff; }
+.out { font-family: ui-monospace, monospace; font-size: 13.5px; word-break: break-all; background: var(--code); padding: 12px 14px; border-radius: 8px; margin: 14px 0 6px; min-height: 46px; color: var(--accent); }
+.hist { list-style: none; padding: 0; margin: 10px 0 0; font-family: ui-monospace, monospace; font-size: 12.5px; }
+.hist li { padding: 4px 0; border-bottom: 1px dashed var(--line); display: grid; grid-template-columns: 90px 1fr 280px; gap: 10px; max-width: none; }
+.hist .same { color: var(--ok); font-weight: 700; }
+.note { font-size: 13.5px; color: var(--muted); }
+footer { color: var(--muted); font-size: 13.5px; border-top: 1px solid var(--line); margin-top: 64px; padding-top: 20px; }
+
+.defs { position: absolute; }
+.mt0 { margin-top: 0; } .mt2 { margin-top: 2px; }
+text.cap.ok { fill: var(--ok); }
+text.fs12 { font-size: 12px; }
+
+/* The disclaimer: not a decoration, so it is never hidden. */
+.disclaimer { margin: 0; padding: 10px 16px; background: color-mix(in srgb, var(--warn) 18%, var(--bg));
+  border-bottom: 1px solid color-mix(in srgb, var(--warn) 45%, transparent); font-size: 13.5px; line-height: 1.45; text-align: center; }
+.disclaimer strong { color: var(--warn); }
+.disclaimer a { color: inherit; font-weight: 600; }

@@ -282,7 +282,7 @@ type pairMsg struct {
 
 func downloadCmd(args []string) {
 	fs := flag.NewFlagSet("download", flag.ExitOnError)
-	server := fs.String("server", "http://localhost:8787", "prfect server URL")
+	server := fs.String("server", defaultServer(), "prfect server URL (or $PRFECT_SERVER)")
 	dir := fs.String("dir", ".", "where to write decrypted files")
 	force := fs.Bool("force", false, "overwrite existing files")
 	browser := fs.Bool("browser", true, "open prfect in the default browser if no tab is listening")

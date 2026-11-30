@@ -11,6 +11,7 @@ const h = (tag, attrs = {}, ...kids) => {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
     if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "style") el.style.cssText = v; // CSSOM, which the CSP allows (style attributes it doesn't)
     else if (v !== false && v != null) el.setAttribute(k, v === true ? "" : v);
   }
   el.append(...kids.flat().filter((k) => k != null && k !== false));

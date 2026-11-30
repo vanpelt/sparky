@@ -50,6 +50,7 @@ type Server struct {
 	ceremonies map[string]*ceremony
 	pairs      *pairHub    // CLI <-> browser relay (relay.go)
 	devs       *deviceAuth // enrollments, challenges, device tokens (devices.go)
+	secure     bool        // served over https: HSTS, Secure cookies
 }
 
 func NewServer(store *Store, blobs BlobStore, rpID string, origins []string) (*Server, error) {
@@ -61,7 +62,8 @@ func NewServer(store *Store, blobs BlobStore, rpID string, origins []string) (*S
 	if err != nil {
 		return nil, err
 	}
-	return &Server{store: store, blobs: blobs, wa: wa, ceremonies: map[string]*ceremony{}, pairs: newPairHub(), devs: newDeviceAuth()}, nil
+	return &Server{store: store, blobs: blobs, wa: wa, ceremonies: map[string]*ceremony{}, pairs: newPairHub(), devs: newDeviceAuth(),
+		secure: strings.HasPrefix(origins[0], "https://")}, nil
 }
 
 func randID() string {
@@ -102,7 +104,8 @@ func (s *Server) Routes() http.Handler {
 
 	s.pairRoutes(mux)
 	s.deviceRoutes(mux)
-	return logRequests(mux)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
+	return logRequests(s.securityHeaders(mux))
 }
 
 // ---- helpers ----
@@ -145,7 +148,7 @@ func (s *Server) startSession(w http.ResponseWriter, uid int64) {
 		log.Printf("session: %v", err)
 	}
 	// Sessions live in SQLite, so restarting the server doesn't sign anyone out.
-	http.SetCookie(w, &http.Cookie{Name: "prfect_sid", Value: sid, Path: "/", HttpOnly: true,
+	http.SetCookie(w, &http.Cookie{Name: "prfect_sid", Value: sid, Path: "/", HttpOnly: true, Secure: s.secure,
 		SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL / time.Second)})
 }
 

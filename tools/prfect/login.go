@@ -295,7 +295,7 @@ func jsonDo(method, url, bearer string, body, out any) error {
 
 func loginCmd(args []string) {
 	fs := flag.NewFlagSet("login", flag.ExitOnError)
-	server := fs.String("server", "http://localhost:8787", "prfect server URL")
+	server := fs.String("server", defaultServer(), "prfect server URL (or $PRFECT_SERVER)")
 	keystore := fs.String("keystore", keystoreDefault(), "auto | secure-enclave | file")
 	touchID := fs.Bool("touchid", false, "require Touch ID for every use of the device key (Secure Enclave only)")
 	browser := fs.Bool("browser", true, "open the approval page in the default browser")
@@ -368,7 +368,7 @@ func loginCmd(args []string) {
 
 func logoutCmd(args []string) {
 	fs := flag.NewFlagSet("logout", flag.ExitOnError)
-	server := fs.String("server", "http://localhost:8787", "prfect server URL")
+	server := fs.String("server", defaultServer(), "prfect server URL (or $PRFECT_SERVER)")
 	fs.Parse(args)
 	srv := strings.TrimRight(*server, "/")
 	devs := loadDevices()

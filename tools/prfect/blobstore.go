@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -42,7 +43,12 @@ func newObjectKey() string {
 //	s3://bucket[/prefix]           S3-compatible; configure with
 //	  S3_ENDPOINT                  e.g. https://<acct>.r2.cloudflarestorage.com (default AWS)
 //	  AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_REGION ("auto" for R2)
+//	http://host[/prefix]           plain GET/PUT/DELETE of <url>/<key>: the R2 binding
+//	                               the Cloudflare Worker exposes to the container (cloud/)
 func OpenBlobStore(spec string) (BlobStore, error) {
+	if strings.HasPrefix(spec, "http://") || strings.HasPrefix(spec, "https://") {
+		return &HTTPStore{base: strings.TrimRight(spec, "/"), c: http.DefaultClient}, nil
+	}
 	if rest, ok := strings.CutPrefix(spec, "s3://"); ok {
 		bucket, prefix, _ := strings.Cut(rest, "/")
 		return NewS3Store(os.Getenv("S3_ENDPOINT"), bucket, prefix,
@@ -184,4 +190,80 @@ func (s *S3Store) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 
 func (s *S3Store) Delete(ctx context.Context, key string) error {
 	return s.c.RemoveObject(ctx, s.bucket, s.prefix+key, minio.RemoveObjectOptions{})
+}
+
+// ---- plain HTTP (the Worker's R2 binding, reached from the container) ----
+
+// HTTPStore speaks the smallest object protocol there is: PUT, GET and DELETE
+// on <base>/<key>, 404 for a missing key. On Cloudflare the container calls
+// http://r2.internal/..., and the Worker answers it with its R2 binding, so
+// no storage credentials exist anywhere (cloud/worker.ts).
+type HTTPStore struct {
+	base string
+	c    *http.Client
+}
+
+func (h *HTTPStore) String() string { return h.base }
+
+func (h *HTTPStore) url(key string) (string, error) {
+	if key == "" || strings.Contains(key, "..") || strings.HasPrefix(key, "/") {
+		return "", fmt.Errorf("bad object key %q", key)
+	}
+	return h.base + "/" + key, nil
+}
+
+func (h *HTTPStore) do(ctx context.Context, method, key string, body io.Reader, size int64) (*http.Response, error) {
+	u, err := h.url(key)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u, body)
+	if err != nil {
+		return nil, err
+	}
+	if body != nil {
+		req.ContentLength = size
+	}
+	return h.c.Do(req)
+}
+
+func (h *HTTPStore) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	resp, err := h.do(ctx, "PUT", key, io.LimitReader(r, size), size)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("put %s: %s %s", key, resp.Status, msg)
+	}
+	return nil
+}
+
+func (h *HTTPStore) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	resp, err := h.do(ctx, "GET", key, nil, 0)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case resp.StatusCode == http.StatusNotFound:
+		resp.Body.Close()
+		return nil, ErrNotFound
+	case resp.StatusCode/100 != 2:
+		resp.Body.Close()
+		return nil, fmt.Errorf("get %s: %s", key, resp.Status)
+	}
+	return resp.Body, nil
+}
+
+func (h *HTTPStore) Delete(ctx context.Context, key string) error {
+	resp, err := h.do(ctx, "DELETE", key, nil, 0)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode/100 != 2 && resp.StatusCode != http.StatusNotFound {
+		return fmt.Errorf("delete %s: %s", key, resp.Status)
+	}
+	return nil
 }

@@ -14,6 +14,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -21,8 +22,10 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -57,12 +60,12 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
-  prfect serve    [-addr :8787] [-db prfect.db] [-blobs DIR|s3://bucket/prefix] [-rp-id localhost] [-origin http://localhost:8787]
-  prfect login    -server http://localhost:8787 [-touchid] [-keystore auto|secure-enclave|file]
-  prfect upload   -server http://localhost:8787 [-title T] file-or-folder...    (as this trusted device)
-  prfect upload   -server http://localhost:8787 -token prf_... [-pin FINGERPRINT] file-or-folder...
-  prfect download -server http://localhost:8787 [-dir .] [-force] item-id...    (needs prfect login)
-  prfect logout   -server http://localhost:8787
+  prfect serve    [-addr :8787] [-db prfect.db] [-blobs DIR|s3://bucket/prefix|http://host] [-rp-id localhost] [-origin http://localhost:8787] [-backup-db]
+  prfect login    [-server URL] [-touchid] [-keystore auto|secure-enclave|file]
+  prfect upload   [-server URL] [-title T] file-or-folder...    (as this trusted device)
+  prfect upload   [-server URL] -token prf_... [-pin FINGERPRINT] file-or-folder...
+  prfect download [-server URL] [-dir .] [-force] item-id...    (needs prfect login)
+  prfect logout   [-server URL]
   prfect selftest`)
 	os.Exit(2)
 }
@@ -71,18 +74,17 @@ func serve(args []string) {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := fs.String("addr", ":8787", "listen address")
 	dbPath := fs.String("db", "prfect.db", "SQLite database path (metadata only)")
-	blobSpec := fs.String("blobs", "", "where sealed boxes live: a directory (default <db>.blobs) or s3://bucket/prefix (see README)")
+	blobSpec := fs.String("blobs", "", "where sealed boxes live: a directory (default <db>.blobs), s3://bucket/prefix or http://host/prefix (see README)")
 	rpID := fs.String("rp-id", "localhost", "WebAuthn relying party id (the site's domain)")
 	origin := fs.String("origin", "", "allowed origin(s), comma separated (default http://localhost<addr>)")
+	backup := fs.Bool("backup-db", false, "keep a copy of the database in the blob store, and restore it at boot (for hosts with scratch disks, like Cloudflare Containers)")
+	ipHeader := fs.String("client-ip-header", "", "trust this header for the client's IP (only behind a proxy that sets it, e.g. X-Prfect-Client-IP from the Cloudflare Worker)")
 	fs.Parse(args)
 	if *origin == "" {
 		*origin = "http://localhost" + *addr
 	}
+	trustedIPHeader = *ipHeader
 
-	store, err := OpenStore(*dbPath)
-	if err != nil {
-		log.Fatal(err)
-	}
 	if *blobSpec == "" {
 		*blobSpec = strings.TrimSuffix(*dbPath, filepath.Ext(*dbPath)) + ".blobs"
 	}
@@ -90,17 +92,54 @@ func serve(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if n, err := store.MigrateV1Blobs(context.Background(), blobs); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if *backup {
+		if err := restoreDB(ctx, blobs, *dbPath); err != nil {
+			log.Fatalf("backup: %v", err)
+		}
+	}
+	store, err := OpenStore(*dbPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if n, err := store.MigrateV1Blobs(ctx, blobs); err != nil {
 		log.Fatalf("moving inline blobs to %s: %v", blobs, err)
 	} else if n > 0 {
 		log.Printf("moved %d inline blob(s) from SQLite into %s", n, blobs)
+	}
+	var bk *dbBackup
+	if *backup {
+		bk = newDBBackup(store, blobs, *dbPath)
+		if err := bk.snapshot(ctx); err != nil { // also proves the store is writable
+			log.Fatalf("backup: %v", err)
+		}
+		go bk.run(ctx)
 	}
 	srv, err := NewServer(store, blobs, *rpID, strings.Split(*origin, ","))
 	if err != nil {
 		log.Fatal(err)
 	}
+	hs := &http.Server{Addr: *addr, Handler: srv.Routes()}
+	go func() {
+		<-ctx.Done()
+		log.Printf("shutting down")
+		if bk != nil {
+			c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			if err := bk.snapshot(c); err != nil {
+				log.Printf("backup: final snapshot: %v", err)
+			}
+			cancel()
+		}
+		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		hs.Shutdown(c) // long polls don't finish on their own; they get cut off
+		hs.Close()
+	}()
 	log.Printf("prfect listening on %s (rp-id %s, origin %s, db %s, blobs %s)", *addr, *rpID, *origin, *dbPath, blobs)
-	log.Fatal(http.ListenAndServe(*addr, srv.Routes()))
+	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
 }
 
 // ---- upload ----
@@ -112,7 +151,7 @@ func pinPath() string {
 
 func uploadCmd(args []string) {
 	fs := flag.NewFlagSet("upload", flag.ExitOnError)
-	server := fs.String("server", "http://localhost:8787", "prfect server URL")
+	server := fs.String("server", defaultServer(), "prfect server URL (or $PRFECT_SERVER)")
 	token := fs.String("token", os.Getenv("PRFECT_TOKEN"), "ingest token (or $PRFECT_TOKEN); default: this machine's trusted device")
 	pin := fs.String("pin", "", "expected account key fingerprint (default: trust on first use)")
 	title := fs.String("title", "", "title shown in the vault (default: the file or folder name; one path only)")
@@ -286,4 +325,12 @@ func check(err error) {
 	if err != nil {
 		log.Fatal(err)
 	}
+}
+
+// defaultServer is $PRFECT_SERVER, or a local dev server.
+func defaultServer() string {
+	if v := os.Getenv("PRFECT_SERVER"); v != "" {
+		return v
+	}
+	return "http://localhost:8787"
 }
