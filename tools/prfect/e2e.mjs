@@ -1,0 +1,378 @@
+// End-to-end test of the real UI: headless Chrome + a PRF-capable virtual authenticator.
+//   go build -o /tmp/prfect . && node e2e.mjs /tmp/prfect
+// Starts its own server (temp DB, :8799) and Chrome (:9333), and cleans up after.
+import { execFileSync, spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+const ORIGIN = "http://localhost:8799";
+const BIN = process.argv[2];
+if (!BIN) { console.error("usage: node e2e.mjs path/to/prfect-binary"); process.exit(2); }
+const CHROME = process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const tmp = mkdtempSync(join(tmpdir(), "prfect-e2e-"));
+const procs = [
+  spawn(BIN, ["serve", "-addr", ":8799", "-db", join(tmp, "e2e.db")], { stdio: "ignore" }),
+  spawn(CHROME, ["--headless=new", "--remote-debugging-port=9333", `--user-data-dir=${join(tmp, "chrome")}`, "--no-first-run", "about:blank"], { stdio: "ignore" }),
+];
+const cleanup = () => { procs.forEach((p) => p.kill()); try { rmSync(tmp, { recursive: true, force: true }); } catch {} };
+process.on("exit", cleanup);
+for (let i = 0; ; i++) {
+  try { await fetch("http://localhost:9333/json/version"); await fetch(ORIGIN); break; }
+  catch { if (i > 50) throw new Error("server/chrome didn't start"); await new Promise((r) => setTimeout(r, 200)); }
+}
+const tab = await (await fetch(`http://localhost:9333/json/new?${ORIGIN}`, { method: "PUT" })).json();
+const ws = new WebSocket(tab.webSocketDebuggerUrl);
+await new Promise((r) => (ws.onopen = r));
+let id = 0;
+const pending = new Map();
+ws.onmessage = (m) => {
+  const msg = JSON.parse(m.data);
+  if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
+  if (msg.method === "Runtime.exceptionThrown") console.log("PAGE EXCEPTION", JSON.stringify(msg.params.exceptionDetails).slice(0, 400));
+  // Anything the Content-Security-Policy (security.go) blocks fails the run.
+  const text = msg.method === "Log.entryAdded" ? msg.params.entry.text : msg.method === "Runtime.consoleAPICalled" ? msg.params.args.map((a) => a.value).join(" ") : "";
+  if (/Content.Security.Policy|Trusted Type/i.test(text)) { cspViolations.push(text); console.log("CSP VIOLATION", text.slice(0, 300)); }
+};
+const cspViolations = [];
+const cdp = (method, params = {}) => new Promise((res, rej) => {
+  const i = ++id; pending.set(i, (m) => (m.error ? rej(new Error(method + ": " + m.error.message)) : res(m.result)));
+  ws.send(JSON.stringify({ id: i, method, params }));
+});
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const js = async (expr) => {
+  const r = await cdp("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
+  if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails).slice(0, 300));
+  return r.result.value;
+};
+const waitFor = async (expr, what, ms = 8000) => {
+  for (let t = 0; t < ms; t += 100) { if (await js(expr).catch(() => false)) return; await sleep(100); }
+  const toast = await js(`document.querySelector('#toast').textContent`);
+  const tail = await js(`[...document.querySelectorAll('#trace li')].slice(0, 6).map(l=>l.textContent).join(' | ')`).catch(() => "?");
+  throw new Error(`timeout waiting for ${what}; toast=${toast}; recent trace: ${tail}`);
+};
+const trace = () => js(`[...document.querySelectorAll('#trace li')].reverse().map(l=>l.textContent).join('\\n')`);
+const shot = async (name, selector) => { // E2E_SHOTS=dir saves screenshots of the key screens
+  if (!process.env.E2E_SHOTS) return;
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 1200, height: 900, deviceScaleFactor: 1, mobile: false });
+  if (selector) await js(`document.querySelector(${JSON.stringify(selector)}).scrollIntoView({ block: "start" })`);
+  await sleep(150);
+  writeFileSync(join(process.env.E2E_SHOTS, `${name}.png`), Buffer.from((await cdp("Page.captureScreenshot", { format: "png" })).data, "base64"));
+};
+const openItem = (title) => js(`[...document.querySelectorAll('#blobs li button.linkish')].find(b => b.textContent.includes(${JSON.stringify(title)})).click()`);
+const ok = (cond, msg) => { if (!cond) throw new Error("FAIL: " + msg); console.log("  ✓", msg); };
+
+await cdp("Runtime.enable");
+await cdp("Log.enable");
+await cdp("WebAuthn.enable");
+const { authenticatorId } = await cdp("WebAuthn.addVirtualAuthenticator", { options: {
+  protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true,
+  hasUserVerification: true, isUserVerified: true, hasPrf: true, automaticPresenceSimulation: true,
+} });
+await cdp("Page.navigate", { url: ORIGIN });
+await waitFor(`!document.querySelector('#signed-out').hidden`, "signed-out view");
+const how = await fetch(ORIGIN + "/how.html");
+ok(how.ok && (await how.text()).includes("Your passkey is the key."), "How it works page is served");
+console.log("1. create account");
+await js(`document.querySelector('#username').value='alice'; document.querySelector('#form-create button').click()`);
+await waitFor(`document.querySelector('#recovery-dialog').open`, "recovery dialog");
+const code = await js(`document.querySelector('#rc-code').textContent`);
+ok(/^[0-9A-Z]{4}(-[0-9A-Z]{4}){7}$/.test(code), `recovery code shown: ${code}`);
+await shot("recovery-dialog");
+await js(`document.querySelector('#rc-ack').click(); document.querySelector('#rc-done').click()`);
+await waitFor(`document.querySelector('#lock-pill').textContent==='unlocked'`, "unlocked");
+ok(true, "unlocked after setup");
+console.log((await trace()).split("\n").map((l) => "     " + l).join("\n"));
+
+ok((await js(`document.querySelector('#recovery-check').textContent`)).includes("Add a backup passkey"), "recovery check nudges toward a backup passkey from another provider");
+const toast1 = await js(`[document.querySelector('#toast').className, document.querySelector('#toast').textContent]`);
+ok(!toast1[0].includes("bad"), `no error toast after creating an account${toast1[0].includes("bad") ? ": " + toast1[1] : ""}`);
+await shot("recovery-check", "#recovery-check");
+console.log("2. upload from browser + ingest from CLI");
+await js(`(async()=>{const dt=new DataTransfer(); dt.items.add(new File(['secret browser note'],'note.txt',{type:'text/plain'}));
+  document.querySelector('#drop').dispatchEvent(new DragEvent('drop',{dataTransfer:dt,bubbles:true}));})()`);
+await waitFor(`document.querySelectorAll('#blobs li button.linkish').length===1`, "1 blob");
+await js(`document.querySelector('#token-label').value='studio-mac'; document.querySelector('#form-token button').click()`);
+await waitFor(`!document.querySelector('#token-out').hidden`, "token");
+const cmd = await js(`document.querySelector('#token-cmd').textContent`);
+const token = cmd.match(/-token (\S+)/)[1], pin = cmd.match(/-pin (\S+)/)[1];
+const out = execFileSync(BIN, ["upload", "-server", ORIGIN, "-token", token, "-pin", pin, new URL(import.meta.url).pathname], { encoding: "utf8", env: { ...process.env, HOME: join(tmp, "home") } });
+ok(out.includes("sealed e2e.mjs"), "ingest CLI sealed a file: " + out.trim().split("\n").pop());
+const bad = (() => { try { execFileSync(BIN, ["upload", "-server", ORIGIN, "-token", token, "-pin", "deadbeef", "/etc/hosts"], { stdio: "pipe" }); return false; } catch (e) { return String(e.stderr).includes("REFUSING"); } })();
+ok(bad, "ingest refuses a mismatched key pin");
+ok(await js(`!document.querySelector('#server-details').open`), "server view starts collapsed");
+await js(`document.querySelector('#server-details').open = true`);
+await waitFor(`document.querySelectorAll('#server-view table').length >= 4`, "server view tables");
+const sv = await js(`document.querySelector('#server-view').textContent`);
+ok(sv.includes("wrapped_priv") && /65 B/.test(sv) && sv.includes("object_key"), "server view renders tables with byte sizes (account key: 65 B)");
+await shot("server-view", "#server-details");
+ok(!sv.includes("secret browser note") && !sv.includes("note.txt"), "server view contains no plaintext or filenames");
+
+console.log("3. decrypt both");
+await js(`location.reload()`);
+await waitFor(`document.querySelectorAll('#blobs li button.linkish').length===2`, "2 blobs");
+ok(await js(`document.querySelector('#lock-pill').textContent`) === "unlocked · device cache", "after reload: unlocked from non-extractable IndexedDB key");
+ok((await js(`document.querySelector('#blobs').textContent`)).includes("note.txt") && (await js(`document.querySelector('#blobs').textContent`)).includes("e2e.mjs"), "vault lists decrypted titles, not just ids");
+await openItem("note.txt");
+await waitFor(`document.querySelector('#preview pre')?.textContent.includes('secret browser note')`, "decrypt browser note");
+ok(true, "decrypted browser-sealed note");
+await openItem("e2e.mjs");
+await waitFor(`document.querySelector('#preview pre')?.textContent.includes('PRF-capable virtual authenticator')`, "decrypt ingested file");
+ok(true, "decrypted CLI-sealed file in the browser");
+await js(`document.querySelector('#blobs li button.x:not(.edit)').click()`);
+await sleep(400);
+ok(await js(`document.querySelectorAll('#blobs li button.linkish').length`) === 2, "a single click on × does not delete");
+
+console.log("3b. trusted device: prfect login, then prfect download through this tab");
+{
+  const env = { ...process.env, HOME: join(tmp, "home"), PRFECT_KEYSTORE: "file" }; // CI has no Secure Enclave
+  const run = (args) => {
+    const p = spawn(BIN, args, { env });
+    const r = { stdout: "", stderr: "" };
+    p.stdout.on("data", (d) => (r.stdout += d));
+    p.stderr.on("data", (d) => (r.stderr += d));
+    r.exited = new Promise((res) => p.on("exit", res));
+    return r;
+  };
+  const waitOut = async (r, re, what) => { for (let i = 0; !re.test(r.stderr + r.stdout); i++) { if (i > 100) throw new Error(`${what}: ${r.stderr}`); await sleep(100); } };
+  const modalText = () => js(`document.querySelector('#modal').open ? document.querySelector('#modal').textContent : ''`);
+  const click = (label) => js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent.startsWith(${JSON.stringify(label)})).click()`);
+
+  // Enroll: the scary modal, a fingerprint to compare, passkey to approve.
+  const login = run(["login", "-server", ORIGIN, "-browser=false"]);
+  await waitOut(login, /enroll-url: \S+/, "enroll link");
+  const fp = login.stderr.match(/fingerprint\s+([0-9a-f ]+)\n/)[1].trim();
+  await js(`location.hash = ${JSON.stringify(new URL(login.stderr.match(/enroll-url: (\S+)/)[1]).hash)}`);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').className === 'danger'`, "enrollment modal");
+  ok(await js(`location.hash`) === "", "enrollment link removed from the address bar");
+  const m = await modalText();
+  ok(m.includes(fp) && m.includes("same network as this browser") && m.includes("software key file"), `enrollment modal shows the terminal's fingerprint (${fp}), network and key storage`);
+  if (process.env.E2E_SHOTS) {
+    await cdp("Emulation.setDeviceMetricsOverride", { width: 1200, height: 900, deviceScaleFactor: 1, mobile: false });
+    writeFileSync(join(process.env.E2E_SHOTS, "enroll.png"), Buffer.from((await cdp("Page.captureScreenshot", { format: "png" })).data, "base64"));
+  }
+  await click("Approve with passkey");
+  ok((await login.exited) === 0 && login.stdout.includes("enrolled"), "approving with a passkey enrolled the device: " + login.stdout.split("\n")[0]);
+  await waitFor(`document.querySelector('#devices').textContent.includes('software key')`, "device listed");
+  ok(true, "device listed under Trusted devices");
+  await shot("devices", "#devices");
+
+  // Open: no token, no link. The tab is listening and the device connects itself.
+  const outDir = join(tmp, "opened");
+  mkdirSync(outDir);
+  const open = (...ids) => run(["download", "-server", ORIGIN, "-browser=false", "-dir", outDir, ...ids]);
+  const o1 = open("1", "2", "99");
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('note.txt')`, "request #1");
+  ok((await modalText()).includes("prfect download 1 2 99"), "file request is a modal naming the device, command and file");
+  if (process.env.E2E_SHOTS) writeFileSync(join(process.env.E2E_SHOTS, "request.png"), Buffer.from((await cdp("Page.captureScreenshot", { format: "png" })).data, "base64"));
+  await click("Allow once");
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('e2e.mjs')`, "request #2");
+  await click("Deny");
+  const c1 = await o1.exited;
+  ok(readFileSync(join(outDir, "note.txt"), "utf8") === "secret browser note", "CLI decrypted #1 with a one-box secret from the tab");
+  ok(c1 === 1 && o1.stderr.includes("#2: denied in the browser") && o1.stderr.includes("#99: denied in the browser: no such item"), "denied and missing items are refused");
+  ok(!readdirSync(outDir).includes("e2e.mjs"), "nothing written for the denied item");
+
+  // Reconnect, and trust the device for a while.
+  const o2 = open("2");
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('e2e.mjs')`, "request #2 again");
+  await click("Trust ");
+  ok((await o2.exited) === 0 && readdirSync(outDir).includes("e2e.mjs"), "a second `prfect download` reconnects on its own; trusted for 15 minutes");
+  const o3 = open("1");
+  const c3 = await o3.exited;
+  ok(c3 === 0 && readdirSync(outDir).includes("note (1).txt") && !(await js(`document.querySelector('#modal').open`)), "within the trust window, no prompt at all");
+  await waitFor(`document.querySelector('#pair-card').hidden`, "connections close when CLIs exit");
+  ok(true, "connections close when the CLI exits");
+}
+
+console.log("3c. folders: one sealed .tar.gz item with an editable title");
+{
+  const env = { ...process.env, HOME: join(tmp, "home"), PRFECT_KEYSTORE: "file" };
+  const dir = join(tmp, "Project");
+  mkdirSync(join(dir, "docs", "deep"), { recursive: true });
+  writeFileSync(join(dir, "readme.md"), "# project readme");
+  writeFileSync(join(dir, "docs", "plan.txt"), "the secret plan");
+  writeFileSync(join(dir, "docs", "deep", "x.json"), JSON.stringify({ a: 1 }));
+  const out = execFileSync(BIN, ["upload", "-server", ORIGIN, "-title", "Project notes", dir], { encoding: "utf8", env });
+  ok(out.includes("Project/ (3 files)"), "ingest seals a folder as one item (as the trusted device, no token): " + out.trim().split("\n").pop());
+  await js(`location.reload()`);
+  await waitFor(`document.querySelector('#blobs').textContent.includes('Project notes')`, "folder listed", 10000);
+  const row = await js(`[...document.querySelectorAll('#blobs li')].find(l => l.textContent.includes('Project notes')).textContent`);
+  ok(row.includes("📁") && row.includes("3 files"), "vault shows the folder's title, icon and file count");
+  await openItem("Project notes");
+  await waitFor(`document.querySelectorAll('#preview ul.files li').length === 3`, "folder contents");
+  await js(`[...document.querySelectorAll('#preview ul.files button.linkish')].find(b => b.textContent === 'docs/plan.txt').click()`);
+  await waitFor(`document.querySelector('#preview .pv-file pre')?.textContent === 'the secret plan'`, "file inside folder");
+  ok(true, "opening a folder lists its files; clicking one previews it");
+  await shot("folder", "#preview");
+
+  // Rename: only the label changes, and it sticks.
+  await js(`[...document.querySelectorAll('#blobs li')].find(l => l.textContent.includes('Project notes')).querySelector('button.edit').click()`);
+  await js(`(() => { const i = document.querySelector('#blobs input.rename'); i.value = 'Q4 plans'; i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); })()`);
+  await waitFor(`document.querySelector('#blobs').textContent.includes('Q4 plans')`, "renamed");
+  await js(`location.reload()`);
+  await waitFor(`document.querySelector('#blobs').textContent.includes('Q4 plans')`, "rename after reload");
+  ok(true, "rename persists (re-sealed label only)");
+
+  // prfect download extracts it (the device is still trusted from 3b: no prompt).
+  const dest = join(tmp, "opened-folder");
+  mkdirSync(dest);
+  const o = spawn(BIN, ["download", "-server", ORIGIN, "-browser=false", "-dir", dest, "3"], { env });
+  let ostd = "";
+  o.stdout.on("data", (d) => (ostd += d));
+  await new Promise((r) => o.on("exit", r));
+  ok(readFileSync(join(dest, "Project", "docs", "plan.txt"), "utf8") === "the secret plan" && ostd.includes("(3 files)"), "prfect download extracts the folder: " + ostd.trim());
+
+  // A folder chosen in the browser (<input webkitdirectory>).
+  const { root } = await cdp("DOM.getDocument");
+  const { nodeId } = await cdp("DOM.querySelector", { nodeId: root.nodeId, selector: "#folder" });
+  await cdp("DOM.setFileInputFiles", { nodeId, files: [dir] });
+  await waitFor(`[...document.querySelectorAll('#blobs li')].some(l => l.textContent.includes('📁Project') && l.textContent.includes('3 files'))`, "browser folder upload", 10000);
+  ok(true, "a folder chosen in the browser is sealed as one item");
+  for (const t of ["Q4 plans", "Project"]) { // back to the two items the later steps expect
+    const del = `[...document.querySelectorAll('#blobs li')].find(l => l.querySelector('button.linkish')?.textContent === ${JSON.stringify(t)}).querySelector('button.x:not(.edit)')`;
+    await js(`${del}.click()`); await js(`${del}.click()`);
+    await waitFor(`![...document.querySelectorAll('#blobs li button.linkish')].some(b => b.textContent === ${JSON.stringify(t)})`, `delete ${t}`);
+  }
+}
+
+console.log("3d. databases: SQLite in the tab, saved as sealed versions");
+{
+  const env = { ...process.env, HOME: join(tmp, "home"), PRFECT_KEYSTORE: "file" };
+  const pill = () => js(`document.querySelector('#db-state')?.textContent || ''`);
+  const modalClick = (label) => js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent.startsWith(${JSON.stringify(label)})).click()`);
+  await js(`document.querySelector('#btn-newdb').click()`);
+  await waitFor(`document.querySelector('#modal').open && !!document.querySelector('#modal input')`, "new database modal");
+  await js(`document.querySelector('#modal input').value = 'Contacts'`);
+  await modalClick("Create");
+  await waitFor(`!!document.querySelector('#preview .dbwrap') && document.querySelector('#preview').textContent.includes('No tables yet')`, "empty database editor", 15000);
+  ok(true, "new database opens in the editor (SQLite WebAssembly, in memory)");
+
+  await js(`(() => { const t = document.querySelector('textarea.sql'); t.value = "CREATE TABLE people (name TEXT, age INT); INSERT INTO people VALUES ('Ada', 36), ('Grace', 45);"; t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true })); })()`);
+  await waitFor(`document.querySelector('#preview').textContent.includes('2 changed')`, "SQL ran");
+  ok((await pill()) === "unsaved changes", "running SQL marks the database unsaved");
+  await js(`[...document.querySelectorAll('ul.dbtables button')].find(b => b.textContent === 'people').click()`);
+  await waitFor(`document.querySelectorAll('table.dbgrid tbody tr').length === 2`, "grid rows");
+  await js(`(() => { const td = [...document.querySelectorAll('table.dbgrid td')].find(td => td.textContent === '36'); td.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); })()`);
+  await js(`(() => { const i = document.querySelector('input.cell'); i.value = '37'; i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); })()`);
+  await waitFor(`[...document.querySelectorAll('table.dbgrid td')].some(td => td.textContent === '37')`, "cell edited");
+  ok(true, "double-click edits a cell");
+  await shot("database", "#preview");
+  await js(`document.querySelector('#db-save').click()`);
+  await waitFor(`document.querySelector('#db-state').textContent === 'saved · v2'`, "saved v2");
+  ok(true, "Save seals a new version (v2)");
+
+  await js(`location.reload()`);
+  await waitFor(`document.querySelector('#blobs').textContent.includes('Contacts')`, "database listed");
+  ok((await js(`[...document.querySelectorAll('#blobs li')].find(l => l.textContent.includes('Contacts')).textContent`)).includes("database · v2"), "vault lists it as a database at v2");
+  await openItem("Contacts");
+  await waitFor(`[...document.querySelectorAll('table.dbgrid td')].some(td => td.textContent === '37')`, "reopened with edits", 15000);
+  ok(true, "reopening shows the saved edits");
+
+  // Another tab saves first: re-upload the current ciphertext as v3 behind our back.
+  const id = await js(`fetch('/api/blobs').then(r => r.json()).then(l => l.find(b => b.version === 2).id)`);
+  await js(`(async () => { const box = await (await fetch('/api/blobs/${id}')).arrayBuffer(); const r = await fetch('/api/blobs/${id}', { method: 'PUT', body: box, headers: { 'If-Match': '2' } }); return r.status; })()`);
+  await js(`(() => { const t = document.querySelector('textarea.sql'); t.value = "INSERT INTO people VALUES ('Linus', 55);"; t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true })); })()`);
+  await waitFor(`document.querySelector('#db-state').textContent === 'unsaved changes'`, "dirty again");
+  await js(`document.querySelector('#db-save').click()`);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('changed somewhere else')`, "conflict modal");
+  ok((await js(`document.querySelector('#modal').textContent`)).includes("v3"), "a stale save is caught (it's at v3 now, you opened v2)");
+  await modalClick("Overwrite theirs");
+  await waitFor(`document.querySelector('#db-state').textContent === 'saved · v4'`, "overwrite saved");
+  ok(true, "overwriting on purpose saves v4");
+
+  // Unsaved changes are protected on Close.
+  await js(`(() => { const t = document.querySelector('textarea.sql'); t.value = "DELETE FROM people;"; t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true })); })()`);
+  await waitFor(`document.querySelector('#db-state').textContent === 'unsaved changes'`, "dirty before close");
+  await js(`[...document.querySelectorAll('#preview .pv-head button')].find(b => b.textContent === 'Close').click()`);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('Unsaved changes')`, "unsaved modal");
+  await modalClick("Discard");
+  await waitFor(`document.querySelector('#preview').hidden`, "closed");
+  ok(true, "closing with unsaved changes asks first (Discard drops them)");
+
+  // The CLI gets a plain SQLite file through the trusted device.
+  const dest = join(tmp, "opened-db");
+  mkdirSync(dest);
+  execFileSync(BIN, ["download", "-server", ORIGIN, "-browser=false", "-dir", dest, String(id)], { env });
+  const file = readFileSync(join(dest, "Contacts.sqlite"));
+  ok(file.subarray(0, 15).toString() === "SQLite format 3" && file.includes("Linus") && !file.includes("DELETE"), "prfect download writes Contacts.sqlite (v4, with Linus)");
+}
+
+console.log("4. add a second passkey (new authenticator = e.g. a YubiKey)");
+// lock + unlock with passkey #1 so the master key is in memory, then make #2 the only one answering
+await js(`document.querySelector('#btn-lock').click()`);
+await waitFor(`document.querySelector('#lock-pill').textContent==='locked'`, "locked");
+ok(await js(`document.querySelector('#preview').hidden && !document.querySelector('#preview').textContent`), "Lock removes decrypted plaintext from the page");
+await js(`document.querySelector('#btn-unlock').click()`);
+await waitFor(`document.querySelector('#lock-pill').textContent==='unlocked'`, "unlocked w/ AMK in memory");
+{ // a provider without PRF (like Chrome's "Your Chrome profile") must be refused and not left behind
+  const noPrf = await cdp("WebAuthn.addVirtualAuthenticator", { options: {
+    protocol: "ctap2", ctap2Version: "ctap2_1", transport: "usb", hasResidentKey: true,
+    hasUserVerification: true, isUserVerified: true, hasPrf: false, automaticPresenceSimulation: true,
+  } });
+  await cdp("WebAuthn.setAutomaticPresenceSimulation", { authenticatorId, enabled: false });
+  const before = await js(`document.querySelectorAll('#creds li').length`);
+  await js(`document.querySelector('#addkey-label').value='no-prf'; document.querySelector('#form-addkey button').click()`);
+  await waitFor(`document.querySelector('#toast').textContent.includes('no PRF support')`, "no-PRF refusal");
+  await sleep(300);
+  ok(await js(`document.querySelectorAll('#creds li').length`) === before && !(await js(`document.querySelector('#creds').textContent.includes('no-prf')`)),
+    "a passkey without PRF is refused and not left on the account");
+  await cdp("WebAuthn.removeVirtualAuthenticator", { authenticatorId: noPrf.authenticatorId });
+  await cdp("WebAuthn.setAutomaticPresenceSimulation", { authenticatorId, enabled: true });
+}
+const second = await cdp("WebAuthn.addVirtualAuthenticator", { options: {
+  protocol: "ctap2", ctap2Version: "ctap2_1", transport: "usb", hasResidentKey: true,
+  hasUserVerification: true, isUserVerified: true, hasPrf: true, automaticPresenceSimulation: true,
+} });
+await cdp("WebAuthn.setAutomaticPresenceSimulation", { authenticatorId, enabled: false });
+await js(`document.querySelector('#addkey-label').value='yubikey'; document.querySelector('#form-addkey button').click()`);
+await waitFor(`[...document.querySelectorAll('#creds li')].filter(l=>l.textContent.includes('holds a key slot')).length===2`, "2 slots", 10000);
+ok(true, "two passkeys, both holding key slots");
+ok((await js(`document.querySelector('#recovery-check').textContent`)).includes("2 independent providers"), "recovery check: two independent passkeys");
+
+console.log("5. sign out, sign in with ONLY the second passkey");
+// The virtual authenticator answers passkey-autofill requests by itself (a real
+// browser waits for you to pick the passkey), which would sign straight back in.
+await js(`localStorage.setItem('prfect.autofill', 'off')`);
+await js(`document.querySelector('#btn-signout').click()`);
+await waitFor(`!document.querySelector('#signed-out').hidden`, "signed out");
+ok((await js(`document.querySelector('#btn-signin').textContent`)) === "Unlock as alice", "signed out: the page remembers who to unlock as");
+await cdp("WebAuthn.removeVirtualAuthenticator", { authenticatorId });
+await js(`document.querySelector('#btn-signin').click()`);
+await waitFor(`document.querySelector('#lock-pill')?.textContent==='unlocked'`, "unlocked via yubikey");
+await openItem("note.txt");
+await waitFor(`document.querySelector('#preview pre')?.textContent.includes('secret browser note')`, "decrypt w/ 2nd key");
+ok(true, "second passkey unlocks the same vault");
+
+console.log("6. lose all passkeys → recovery code");
+await js(`document.querySelector('#btn-signout').click()`);
+await waitFor(`!document.querySelector('#signed-out').hidden`, "signed out");
+await cdp("WebAuthn.removeVirtualAuthenticator", { authenticatorId: second.authenticatorId });
+await js(`document.querySelector('#rec-user').value='alice'; document.querySelector('#rec-code').value='wrong'; document.querySelector('#form-recover button').click()`);
+await sleep(400);
+ok((await js(`document.querySelector('#toast').textContent`)).includes("32 characters"), "rejects malformed code client-side");
+await js(`document.querySelector('#rec-code').value=${JSON.stringify(code.toLowerCase())}; document.querySelector('#form-recover button').click()`);
+await waitFor(`document.querySelector('#lock-pill')?.textContent==='unlocked'`, "unlocked via recovery");
+await openItem("note.txt");
+await waitFor(`document.querySelector('#preview pre')?.textContent.includes('secret browser note')`, "decrypt after recovery");
+ok(true, "recovery code (typed lowercase) unlocks the vault");
+
+console.log("7. last-slot guard");
+const del = await js(`fetch('/api/me').then(r=>r.json()).then(async me=>{ let last; for (const c of me.credentials){ const r=await fetch('/api/credentials/'+c.id,{method:'DELETE'}); last=[r.status, await r.json()]; } return last; })`);
+ok(del[0] === 200, "deleting passkeys while a recovery slot remains is allowed");
+
+console.log("8. lockdown: security headers, and nothing the CSP blocked");
+const hdrs = await js(`fetch('/').then(r => Object.fromEntries(['content-security-policy','x-frame-options','cross-origin-opener-policy','x-content-type-options'].map(h => [h, r.headers.get(h)])))`);
+ok(hdrs["content-security-policy"]?.includes("script-src 'self' 'wasm-unsafe-eval'") && hdrs["content-security-policy"].includes("require-trusted-types-for 'script'"), "strict CSP with Trusted Types");
+ok(hdrs["x-frame-options"] === "DENY" && hdrs["cross-origin-opener-policy"] === "same-origin" && hdrs["x-content-type-options"] === "nosniff", "framing and sniffing locked down");
+await cdp("Page.navigate", { url: ORIGIN + "/how.html" });
+await waitFor(`document.querySelector('#eval') && document.querySelector('.disclaimer')`, "how page");
+await js(`document.querySelector('#eval').click()`);
+await waitFor(`document.querySelectorAll('#hist li').length > 0 && document.querySelector('#hist li span').textContent.startsWith('Passkey')`, "PRF playground runs under the CSP");
+ok(true, "How it works page and its playground run under the CSP, with the disclaimer");
+await sleep(300);
+ok(cspViolations.length === 0, `no CSP or Trusted Types violations (${cspViolations.length})`);
+
+await cdp("Page.captureScreenshot", { format: "png" }).then((s) =>
+  import("node:fs").then((fs) => fs.writeFileSync(process.env.SCREENSHOT || join(tmp, "e2e.png"), Buffer.from(s.data, "base64"))));
+console.log("\nALL GOOD");
+process.exit(0);

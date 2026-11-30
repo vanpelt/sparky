@@ -1,0 +1,161 @@
+# prfect
+
+**The passkey is the key.** This is a prototype of end-to-end encryption where users never manage a secret key. The WebAuthn **PRF extension** derives a key-encryption key from the passkey itself, so the key syncs wherever the passkey syncs (iCloud Keychain, Google Password Manager, 1Password). The server stores only public keys, wrapped keys and ciphertext.
+
+```
+passkey ──PRF(salt)──▶ 32 bytes ──HKDF──▶ KEK ─┐
+recovery code ──────────────────HKDF──▶ KEK ─┼─AES-KW─▶ master key (AMK, random)
+(next: Secure Enclave device key ─ECDH▶ KEK) ─┘              │ AES-GCM
+                                                             ▼
+ingest CLI / browser ──HPKE seal(account PUBLIC key)──▶ blob store ◀── account private key (P-256)
+```
+
+## Run it
+
+```sh
+go run . serve                      # http://localhost:8787
+```
+
+Sealed boxes go in `prfect.blobs/` next to the database. SQLite holds only metadata and object keys. To use an object store instead:
+
+```sh
+# Cloudflare R2 (any S3-compatible store works: AWS S3, MinIO, ...)
+S3_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com AWS_REGION=auto \
+AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… \
+go run . serve -blobs s3://my-bucket/prfect
+```
+
+**Deploy to Cloudflare** (prfect.cvp.sh): see [`DEPLOY.md`](DEPLOY.md). The same binary runs in a Cloudflare Container, behind a Worker that gives it R2 through a binding.
+
+For a walkthrough with diagrams of every layer, the standards involved, and what's next (rotation, sharing, post-quantum), open http://localhost:8787/how.html.
+
+Open http://localhost:8787 in Safari 18+ or Chrome and create an account. Your passkey provider must support PRF. iCloud Keychain, Google Password Manager, 1Password and most recent FIDO2 keys do. WebAuthn treats `localhost` as a secure context, so no TLS is needed for local testing. To use a real domain, set `-rp-id example.com -origin https://example.com`.
+
+**Make this machine a trusted device.** One time, from a terminal:
+
+```sh
+go run . login                 # add -touchid to require Touch ID for every use
+```
+
+The CLI talks to **https://prfect.cvp.sh** by default. For a local server, `export PRFECT_SERVER=http://localhost:8787` (or pass `-server`). Signed macOS builds come from GitHub Releases; see [`RELEASING.md`](RELEASING.md).
+
+- **Where the device key lives.** On a Mac, `login` creates the device key in the **Secure Enclave**: a P-256 signing key that can't be exported. `se.swift` is embedded in the binary and compiled with `swiftc` the first time it's needed. Elsewhere, the key goes in a 0600 software key file, and the UI warns about it.
+- **What you see.** The CLI prints the key's fingerprint and opens the vault, which shows a full-screen warning listing:
+  - that fingerprint, to compare with your terminal
+  - the computer, OS and user the device reports
+  - where its key lives
+  - the IP address the server saw, and whether it matches your browser's network
+- **Approving takes a fresh passkey Touch ID.** That unlock gives the tab a device-check key derived from the master key, and the tab uses it to MAC the device record. The server stores the MAC but can't make one, so it can't add a device of its own: every tab checks the MAC before talking to a device.
+- **After that, the device signs in by itself** (a challenge-response with its key, giving a 30-minute token). There's nothing to copy around. Remove a device under **Trusted devices** to revoke it.
+
+**Upload.** The uploading side only ever has the account **public** key. It can seal files and folders, but it can't open anything, including what it uploaded itself:
+
+```sh
+go run . upload file… folder/…                          # as this trusted device; -title "…" for one path
+go run . upload -token prf_… -pin <fingerprint> file…   # or with an upload-only token, for scripts and servers
+```
+
+A trusted device pins the account key when it's approved. Token-based ingest pins it on first use (`~/Library/Application Support/prfect/pins.json`). Either way, it refuses to seal if the server ever returns a different key, which is what stops a malicious server from quietly swapping in its own.
+
+**Decrypt from the command line, without the key.** `prfect download` borrows your unlocked browser tab instead of holding the private key:
+
+```sh
+go run . download 42 43        # writes the files to -dir (default .)
+```
+
+- **How it connects.** Unlocked prfect tabs listen for trusted devices. If none is open, the CLI opens one, and you unlock it with your passkey.
+- **Handshake.** The CLI signs a fresh ephemeral key with its device key. The tab checks that signature and the device's MAC, then answers with a key exchange that only the holder of the account private key can complete. Neither the relay nor anyone else can impersonate either end, and everything after the handshake is end-to-end encrypted.
+- **Approval.** For each file, the tab decrypts the box locally and asks in a modal: **Deny**, **Allow once**, or **Trust this device for 15 min**. Trusting means later `prfect download` runs, including new ones, go through without a prompt until the window ends.
+- **What the CLI gets.** On Allow, the tab hands the CLI only that box's HPKE shared secret, and the server lets the pairing download that box once. The CLI runs the rest of the HPKE key schedule itself (`hpkeKeyNonce` in `pair.go`). The secret opens no other box, the private key never leaves the tab, and the plaintext never crosses the server.
+
+The protocol is documented at the top of `pair.go`. Enrollment and device sign-in are in `devices.go` and `login.go`, and the relay is `relay.go`.
+
+## Design
+
+| Piece | What it is | Where it lives |
+|---|---|---|
+| **AMK** (account master key) | random AES-256 | wrapped once per unlock method ("key slots", like LUKS) |
+| **Passkey slot** | AMK wrapped with AES-KW under `HKDF(PRF(passkey, salt))` | `credentials.slot` |
+| **Recovery slot** | AMK wrapped under `HKDF(code, "…/amk-wrap/recovery")` | `users.recovery_slot` |
+| **Recovery auth** | `sha256(HKDF(code, "…/recovery-auth"))` lets the server check the code without learning the KEK | `users.recovery_auth` |
+| **Account keypair** | P-256 ECDH. P-256 rather than X25519 because it's the Secure Enclave's curve. | public: `users.account_pub`; private: AES-GCM under the AMK |
+| **Sealed box** | `suite (0x02) ‖ HPKE.Seal(accountPub, info="prfect/v2/box", meta ‖ content)`, RFC 9180 base mode, DHKEM(P-256, HKDF-SHA256) / HKDF-SHA256 / AES-256-GCM; filename and type are inside the ciphertext | `BlobStore` object at a random key; `blobs` row holds key + size |
+
+- **Signing in and unlocking are one ceremony.** The same `navigator.credentials.get()` authenticates to the server and evaluates the PRF. The PRF *results* are stripped before the response is posted (`webauthn.js`).
+- **Recovery, in order of preference.**
+  - First, passkeys with two *independent* providers. The UI names each passkey's provider from its AAGUID (`web/providers.js`) and nudges you until you have, say, Apple Passwords *and* 1Password or a security key. Registration excludes existing passkeys, so your current provider declines to make a second one.
+  - Then, the recovery code, as a last resort. The dialog says where to keep it: a secure note in a *different* password manager, or printed. It also offers it as a downloadable `.txt` with instructions.
+- **Adding a passkey** wraps the same AMK under the new passkey's PRF. No data is re-encrypted. Removing one deletes only its slot. The server refuses to remove the last unlock method. Where supported, it also calls `PublicKeyCredential.signalUnknownCredential`, so the passkey disappears from the user's password manager too.
+- **Device cache.** After unlock, the account private key is re-imported as a **non-extractable** `CryptoKey` and stored in IndexedDB. A reload stays unlocked without another Touch ID, and script on the page can use the key but can't read its bytes. The AMK stays in memory only, so after a reload, adding a passkey or rotating recovery asks for one more Touch ID.
+- **PRF at registration.** Some platforms return PRF results from `create()` and others only report `enabled`. When there are no results, the client runs one immediate `get()` pinned to the new credential.
+- **HPKE on both sides.** Go uses the standard library's `crypto/hpke`. The browser uses [hpke-js](https://github.com/dajiaji/hpke-js), vendored unminified at `web/vendor/hpke.js` (rebuild it with `hpke-build/`). hpke-js does the work with WebCrypto and gets the key pair, so it uses the cached private key only for ECDH `deriveBits`, and that key stays non-extractable. Both implementations are tested against the RFC 9180 test vector for this ciphersuite (`testdata/`).
+- **Blob storage.** `BlobStore` is a small interface (`Put`/`Get`/`Delete`) with directory and S3-compatible implementations. Uploads stream through the server into the store, and they need a `Content-Length`. Object keys are random, so listing the bucket shows nothing about who owns what. A leaked bucket exposes only ciphertext, sizes and timestamps. Delete removes the row before the object, so a failure leaves an orphaned ciphertext object, never a dangling row.
+- **Swappable box suites.** The first byte of a box names its suite (`boxSuites` in `seal.go`, `SUITES` in `crypto.js`, kept identical by a test). Each account records its suite (`users.account_suite`), and the server and ingest CLI refuse suites they don't know. That makes the post-quantum upgrade a new suite rather than a new format. See [POST-QUANTUM.md](POST-QUANTUM.md).
+- **Items are files or folders, each with a title.**
+  - A folder is sealed as **one** item: a gzipped tar (`folder.go`, `web/tar.js`). The server then learns a single size, not how many files the folder has or how big each one is.
+  - `prfect download` extracts a folder into a new directory and refuses paths that would escape it. Extraction stops past 2 GB, so a tiny "gzip bomb" sealed by a token holder can't fill the disk.
+  - Single files aren't compressed, since they usually already are. Compressing before encrypting is safe here: the CRIME/BREACH attacks need repeated sealing of data an attacker can influence.
+  - Each item's **title** is its own small sealed box (`blobs.label`). The vault lists titles as soon as you unlock, and renaming replaces only that box. Anyone with the public key can set a title at upload (`upload -title`), but only the vault holder can read one.
+  - Limit: the server could swap labels between items (cosmetic, not a leak). Binding a label to its item is future work.
+- **Databases.** A SQLite file in the vault opens in an in-browser editor running SQLite's official WebAssembly build, in memory only. You get a table grid and a SQL console. **Save** re-seals the whole file as a new version, and `If-Match` stops two tabs from silently overwriting each other. See [DATABASES.md](DATABASES.md) for this (Stage 1) and the encrypted sync design (Stages 2–3).
+- **Versioned everything.** HKDF info strings (`prfect/v1/…`), the PRF salt and the box format all carry `v1`, so they can be rotated. To rotate the PRF salt, evaluate `first` (old) and `second` (new) in one ceremony and re-wrap.
+
+## Files
+
+- `server.go`: HTTP API and WebAuthn ceremonies (go-webauthn). `store.go`: SQLite metadata (modernc, pure Go). `blobstore.go`: directory and S3 (minio-go) blob stores. `seal.go`: the sealed-box format.
+- `web/crypto.js`: all key handling (WebCrypto, plus hpke-js for the box format). `web/webauthn.js`: ceremonies plus PRF. `web/app.js`: UI. `web/how.html`: the How it works page.
+- `main.go`: `serve`, `upload`, `download`, `login`, `logout`, `selftest`. `folder.go` + `web/tar.js`: folders as .tar.gz, and item labels. `web/db.js`: the database editor's SQLite layer (`web/vendor/sqlite`, rebuilt with `sqlite-build/`).
+- Trusted devices:
+  - `login.go`: the CLI side (key storage, enrollment, device sign-in).
+  - `se.swift`: the Secure Enclave helper.
+  - `devices.go`: the server side.
+- Pairing:
+  - `pair.go`: the CLI side of pairing and remote open.
+  - `relay.go`: the server's relay.
+  - `web/pair.js`: the tab side.
+- Hosting: `security.go` (the CSP and other headers; client IP behind a proxy), `backup.go` (the database copy kept in the blob store), `Dockerfile`, and `cloud/` (the Worker, the Durable Object that owns the container, and `cloudflare.config.ts`). Notes in `DEPLOY.md`.
+- `SSH.md`: design notes (not built) for Secure Enclave SSH keys: SSH-signed uploads, keys vouching for account keys, an ssh-agent that can decrypt, scp through a relay, an SSH CA.
+- `POST-QUANTUM.md`: what is exposed to quantum attacks, the upgrade seams, and the checklist for a hybrid ML-KEM suite.
+
+## Tests
+
+```sh
+go test ./...   # RFC 9180 vector (Go + hpke-js), Go ⇄ web/crypto.js interop, slot roundtrips, pairing
+                # channel Go ⇄ web/pair.js (device MACs, signatures, handshake), remote open's key schedule,
+                # device enrollment and sign-in, the relay's access rules,
+                # both blob stores (S3 against an in-process gofakes3), HTTP upload/download/delete on S3
+go build -o /tmp/prfect . && node e2e.mjs /tmp/prfect   # E2E_SHOTS=dir also saves the pairing prompt
+```
+
+`e2e.mjs` drives the real UI in headless Chrome with a PRF-capable **virtual authenticator** over CDP. It covers:
+
+- creating an account
+- uploading from the browser, plus a CLI ingest with key pinning
+- checking that the server's view holds no plaintext
+- a reload that stays unlocked from the device cache
+- adding a second passkey, then unlocking with only that one
+- recovering with the code after every passkey is lost
+- `prfect login`:
+  - the enrollment modal shows the terminal's fingerprint
+  - a passkey approves the device
+- `prfect download` through the tab:
+  - Allow once, Deny, and a missing item
+  - a second run reconnecting by itself
+  - "trust for 15 min" skipping the prompt
+- remembering who to unlock as after signing out
+
+## Known gaps (it's a prototype)
+
+- **Web E2E's trust problem.** The server serves the JS that receives the PRF output, so a malicious or compromised server could ship code that exfiltrates it. Mitigations: do decryption in a signed native app, use strict CSP and Trusted Types, or adopt code-transparency approaches (WEBCAT, Code Verify).
+- **Uploads go through the server.** With an object store, the next step is presigned PUT/GET URLs, so ciphertext goes straight between the client and the bucket and the server handles only metadata and authorization.
+- **No orphan sweep yet** for objects whose row is gone.
+- **Device trust is self-reported.** The tab shows where a device says its key lives. An unsigned CLI can't *prove* its key is in the Secure Enclave: Apple's attestation (App Attest) needs a signed app with an entitlement. What *is* proven:
+  - you approved this exact key with a passkey (the fingerprint and the MAC)
+  - every connection is signed by that key
+- **"Trust for 15 min" is per browser.** It's stored in this browser's localStorage, so it applies only here.
+- **The pairing relay is long-polling.** Messages go through the server and live only in memory. WebRTC could later add a direct path for big transfers, but it wouldn't add security, because its handshake would also travel through the server.
+- **Server state is minimal.** Sessions persist in SQLite, but ceremonies, pending enrollments, device tokens and pairings live in memory, so a restart only interrupts what's in flight. There's no rate limiting beyond a delay on failed recovery, no CSRF tokens beyond `SameSite=Strict`, and a stolen ingest token can still fill the vault with junk.
+- **Next steps:**
+  - a Swift ingest agent whose Secure Enclave key (`SecureEnclave.P256.KeyAgreement`) gets its own slot
+  - per-object data keys, so items can be shared by wrapping a key to another account's public key
+  - PRF salt rotation in the UI

@@ -1,0 +1,110 @@
+# Signed, notarized prfect CLI builds (tools/prfect/RELEASING.md).
+#
+#   git tag prfect-v0.1.0 && git push origin prfect-v0.1.0   -> GitHub Release
+#   Actions > prfect release > Run workflow                  -> build artifacts only
+#
+# Without the Apple secrets it still builds, ad-hoc signed, so the workflow can
+# be tried before the certificate exists.
+name: prfect release
+
+on:
+  push:
+    tags: ["prfect-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write # create the release
+
+concurrency:
+  group: prfect-release-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: macos-latest
+    environment: release # put the Apple secrets here, so only this workflow sees them
+    defaults:
+      run:
+        working-directory: tools/prfect
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/prfect/go.mod
+          cache-dependency-path: tools/prfect/go.sum
+
+      - name: Version
+        id: v
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/prfect-v* ]]; then v="${GITHUB_REF#refs/tags/prfect-v}"; else v="0.0.0-${GITHUB_SHA::7}"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Test
+        run: go test ./...
+
+      - name: Import the Developer ID certificate
+        id: cert
+        env:
+          P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+        run: |
+          if [ -z "$P12" ]; then echo "::warning::No APPLE_DEVELOPER_ID_P12 secret: building ad-hoc signed"; exit 0; fi
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          kcpw=$(openssl rand -hex 24)
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$kcpw" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kcpw" "$kc"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kcpw" "$kc" > /dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+          id=$(security find-identity -v -p codesigning "$kc" | awk '/Developer ID Application/ {print $2; exit}')
+          if [ -z "$id" ]; then echo "::error::No 'Developer ID Application' identity in the .p12"; exit 1; fi
+          echo "identity=$id" >> "$GITHUB_OUTPUT"
+          echo "keychain=$kc" >> "$GITHUB_OUTPUT"
+
+      - name: Build and sign
+        env:
+          SIGN_IDENTITY: ${{ steps.cert.outputs.identity }}
+          SIGN_KEYCHAIN: ${{ steps.cert.outputs.keychain }}
+        run: release/build.sh "${{ steps.v.outputs.version }}"
+
+      - name: Notarize
+        if: steps.cert.outputs.identity != ''
+        env:
+          KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          export NOTARY_KEY="$RUNNER_TEMP/AuthKey.p8"
+          echo "$KEY_P8" | base64 --decode > "$NOTARY_KEY"
+          release/notarize.sh dist/prfect-*-macos-universal.zip
+          rm "$NOTARY_KEY"
+
+      - name: Check what Gatekeeper will say
+        if: steps.cert.outputs.identity != ''
+        run: |
+          codesign -dv --verbose=2 dist/macos/prfect 2>&1 | grep -E "Authority|TeamIdentifier|flags"
+          spctl --assess --type install --verbose dist/macos/prfect || true # CLI binaries assess as "install"; informational
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: prfect-${{ steps.v.outputs.version }}
+          path: |
+            tools/prfect/dist/*.zip
+            tools/prfect/dist/*.tar.gz
+            tools/prfect/dist/SHA256SUMS
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/prfect-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.zip dist/*.tar.gz dist/SHA256SUMS \
+            --title "prfect ${{ steps.v.outputs.version }}" \
+            --notes "Experimental, unaudited prototype; use at your own risk. macOS build is Developer ID signed and notarized. See tools/prfect/RELEASING.md."
+
+      - name: Clean up the keychain
+        if: always() && steps.cert.outputs.keychain != ''
+        run: security delete-keychain "${{ steps.cert.outputs.keychain }}"

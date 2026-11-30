@@ -1,0 +1,429 @@
+package main
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	_ "embed"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+)
+
+// The CLI side of trusted devices (the server side is devices.go).
+//
+//	prfect login  -server URL   enroll this machine: approve it once in the browser
+//	prfect logout -server URL   forget it here (remove it in the web UI to revoke)
+//
+// The device key lives in the Secure Enclave when there is one (se.swift,
+// compiled on first use), otherwise in a 0600 file. The server records which,
+// as reported by the device: an unsigned CLI has no way to *prove* where its
+// key lives (that takes App Attest, which needs a signed app).
+
+//go:embed se.swift
+var seSource []byte
+
+func configDir() string {
+	dir, _ := os.UserConfigDir()
+	return filepath.Join(dir, "prfect")
+}
+
+type deviceConfig struct {
+	ID         string `json:"id"`
+	User       string `json:"user"`
+	Label      string `json:"label"`
+	Storage    string `json:"storage"` // secure-enclave | file
+	KeyFile    string `json:"keyFile"`
+	AccountPub string `json:"accountPub"` // pinned when the enrollment was approved
+	Suite      byte   `json:"suite"`
+}
+
+func devicesPath() string { return filepath.Join(configDir(), "devices.json") }
+
+func loadDevices() map[string]*deviceConfig {
+	m := map[string]*deviceConfig{}
+	if b, err := os.ReadFile(devicesPath()); err == nil {
+		json.Unmarshal(b, &m)
+	}
+	return m
+}
+
+func saveDevices(m map[string]*deviceConfig) error {
+	os.MkdirAll(configDir(), 0o700)
+	b, _ := json.MarshalIndent(m, "", "  ")
+	return os.WriteFile(devicesPath(), b, 0o600)
+}
+
+// ---- key storage ----
+
+type deviceKey interface {
+	Public() []byte // uncompressed P-256
+	Sign(msg []byte) ([]byte, error)
+	Storage() string
+}
+
+// seHelper returns the compiled Secure Enclave helper, building it if needed.
+func seHelper() (string, error) {
+	if runtime.GOOS != "darwin" {
+		return "", errors.New("the Secure Enclave is macOS-only")
+	}
+	// A release ships prfect-se next to prfect, built and signed with it
+	// (.github/workflows/prfect-release.yml). Otherwise compile se.swift once.
+	if exe, err := os.Executable(); err == nil {
+		if exe, err = filepath.EvalSymlinks(exe); err == nil {
+			if bin := filepath.Join(filepath.Dir(exe), "prfect-se"); isFile(bin) {
+				return bin, nil
+			}
+		}
+	}
+	h := sha256.Sum256(seSource)
+	bin := filepath.Join(configDir(), fmt.Sprintf("prfect-se-%x", h[:6]))
+	if _, err := os.Stat(bin); err == nil {
+		return bin, nil
+	}
+	if _, err := exec.LookPath("xcrun"); err != nil {
+		return "", errors.New("no Xcode command line tools (xcode-select --install)")
+	}
+	os.MkdirAll(configDir(), 0o700)
+	src := bin + ".swift"
+	if err := os.WriteFile(src, seSource, 0o600); err != nil {
+		return "", err
+	}
+	defer os.Remove(src)
+	fmt.Fprintln(os.Stderr, "building the Secure Enclave helper (once, ~15s)…")
+	if out, err := exec.Command("xcrun", "swiftc", "-O", "-o", bin, src).CombinedOutput(); err != nil {
+		return "", fmt.Errorf("swiftc: %v\n%s", err, out)
+	}
+	if err := exec.Command(bin, "check").Run(); err != nil {
+		os.Remove(bin)
+		return "", errors.New("no Secure Enclave on this Mac")
+	}
+	return bin, nil
+}
+
+func runSE(bin string, stdin any, args ...string) (map[string]string, error) {
+	cmd := exec.Command(bin, args...)
+	if stdin != nil {
+		b, _ := json.Marshal(stdin)
+		cmd.Stdin = bytes.NewReader(b)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("%s %s: %v %s", filepath.Base(bin), args[0], err, strings.TrimSpace(stderr.String()))
+	}
+	var m map[string]string
+	return m, json.Unmarshal(out, &m)
+}
+
+type seKey struct {
+	bin  string
+	pub  []byte
+	blob string // CryptoKit dataRepresentation, base64: useless off this Mac
+}
+
+func (k *seKey) Public() []byte  { return k.pub }
+func (k *seKey) Storage() string { return "secure-enclave" }
+func (k *seKey) Sign(msg []byte) ([]byte, error) {
+	r, err := runSE(k.bin, map[string]string{"key": k.blob, "msg": base64.StdEncoding.EncodeToString(msg)}, "sign")
+	if err != nil {
+		return nil, err
+	}
+	return base64.StdEncoding.DecodeString(r["sig"])
+}
+
+type fileKey struct{ k *ecdsa.PrivateKey }
+
+func (f *fileKey) Public() []byte  { b, _ := f.k.PublicKey.Bytes(); return b }
+func (f *fileKey) Storage() string { return "file" }
+func (f *fileKey) Sign(msg []byte) ([]byte, error) {
+	h := sha256.Sum256(msg)
+	r, s, err := ecdsa.Sign(rand.Reader, f.k, h[:])
+	if err != nil {
+		return nil, err
+	}
+	sig := make([]byte, 64)
+	r.FillBytes(sig[:32])
+	s.FillBytes(sig[32:])
+	return sig, nil
+}
+
+// keyFile on disk: {"storage": ..., "pub": b64, "key": b64}. For the Secure
+// Enclave, "key" is the opaque handle; for file keys, it's PKCS#8.
+type keyFile struct {
+	Storage string `json:"storage"`
+	Pub     []byte `json:"pub"`
+	Key     []byte `json:"key"`
+}
+
+func newDeviceKey(keystore string, touchID bool) (deviceKey, keyFile, error) {
+	if keystore == "auto" || keystore == "secure-enclave" {
+		bin, err := seHelper()
+		if err == nil {
+			args := []string{"create"}
+			if touchID {
+				args = append(args, "--touchid")
+			}
+			r, err := runSE(bin, nil, args...)
+			if err != nil {
+				return nil, keyFile{}, err
+			}
+			pub, _ := base64.StdEncoding.DecodeString(r["pub"])
+			blob, _ := base64.StdEncoding.DecodeString(r["key"])
+			return &seKey{bin, pub, r["key"]}, keyFile{"secure-enclave", pub, blob}, nil
+		}
+		if keystore == "secure-enclave" {
+			return nil, keyFile{}, err
+		}
+		fmt.Fprintf(os.Stderr, "no Secure Enclave key (%v); using a software key file instead\n", err)
+	}
+	if touchID {
+		return nil, keyFile{}, errors.New("-touchid needs the Secure Enclave")
+	}
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, keyFile{}, err
+	}
+	der, _ := x509.MarshalPKCS8PrivateKey(k)
+	fk := &fileKey{k}
+	return fk, keyFile{"file", fk.Public(), der}, nil
+}
+
+func loadDeviceKey(path string) (deviceKey, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var kf keyFile
+	if err := json.Unmarshal(b, &kf); err != nil {
+		return nil, err
+	}
+	switch kf.Storage {
+	case "secure-enclave":
+		bin, err := seHelper()
+		if err != nil {
+			return nil, err
+		}
+		return &seKey{bin, kf.Pub, base64.StdEncoding.EncodeToString(kf.Key)}, nil
+	case "file":
+		k, err := x509.ParsePKCS8PrivateKey(kf.Key)
+		if err != nil {
+			return nil, err
+		}
+		ek, ok := k.(*ecdsa.PrivateKey)
+		if !ok {
+			return nil, errors.New("device key file: not ECDSA")
+		}
+		return &fileKey{ek}, nil
+	}
+	return nil, fmt.Errorf("device key file: unknown storage %q", kf.Storage)
+}
+
+func keystoreDefault() string {
+	if v := os.Getenv("PRFECT_KEYSTORE"); v != "" {
+		return v
+	}
+	return "auto"
+}
+
+// ---- prfect login / logout ----
+
+func deviceInfo() DeviceInfo {
+	host, _ := os.Hostname()
+	who := ""
+	if u, err := user.Current(); err == nil {
+		who = u.Username
+	}
+	return DeviceInfo{Host: host, User: who, OS: osName(), Arch: runtime.GOARCH}
+}
+
+func osName() string {
+	if runtime.GOOS == "darwin" {
+		if v, err := exec.Command("sw_vers", "-productVersion").Output(); err == nil {
+			return "macOS " + strings.TrimSpace(string(v))
+		}
+	}
+	return runtime.GOOS
+}
+
+// spaced formats a fingerprint for reading aloud: "3fa9 1c0b …".
+func spaced(fp string) string {
+	var parts []string
+	for i := 0; i < len(fp); i += 4 {
+		parts = append(parts, fp[i:min(i+4, len(fp))])
+	}
+	return strings.Join(parts, " ")
+}
+
+func jsonDo(method, url, bearer string, body, out any) error {
+	var rd *bytes.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rd = bytes.NewReader(b)
+	} else {
+		rd = bytes.NewReader(nil)
+	}
+	req, _ := http.NewRequest(method, url, rd)
+	req.Header.Set("User-Agent", fmt.Sprintf("prfect-cli (%s; %s)", runtime.GOOS, runtime.GOARCH))
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		var e struct{ Error string }
+		json.NewDecoder(resp.Body).Decode(&e)
+		return fmt.Errorf("%s %s: %d %s", method, strings.TrimPrefix(url, "http"), resp.StatusCode, e.Error)
+	}
+	if out != nil {
+		return json.NewDecoder(resp.Body).Decode(out)
+	}
+	return nil
+}
+
+func loginCmd(args []string) {
+	fs := flag.NewFlagSet("login", flag.ExitOnError)
+	server := fs.String("server", defaultServer(), "prfect server URL (or $PRFECT_SERVER)")
+	keystore := fs.String("keystore", keystoreDefault(), "auto | secure-enclave | file")
+	touchID := fs.Bool("touchid", false, "require Touch ID for every use of the device key (Secure Enclave only)")
+	browser := fs.Bool("browser", true, "open the approval page in the default browser")
+	force := fs.Bool("force", false, "enroll again even if this machine is already enrolled")
+	fs.Parse(args)
+	srv := strings.TrimRight(*server, "/")
+
+	devs := loadDevices()
+	if d := devs[srv]; d != nil && !*force {
+		fmt.Printf("already enrolled with %s as %q (%s key, account %s). Use -force to enroll again.\n", srv, d.Label, d.Storage, d.User)
+		return
+	}
+
+	key, kf, err := newDeviceKey(*keystore, *touchID)
+	if err != nil {
+		log.Fatal(err)
+	}
+	var started struct{ ID, Fingerprint string }
+	if err := jsonDo("POST", srv+"/api/enroll", "", map[string]any{
+		"pub": b64u(key.Public()), "storage": key.Storage(), "info": deviceInfo(),
+	}, &started); err != nil {
+		log.Fatal(err)
+	}
+	fp := fingerprint(key.Public()) // computed here, never taken from the server
+	link := fmt.Sprintf("%s/#enroll=%s.%s", srv, started.ID, fp)
+	where := map[string]string{"secure-enclave": "in the Secure Enclave", "file": "in a software key file"}[key.Storage()]
+	fmt.Fprintf(os.Stderr, "Device key created %s.\n\n  fingerprint  %s\n\nApprove this device in your browser and check it shows the same fingerprint.\n", where, spaced(fp))
+	if *browser && launchBrowser(link) == nil {
+		fmt.Fprintf(os.Stderr, "If no tab opened, visit:\n  %s\n", link)
+	} else {
+		fmt.Fprintf(os.Stderr, "enroll-url: %s\n", link)
+	}
+
+	var st struct {
+		Status     string
+		User       string
+		DeviceID   string `json:"deviceId"`
+		AccountPub string `json:"accountPub"`
+		Suite      byte
+	}
+	for deadline := time.Now().Add(enrollTTL); ; time.Sleep(time.Second) {
+		if time.Now().After(deadline) {
+			log.Fatal("timed out waiting for approval")
+		}
+		if err := jsonDo("GET", srv+"/api/enroll/"+started.ID+"/status", "", nil, &st); err != nil {
+			log.Fatal(err)
+		}
+		if st.Status != "pending" {
+			break
+		}
+	}
+	if st.Status != "approved" {
+		log.Fatal("denied in the browser")
+	}
+
+	keyPath := filepath.Join(configDir(), "device-"+st.DeviceID[:12]+".key")
+	b, _ := json.Marshal(kf)
+	if err := os.WriteFile(keyPath, b, 0o600); err != nil {
+		log.Fatal(err)
+	}
+	devs[srv] = &deviceConfig{ID: st.DeviceID, User: st.User, Label: deviceInfo().Host, Storage: key.Storage(),
+		KeyFile: keyPath, AccountPub: st.AccountPub, Suite: st.Suite}
+	if err := saveDevices(devs); err != nil {
+		log.Fatal(err)
+	}
+	pub, _ := unb64u(st.AccountPub)
+	fmt.Printf("enrolled: this machine is a trusted device of %s (account key %s).\n", st.User, fingerprint(pub))
+	fmt.Println("Try: prfect download <id>   or   prfect upload <file>")
+}
+
+func logoutCmd(args []string) {
+	fs := flag.NewFlagSet("logout", flag.ExitOnError)
+	server := fs.String("server", defaultServer(), "prfect server URL (or $PRFECT_SERVER)")
+	fs.Parse(args)
+	srv := strings.TrimRight(*server, "/")
+	devs := loadDevices()
+	d := devs[srv]
+	if d == nil {
+		fmt.Println("not enrolled with", srv)
+		return
+	}
+	os.Remove(d.KeyFile)
+	delete(devs, srv)
+	saveDevices(devs)
+	fmt.Printf("forgot this device's key for %s. Also remove %q under Trusted devices in the web UI.\n", srv, d.Label)
+}
+
+// deviceSession signs in with the device key and returns a short-lived token.
+func deviceSession(srv string) (*deviceConfig, deviceKey, string, error) {
+	d := loadDevices()[srv]
+	if d == nil {
+		return nil, nil, "", fmt.Errorf("this machine isn't a trusted device of %s yet: run `prfect login -server %s`", srv, srv)
+	}
+	key, err := loadDeviceKey(d.KeyFile)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("device key: %v (run `prfect login -force`)", err)
+	}
+	var ch struct{ Nonce string }
+	if err := jsonDo("POST", srv+"/api/devices/challenge", "", nil, &ch); err != nil {
+		return nil, nil, "", err
+	}
+	sig, err := key.Sign(deviceAuthMessage(ch.Nonce, d.ID))
+	if err != nil {
+		return nil, nil, "", err
+	}
+	var auth struct {
+		Token      string
+		AccountPub string `json:"accountPub"`
+	}
+	if err := jsonDo("POST", srv+"/api/devices/auth", "", map[string]any{"device": d.ID, "nonce": ch.Nonce, "sig": b64u(sig)}, &auth); err != nil {
+		return nil, nil, "", err
+	}
+	if auth.AccountPub != d.AccountPub {
+		return nil, nil, "", errors.New("REFUSING: the server's account key differs from the one pinned at enrollment")
+	}
+	return d, key, auth.Token, nil
+}
+
+func isFile(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.Mode().IsRegular()
+}

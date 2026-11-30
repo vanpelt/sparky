@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How prfect works</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🔑</text></svg>">
+<link rel="stylesheet" href="how.css">
+</head>
+<body>
+<p class="disclaimer" role="note"><strong>Experimental prototype.</strong> This code has not been reviewed or audited by an independent third party. Don't store anything here you can't afford to lose or have exposed; use is entirely at your own risk. <a href="https://github.com/vanpelt/sparky/tree/main/tools/prfect">Read the source</a>.</p>
+<header>
+  <a class="logo" href="/">pr<span>f</span>ect</a>
+  <nav><a href="/">App</a><a href="/how.html" class="on">How it works</a></nav>
+</header>
+
+<main>
+<!-- shared arrowheads -->
+<svg width="0" height="0" class="defs" aria-hidden="true">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0,0 L10,5 L0,10 z"/></marker>
+    <marker id="ar-k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk k" d="M0,0 L10,5 L0,10 z"/></marker>
+    <marker id="ar-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk p" d="M0,0 L10,5 L0,10 z"/></marker>
+    <marker id="ar-s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk s" d="M0,0 L10,5 L0,10 z"/></marker>
+  </defs>
+</svg>
+
+<section class="hero">
+  <h1>Your passkey is the key.</h1>
+  <p>End-to-end encryption usually means asking people to look after a secret key, and they lose it. prfect borrows the one secret they already keep safe and synced, their passkey, and derives the encryption key from it. The server stores only ciphertext and keys it can't open.</p>
+  <ul class="toc">
+    <li><a href="#big-picture">The big picture</a></li>
+    <li><a href="#prf">1 · Passkey PRF</a></li>
+    <li><a href="#slots">2 · Key slots</a></li>
+    <li><a href="#seal">3 · Sealing files</a></li>
+    <li><a href="#unlock">4 · Unlocking</a></li>
+    <li><a href="#server">What the server sees</a></li>
+    <li><a href="#standards">Standards</a></li>
+    <li><a href="#limits">Limits</a></li>
+    <li><a href="#next">What's next</a></li>
+  </ul>
+</section>
+
+<h2 id="big-picture">The big picture</h2>
+<p class="lede">Three kinds of material move around, and the colors in every diagram below follow them.</p>
+<div class="legend"><span class="k">Secret key material: exists only on your devices</span><span class="p">Public: safe to hand to anyone</span><span class="s">Stored by the server: wrapped keys and ciphertext</span></div>
+<figure>
+  <svg viewBox="0 0 1050 400" role="img" aria-label="Keys and plaintext stay on your devices. The server receives only wrapped keys and sealed boxes. Ingest machines receive only the public key.">
+    <rect class="zone" x="16" y="30" width="448" height="356" rx="14"/>
+    <text class="cap" x="34" y="56">YOUR DEVICES</text>
+    <text class="sub" x="34" y="73">the only place keys and plaintext exist</text>
+
+    <rect class="bx" x="48" y="92" width="212" height="96" rx="10"/>
+    <text class="t" x="154" y="126" text-anchor="middle">Browser tab</text>
+    <text class="sub" x="154" y="148" text-anchor="middle">prfect web app</text>
+    <text class="sub" x="154" y="166" text-anchor="middle">WebCrypto · hpke-js</text>
+
+    <rect class="bx k" x="48" y="250" width="212" height="96" rx="10"/>
+    <text class="t" x="154" y="284" text-anchor="middle">Authenticator</text>
+    <text class="sub" x="154" y="306" text-anchor="middle">Touch ID · Secure Enclave</text>
+    <text class="sub" x="154" y="324" text-anchor="middle">passkey + PRF secret</text>
+    <line class="ln k" x1="154" y1="250" x2="154" y2="192" marker-end="url(#ar-k)"/>
+    <text class="lbl k" x="164" y="226">PRF output</text>
+
+    <rect class="bx k" x="320" y="250" width="124" height="96" rx="10"/>
+    <text class="t" x="382" y="284" text-anchor="middle">Other devices</text>
+    <text class="sub" x="382" y="306" text-anchor="middle">iPhone · iPad · …</text>
+    <text class="sub" x="382" y="324" text-anchor="middle">same passkey</text>
+    <line class="ln k dash" x1="264" y1="298" x2="316" y2="298" marker-start="url(#ar-k)" marker-end="url(#ar-k)"/>
+    <text class="lbl" x="246" y="372" text-anchor="middle">synced by your passkey provider (iCloud Keychain, Google, 1Password)</text>
+
+    <rect class="bx" x="600" y="60" width="220" height="232" rx="12"/>
+    <text class="t" x="710" y="88" text-anchor="middle">prfect server</text>
+    <rect class="bx s" x="620" y="104" width="180" height="72" rx="8"/>
+    <text class="t" x="710" y="134" text-anchor="middle">SQLite</text>
+    <text class="sub" x="710" y="155" text-anchor="middle">metadata · wrapped keys</text>
+    <rect class="bx s" x="620" y="196" width="180" height="72" rx="8"/>
+    <text class="t" x="710" y="226" text-anchor="middle">Blob store</text>
+    <text class="sub" x="710" y="247" text-anchor="middle">sealed boxes · dir / S3 / R2</text>
+    <text class="lbl" x="710" y="316" text-anchor="middle">holds nothing that can decrypt</text>
+
+    <line class="ln s" x1="260" y1="120" x2="596" y2="120" marker-end="url(#ar-s)"/>
+    <text class="lbl s" x="532" y="96" text-anchor="middle">wrapped keys</text>
+    <text class="lbl s" x="532" y="111" text-anchor="middle">sealed boxes</text>
+    <line class="ln" x1="600" y1="158" x2="264" y2="158" marker-end="url(#ar)"/>
+    <text class="lbl" x="532" y="176" text-anchor="middle">challenge · slot</text>
+    <text class="lbl" x="532" y="191" text-anchor="middle">ciphertext</text>
+
+    <rect class="bx p" x="910" y="100" width="124" height="112" rx="10"/>
+    <text class="t" x="972" y="134" text-anchor="middle">Ingest machine</text>
+    <text class="sub" x="972" y="156" text-anchor="middle">prfect upload</text>
+    <text class="sub" x="972" y="176" text-anchor="middle">public key only</text>
+    <line class="ln p" x1="820" y1="128" x2="906" y2="128" marker-end="url(#ar-p)"/>
+    <text class="lbl p" x="865" y="119" text-anchor="middle">public key</text>
+    <line class="ln s" x1="910" y1="182" x2="824" y2="182" marker-end="url(#ar-s)"/>
+    <text class="lbl s" x="865" y="200" text-anchor="middle">sealed boxes</text>
+  </svg>
+  <figcaption>Plaintext and every key that can decrypt stay inside the dashed boundary. Your passkey provider syncs the passkey, with its PRF secret, to your other devices. The prfect server and ingest machines get only things that are safe to lose.</figcaption>
+</figure>
+
+<h2 id="prf"><span class="n">1</span>A passkey that can make secrets</h2>
+<p class="lede">Normally a passkey only <em>signs</em>. The WebAuthn <strong>PRF extension</strong> lets it also act as a keyed hash: give it a salt and it returns 32 bytes that only that passkey can produce, the same every time.</p>
+<figure>
+  <svg viewBox="0 0 960 180" role="img" aria-label="An app salt is hashed by the browser, fed to the authenticator's HMAC with a per-credential secret, and the 32-byte output is turned into a key-encryption key with HKDF.">
+    <text class="lbl k" x="400" y="30" text-anchor="middle">requires user verification (Touch ID)</text>
+    <rect class="bx" x="12" y="44" width="136" height="80" rx="9"/>
+    <text class="t" x="80" y="72" text-anchor="middle">App salt</text>
+    <text class="sub" x="80" y="92" text-anchor="middle">hash of a fixed,</text>
+    <text class="sub" x="80" y="108" text-anchor="middle">versioned label</text>
+    <rect class="bx" x="172" y="44" width="136" height="80" rx="9"/>
+    <text class="t" x="240" y="72" text-anchor="middle">Browser</text>
+    <text class="sub" x="240" y="92" text-anchor="middle">re-hashes with a</text>
+    <text class="sub" x="240" y="108" text-anchor="middle">"WebAuthn PRF" prefix</text>
+    <rect class="bx k" x="332" y="44" width="136" height="80" rx="9"/>
+    <text class="t" x="400" y="72" text-anchor="middle">Authenticator</text>
+    <text class="sub" x="400" y="92" text-anchor="middle">HMAC-SHA-256 with</text>
+    <text class="sub" x="400" y="108" text-anchor="middle">its per-passkey secret</text>
+    <rect class="bx k" x="492" y="44" width="136" height="80" rx="9"/>
+    <text class="t" x="560" y="72" text-anchor="middle">PRF output</text>
+    <text class="sub" x="560" y="92" text-anchor="middle">32 bytes</text>
+    <text class="sub" x="560" y="108" text-anchor="middle">stays in the tab</text>
+    <rect class="bx" x="652" y="44" width="136" height="80" rx="9"/>
+    <text class="t" x="720" y="72" text-anchor="middle">HKDF-SHA-256</text>
+    <text class="sub mono" x="720" y="92" text-anchor="middle">info: prfect/v1/</text>
+    <text class="sub mono" x="720" y="108" text-anchor="middle">amk-wrap/passkey</text>
+    <rect class="bx k" x="812" y="44" width="136" height="80" rx="9"/>
+    <text class="t" x="880" y="72" text-anchor="middle">KEK</text>
+    <text class="sub" x="880" y="92" text-anchor="middle">AES-KW key</text>
+    <text class="sub" x="880" y="108" text-anchor="middle">non-extractable</text>
+    <line class="ln" x1="148" y1="84" x2="168" y2="84" marker-end="url(#ar)"/>
+    <line class="ln" x1="308" y1="84" x2="328" y2="84" marker-end="url(#ar)"/>
+    <line class="ln k" x1="468" y1="84" x2="488" y2="84" marker-end="url(#ar-k)"/>
+    <line class="ln k" x1="628" y1="84" x2="648" y2="84" marker-end="url(#ar-k)"/>
+    <line class="ln k" x1="788" y1="84" x2="808" y2="84" marker-end="url(#ar-k)"/>
+    <text class="lbl" x="400" y="150" text-anchor="middle">credential secret never leaves the authenticator</text>
+    <text class="lbl" x="720" y="150" text-anchor="middle">versioned info → rotatable</text>
+  </svg>
+  <figcaption>PRF is HMAC under a secret that the authenticator creates per passkey. The browser pre-hashes the salt with a "WebAuthn PRF" prefix, so values derived for one purpose can't be replayed for another. The output is turned into a key-encryption key (KEK) and never sent anywhere.</figcaption>
+</figure>
+
+<div class="play" id="play">
+  <h3 class="mt0">Try it: a simulated authenticator</h3>
+  <p class="note mt2">This runs the same calculation as a real authenticator, using two random secrets generated in this tab to stand in for two passkeys. Change the salt or switch passkeys and watch which outputs repeat.</p>
+  <div class="row">
+    <div class="seg" role="group" aria-label="Passkey"><button data-k="A" class="on">Passkey A</button><button data-k="B">Passkey B</button></div>
+    <input id="salt" value="prfect/v1/prf-salt" aria-label="Salt" spellcheck="false">
+    <button id="eval">Evaluate PRF</button>
+  </div>
+  <div class="out" id="out">Press Evaluate.</div>
+  <ul class="hist" id="hist"></ul>
+</div>
+
+<h2 id="slots"><span class="n">2</span>Key slots: many ways in, one master key</h2>
+<p class="lede">Data is never encrypted directly with a passkey's output. A random <strong>account master key</strong> (AMK) sits in the middle, and each way of unlocking stores its own wrapped copy of it, the way LUKS disk encryption uses key slots.</p>
+<figure>
+  <svg viewBox="0 0 960 480" role="img" aria-label="Two passkeys and a recovery code each derive a KEK that unwraps its own slot, and every slot contains the same account master key, which decrypts the account private key.">
+    <g>
+      <rect class="bx k" x="45" y="20" width="250" height="48" rx="9"/>
+      <text class="t" x="170" y="42" text-anchor="middle">Passkey #1 → PRF</text>
+      <text class="sub" x="170" y="59" text-anchor="middle">e.g. iCloud Keychain</text>
+      <rect class="bx k" x="355" y="20" width="250" height="48" rx="9"/>
+      <text class="t" x="480" y="42" text-anchor="middle">Passkey #2 → PRF</text>
+      <text class="sub" x="480" y="59" text-anchor="middle">e.g. a YubiKey</text>
+      <rect class="bx k" x="665" y="20" width="250" height="48" rx="9"/>
+      <text class="t" x="790" y="42" text-anchor="middle">Recovery code</text>
+      <text class="sub" x="790" y="59" text-anchor="middle">160 random bits, printed once</text>
+    </g>
+    <g>
+      <rect class="bx k" x="45" y="102" width="250" height="48" rx="9"/>
+      <text class="t" x="170" y="124" text-anchor="middle">HKDF → KEK</text>
+      <text class="sub" x="170" y="141" text-anchor="middle">derived on demand, never stored</text>
+      <rect class="bx k" x="355" y="102" width="250" height="48" rx="9"/>
+      <text class="t" x="480" y="124" text-anchor="middle">HKDF → KEK</text>
+      <text class="sub" x="480" y="141" text-anchor="middle">derived on demand, never stored</text>
+      <rect class="bx k" x="665" y="102" width="250" height="48" rx="9"/>
+      <text class="t" x="790" y="124" text-anchor="middle">HKDF → KEK + auth secret</text>
+      <text class="sub" x="790" y="141" text-anchor="middle">server keeps SHA-256(auth) only</text>
+    </g>
+    <g>
+      <rect class="bx s" x="45" y="184" width="250" height="48" rx="9"/>
+      <text class="t" x="170" y="206" text-anchor="middle">Slot: AES-KW(KEK, AMK)</text>
+      <text class="sub" x="170" y="223" text-anchor="middle">40 bytes on the server</text>
+      <rect class="bx s" x="355" y="184" width="250" height="48" rx="9"/>
+      <text class="t" x="480" y="206" text-anchor="middle">Slot: AES-KW(KEK, AMK)</text>
+      <text class="sub" x="480" y="223" text-anchor="middle">40 bytes on the server</text>
+      <rect class="bx s" x="665" y="184" width="250" height="48" rx="9"/>
+      <text class="t" x="790" y="206" text-anchor="middle">Slot: AES-KW(KEK, AMK)</text>
+      <text class="sub" x="790" y="223" text-anchor="middle">40 bytes on the server</text>
+    </g>
+    <line class="ln k" x1="170" y1="68" x2="170" y2="98" marker-end="url(#ar-k)"/>
+    <line class="ln k" x1="480" y1="68" x2="480" y2="98" marker-end="url(#ar-k)"/>
+    <line class="ln k" x1="790" y1="68" x2="790" y2="98" marker-end="url(#ar-k)"/>
+    <line class="ln k" x1="170" y1="150" x2="170" y2="180" marker-end="url(#ar-k)"/>
+    <line class="ln k" x1="480" y1="150" x2="480" y2="180" marker-end="url(#ar-k)"/>
+    <line class="ln k" x1="790" y1="150" x2="790" y2="180" marker-end="url(#ar-k)"/>
+
+    <rect class="bx k" x="280" y="290" width="400" height="56" rx="10"/>
+    <text class="t" x="480" y="314" text-anchor="middle">Account master key (AMK)</text>
+    <text class="sub" x="480" y="333" text-anchor="middle">random 256-bit · only ever in memory</text>
+    <line class="ln k" x1="170" y1="232" x2="376" y2="286" marker-end="url(#ar-k)"/>
+    <line class="ln k" x1="480" y1="232" x2="480" y2="286" marker-end="url(#ar-k)"/>
+    <line class="ln k" x1="790" y1="232" x2="584" y2="286" marker-end="url(#ar-k)"/>
+    <text class="lbl k" x="490" y="264">any one unwraps it</text>
+
+    <rect class="bx k" x="150" y="410" width="300" height="56" rx="10"/>
+    <text class="t" x="300" y="434" text-anchor="middle">Account private key (P-256)</text>
+    <text class="sub" x="300" y="453" text-anchor="middle">stored AES-GCM-encrypted under the AMK</text>
+    <rect class="bx p" x="510" y="410" width="300" height="56" rx="10"/>
+    <text class="t" x="660" y="434" text-anchor="middle">Account public key</text>
+    <text class="sub" x="660" y="453" text-anchor="middle">given to ingest machines and senders</text>
+    <line class="ln k" x1="420" y1="346" x2="330" y2="406" marker-end="url(#ar-k)"/>
+    <text class="lbl k" x="366" y="384" text-anchor="end">decrypts</text>
+    <line class="ln dash" x1="450" y1="438" x2="510" y2="438"/>
+    <text class="lbl" x="480" y="430" text-anchor="middle">key pair</text>
+  </svg>
+  <figcaption>Adding a passkey adds one 40-byte slot, and removing one deletes its slot. No file is touched either way. The server won't remove your last remaining slot. The recovery code's second derived value lets the server confirm you know the code without learning the key it unlocks.</figcaption>
+</figure>
+
+<h2 id="seal"><span class="n">3</span>Sealing a file with HPKE</h2>
+<p class="lede">Files are encrypted to the account <em>public</em> key with <strong>HPKE</strong> (RFC 9180). Anyone holding the public key can seal a file, and only the private key can open it. That's how an ingest machine can upload files it can't read back.</p>
+<figure>
+  <svg viewBox="0 0 960 320" role="img" aria-label="HPKE: a fresh ephemeral key pair does ECDH with the account public key; the KEM and key schedule derive an AES-256-GCM key; the box is version byte, ephemeral public key, ciphertext and tag.">
+    <text class="cap ok" x="20" y="24">SENDER: KNOWS ONLY THE PUBLIC KEY</text>
+    <rect class="bx" x="20" y="38" width="200" height="62" rx="9"/>
+    <text class="t" x="120" y="64" text-anchor="middle">Ephemeral key pair</text>
+    <text class="sub" x="120" y="83" text-anchor="middle">(skE, pkE), fresh per box</text>
+    <rect class="bx p" x="260" y="38" width="200" height="62" rx="9"/>
+    <text class="t" x="360" y="64" text-anchor="middle">ECDH(skE, pkR)</text>
+    <text class="sub" x="360" y="83" text-anchor="middle">pkR = account public key</text>
+    <rect class="bx" x="500" y="38" width="200" height="62" rx="9"/>
+    <text class="t" x="600" y="64" text-anchor="middle">KEM ExtractAndExpand</text>
+    <text class="sub" x="600" y="83" text-anchor="middle">dh, enc ‖ pkR → shared secret</text>
+    <rect class="bx" x="740" y="38" width="200" height="62" rx="9"/>
+    <text class="t" x="840" y="64" text-anchor="middle">Key schedule</text>
+    <text class="sub mono" x="840" y="83" text-anchor="middle">info "prfect/v2/box"</text>
+    <line class="ln" x1="220" y1="69" x2="256" y2="69" marker-end="url(#ar)"/>
+    <line class="ln" x1="460" y1="69" x2="496" y2="69" marker-end="url(#ar)"/>
+    <line class="ln" x1="700" y1="69" x2="736" y2="69" marker-end="url(#ar)"/>
+
+    <rect class="bx" x="500" y="140" width="200" height="60" rx="9"/>
+    <text class="t" x="600" y="165" text-anchor="middle">Plaintext</text>
+    <text class="sub mono" x="600" y="184" text-anchor="middle">len ‖ meta JSON ‖ file</text>
+    <rect class="bx" x="740" y="140" width="200" height="60" rx="9"/>
+    <text class="t" x="840" y="165" text-anchor="middle">AES-256-GCM</text>
+    <text class="sub" x="840" y="184" text-anchor="middle">key + nonce from schedule</text>
+    <line class="ln" x1="840" y1="100" x2="840" y2="136" marker-end="url(#ar)"/>
+    <line class="ln" x1="700" y1="170" x2="736" y2="170" marker-end="url(#ar)"/>
+
+    <text class="t" x="40" y="246">Sealed box v2</text>
+    <rect class="bx" x="40" y="256" width="50" height="40" rx="5"/>
+    <text class="mono" x="65" y="281" text-anchor="middle">02</text>
+    <rect class="bx p" x="90" y="256" width="170" height="40" rx="5"/>
+    <text x="175" y="281" text-anchor="middle">enc = pkE · 65 B</text>
+    <rect class="bx s" x="260" y="256" width="520" height="40" rx="5"/>
+    <text x="520" y="281" text-anchor="middle">ciphertext: filename, type and contents, all hidden</text>
+    <rect class="bx s" x="780" y="256" width="110" height="40" rx="5"/>
+    <text x="835" y="281" text-anchor="middle">tag · 16 B</text>
+    <line class="ln" x1="120" y1="100" x2="170" y2="252" marker-end="url(#ar)"/>
+    <line class="ln" x1="840" y1="200" x2="640" y2="252" marker-end="url(#ar)"/>
+  </svg>
+  <figcaption>To open a box, the recipient computes <code>ECDH(skR, enc)</code>, which gives the same shared secret and therefore the same key. The ciphersuite is DHKEM(P-256, HKDF-SHA-256), HKDF-SHA-256, AES-256-GCM. Go's standard <code>crypto/hpke</code> and the browser's hpke-js both reproduce the official RFC 9180 test vector for it. P-256 was chosen over X25519 because it's the curve Apple's Secure Enclave supports.</figcaption>
+</figure>
+
+<h2 id="unlock"><span class="n">4</span>Unlocking: signing in and decrypting are one Touch ID</h2>
+<p class="lede">The same <code>navigator.credentials.get()</code> call proves who you are to the server and asks the passkey for its PRF output. The browser sends the server the signature and keeps the PRF output.</p>
+<figure>
+  <svg viewBox="0 0 960 430" role="img" aria-label="Sequence: the tab asks the server for a challenge, asks the authenticator for a signature and PRF output, sends only the signature to the server, receives the wrapped slot, and unwraps it locally.">
+    <rect class="bx k" x="50" y="14" width="200" height="40" rx="8"/>
+    <text class="t" x="150" y="39" text-anchor="middle">Authenticator</text>
+    <rect class="bx" x="380" y="14" width="200" height="40" rx="8"/>
+    <text class="t" x="480" y="39" text-anchor="middle">Browser tab</text>
+    <rect class="bx" x="710" y="14" width="200" height="40" rx="8"/>
+    <text class="t" x="810" y="39" text-anchor="middle">prfect server</text>
+    <line class="life" x1="150" y1="54" x2="150" y2="420"/>
+    <line class="life" x1="480" y1="54" x2="480" y2="340"/>
+    <line class="life" x1="810" y1="54" x2="810" y2="420"/>
+
+    <line class="ln" x1="480" y1="94" x2="806" y2="94" marker-end="url(#ar)"/>
+    <text class="lbl" x="645" y="86" text-anchor="middle">① POST /api/login/begin</text>
+    <line class="ln" x1="810" y1="134" x2="484" y2="134" marker-end="url(#ar)"/>
+    <text class="lbl" x="645" y="126" text-anchor="middle">② challenge + PRF salt</text>
+    <line class="ln" x1="480" y1="174" x2="154" y2="174" marker-end="url(#ar)"/>
+    <text class="lbl mono" x="315" y="166" text-anchor="middle">③ credentials.get({ prf: { eval } })</text>
+    <rect class="bx k" x="90" y="188" width="120" height="28" rx="14"/>
+    <text class="fs12" x="150" y="207" text-anchor="middle">Touch ID</text>
+    <line class="ln k" x1="150" y1="246" x2="476" y2="246" marker-end="url(#ar-k)"/>
+    <text class="lbl k" x="315" y="238" text-anchor="middle">④ signature + PRF output</text>
+    <line class="ln" x1="480" y1="286" x2="806" y2="286" marker-end="url(#ar)"/>
+    <text class="lbl" x="645" y="278" text-anchor="middle">⑤ signature only (PRF results stripped)</text>
+    <line class="ln s" x1="810" y1="326" x2="484" y2="326" marker-end="url(#ar-s)"/>
+    <text class="lbl s" x="645" y="318" text-anchor="middle">⑥ session + wrapped slot + wrapped private key</text>
+    <rect class="bx k" x="330" y="346" width="300" height="60" rx="10"/>
+    <text class="t" x="480" y="371" text-anchor="middle">⑦ unwrap AMK → decrypt private key</text>
+    <text class="sub" x="480" y="391" text-anchor="middle">cache it as a non-extractable CryptoKey</text>
+  </svg>
+  <figcaption>After step ⑦ the private key sits in IndexedDB as a <em>non-extractable</em> WebCrypto key. A reload stays unlocked, and script on the page can use the key but can't read its bytes. The master key is held in memory only, so a reload drops it.</figcaption>
+</figure>
+
+<h2 id="server">What the server sees</h2>
+<div class="two">
+  <div class="card know">
+    <h3>Stores</h3>
+    <ul>
+      <li>your username and each passkey's <em>public</em> key</li>
+      <li>the account public key</li>
+      <li>slots: the AMK wrapped under each KEK</li>
+      <li>the account private key, encrypted under the AMK</li>
+      <li><code>SHA-256</code> of the recovery auth secret</li>
+      <li>sealed boxes, their sizes and upload times</li>
+      <li>hashes of ingest tokens and their labels</li>
+    </ul>
+  </div>
+  <div class="card never">
+    <h3>Never receives</h3>
+    <ul>
+      <li>PRF outputs or the KEKs derived from them</li>
+      <li>the account master key</li>
+      <li>the account private key in usable form</li>
+      <li>your recovery code</li>
+      <li>file names, types or contents</li>
+    </ul>
+  </div>
+</div>
+<p>The blob store needs even less trust. Object names are random, so listing a bucket shows nothing about who owns what. A leaked bucket exposes ciphertext, sizes and timestamps. Signed in, the app's <em>The server's view</em> panel shows exactly what is stored for you.</p>
+
+<h2 id="standards">Standards used</h2>
+<p class="lede">No new cryptography: every primitive is a published standard, and the code combining them is small enough to read.</p>
+<table>
+  <thead><tr><th>Standard</th><th>Role in prfect</th></tr></thead>
+  <tbody>
+    <tr><td><a href="https://www.w3.org/TR/webauthn-3/">WebAuthn Level 3</a> (W3C)</td><td>Passkey registration and sign-in. The server verifies signatures with go-webauthn.</td></tr>
+    <tr><td><a href="https://www.w3.org/TR/webauthn-3/#prf-extension">PRF extension</a> (WebAuthn §10.1.4)</td><td>Gets a stable, per-passkey 32-byte secret for a given salt.</td></tr>
+    <tr><td><a href="https://fidoalliance.org/specs/fido-v2.1-ps-20210615/fido-client-to-authenticator-protocol-v2.1-ps-errata-20220621.html#sctn-hmac-secret-extension">CTAP 2.1 hmac-secret</a> (FIDO Alliance)</td><td>The authenticator-side HMAC that PRF is built on. Security keys support it too.</td></tr>
+    <tr><td><a href="https://www.rfc-editor.org/rfc/rfc5869">HKDF</a> (RFC 5869)</td><td>Turns PRF output and recovery codes into KEKs, with versioned <code>info</code> labels.</td></tr>
+    <tr><td><a href="https://www.rfc-editor.org/rfc/rfc3394">AES Key Wrap</a> (RFC 3394)</td><td>Key slots: the AMK wrapped under each KEK.</td></tr>
+    <tr><td><a href="https://csrc.nist.gov/pubs/sp/800/38/d/final">AES-GCM</a> (NIST SP 800-38D)</td><td>Encrypts the private key under the AMK, and is the AEAD inside HPKE.</td></tr>
+    <tr><td><a href="https://www.rfc-editor.org/rfc/rfc9180">HPKE</a> (RFC 9180)</td><td>Sealed boxes, via Go <code>crypto/hpke</code> and <a href="https://github.com/dajiaji/hpke-js">hpke-js</a>.</td></tr>
+    <tr><td>ECDH on P-256 (NIST SP 800-56A, FIPS 186-5)</td><td>The account key pair, on the same curve as the Secure Enclave.</td></tr>
+    <tr><td><a href="https://www.w3.org/TR/WebCryptoAPI/">Web Crypto API</a> (W3C)</td><td>All browser crypto, including keys marked non-extractable.</td></tr>
+    <tr><td>Crockford Base32</td><td>Recovery codes that survive being read aloud or mistyped (O→0, I/L→1).</td></tr>
+    <tr><td>S3 API</td><td>Blob storage on AWS S3, Cloudflare R2, MinIO, …</td></tr>
+  </tbody>
+</table>
+
+<h2 id="limits">Limits worth knowing</h2>
+<ul>
+  <li><strong>The server serves the code.</strong> Every web app has this problem: the page that receives the PRF output comes from the server, so a compromised server could serve code that leaks it. A signed native app, or code-transparency efforts like WEBCAT, close that gap.</li>
+  <li><strong>Metadata isn't hidden.</strong> The server sees sizes, times, which ingest token uploaded what, and when you sign in.</li>
+  <li><strong>Losing every way to unlock means losing the data.</strong> That's the point of end-to-end encryption: nobody can reset it for you. That's why sign-up insists on a recovery code, and why more than one passkey is a good idea.</li>
+  <li><strong>Passkey providers matter.</strong> PRF works with iCloud Keychain, Google Password Manager, 1Password and most recent security keys. A passkey without PRF can sign in but can't unlock.</li>
+</ul>
+
+<h2 id="next">What's next</h2>
+
+<h3>Key rotation</h3>
+<p>Every layer is versioned, so each one can rotate on its own schedule. The cost depends on how far down the stack you go:</p>
+<table>
+  <thead><tr><th>What rotates</th><th>Cost</th><th>Status</th></tr></thead>
+  <tbody>
+    <tr><td>A passkey (add / remove)</td><td>One ceremony, one 40-byte slot</td><td><span class="pill ok">built</span></td></tr>
+    <tr><td>Recovery code</td><td>Re-wrap one slot</td><td><span class="pill ok">built</span></td></tr>
+    <tr><td>PRF salt</td><td>Evaluate old and new salts in one ceremony (<code>first</code>/<code>second</code>) and re-wrap. Each passkey upgrades the next time it's used.</td><td><span class="pill warn">planned</span></td></tr>
+    <tr><td>Account key pair</td><td>New key pair. Old private keys stay in a keyring under the AMK, and boxes gain a key id. Ingest machines follow a rotation statement signed by the old key.</td><td><span class="pill warn">planned</span></td></tr>
+    <tr><td>Re-encrypting old data</td><td>With per-file keys (below), re-wrap each small key instead of re-encrypting gigabytes</td><td><span class="pill warn">planned</span></td></tr>
+  </tbody>
+</table>
+
+<h3>Sharing with another prfect user</h3>
+<p>Every account already has a public key, so sharing comes down to encrypting each file under its own random key and sealing that small key once per reader:</p>
+<figure>
+  <svg viewBox="0 0 960 240" role="img" aria-label="A file is encrypted once under a random file key; the file key is sealed with HPKE separately to each reader's public key.">
+    <rect class="bx" x="20" y="36" width="150" height="56" rx="9"/>
+    <text class="t" x="95" y="60" text-anchor="middle">Your file</text>
+    <text class="sub" x="95" y="78" text-anchor="middle">any size</text>
+    <rect class="bx" x="230" y="36" width="200" height="56" rx="9"/>
+    <text class="t" x="330" y="60" text-anchor="middle">AES-256-GCM</text>
+    <text class="sub" x="330" y="78" text-anchor="middle">under a random file key</text>
+    <rect class="bx s" x="490" y="36" width="200" height="56" rx="9"/>
+    <text class="t" x="590" y="60" text-anchor="middle">Ciphertext</text>
+    <text class="sub" x="590" y="78" text-anchor="middle">stored once</text>
+    <line class="ln" x1="170" y1="64" x2="226" y2="64" marker-end="url(#ar)"/>
+    <line class="ln s" x1="430" y1="64" x2="486" y2="64" marker-end="url(#ar-s)"/>
+
+    <rect class="bx k" x="230" y="150" width="200" height="56" rx="9"/>
+    <text class="t" x="330" y="174" text-anchor="middle">File key (DEK)</text>
+    <text class="sub" x="330" y="192" text-anchor="middle">32 random bytes</text>
+    <line class="ln k" x1="330" y1="150" x2="330" y2="96" marker-end="url(#ar-k)"/>
+
+    <rect class="bx s" x="560" y="126" width="190" height="46" rx="9"/>
+    <text class="t" x="655" y="146" text-anchor="middle">Envelope → you</text>
+    <text class="sub" x="655" y="162" text-anchor="middle">HPKE seal, ~115 B</text>
+    <rect class="bx s" x="560" y="184" width="190" height="46" rx="9"/>
+    <text class="t" x="655" y="204" text-anchor="middle">Envelope → Bob</text>
+    <text class="sub" x="655" y="220" text-anchor="middle">HPKE seal, ~115 B</text>
+    <line class="ln k" x1="430" y1="172" x2="556" y2="150" marker-end="url(#ar-k)"/>
+    <line class="ln k" x1="430" y1="184" x2="556" y2="206" marker-end="url(#ar-k)"/>
+
+    <rect class="bx p" x="800" y="126" width="140" height="46" rx="9"/>
+    <text class="t" x="870" y="154" text-anchor="middle">your public key</text>
+    <rect class="bx p" x="800" y="184" width="140" height="46" rx="9"/>
+    <text class="t" x="870" y="212" text-anchor="middle">Bob's public key</text>
+    <line class="ln p" x1="800" y1="149" x2="754" y2="149" marker-end="url(#ar-p)"/>
+    <line class="ln p" x1="800" y1="207" x2="754" y2="207" marker-end="url(#ar-p)"/>
+  </svg>
+  <figcaption>Adding a reader costs one ~115-byte envelope, however large the file. Unsharing deletes Bob's envelope, but can't make him forget a file he already opened. The hard part is making sure "Bob's public key" really is Bob's: a dishonest server could substitute its own. The fixes are the same as for ingest pinning: compare fingerprints, pin keys on first use, or publish keys in a key-transparency log.</figcaption>
+</figure>
+
+<h3>Post-quantum</h3>
+<p>A future quantum computer threatens only the public-key layer. Data sealed today could be stored and decrypted later ("harvest now, decrypt later"). Everything symmetric in prfect is already fine:</p>
+<table>
+  <thead><tr><th>Layer</th><th>Algorithm</th><th>Against a quantum attacker</th></tr></thead>
+  <tbody>
+    <tr><td>Passkey PRF</td><td>HMAC-SHA-256</td><td><span class="pill ok">safe</span> symmetric</td></tr>
+    <tr><td>KEKs, slots, private key at rest</td><td>HKDF-SHA-256, AES-256-KW, AES-256-GCM</td><td><span class="pill ok">safe</span> 256-bit keys keep 128-bit security against Grover's algorithm</td></tr>
+    <tr><td>Passkey signatures</td><td>ECDSA P-256</td><td><span class="pill k">sign-in only</span> forgeable someday, but that can't decrypt data recorded earlier</td></tr>
+    <tr><td>Transport</td><td>TLS</td><td><span class="pill ok">browser's job</span> current browsers already negotiate hybrid ML-KEM key exchange</td></tr>
+    <tr><td><strong>Sealed boxes</strong></td><td><strong>HPKE DHKEM(P-256)</strong></td><td><span class="pill warn">exposed</span> this is the one piece to upgrade</td></tr>
+  </tbody>
+</table>
+<p>The upgrade is a hybrid KEM that combines ML-KEM-768 (FIPS 203) with an elliptic curve, so a box stays safe unless <em>both</em> are broken. Go already ships these hybrids (<code>hpke.MLKEM768X25519</code> and <code>hpke.MLKEM768P256</code>). The costs:</p>
+<ul>
+  <li><strong>No ML-KEM in WebCrypto yet,</strong> so the browser would run a JavaScript implementation, and the ML-KEM half of the private key couldn't be a non-extractable <code>CryptoKey</code>. The hybrid limits the damage: a stolen ML-KEM key alone opens nothing without the elliptic-curve half, which stays non-extractable.</li>
+  <li><strong>Bigger boxes:</strong> the encapsulation grows from 65 bytes to about 1.1 KB per box and per sharing envelope, and the public key from 65 bytes to about 1.2 KB. That doesn't matter for files, but it adds up for thousands of small envelopes.</li>
+  <li><strong>The curve changes.</strong> The only hybrid that both Go and hpke-js support today is X-Wing (ML-KEM-768 + X25519), not P-256, so the account key would no longer match the Secure Enclave's curve.</li>
+  <li><strong>Hybrid HPKE codepoints are still IETF drafts.</strong> The box's version byte is what makes a later change survivable.</li>
+</ul>
+<p><strong>Status: deferred, but upgradable.</strong> Today the cost isn't worth it, so the groundwork is in place instead:</p>
+<ul>
+  <li><strong>The box's first byte is a suite id.</strong> Readers dispatch on it and keep old suites readable.</li>
+  <li><strong>Each account records its suite.</strong> Writers seal with that suite.</li>
+  <li><strong>The server and the upload command refuse suites they don't know,</strong> so nothing falls back to the weaker format without anyone noticing.</li>
+  <li><strong>A test keeps the Go and browser suite tables identical.</strong></li>
+</ul>
+<p>Adding X-Wing would be "suite 3" plus a key migration. The checklist is in <a href="https://github.com/vanpelt/sparky/blob/main/tools/prfect/POST-QUANTUM.md"><code>POST-QUANTUM.md</code></a>.</p>
+
+<footer>prfect is a prototype in <a href="https://github.com/vanpelt/sparky/tree/main/tools/prfect">vanpelt/sparky</a>. Read <code>web/crypto.js</code>: all the key handling is in about 200 lines.</footer>
+</main>
+
+<script type="module" src="how.js"></script>
+</body>
+</html>

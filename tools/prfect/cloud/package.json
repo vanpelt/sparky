@@ -1,0 +1,14 @@
+{
+  "name": "prfect-cloud",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "deploy": "cf deploy",
+    "types": "cf workers types"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "2.0.0-rc.7",
+    "cf": "1.0.0-rc.6",
+    "vite": "^8.4.0"
+  }
+}

@@ -1,0 +1,64 @@
+# Releasing the prfect CLI
+
+`.github/workflows/prfect-release.yml` builds the CLI, signs it, notarizes it, and publishes a GitHub Release.
+
+| Archive | Contents |
+| --- | --- |
+| `prfect-<v>-macos-universal.zip` | `prfect`, plus `prfect-se` (the Secure Enclave helper) |
+| `prfect-<v>-linux-{amd64,arm64}.tar.gz` | `prfect` |
+| `SHA256SUMS` | checksums of the archives |
+
+The macOS binaries are universal (Apple silicon and Intel), Developer ID signed, built with the hardened runtime, and notarized by Apple. `prfect` uses the `prfect-se` next to it, so users don't need Xcode. Builds from source still compile `se.swift` on first use.
+
+## One-time setup
+
+You need an Apple Developer Program membership, and the **Account Holder** role to create a Developer ID certificate.
+
+### 1. A "Developer ID Application" certificate (signs the binaries)
+
+Easiest from Xcode:
+
+1. In **Settings → Accounts**, pick your team, then **Manage Certificates… → + → Developer ID Application**.
+2. Open **Keychain Access → login → My Certificates**. Right-click "Developer ID Application: … (TEAMID)" and choose **Export…** to save a `.p12`, protected with a strong password. Export the certificate *with* its private key: expand the row and make sure the key comes along.
+
+Without Xcode: create a CSR in Keychain Access (**Certificate Assistant → Request a Certificate From a Certificate Authority**), and upload it at developer.apple.com → Certificates → **+** → Developer ID Application. Download the certificate, double-click it to install, and export the `.p12` as above.
+
+Treat the `.p12` like a password. Anyone who has it can ship malware signed with your name. If it leaks, revoke the certificate at developer.apple.com.
+
+### 2. An App Store Connect API key (notarizes)
+
+1. At appstoreconnect.apple.com → **Users and Access → Integrations → App Store Connect API → Team Keys**, click **+**. Name it "prfect notary" and give it the **Developer** access role.
+2. Download `AuthKey_XXXXXXXXXX.p8`. You can only download it once.
+3. Note the **Key ID** (from the filename or the table) and the **Issuer ID** (shown above the table).
+
+### 3. Store them in a `release` environment on GitHub
+
+The workflow reads its secrets from an environment named `release`. Keeping them there, instead of in repository secrets, means no other workflow can read them. You can also require your approval before each run, under Settings → Environments → release → Required reviewers.
+
+```sh
+gh api -X PUT repos/vanpelt/sparky/environments/release
+base64 -i DeveloperID.p12 | gh secret set APPLE_DEVELOPER_ID_P12 --env release -R vanpelt/sparky
+gh secret set APPLE_DEVELOPER_ID_P12_PASSWORD --env release -R vanpelt/sparky        # prompts for it
+base64 -i AuthKey_XXXXXXXXXX.p8 | gh secret set APPLE_NOTARY_KEY_P8 --env release -R vanpelt/sparky
+gh secret set APPLE_NOTARY_KEY_ID --env release -R vanpelt/sparky --body XXXXXXXXXX
+gh secret set APPLE_NOTARY_ISSUER_ID --env release -R vanpelt/sparky --body xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+```
+
+Then delete the local `.p12` and `.p8` copies, or keep them in your password manager.
+
+## Cutting a release
+
+```sh
+git tag prfect-v0.1.0 && git push origin prfect-v0.1.0
+```
+
+To build without publishing, use **Actions → prfect release → Run workflow**. The archives are attached to the run as an artifact. Before the secrets exist, the workflow still runs, with an ad-hoc signature and no notarization.
+
+Locally, `release/build.sh 0.1.0` builds the same archives into `dist/`. It signs ad-hoc unless `SIGN_IDENTITY` is set. `release/notarize.sh` submits the zip if `NOTARY_KEY`, `NOTARY_KEY_ID` and `NOTARY_ISSUER` are set.
+
+## Notes
+
+- **No stapling.** A ticket can't be stapled to a bare command-line binary, only to apps, `.pkg` and `.dmg` files. On first run, Gatekeeper checks the notarization online. That's normal for CLI tools. A signed `.pkg` installer would allow stapling, and needs a second certificate, "Developer ID Installer".
+- **No entitlements needed.** The Secure Enclave key is stored as an opaque blob in `~/Library/Application Support/prfect`, not in a keychain access group, so the hardened runtime needs no entitlements.
+- **Quarantine.** Downloads via `curl` aren't quarantined. Downloads from a browser are, and they pass Gatekeeper once notarized.
+- **Next step: Homebrew.** A tap (`vanpelt/homebrew-tap`) with a formula that points at the release zip would give `brew install vanpelt/tap/prfect`. The workflow could bump the formula on each tag.
