@@ -1,6 +1,14 @@
 # Rotation: what rotates, when, and why
 
-**Status (Nov 2026): built.** That covers the PRF salt, the account key pair with a verifiable hand-off to devices and tokens, re-sealing old items, and upload-token expiry. This doc gives the policy for every long-lived secret in prfect, the reasoning behind it, and how the hand-off works.
+**Status (Nov 2026): built.** That covers:
+- the PRF salt
+- the account key pair, with a verifiable hand-off to devices and tokens, and a yearly rotation you can turn off
+- re-sealing old items
+- upload-token expiry
+- synced settings
+- an enrollment pin the server can't forge
+
+This doc gives the policy for every long-lived secret in prfect, the reasoning behind it, and how each piece works.
 
 The rule throughout: **the user should almost never be interrupted, and nothing should break without saying so.** Rotation costs something every time: a prompt, a broken cron job, a device that needs logging in again. So each secret rotates only as often as its exposure justifies, and when it does rotate, everything that depends on it follows by itself.
 
@@ -15,17 +23,109 @@ A rotation limits what a secret that leaks **later** can open. It does nothing a
 | Passkey | Signing in (ciphertext only) and, with its PRF, the master key | The passkey provider's job. Add or remove passkeys in the vault. | yes (before) |
 | **PRF salt** | Nothing by itself: a salt isn't secret. It only matters if a PRF *output* ever leaked. | Upgrade transparently: each passkey moves to the new salt at its next sign-in, in the same Touch ID. | **yes** |
 | Recovery code | The master key | Rotate it after using it, or if it may have been seen. **New recovery code** in the vault. | yes (before) |
-| Master key (AMK) | Everything | **Not rotated routinely.** See below. | n/a |
-| **Account key pair** | Every box sealed to it, including recorded copies | **Rotate now** button, plus automatic rotation on the first passkey unlock after it's **12 months** old. Old keys stay in the keyring, retired, so old items open. | **yes** |
-| **Old data** | Sealed to a retired key | Offer **Re-seal N older items** after a rotation. Offer deleting a retired key once nothing needs it, but keep it by default. | **yes** |
+| Master key (AMK) | Everything | **Not rotated.** See [Why the master key isn't rotated](#why-the-master-key-isnt-rotated). | n/a |
+| **Account key pair** | Every box sealed to it, including recorded copies | **Rotate now** button, plus yearly rotation, on by default: a notice with a countdown at the first passkey unlock after the key is **12 months** old. Old keys stay in the keyring, retired, so old items open. | **yes** |
+| **Old data** | Sealed to a retired key | Offer **Re-seal N older items** after a rotation. Offer deleting a retired key once nothing needs it, but keep it by default. Items keep their suite. | **yes** |
 | Device key | Signing in as the device: a 30-minute token, uploads, and *asking* the tab to decrypt | No expiry. Remove the device and `prfect login` again to rotate it. The vault shows each device's age. | yes (before) |
-| Device session (`dev_…`) | Same as the device key, for 30 minutes | 30 minutes, in memory. Fine as is. | yes (before) |
-| Browser session cookie | Ciphertext, metadata, and destructive calls (delete items, remove devices) | 30 days, absolute, in SQLite. Unlocking still needs a passkey. Kept as is; see Open questions. | yes (before) |
-| **Upload token** | Uploading junk, and seeing upload metadata | **Never expires by default**, because cron jobs run on them. Optional expiry (7 days to 1 year). The vault shows the token's age and last use, and flags one idle for 90 days. | **yes** |
+| Device session (`dev_…`) | Same as the device key, for 30 minutes | 30 minutes, in memory. | yes (before) |
+| Browser session cookie | Ciphertext, metadata, and session calls (delete items, remove devices, add an account key) | 30 days, absolute, in SQLite. Unlocking still needs a passkey. Kept as is (decided). | yes (before) |
+| **Upload token** | Uploading junk, and seeing upload metadata | **Expires in 1 year by default**; "never expires" stays selectable for cron jobs that must not lapse. The CLI warns two weeks ahead. The vault shows age, last use and expiry, and flags a token idle for 90 days. | **yes** |
 
-### The master key: why it doesn't rotate
+## What yearly rotation protects against
 
-Rotating the AMK means re-wrapping every slot, which needs **every** passkey present at once. It also changes the device-MAC key derived from it, so every trusted device must be approved again, and every rotation hand-off key changes. That is a lot of disruption, and it buys little: the AMK never leaves the tab's memory, and anyone who got it also got everything it protects. If the AMK is ever exposed, the honest fix is a new account and moving the data over, not a rotation. Recovery codes and passkeys, which *are* exposed to the outside world, rotate cheaply because they are slots around the AMK.
+**The risk first: low, and specific.** The account private key is only ever held wrapped under the master key on the server, and unwrapped in the tab. For it to leak on its own, *without* the master key, one of these has to happen:
+
+- **The X-Wing seed is copied out of the page.** Browsers have no ML-KEM yet, so the suite-3 private key is a 32-byte seed in JavaScript memory while the vault is unlocked. The device cache in IndexedDB holds it AES-GCM-wrapped under a non-extractable key stored right beside it. Script running on the page (XSS, a hostile extension) can read the seed, or decrypt it from the cache, and send it away.
+- **An old device cache is lifted off a disk.** "Non-extractable" stops *script* from reading a key's bytes. It doesn't encrypt them at rest: the browser writes them into its profile on disk. An old laptop, a disk image or a profile backup can hold a working account private key long after you stopped using that browser.
+- **A future quantum computer** recovers a P-256 or X25519 private key from its public half (see POST-QUANTUM.md).
+- **A bug** in prfect or a library that exposes key bytes.
+
+**What rotation does:** after a rotation, everything new is sealed to the new key. A leaked *old* private key opens nothing you add from then on. A year caps how much new data rides on any one key.
+
+**What it doesn't do:**
+- **It doesn't help against a leaked master key.** The new private key is wrapped under that same master key, so whoever has the master key unwraps the new key too. See the next section.
+- **It doesn't recall copies already taken.** Someone who copied your sealed boxes before the rotation can open them with the old key. Re-sealing only replaces the copy the server keeps.
+- **It doesn't stop a compromised page.** Malicious script running in an unlocked tab can use the new key the moment it exists.
+
+So yearly rotation is cheap hygiene against a narrow set of leaks. It runs by itself so you don't have to think about it, and you can turn it off.
+
+### How it runs
+
+- At the first **passkey or recovery** unlock after the default key turns 365 days old, a notice appears at the top of the vault. It is not a dialog, so you can keep working. It counts down 15 seconds, then rotates.
+- **Rotate now** does it at once.
+- **Not now** skips it until your next passkey unlock.
+- **Turn off yearly rotation** saves `autoRotate: false` in your synced settings, so no browser asks again.
+- The account key card has the same switch, **Rotate it yearly**.
+- **Why a countdown, not "at the next unlock".** Rotating needs the master key, which is only in memory right after a passkey unlock. Most visits reload from the device cache without one. Postponing to "the next unlock" would put it off indefinitely for most people. A short visible countdown keeps rotation the default, and still leaves an obvious way out.
+
+## Why the master key isn't rotated
+
+**The risk first.** If your master key (AMK) leaks, whoever has it can unwrap every account private key, past and future. With the ciphertext, which the server holds, they can open everything. That's the worst case in prfect. Rotating the master key wouldn't fix it, and the reasons are below.
+
+**Why not rotating it is OK:**
+- **It never leaves the browser.** No API call carries it, and the server never sees it.
+- **The server only holds it wrapped:**
+  - one 40-byte AES-KW slot per passkey, under a key from that passkey's PRF output
+  - one slot under the recovery code
+  Neither opens without the passkey or the code.
+- **Rotating it would need every passkey present at once,** each doing a PRF ceremony, to re-wrap every slot. A passkey left in a drawer would stop working. It would also change the device-MAC key derived from it. Every trusted device would have to be approved again, and every rotation hand-off key would change.
+- **Rotating it after a leak doesn't help.** Whoever has the old master key already unwrapped every account private key it protected, and can keep using them. Fixing that means making new account keys *and* re-sealing every item under them. By then you've rebuilt the account. So if the master key may have leaked, make a new account (below), and don't rotate in place.
+
+### Every place it could leak
+
+Each of these was checked against the code (`web/crypto.js`, `web/app.js`, `web/webauthn.js`).
+
+1. **Tab memory while unlocked.**
+   - **Where it lives.** The AMK is an **extractable** WebCrypto `CryptoKey` (AES-GCM) in `state.amk`. It is kept from the passkey or recovery unlock until **Lock**, sign-out, or the page going away. `unwrapAMK` and `newAccount` create it extractable on purpose: `wrapKey("raw")`, which makes new slots, refuses a non-extractable key.
+   - **Raw bytes in JavaScript.** Once per unlock, `deviceMacKey` exports the AMK to a `Uint8Array` to derive the device-MAC key. Those bytes, and the derived MAC key's bytes, sit in a JavaScript array until garbage collection; nothing zeroes them.
+   - **Consequence.** Any script running in the page while it's unlocked can call `exportKey` and read the AMK.
+   - **The back/forward cache.** Navigating away doesn't clear `state.amk` (there's no `pagehide` cleanup for it), so the browser's back/forward cache can keep it in memory.
+   - **A reload drops it.** Only the device cache survives a reload, and that holds no AMK.
+2. **The device cache (IndexedDB, `prfect`/`keys`).**
+   - **What's in it:**
+     - the account private keys: P-256 as non-extractable `CryptoKey`s, X-Wing seeds AES-GCM-wrapped under a non-extractable key stored next to them
+     - the public keys
+     - the device-MAC key: a non-extractable HMAC key derived from the AMK
+   - **The AMK isn't there.** Script can use these keys but can't export the P-256 ones. It can decrypt the X-Wing seeds. With the device-MAC key it can sign device records and compute rotation hand-off keys, so a page compromise plus a malicious server could forge a device or a rotation. Neither gives the AMK.
+   - **On disk:** see "What yearly rotation protects against": the browser profile holds the keys' bytes.
+3. **The recovery code, plus the recovery slot.**
+   - The code and the server's recovery slot together give the AMK.
+   - The slot is on the server and in its database backups (`backup.go`, in the blob store).
+   - **The code.** It's shown once. It may be:
+     - copied to the clipboard (**Copy**): clipboard managers and clipboard sync can keep it
+     - downloaded as a `.txt` file
+     - written down or photographed
+   - `recovery_auth` is a hash that lets the server check the code. The code is 160 bits, so neither the hash nor the slot can be brute-forced.
+4. **A PRF output during a ceremony.**
+   - **Where it lives.** The PRF output, and the second output while a salt is upgrading, arrive in the page as `Uint8Array`s (`webauthn.js`). They are kept in the sign-in result until garbage collection.
+   - **What it unlocks.** Combined with that passkey's slot from the server, a PRF output gives the AMK.
+   - **What's verified.** `webauthn.js` strips PRF results before posting the assertion, so the server never receives them.
+   - **The salt doesn't save you.** Rotating the PRF salt makes a leaked output useless against the *new* slot, but whoever had it may have unwrapped the AMK already.
+5. **Malicious JavaScript from the server: the biggest one.**
+   - **The server delivers the code.** `app.js` and `crypto.js` come from the prfect server, through Cloudflare's Worker and edge on prfect.cvp.sh.
+   - Whoever controls that path can ship a version that reads `state.amk`, or the PRF output, and sends it home. Every point above then follows at once.
+   - The CSP and Trusted Types stop *injected* script, not a malicious server.
+   - The fixes are outside this repo: code transparency (WEBCAT-style), a signed native app, or a browser extension that pins the code.
+6. **Browser extensions with access to the page.** An extension allowed on the vault's site can run script in the page itself and do everything item 5 can.
+7. **Malware on the machine.**
+   - It can read the browser's memory while the vault is unlocked, which holds the AMK as above.
+   - It can copy the profile, which holds the device cache's keys but not the AMK.
+   - It can keylog the recovery code if you type it.
+   - **Memory written to disk:** swap, hibernation files and crash dumps can carry memory contents, the AMK included.
+8. **The server's own copies.**
+   - The database and its backups hold the slots and the wrapped private keys.
+   - They are safe unless a passkey PRF output or the recovery code also leaks.
+   - Logs never contain them: only request paths and timings.
+
+### If you think the master key leaked
+
+Make a **new account** and move your items over:
+1. Open each item in the old vault (or `prfect download`), and upload it into the new one.
+2. Give the new account new passkeys and a new recovery code.
+3. Enrol your devices again (`prfect login --force`), and make new upload tokens.
+4. Then empty the old account: delete its items, devices and tokens, and its passkeys (keeping the recovery code until last).
+
+There is no one-click account deletion yet. Rotating the account key or the recovery code in place does **not** help here, because the attacker's copy of the master key unwraps whatever you make next.
 
 ## PRF salt
 
@@ -41,7 +141,7 @@ Rotating the AMK means re-wrapping every slot, which needs **every** passkey pre
 
 ### Rotating
 
-**Rotate now** (in Trusted devices, next to the account key's fingerprint and age) asks for confirmation first. The confirmation says:
+**Rotate now** sits in Trusted devices, next to the account key's fingerprint and age. It asks for confirmation first. The confirmation says:
 - old items still open
 - devices and tokens follow by themselves
 - older items can be re-sealed afterwards
@@ -53,17 +153,13 @@ Rotating then does this, in `rotateAccountKey` in `app.js`:
 2. Makes a key pair for the **default key's own suite** and wraps it under the AMK.
 3. Builds a rotation statement for "old key → new key". That is a fixed label, then each key's suite, length and public key, then the time (`rotationMessage` / `rotationStatement`). The tab MACs it once per follower: every trusted device and every upload token.
 4. Posts `POST /api/account/keys {suite, pub, wrappedPriv, makeDefault: true, rotation: {oldPub, at, macs}}`. The new key, the retired old key and the statement land in one transaction (`RotateAccountKey`), so no follower ever sees the new key without its statement. The server refuses a statement whose `oldPub` isn't the current default.
-5. The ring and the device cache are updated in place, and the old key is kept, retired.
-
-**Automatic rotation** runs on the first passkey or recovery unlock after the default key turns 365 days old, because that is when the master key is in memory. It shows one toast, never a dialog. If it fails, it says so in the activity log and tries again at the next unlock.
-
-**Why 12 months.** The main reason to rotate a key that never leaves the tab is to cap the blast radius of a future break: a leaked backup of the keyring, or a quantum computer (see POST-QUANTUM.md). A year means at most a year of new data rides on one key. Rotating more often adds hand-offs and re-seals for little gain.
+5. The ring and the device cache are updated in place, and the old key is kept, retired. The synced settings are re-sealed to the new key.
 
 ### The hand-off: how pinned devices and tokens follow
 
 Trusted devices and upload tokens **pin** the account key. They refuse to seal to any other key, which stops a malicious server from swapping in its own key and reading everything uploaded from then on. Rotation must not strand them, and must not give that malicious server a way in.
 
-**What the CLI can verify.** The old account key is P-256 ECDH: it can't sign, so it can't vouch for anything by itself. A device's own key signs, but the device is the one *verifying* here. What a follower and the vault holder can share, and the server can't, is a symmetric key derived from the master key:
+**What the CLI can verify.** The old account key is P-256 ECDH: it can't sign, so it can't vouch for anything by itself. What a follower and the vault holder can share, and the server can't, is a symmetric key derived from the master key:
 
 ```
 F(follower) = HMAC-SHA256(device-MAC key, "prfect/v1/follow" ‖ 0 ‖ follower)     follower = "device:<id>" | "token:<id>"
@@ -85,7 +181,7 @@ The device-MAC key comes from the AMK (it is what already stops the server from 
 - **Replaying a statement** only ever moves a follower to a key the vault holder really made, because the statement binds both public keys.
 - **Withholding statements, or the new key,** gets the old behaviour: the CLI refuses and says why. That is a denial of service, which the server could always do anyway.
 - **The tab vouches only for a key pair it holds.** Before MAC'ing "old → new", it checks that the old public key really belongs to the private key it holds (`keyMatches`, an ECDH round trip). The new key it made itself. It makes the same check before telling a device the current key.
-- **It's symmetric,** so it is quantum-safe. A statement signed by the old elliptic-curve key would not be: a quantum attacker who broke the old key could sign a rotation to a key of their own. HMAC under F has no such weakness. POST-QUANTUM.md asked for exactly this ("ideally the statement itself is post-quantum").
+- **It's symmetric,** so it is quantum-safe. A statement signed by the old elliptic-curve key would not be: a quantum attacker who broke the old key could sign a rotation to a key of their own. HMAC under F has no such weakness.
 
 **When it can't be seamless:**
 - **A trusted device with no F** (enrolled by an older CLI, or its login pairing didn't finish). It has to confirm the new key with the tab once:
@@ -94,49 +190,87 @@ The device-MAC key comes from the AMK (it is what already stops the server from 
   - The fallback is sound against a classical malicious server. It isn't against one with a quantum computer, which could fake the old key; F closes that gap from then on.
   - If no tab answers, the CLI refuses with: "REFUSING: the server's account key (…) differs from the one this device pinned (…), and no rotation hand-off verified. If you rotated the key in the vault, unlock your prfect tab and run this again…".
 - **A token made before hand-offs existed, or pasted without the part after the dot.** It can't verify anything, so it refuses: "This token can't verify a rotation… check its fingerprint there, then make a new token (or pass the new --pin…)". That is a cron job failing loudly once, by design.
-- **A device enrolled with a pin the server lied about** is still trust-on-first-use at enrollment, as before. The CLI prints the account fingerprint at login, and the vault shows it.
 
-### Re-sealing old data
+### The enrollment pin
+
+**The gap this closes.** `prfect login` used to pin whatever account key the server reported when the enrollment was approved. A malicious server could give a new device a key of its own, and then read everything that device uploaded.
+
+**What happens now:**
+- **A secret in the link.** `prfect login` puts a random 16-byte secret in the enrollment link's `#fragment`: `…/#enroll=<id>.<device fingerprint>.<secret>`. Browsers never send the fragment to the server.
+- **The tab vouches.** When you approve, the tab MACs the account keys it holds with that secret: its default key, after checking it with `keyMatches`, and its suite-3 key if there is one, whose seed was checked when the ring opened. The message is `"prfect/v1/enroll-pin" ‖ 0 ‖ enrollment id ‖ 0 ‖ suite ‖ len ‖ pub ‖ len ‖ pq pub` (`enrollPinMessage` / `enrollPinStatement`). The approval sends it to the server, which only relays it to the CLI in the enrollment status.
+- **The CLI pins the tab's key** (`checkEnrollPin` in `login.go`), never the server's word. Before saving anything, it checks three things:
+  - **The MAC.** If it fails: "REFUSING: the account key the server relayed isn't the one your vault tab approved…".
+  - **The server agrees.** If the server reports a different key: "REFUSING: the server says the account key is …, but your vault tab holds …".
+  - **A pin came at all.** If not: "REFUSING: your vault tab didn't confirm the account key…". That covers a server that drops the pin, or an older server.
+- **On any refusal, nothing is saved,** and the message says to remove the half-made device in the vault.
+
+**Why the pairing channel isn't enough on its own.** The device's first pairing proves the tab holds the key the device *already* pinned. At enrollment that pin came from the server, so a lying server could answer the pairing itself with its own key. The link secret is a channel the server never sees: your browser's address bar. Approval needs a passkey anyway, so the tab is always unlocked at that point.
+
+**What it can't stop:** malicious JavaScript in the approving tab, which can read the fragment like anything else on the page.
+
+## Re-sealing old data
 
 After a rotation the vault offers **Re-seal N older items**:
 - **Candidates.** An item is a candidate if it was made before the newest active key, or if its title box opens only with a retired key.
 - **Per item** (`resealOne`):
   - Download it and open it with whichever ring key works.
   - If that key is retired, seal the same `meta` and content to the **active key of the box's own suite**, read from the box's first byte. A suite-3 box goes to the active suite-3 key, and a suite-2 box to the suite-2 key. Legacy v1 boxes are P-256, so they go to suite 2. A box whose suite has no active key is left alone and counted.
+  - Items keep their suite: re-sealing never converts an item to post-quantum.
   - The title box is re-sealed the same way, to its own suite.
   - Replace the item with `PUT /api/blobs/{id}` and `If-Match: <version>`, the path database saves use. A 409 means it changed meanwhile; it is skipped, and the next pass looks again. Items open in the database editor are skipped too.
+- **The synced settings** are re-sealed too.
 - **Background, resumable, modest.** Three items at a time, with progress in the account key panel. Each finished item version is recorded in localStorage, so a reload or a lock resumes where it stopped instead of downloading everything again.
 - **Deleting a retired key** is offered (**Delete…**) only once no candidate is left. It asks again before deleting and checks once more. The dialog says plainly that **re-sealing doesn't remove copies an attacker already recorded**, and that the retired key still opens those. The default is to keep it: it costs nothing, and its rotation statements stay on the server either way, so a follower that lagged behind can still follow. `DELETE /api/account/keys/{kid}` refuses the active key.
 
-Re-encrypting gigabytes is the expensive part. Per-file keys (sharing, in How it works) would cut it to re-wrapping a small key per item.
+## Synced settings
+
+A few choices should follow you between browsers: yearly rotation, and "default new items to post-quantum". They live in **one sealed box per account** (`settings.go`):
+- **Sealing.** The tab seals `{"v":1, "pqDefault": …, "autoRotate": …}` to the account's default key, with the default suite. Only values you set are stored, so defaults can change later. The format is extensible.
+- **The API.**
+  - `GET /api/settings` returns `{sealed, version}`.
+  - `PUT /api/settings` takes the box as the body, with `If-Match: <version>` (0 for the first save) and a 16 KB cap. A stale version gets 409, and the tab reloads, re-applies its change and saves again.
+  - The server checks the box is for a suite the account has an active key for, as it does for titles.
+- **Reading.** The tab opens the box with the keyring, so a rotation never makes it unreadable. Rotating and re-sealing re-seal it to the new key.
+- **Migration.** "Default new items to post-quantum" used to be in this browser's localStorage. The first unlocked load moves it into the settings box, once, then removes the local value.
+- **What the server learns:** that a settings box exists, its size, and when it changes. While the vault is locked, the switches that need the settings are greyed out.
 
 ## Upload tokens
 
-- **Expiry: optional, off by default.** A token can only upload, so a leaked one fills the vault with junk at worst, and an expiry on a cron job is a silent outage waiting to happen. So the default is **never**, with 7 days, 30 days, 90 days or 1 year for one-off jobs.
-- **An expired token** gets `401 "this upload token expired on <date>"`. Within 14 days of expiry, `prfect upload` prints a warning each run, which lands in the cron log.
-- **Visibility instead of expiry.** The vault lists each token's age, its last use (recorded at most hourly, `last_used`) and its expiry. It flags a token unused for 90 days ("idle 90+ days: revoke it?"). An unused token is the one worth revoking.
+- **Expiry: 1 year by default.** A token can only upload, so a leaked one fills the vault with junk at worst. A year bounds how long a forgotten token keeps working. **Never expires** stays in the menu for cron jobs that must not lapse. So do 90, 30 and 7 days. The API's default without `days` is also a year; `days: 0` means never.
+- **Warnings and refusals.** Within 14 days of expiry, `prfect upload` warns on every run, which lands in the cron log. An expired token gets `401 "this upload token expired on <date>: make a new one in the vault"`.
+- **Visibility.** The vault lists each token's age, last use (recorded at most hourly, `last_used`) and expiry, and flags one unused for 90 days ("idle 90+ days: revoke it?").
 - **Key rotation** doesn't break tokens: see the hand-off above.
 
 ## Tests
 
 - **Go** (`rotation_test.go`):
-  - the hand-off key and statement bytes match `crypto.js`, plus `keyMatches`
+  - `crypto.js` and Go agree on the hand-off key, the rotation statement and the enrollment pin. Also checked: `parseEnrollLink` with and without the secret, and `keyMatches`.
   - following a two-step chain, and refusing a forged statement, another follower's statement and a missing link
   - token pins: following, an old `--pin`, a wrong `--pin`, and a token without F
-  - the rotation endpoints: the stale-`oldPub` 409, per-follower MACs, unknown followers dropped, deleting only retired keys
+  - the rotation endpoints
   - `deviceSession` following a real rotation and refusing a forged one
-  - token expiry, last use, and refusing a token sent with its dot
-  - PRF salt versions: both salts requested while a slot is stale, re-wrap bookkeeping, then only one salt
-- **`e2e.mjs` step 9:**
-  - a passkey made on salt v1, after which the server restarts on v2. Chrome's virtual authenticator returns both PRF results, and the slot is re-wrapped in one ceremony.
-  - **Rotate now**, after which an old item still opens
-  - the old token, with its old `--pin`, follows and uploads
-  - the trusted device follows by statement and downloads
-  - **Re-seal**, after which the re-sealed item opens and downloads, and **Delete…** is offered
-  - a device stripped of its hand-off key re-pins through the tab on its next upload
+  - token expiry: the 1-year default, `days: 0`, last use, and refusing a token sent with its dot
+  - PRF salt versions
+  - the settings store: If-Match, the 409, the size cap, plaintext refused
+  - the enrollment pin: a server that reports a different key, a forged pin, a pin replayed from another enrollment, and a missing pin, all refused
+- **`e2e.mjs`:**
+  - **step 2:** the token defaults to a year
+  - **step 3b:**
+    - login pins the key the tab confirmed
+    - the link carries a secret
+    - with a wrong secret (standing in for a server that changed the key), login refuses and saves nothing
+  - **step 9:**
+    - the salt upgrade with both PRF results from Chrome's virtual authenticator
+    - Rotate now
+    - an old token and a trusted device following
+    - Re-seal
+    - a device without F re-pinning through the tab
+    - settings: sealed on the server, surviving a reload, and the localStorage migration
+    - the yearly notice: Not now, Turn off, and the countdown rotating; then the settings re-sealed and still opening
 
-## Open questions
+## Next steps
 
-- **A session cookie can add an account key.** `POST /api/account/keys` needs only the session, like the other session POSTs. A key it adds can't be opened with the master key, so tabs refuse it (`openKeyring` throws when the default won't open), and followers refuse it (no statement). The result is a denial of service, not a leak. Requiring a fresh passkey assertion for key changes would close even that.
-- **Re-seal and sharing.** Once per-file keys exist, re-sealing becomes "re-wrap the DEK", and this flow should switch to that.
-- **Rotating non-default suites.** **Rotate now** rotates the default key. An account that also keeps an active key for another suite (suite 2 next to a post-quantum default, say) rotates that one by posting a key for it the same way, without `rotation`. The UI doesn't offer it yet.
+- **Convert to post-quantum.** A per-item (or "all items") button that re-seals suite-2 items to the suite-3 key. Re-sealing deliberately keeps each item's suite today.
+- **Per-file keys** (sharing, in How it works) would cut re-sealing from re-encrypting each item to re-wrapping a small key.
+- **Rotating non-default suites from the UI.** An account's active suite-3 key rotates by posting a new suite-3 key the same way (no `rotation` needed: devices confirm suite-3 keys over the pairing channel, `pq.go`). There's no button yet.
+- **Clearing the master key sooner,** for example on `pagehide`, or after some idle time, at the cost of a Touch ID more often.

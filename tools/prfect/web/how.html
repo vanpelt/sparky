@@ -313,10 +313,10 @@
   <li><strong>A device key that can't leave the machine.</strong> On a Mac it's a P-256 key in the Secure Enclave; elsewhere, a key file only you can read (<a href="https://github.com/vanpelt/sparky/blob/main/tools/prfect/docs/DEVICE-KEYS.md">plans to harden that</a>). The CLI prints its fingerprint and opens the vault.</li>
   <li><strong>The tab checks the fingerprint in its own URL against the key the server returned,</strong> so the server can't swap in a key of its own. A full-screen warning shows the computer, OS, user, key storage, and whether its IP matches your network.</li>
   <li><strong>Approving takes a fresh Touch ID.</strong> That unlock derives a device-MAC key from the master key, and the tab MACs the device record. The server stores the MAC but can't compute one, so it can't add a device of its own, and every tab re-checks the MAC before trusting a device.</li>
-  <li><strong>The device pins the account public key</strong> when it's approved, and refuses to seal to any other key the server later offers.</li>
+  <li><strong>The device pins the account public key your tab vouches for, not the server's word.</strong> The link <code>prfect login</code> opens carries a random secret after the <code>#</code>, and browsers never send that part to the server. When you approve, the tab MACs the account key it holds (and its post-quantum key, if you have one) with that secret. The CLI checks the MAC and that the server reports the same key. If either check fails, it refuses with <code>REFUSING</code> and saves nothing. After that the device refuses to seal to any other key, unless it follows a <a href="#rotation">rotation</a> your vault signed.</li>
   <li><strong>After that it signs in by itself:</strong> it signs a fresh nonce with its device key and gets a 30-minute session. <code>prfect upload</code> then works with no token.</li>
 </ul>
-<p>Scripts and servers that should only ever add files can use an <strong>upload token</strong> instead: it can seal and upload, nothing else. <code>--pin</code> makes it refuse an account key with a different fingerprint.</p>
+<p>Scripts and servers that should only ever add files can use an <strong>upload token</strong> instead: it can seal and upload, nothing else. <code>--pin</code> makes it refuse an account key with a different fingerprint. A new token <strong>expires in a year</strong> unless you pick otherwise. "Never expires" is there for cron jobs that must not lapse, and the CLI warns two weeks before expiry. The vault shows each token's age and when it was last used.</p>
 
 <h3>Decrypting: <code>prfect download 42</code></h3>
 <figure>
@@ -372,7 +372,9 @@
       <li>sealed boxes, their sizes, upload times and versions</li>
       <li>each item's title, as its own small sealed box</li>
       <li>trusted devices: public key, the name and OS they report, the IP last seen, and a MAC it can't forge</li>
-      <li>hashes of upload tokens and device sessions, and their labels</li>
+      <li>hashes of upload tokens and device sessions, their labels, and when each token expires and was last used</li>
+      <li>your synced settings (yearly rotation, the post-quantum default) as <em>one sealed box</em>: it sees that they exist, their size and when they change</li>
+      <li>key rotation statements, MAC'd for each device and token with keys it can't compute</li>
     </ul>
   </div>
   <div class="card never">
@@ -385,6 +387,8 @@
       <li>file names, titles, types or contents</li>
       <li>device private keys (in the Secure Enclave on a Mac)</li>
       <li>anything decrypted for <code>prfect download</code>: the relay carries only ciphertext</li>
+      <li>what your settings say</li>
+      <li>the secret in a <code>prfect login</code> link, or the rotation hand-off keys of your devices and tokens</li>
     </ul>
   </div>
 </div>
@@ -437,7 +441,7 @@
 
 <h2 id="limits">Limits worth knowing</h2>
 <ul>
-  <li><strong>The server serves the code.</strong> Every web app has this problem: the page that receives the PRF output comes from the server, so a compromised server could serve code that leaks it. The CSP stops injected script, not a malicious server. A signed native app, or code-transparency efforts like WEBCAT, close that gap. The CLI is safer here: releases are signed and attested, and it never holds the private key.</li>
+  <li><strong>The server serves the code.</strong> Every web app has this problem: the page that receives the PRF output comes from the server, so a compromised server could serve code that leaks it. The CSP stops injected script, not a malicious server. A signed native app, or code-transparency efforts like WEBCAT, close that gap. The CLI is safer here: releases are signed and attested, and it never holds the private key. Every place the master key could leak is listed under <a href="#amk">Why the master key isn't rotated</a>.</li>
   <li><strong>Metadata isn't hidden.</strong> The server sees sizes, times, which device or token uploaded what, when you sign in, and when a device asks to download something.</li>
   <li><strong>Losing every way to unlock means losing the data.</strong> That's the point of end-to-end encryption: nobody can reset it for you. That's why sign-up insists on a recovery code, and why more than one passkey is a good idea.</li>
   <li><strong>Device keys off the Secure Enclave are files.</strong> On Linux, or a Mac without one, malware that can read your files can copy the device key. That key still can't decrypt anything without an approval in your tab, but a passphrase or a TPM would stop the copy: see <a href="https://github.com/vanpelt/sparky/blob/main/tools/prfect/docs/DEVICE-KEYS.md"><code>DEVICE-KEYS.md</code></a>.</li>
@@ -456,11 +460,64 @@
     <tr><td>Recovery code</td><td>Re-wrap one slot</td><td><span class="pill ok">built</span></td></tr>
     <tr><td>A trusted device's key</td><td>Remove the device, then <code>prfect login</code> again</td><td><span class="pill ok">built</span></td></tr>
     <tr><td>PRF salt</td><td>Sign-in evaluates the new and old salts in one ceremony (<code>first</code>/<code>second</code>) and re-wraps that passkey's slot. No extra prompt. It only matters if a PRF output ever leaked.</td><td><span class="pill ok">built</span></td></tr>
-    <tr><td>Account key pair</td><td><strong>Rotate now</strong>, or automatically at the first unlock after a year. Old keys stay in the keyring, retired, so old boxes still open. Devices and upload tokens follow a statement MAC'd with a hand-off key only your vault can make.</td><td><span class="pill ok">built</span></td></tr>
-    <tr><td>Re-encrypting old data</td><td><strong>Re-seal N older items</strong>: open each with its retired key, seal it to the active key of the same suite, in the background. With per-file keys (below), this would re-wrap a small key instead.</td><td><span class="pill ok">built</span></td></tr>
-    <tr><td>Upload tokens</td><td>Never expire by default (cron jobs), with an optional expiry. The vault shows each token's age and last use.</td><td><span class="pill ok">built</span></td></tr>
+    <tr><td>Account key pair</td><td><strong>Rotate now</strong>, or yearly: at the first passkey unlock after a year, a notice counts down and rotates, with <strong>Not now</strong> and <strong>Turn off yearly rotation</strong>. Old keys stay in the keyring, retired, so old boxes still open. Devices and upload tokens follow a statement MAC'd with a hand-off key only your vault can make.</td><td><span class="pill ok">built</span></td></tr>
+    <tr><td>Re-encrypting old data</td><td><strong>Re-seal N older items</strong>: open each with its retired key, seal it to the active key of the same suite, in the background. Items keep their suite. With per-file keys (below), this would re-wrap a small key instead.</td><td><span class="pill ok">built</span></td></tr>
+    <tr><td>Upload tokens</td><td>Expire in a year by default, with "never" for cron jobs that must not lapse. The vault shows each token's age and last use.</td><td><span class="pill ok">built</span></td></tr>
+    <tr><td>Master key</td><td>Not rotated: see <a href="#amk">below</a>. If it leaks, the fix is a new account.</td><td><span class="pill k">by design</span></td></tr>
+    <tr><td>Converting items to post-quantum</td><td>A button that re-seals chosen P-256 items to your X-Wing key</td><td><span class="pill warn">next</span></td></tr>
   </tbody>
 </table>
+
+<h3 id="auto-rotation">What yearly rotation protects against</h3>
+<p><strong>The risk first: low, and specific.</strong> Your account private key is stored only wrapped under your master key, and unwrapped only in your tab. For it to leak <em>without</em> the master key, one of these has to happen:</p>
+<ul>
+  <li><strong>The post-quantum key is copied out of the page.</strong> Browsers have no ML-KEM yet, so while you're unlocked the X-Wing key is plain bytes in the page. Its copy in the device cache is wrapped under a key stored right beside it. Script on the page, from a cross-site scripting bug or a hostile extension, can read it.</li>
+  <li><strong>An old device cache is lifted off a disk.</strong> "Non-extractable" stops <em>script</em> from reading a key. The browser still writes the key's bytes into its profile on disk, so an old laptop or a profile backup can hold a working private key.</li>
+  <li><strong>A future quantum computer</strong> works the private key out from the public one.</li>
+</ul>
+<div class="two">
+  <div class="card never">
+    <h3>Rotation protects</h3>
+    <ul>
+      <li>everything you add after it: a leaked <em>old</em> key can't open it</li>
+      <li>a year at most of new items rides on any one key</li>
+    </ul>
+  </div>
+  <div class="card know">
+    <h3>Rotation doesn't protect</h3>
+    <ul>
+      <li>against a leaked <strong>master key</strong>: the new key is wrapped under it too</li>
+      <li><strong>copies already taken</strong>: the old key still opens them, and re-sealing only replaces the copy the server keeps</li>
+      <li>a compromised page, which can use the new key as soon as it exists</li>
+    </ul>
+  </div>
+</div>
+<p>So it's cheap hygiene against a narrow set of leaks. It runs by itself, and you can turn it off. The setting syncs between your browsers as a sealed box.</p>
+
+<h3 id="amk">Why the master key isn't rotated</h3>
+<p><strong>The risk first.</strong> If your master key leaks, whoever has it can unwrap every account key you have or will make, and with the ciphertext the server holds, open everything. That's the worst case. Rotating the master key wouldn't help, for these reasons:</p>
+<ul>
+  <li><strong>It never leaves your browser,</strong> and the server only ever holds it wrapped: one slot per passkey and one for the recovery code.</li>
+  <li><strong>Rotating it would need every passkey at once,</strong> each in its own Touch ID, and every trusted device approved again.</li>
+  <li><strong>After a leak, rotating in place is too late.</strong> The old master key already unwrapped your account keys. Fixing that means new keys and every item re-sealed, which is a new account in all but name.</li>
+</ul>
+<p><strong>Where it could leak.</strong> Each of these was checked against the code:</p>
+<ol>
+  <li><strong>Your tab's memory while unlocked.</strong>
+    <ul>
+      <li>The master key is an <em>extractable</em> WebCrypto key, kept from a passkey or recovery unlock until you lock, sign out or leave the page. It has to be extractable to wrap new slots.</li>
+      <li>Once per unlock it's also exported as raw bytes, to derive the device-check key, and those bytes aren't wiped.</li>
+      <li>Any script running in the page can read it.</li>
+      <li>A reload drops it.</li>
+    </ul></li>
+  <li><strong>The recovery code,</strong> wherever you wrote, printed, downloaded or copied it (clipboard managers keep copies). Together with the recovery slot on the server, it gives the master key.</li>
+  <li><strong>A PRF output during a sign-in.</strong> It's in the page briefly. Combined with that passkey's slot, it gives the master key.</li>
+  <li><strong>Malicious code from the server: the biggest one.</strong> The server, and the Cloudflare edge in front of it, deliver the JavaScript that does all of this. A compromised server could ship code that reads the master key. The Content Security Policy stops injected script, not a malicious server.</li>
+  <li><strong>Browser extensions</strong> allowed on this site can run script in the page.</li>
+  <li><strong>Malware on your computer.</strong> It can read the browser's memory while you're unlocked, or find memory written to disk in swap, hibernation files or crash dumps.</li>
+  <li><strong>The device cache (IndexedDB)</strong> holds your account private keys and the device-check key, but <strong>not</strong> the master key.</li>
+</ol>
+<p><strong>If you think it leaked:</strong> make a new account, move your items over (open each one and upload it there), enrol your devices again and make new tokens, then empty the old account. Rotating keys or the recovery code in place doesn't help, because the old master key unwraps whatever you make next.</p>
 
 <h3 id="rotation">How a pinned device follows a new key</h3>
 <p>Devices and upload tokens <em>pin</em> the account key, so a dishonest server can't slip in its own. When you rotate, the tab writes a statement, "old key → new key", and MACs it once for each device and token. It uses a hand-off key derived from your master key, so the server can't make one. A device got its hand-off key over the encrypted pairing channel, and a token carries it after a dot. Either way it never reaches the server. The CLI checks the chain of statements from its pin to the server's key and re-pins. A forged statement fails the check. It's an HMAC, not a signature, so a future quantum computer can't forge one either. A device that has no hand-off key yet confirms the new key once through your unlocked tab, which answers with the old key it pinned. Re-sealing replaces the stored copies, but it can't recall copies someone already took. The details are in <a href="https://github.com/vanpelt/sparky/blob/main/tools/prfect/docs/ROTATION.md"><code>ROTATION.md</code></a>.</p>

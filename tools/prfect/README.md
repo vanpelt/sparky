@@ -64,7 +64,7 @@ go run . upload file… folder/…                          # as this trusted de
 go run . upload --token prf_… --pin <fingerprint> file… # or with an upload-only token, for scripts and servers
 ```
 
-Add `--pq` to seal post-quantum (X-Wing) once it's enabled in the vault ([POST-QUANTUM.md](docs/POST-QUANTUM.md)). A trusted device pins the account key when it's approved. Token-based ingest pins it on first use (`~/Library/Application Support/prfect/pins.json`). Either way, it refuses to seal if the server ever returns a different key, which is what stops a malicious server from quietly swapping in its own.
+Add `--pq` to seal post-quantum (X-Wing) once it's enabled in the vault ([POST-QUANTUM.md](docs/POST-QUANTUM.md)). A trusted device pins the account key when it's approved: the key the approving tab MACs with a secret from the link's `#fragment`, which the server never sees, so a server that lies at enrollment gets `REFUSING`. Token-based ingest pins it on first use (`~/Library/Application Support/prfect/pins.json`), or from `--pin`. Either way, it refuses to seal if the server returns a different key, unless it follows a rotation your vault signed ([ROTATION.md](docs/ROTATION.md)). That is what stops a malicious server from quietly swapping in its own key. New tokens expire in a year unless you choose "never".
 
 **Decrypt from the command line, without the key.** `prfect download` borrows your unlocked browser tab instead of holding the private key:
 
@@ -97,7 +97,7 @@ Design notes and runbooks live in [`docs/`](docs/):
 - [RUN.md](docs/RUN.md): `prfect run`, the credential proxy
 - [DATABASES.md](docs/DATABASES.md): the in-browser SQLite editor, and the sync design
 - [POST-QUANTUM.md](docs/POST-QUANTUM.md): the quantum risk, opt-in post-quantum items (X-Wing), and what's still planned
-- [ROTATION.md](docs/ROTATION.md): what rotates and when (PRF salt, account key, re-sealing, tokens), and how pinned devices follow a new key
+- [ROTATION.md](docs/ROTATION.md): what rotates and when (PRF salt, account key, re-sealing, tokens, synced settings), how pinned devices follow a new key, the enrollment pin, and why the master key isn't rotated (with every place it could leak)
 - [DEVICE-KEYS.md](docs/DEVICE-KEYS.md): protecting device keys off the Secure Enclave (not built)
 - [SSH.md](docs/SSH.md): Secure Enclave SSH keys (not built)
 
