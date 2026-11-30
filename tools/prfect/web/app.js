@@ -159,7 +159,7 @@ async function finishUnlock(res) {
   const amk = await unwrapSlot(res); // upgrades a slot on an older PRF salt (rotation, below)
   trace("Master key unwrapped with the passkey's PRF", "key");
   await adopt(res.user, amk, await openRing(amk, res.account));
-  await maybeAutoRotate();
+  maybeAutoRotate(); // not awaited: its notice counts down while you carry on
 }
 
 async function finishSetup(res) {
@@ -181,7 +181,7 @@ async function recoverWithCode(username, code) {
   const amk = await C.unwrapAMK(b64u.decode(res.slot), rk.kek);
   trace("Master key unwrapped with the recovery code", "key");
   await adopt(res.user, amk, await openRing(amk, res.account));
-  await maybeAutoRotate();
+  maybeAutoRotate(); // not awaited: its notice counts down while you carry on
   toast("Recovered. Add a new passkey, then rotate your recovery code.");
 }
 
@@ -904,7 +904,7 @@ const pqPrefKey = () => `prfect.pqDefault.${state.me?.user}`;
 /** The account's active suite-3 key as the server lists it ({ kid, pub }), or undefined. */
 const pqListed = () => state.me?.account?.keys?.find((k) => k.suite === PQ && !k.retired);
 const pqEnabled = () => !!pqListed();
-const pqDefault = () => pqEnabled() && localStorage.getItem(pqPrefKey()) === "1";
+const pqDefault = () => pqEnabled() && !!state.settings?.pqDefault; // synced settings (rotation section); was localStorage
 /** The suite an item's label (and so the item) is sealed with, from its first byte. */
 const labelSuite = (b) => (b.label ? C.boxSuite(b64u.decode(b.label)) : suiteId());
 /** A cached ring without an active key the server lists (enabled on another device): unlock again. */
@@ -978,16 +978,17 @@ async function renderPQ() {
   }
   const fp = await C.fingerprint(b64u.decode(l.pub));
   const pref = h("input", { type: "checkbox", id: "pq-default", checked: pqDefault() });
-  pref.addEventListener("change", () => {
-    localStorage.setItem(pqPrefKey(), pref.checked ? "1" : "0");
+  pref.disabled = !state.settings; // locked: the synced settings can't be read or sealed
+  pref.addEventListener("change", () => guard(null, async () => {
+    try { await saveSettings({ pqDefault: pref.checked }); } catch (e) { pref.checked = pqDefault(); throw e; }
     $("#pq-upload").checked = pref.checked;
-  });
+  }));
   el.replaceChildren(
     h("p", { class: "sub" }, h("span", { class: "pill pq" }, "on"), " New items can be sealed post-quantum: tick ", h("em", {}, "Post-quantum (X-Wing)"), " when you add one. Your default stays P-256."),
-    h("label", { class: "pq-choice" }, pref, " Default new items to post-quantum (this browser)"),
+    h("label", { class: "pq-choice" }, pref, " Default new items to post-quantum (synced, sealed to your account)"),
     h("p", { class: "muted mt6" }, "Post-quantum key ", h("code", { id: "pq-fp" }, fp), ". From a trusted device: ", h("code", {}, "prfect upload --pq"),
       "; with a token add ", h("code", {}, `--pq-pin ${fp}`), "."));
-  if (!renderPQ.synced) { $("#pq-upload").checked = pqDefault(); renderPQ.synced = true; }
+  if (!renderPQ.synced && state.settings) { $("#pq-upload").checked = pqDefault(); renderPQ.synced = true; }
 }
 
 /** `prfect upload --pq` asks for the suite-3 key over the pairing channel (pq.go). */
@@ -1100,7 +1101,7 @@ async function reviewEnrollment() {
         await unlockWithPasskey({ username: state.me.user }); // fresh Touch ID → master key → device-check key
         const label = name.value.trim() || "my device";
         const mac = await C.deviceMac(state.macKey, { id: r.id, label, storage: r.storage, pub });
-        await send("POST", `/api/enroll/${r.id}/approve`, { label, mac: b64u.encode(mac) });
+        await send("POST", `/api/enroll/${r.id}/approve`, { label, mac: b64u.encode(mac), pin: await enrollPin(r.id, link.secret) });
         trace(`Trusted device “${label}” added: its record is MAC'd with a key only your vault holds`, "key");
         return true;
       } },
@@ -1400,15 +1401,25 @@ async function unwrapSlot(res) {
 const keyRecord = (kid) => state.me?.account?.keys?.find((k) => k.kid === kid);
 const defaultRingKey = () => state.ring && state.pub && C.ringKey(state.ring, state.pub);
 
-/** Rotate the default key on unlock once it's about a year old. Quiet: a toast, never a dialog. */
+/**
+ * At a passkey unlock, once the default key is about a year old: a notice that
+ * rotates after a short countdown unless you say Not now or turn it off
+ * (synced settings). Never a blocking dialog.
+ */
 async function maybeAutoRotate() {
   const def = defaultRingKey();
   const rec = def && keyRecord(def.kid);
-  if (!rec || state.rotating || !state.amk || Date.now() / 1000 - rec.created < ROTATE_AFTER_DAYS * DAY) return;
+  if (!rec || state.rotating || !state.amk || $("#rotate-notice")) return;
+  const age = Math.floor((Date.now() / 1000 - rec.created) / DAY);
+  if (age < ROTATE_AFTER_DAYS || state.settings?.autoRotate === false) return;
+  const choice = await rotationNotice(age);
   try {
+    if (choice === "off") return await setAutoRotate(false);
+    if (choice === "later") return trace("Key rotation put off until your next passkey unlock");
+    if (!state.amk) return;
     await rotateAccountKey();
-    toast("Your account key was a year old, so prfect made a new one. Old items still open; your devices follow it.");
-  } catch (e) { trace(`Automatic key rotation didn't happen (it will try again next unlock): ${e.message}`, "bad"); }
+    toast("New account key in place. Old items still open; your devices follow it.");
+  } catch (e) { trace(`Automatic key rotation didn't happen (it will ask again next unlock): ${e.message}`, "bad"); }
 }
 
 /**
@@ -1441,6 +1452,7 @@ async function rotateAccountKey() {
     trace(`Rotated the account key: kid ${r.kid} (${r.fingerprint}) is the default now. Kid ${old.kid} is retired and still opens older items. ` +
       `${Object.keys(macs).length} device${Object.keys(macs).length === 1 ? "" : "s"}/tokens got a hand-off statement only this vault could make`, "key");
     await refresh();
+    await resealSettings();
     return r;
   } finally { state.rotating = false; }
 }
@@ -1550,6 +1562,7 @@ async function reseal() {
   await Promise.all(Array.from({ length: RESEAL_WORKERS }, worker));
   job.running = false;
   trace(`Re-sealed ${job.resealed} item${job.resealed === 1 ? "" : "s"} to the active key; ${job.current} already were${job.skipped ? `, ${job.skipped} changed meanwhile or open (run it again)` : ""}${job.stuck ? `, ${job.stuck} have no active key for their suite` : ""}${job.failed ? `, ${job.failed} failed` : ""}`, "key");
+  await resealSettings().catch((e) => trace(`Re-sealing your settings failed: ${e.message}`, "bad"));
   labels.clear();
   await renderVault();
   renderAccountKey();
@@ -1567,6 +1580,7 @@ async function deleteRetiredKey(kid) {
   });
   if (!ok) return;
   if ((await resealCandidates()).length) throw new Error("Some items may still need it: re-seal first");
+  await resealSettings();
   await send("DELETE", `/api/account/keys/${kid}`);
   await adoptRing(state.ring.filter((k) => k.kid !== kid), state.pub);
   trace(`Deleted retired account key ${kid} from the keyring`, "key");
@@ -1591,7 +1605,14 @@ async function renderAccountKey() {
       onclick: (e) => guard(e.target, () => deleteRetiredKey(k.kid)) }, "Delete…")))));
   el.replaceChildren(
     h("p", { class: "muted" }, "Account key ", h("code", { id: "fp" }, fp), def ? ` · key ${def.kid} · made ${age < 1 ? "today" : `${age} day${age === 1 ? "" : "s"} ago`}` : "",
-      ", pinned by every device. ", h("span", { class: "muted" }, `It rotates by itself once it's a year old.`)),
+      ", pinned by every device."),
+    h("label", { class: "pq-choice" }, (() => {
+      const box = h("input", { type: "checkbox", id: "auto-rotate", checked: state.settings?.autoRotate !== false, disabled: !state.settings });
+      box.addEventListener("change", () => guard(null, async () => {
+        try { await setAutoRotate(box.checked); } catch (e) { box.checked = !box.checked; throw e; }
+      }));
+      return box;
+    })(), " Rotate it yearly ", h("span", { class: "muted" }, "(you get a notice with a 15 s countdown at the unlock it's due; synced)")),
     retired.length ? h("ul", { class: "list" }, ...rows) : null,
     h("div", { class: "row mt6 wrap" },
       h("button", { class: "small ghost", id: "btn-rotate-key", disabled: !state.priv || state.rotating, onclick: (e) => guard(e.target, confirmRotate) }, "Rotate now…"),
@@ -1628,6 +1649,116 @@ async function pairPin(pair) {
   const moved = pair.account.pub && !C.ringKey([def], pair.account.pub);
   trace(moved ? `“${pair.device.label}” had pinned a retired key: told it the new one, over a channel only that old key could open`
     : `Gave “${pair.device.label}” its rotation hand-off key, so it can follow a future key rotation by itself`, "key");
+}
+
+/**
+ * The account keys a new device should pin, MAC'd with the secret in its
+ * enrollment link (which the server never sees), so a server that lies about
+ * the account key gets refused by `prfect login` (checkEnrollPin in login.go).
+ */
+async function enrollPin(id, secret) {
+  if (!secret) return undefined; // an older CLI: it pins what the server says, as before
+  const def = defaultRingKey();
+  if (!def || (def.suite === 2 && !(await C.keyMatches(def.priv, def.pub)))) throw new Error("This tab can't vouch for the account key: reload it and approve again");
+  const pq = C.activeKey(state.ring, PQ); // its public key was checked against its seed when the ring opened
+  const mac = await C.rotationMac(b64u.decode(secret), C.enrollPinStatement(id, def.suite, def.pub, pq?.pub));
+  return { suite: def.suite, pub: b64u.encode(def.pub), ...(pq && { pqPub: b64u.encode(pq.pub) }), mac: b64u.encode(mac) };
+}
+
+// ---- synced settings: one sealed box per account (settings.go) ----
+// Sealed to the default key like any item, opened with the ring, so the
+// server learns only that settings exist and their size.
+
+const SETTINGS_DEFAULTS = { v: 1, pqDefault: false, autoRotate: true };
+const SETTINGS_NAME = "prfect-settings";
+
+async function loadSettings() {
+  if (!state.ring) return;
+  const r = await get("/api/settings");
+  if (!r) return;
+  let saved = {};
+  state.settingsKey = null;
+  if (r.sealed) {
+    try {
+      const o = await C.openAny(state.ring, b64u.decode(r.sealed));
+      if (o.meta.name !== SETTINGS_NAME) throw new Error("not a settings box");
+      saved = JSON.parse(dec.decode(o.content));
+      state.settingsKey = o.key;
+    } catch (e) { trace(`Couldn't open your synced settings (${e.message}): using the defaults`, "bad"); }
+  }
+  state.settingsSaved = saved; // only what was set: defaults aren't written, so they can change later
+  state.settings = { ...SETTINGS_DEFAULTS, ...saved };
+  state.settingsVersion = r.version;
+  // Once: "default new items to post-quantum" used to live in this browser's localStorage.
+  const legacy = localStorage.getItem(pqPrefKey());
+  if (legacy !== null) {
+    if (saved.pqDefault === undefined) await saveSettings({ pqDefault: legacy === "1" });
+    localStorage.removeItem(pqPrefKey());
+    trace("Moved “default new items to post-quantum” from this browser into your synced settings");
+  }
+}
+
+/** Merge patch into the settings and save them, sealed to the current default key. */
+async function saveSettings(patch, retry = true) {
+  const next = { ...state.settingsSaved, ...patch, v: 1 };
+  const body = new TextEncoder().encode(JSON.stringify(next));
+  const box = await C.seal(accountPub(), { name: SETTINGS_NAME, type: "application/json", size: body.length }, body, suiteId());
+  const r = await fetch("/api/settings", { method: "PUT", body: box,
+    headers: { "Content-Type": "application/octet-stream", "If-Match": String(state.settingsVersion || 0) } });
+  if (r.status === 409 && retry) { await loadSettings(); return saveSettings(patch, false); } // another tab saved: apply ours on top
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `saving settings: ${r.status}`);
+  state.settingsVersion = (await r.json()).version;
+  state.settingsSaved = next;
+  state.settings = { ...SETTINGS_DEFAULTS, ...next };
+  state.settingsKey = defaultRingKey();
+}
+
+/** After a rotation, or before a retired key goes: re-seal the settings to the active key. */
+async function resealSettings() {
+  const k = state.settingsKey; // the ring key that opened them (null: none saved yet)
+  if (state.settings && k && state.pub && !C.ringKey([k], state.pub)) {
+    await saveSettings({});
+    trace("Re-sealed your synced settings to the new account key");
+  }
+}
+
+// ---- the yearly rotation notice ----
+// When a rotation is due at unlock, a notice (not a dialog) counts down and
+// then rotates: the master key is in memory now, and waiting for "the next
+// unlock" would put it off forever for anyone who mostly reloads from the
+// device cache. "Not now" skips it until the next passkey unlock; "Turn off
+// yearly rotation" saves autoRotate: false in the synced settings.
+
+const ROTATE_COUNTDOWN = 15; // seconds
+
+function rotationNotice(ageDays) {
+  return new Promise((resolve) => {
+    $("#rotate-notice")?.remove();
+    let left = ROTATE_COUNTDOWN;
+    const count = h("strong", {}, `${left}s`);
+    const done = (v) => { clearInterval(timer); el.remove(); resolve(v); };
+    const el = h("div", { id: "rotate-notice", class: "card wide check warn", role: "status" },
+      h("span", { class: "ico" }, "↻"),
+      h("div", {},
+        h("p", {}, h("strong", {}, `Your account key is ${ageDays} days old.`), " prfect replaces it once a year, so a key that leaked later can't open what you add from now on. Old items keep opening, and your devices follow by themselves."),
+        h("p", {}, "Rotating in ", count, ".  ",
+          h("button", { class: "small", id: "rotate-notice-now", onclick: () => done("rotate") }, "Rotate now"), " ",
+          h("button", { class: "small ghost", id: "rotate-notice-later", onclick: () => done("later") }, "Not now"), " ",
+          h("button", { class: "small ghost", id: "rotate-notice-off", onclick: () => done("off") }, "Turn off yearly rotation"))));
+    const timer = setInterval(() => {
+      if (!state.amk) return done("later"); // locked meanwhile
+      left -= 1;
+      count.textContent = `${left}s`;
+      if (left <= 0) done("rotate");
+    }, 1000);
+    $("#signed-in .grid").prepend(el);
+  });
+}
+
+async function setAutoRotate(on) {
+  await saveSettings({ autoRotate: on });
+  trace(on ? "Yearly key rotation is on (synced to your other browsers)" : "Yearly key rotation is off: use Rotate now when you want a new key", on ? "" : "bad");
+  renderAccountKey();
 }
 
 // ---- render ----
@@ -1676,6 +1807,8 @@ async function refresh() {
     h("button", { class: "x", title: "Revoke (click twice)", onclick: (e) => confirmThen(e.target, async () => { await send("DELETE", `/api/tokens/${t.id}`); refresh(); }) }, "×"))));
 
   renderDevices();
+  if (state.priv) await loadSettings().catch((e) => trace(`Synced settings: ${e.message}`, "bad")); // rotation section
+  else state.settings = null;
   await renderPQ();
   renderAccountKey().catch((e) => trace(`Account key panel: ${e.message}`, "bad"));
   await refreshRuns().catch(() => {});
@@ -1746,7 +1879,8 @@ const FIELDS = {
     mac: ["hash", "MAC from your vault: the server can't forge one", 1],
     last_ip: ["meta"],
   },
-  ingest_tokens: { label: ["meta"], id: ["hash", "start of the token's hash"], createdAt: ["meta"] },
+  ingest_tokens: { label: ["meta"], id: ["hash", "start of the token's hash"], createdAt: ["meta"], expiresAt: ["meta", "0: never"], lastUsed: ["meta"] },
+  settings: { sealed: ["sealed", "your synced settings, sealed to your account key: the server sees only the size", 1], version: ["meta"] },
   blobs: {
     id: ["meta"], source: ["meta"], bytes: ["meta", "size"],
     object_key: ["random", "random object name: no owner or filename in it"],
@@ -1783,7 +1917,7 @@ async function renderServerView() {
       h("td", { class: "f" }, kindDot(kind), " ", f),
       h("td", {}, cell("user", f, rows.user[f])),
       h("td", { class: "note" }, note || "")))))));
-  for (const [table, title] of [["account_keys", "account_keys"], ["credentials", "credentials"], ["devices", "devices"], ["ingest_tokens", "ingest_tokens"], ["blobs", `blobs`]]) {
+  for (const [table, title] of [["account_keys", "account_keys"], ["credentials", "credentials"], ["devices", "devices"], ["ingest_tokens", "ingest_tokens"], ["settings", "settings"], ["blobs", `blobs`]]) {
     const list = rows[table] || [];
     const cols = Object.entries(FIELDS[table]);
     const extra = table === "blobs"
