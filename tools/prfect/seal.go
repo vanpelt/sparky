@@ -60,12 +60,25 @@ var boxSuites = map[byte]*BoxSuite{
 		KEM: hpke.DHKEM(ecdh.P256()), KDF: hpke.HKDFSHA256(), AEAD: hpke.AES256GCM(),
 		Info: []byte("prfect/v2/box"), PubLen: 65, EncLen: 65,
 	},
-	// 3 is reserved for the hybrid post-quantum suite; see docs/POST-QUANTUM.md:
-	// hpke.MLKEM768X25519() (X-Wing, 0x647a), PubLen 1216, EncLen 1120.
+	// 3 is the opt-in post-quantum suite (docs/POST-QUANTUM.md): X-Wing, the
+	// ML-KEM-768 + X25519 hybrid, as draft-ietf-hpke-pq registers it for HPKE
+	// (KEM 0x647a). Opening a box takes breaking both halves. The private key
+	// is the 32-byte X-Wing seed. The public key is ML-KEM's 1184-byte
+	// encapsulation key then X25519's 32 bytes, and enc is ML-KEM's 1088-byte
+	// ciphertext then an X25519 point, so a box is 1055 bytes bigger than in
+	// suite 2. testdata/xwing-*.json pins the codepoint and combiner.
+	3: {
+		ID: 3, Name: "MLKEM768-X25519 (X-Wing)/HKDF-SHA256/AES-256-GCM",
+		KEM: hpke.MLKEM768X25519(), KDF: hpke.HKDFSHA256(), AEAD: hpke.AES256GCM(),
+		Info: []byte("prfect/v3/box"), PubLen: 1216, EncLen: 1120,
+	},
 }
 
-// defaultSuite is what new accounts get.
+// defaultSuite is what new accounts get. Suite 3 is chosen per box, opt-in.
 const defaultSuite byte = 2
+
+// pqSuite is the post-quantum suite a box can be sealed with instead.
+const pqSuite byte = 3
 
 func suiteByID(id byte) (*BoxSuite, error) {
 	if s, ok := boxSuites[id]; ok {

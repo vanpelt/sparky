@@ -222,6 +222,7 @@ function restoreRing(c, account) {
     ring = ring.map((k) => ({ ...k, retired: retired.has(k.kid) ? retired.get(k.kid) : k.retired }));
   }
   if (account && !C.ringKey(ring, b64u.decode(account.publicKey))) return null;
+  if (pqMissing(ring, account)) return null; // post-quantum enabled elsewhere since this cache was written
   return C.keyOrder(ring);
 }
 
@@ -348,12 +349,14 @@ async function upload(items) {
   for (const item of items) {
     const it = await sealItem(item);
     if (it.content.length > MAX_ITEM) throw new Error(`${it.title} is ${fmtBytes(it.content.length)}${item.kind === "folder" ? " compressed" : ""}: over the ${MAX_ITEM >> 20} MB per-item limit`);
-    const box = await C.seal(it.pub, it.meta, it.content, suiteId());
-    const label = await C.sealLabel(it.pub, it.label, suiteId());
+    const suite = item.suite ?? uploadSuite(); // the item's own choice, else the upload form's (post-quantum section)
+    const pub = writePub(suite);
+    const box = await C.seal(pub, it.meta, it.content, suite);
+    const label = await C.sealLabel(pub, it.label, suite);
     const r = await fetch("/api/blobs", { method: "POST", body: box, headers: { "Content-Type": "application/octet-stream", "X-Prfect-Label": b64u.encode(label) } });
     if (!r.ok) throw new Error((await r.json()).error);
     item.id = (await r.json()).id;
-    trace(`Sealed ${item.kind === "folder" ? `folder “${it.title}” (${it.label.files} files, gzipped tar)` : it.title} to the account public key${state.priv ? "" : " (while locked: sealing needs no secret)"}`);
+    trace(`Sealed ${item.kind === "folder" ? `folder “${it.title}” (${it.label.files} files, gzipped tar)` : it.title} to the account ${suite === PQ ? "post-quantum (X-Wing) " : ""}public key${state.priv ? "" : " (while locked: sealing needs no secret)"}`);
   }
   await renderVault();
 }
@@ -366,8 +369,9 @@ async function labelOf(b) {
   return labels.get(b.label);
 }
 
-async function relabel(id, label) {
-  const sealed = await C.sealLabel(accountPub(), label, suiteId());
+/** suite: the item's own (a label is sealed with its item's suite; the server checks). */
+async function relabel(id, label, suite = suiteId()) {
+  const sealed = await C.sealLabel(writePub(suite), label, suite);
   await send("PATCH", `/api/blobs/${id}`, { label: b64u.encode(sealed) });
 }
 
@@ -397,12 +401,13 @@ async function openBlob(b) {
   const resp = await fetch(`/api/blobs/${b.id}`);
   const version = Number(resp.headers.get("X-Prfect-Version") || 1);
   const box = await resp.arrayBuffer();
+  b.suite = C.boxSuite(box); // saves and renames keep it
   const { meta, content } = await C.openAny(state.ring, box);
   const label = await labelOf(b);
   const title = label?.title || meta.name;
   trace(`Opened #${b.id} (${title}) locally`, "key");
   if (!b.label && new Uint8Array(box)[0] !== 1) { // older item: give it a title now that we know its name
-    await relabel(b.id, { title: meta.name, kind: meta.kind === "folder" ? "folder" : "file", files: meta.files });
+    await relabel(b.id, { title: meta.name, kind: meta.kind === "folder" ? "folder" : "file", files: meta.files }, b.suite);
     renderVault();
   }
   closePreview();
@@ -417,7 +422,7 @@ async function openBlob(b) {
     const shown = h("div", { class: "pv-file" });
     pv.replaceChildren(
       h("div", { class: "pv-head" }, h("strong", {}, `📁 ${title}`),
-        h("span", { class: "muted" }, ` ${files.length} files · ${fmtBytes(total)} · from ${meta.source || "?"}`),
+        h("span", { class: "muted" }, ` ${files.length} files · ${fmtBytes(total)} · from ${meta.source || "?"}`), suiteTag(b.suite),
         h("a", { href: objectURL(content, "application/gzip"), download: `${meta.name}.tar.gz`, class: "btn small" }, "Download .tar.gz"),
         h("button", { class: "small ghost", onclick: closePreview }, "Close")),
       h("ul", { class: "list files" }, ...files.map((f) => {
@@ -433,7 +438,7 @@ async function openBlob(b) {
     const url = objectURL(content, meta.type);
     pv.replaceChildren(h("div", { class: "pv-head" },
       h("strong", {}, title),
-      h("span", { class: "muted" }, ` ${fmtBytes(meta.size)} · from ${meta.source || "?"}`),
+      h("span", { class: "muted" }, ` ${fmtBytes(meta.size)} · from ${meta.source || "?"}`), suiteTag(b.suite),
       h("a", { href: url, download: meta.name, class: "btn small" }, "Download"),
       h("button", { class: "small ghost", onclick: closePreview }, "Close")));
     const node = previewNode(url, meta.type, content);
@@ -487,6 +492,7 @@ async function newCredential() {
   const hosts = h("input", { placeholder: "api.example.com, *.example.com", spellcheck: "false" });
   const env = h("input", { placeholder: "e.g. GH_TOKEN", spellcheck: "false" });
   const header = h("input", { placeholder: "optional, e.g. Authorization: Bearer {secret}", spellcheck: "false" });
+  const pq = pqChoice();
   const presets = h("div", { class: "row wrap" }, h("span", { class: "muted" }, "Presets:"),
     ...Object.entries(CRED_PRESETS).map(([k, v]) => h("button", { type: "button", class: "small ghost", onclick: () => {
       hosts.value = v.hosts; env.value = v.env; header.value = v.header;
@@ -502,6 +508,7 @@ async function newCredential() {
       field("Hosts", hosts, "Where the secret may go. Nowhere else ever gets it."),
       field("Env variable", env, "The command reads its key from here; it gets the placeholder."),
       field("Header", header, "Optional. Added only when a request has no such header, so plain curl works too. Tools that read the env variable send their own."),
+      pq.el,
     ],
     actions: [{ label: "Cancel", value: null }, { label: "Seal credential", kind: "", run: async () => {
       const c = { v: 1, secret: secret.value.trim(), hosts: hosts.value.toLowerCase().split(/[\s,]+/).filter(Boolean) };
@@ -513,7 +520,7 @@ async function newCredential() {
     cancel: null,
   });
   if (!cred) return;
-  const item = { kind: "cred", ...cred };
+  const item = { kind: "cred", ...cred, suite: pq.suite() };
   await upload([item]);
   toast(`Sealed. Use it with: prfect run --cred ${item.id} -- <command>`);
 }
@@ -525,7 +532,7 @@ function openCredential(b, content, title) {
   let revealed = false;
   const cmd = h("code", { id: "cred-cmd" }, `prfect run${serverFlag()} --cred ${b.id} -- ${c.env === "GH_TOKEN" ? "gh api user" : "your-command"}`);
   $("#preview").replaceChildren(
-    h("div", { class: "pv-head" }, h("strong", {}, `🔑 ${title}`), h("span", { class: "muted" }, ` credential #${b.id}`),
+    h("div", { class: "pv-head" }, h("strong", {}, `🔑 ${title}`), h("span", { class: "muted" }, ` credential #${b.id}`), suiteTag(b.suite),
       h("button", { class: "small ghost push", onclick: closePreview }, "Close")),
     facts([
       ["Sent only to", c.hosts.join(", ")],
@@ -572,6 +579,7 @@ async function credentialSetForm(existing) {
   const name = h("input", { value: existing?.title || "", placeholder: "e.g. Agent tools", maxlength: 120 });
   const boxes = creds.map((c) => h("input", { type: "checkbox", value: c.id, checked: !!existing?.members.includes(c.id) }));
   const missing = existing?.members.filter((m) => !creds.some((c) => c.id === m)) || [];
+  const pq = existing ? null : pqChoice(); // an edit keeps the set's suite
   return modal({
     title: existing ? `Edit “${existing.title}”` : "New credential set",
     body: [
@@ -580,11 +588,12 @@ async function credentialSetForm(existing) {
       h("div", { class: "field" }, h("span", {}, "Credentials"),
         h("ul", { class: "checks" }, ...creds.map((c, i) => h("li", {}, h("label", {}, boxes[i], ` 🔑 ${c.title} `, h("span", { class: "muted" }, `#${c.id}`)))))),
       missing.length > 0 && h("p", { class: "muted" }, `Saving drops ${missing.map((m) => `#${m}`).join(", ")}: no longer in the vault.`),
+      pq?.el,
     ],
     actions: [{ label: "Cancel", value: null }, { label: existing ? "Save" : "Seal set", kind: "", run: async () => {
       const members = boxes.filter((x) => x.checked).map((x) => Number(x.value));
       if (!members.length) throw new Error("Pick at least one credential");
-      return { title: name.value.trim() || "Credential set", members };
+      return { title: name.value.trim() || "Credential set", members, ...(pq && { suite: pq.suite() }) };
     } }],
     onOpen: () => name.focus(),
     cancel: null,
@@ -615,19 +624,20 @@ async function openCredentialSet(b, content, title, version) {
     const set = await credentialSetForm({ b, title, members, version });
     if (!set) return;
     const it = await sealItem({ kind: "credset", ...set });
-    const box = await C.seal(it.pub, it.meta, it.content, suiteId());
+    const suite = b.suite ?? suiteId(); // a new version keeps the item's suite
+    const box = await C.seal(writePub(suite), it.meta, it.content, suite);
     const r = await fetch(`/api/blobs/${b.id}`, { method: "PUT", body: box, headers: { "Content-Type": "application/octet-stream", "If-Match": String(version) } });
     const j = await r.json().catch(() => ({}));
     if (r.status === 409) throw new Error("This set changed in another tab: close it and open it again");
     if (!r.ok) throw new Error(j.error || `save failed (${r.status})`);
-    await relabel(b.id, it.label);
+    await relabel(b.id, it.label, suite);
     trace(`Re-sealed credential set “${set.title}” (${set.members.length} credentials)`, "key");
     await renderVault();
     const fresh = ((await get("/api/blobs")) || []).find((x) => x.id === b.id);
     if (fresh) await openBlob(fresh);
   };
   $("#preview").replaceChildren(
-    h("div", { class: "pv-head" }, h("strong", {}, `🗝️ ${title}`), h("span", { class: "muted" }, ` credential set #${b.id}`),
+    h("div", { class: "pv-head" }, h("strong", {}, `🗝️ ${title}`), h("span", { class: "muted" }, ` credential set #${b.id}`), suiteTag(b.suite),
       h("button", { class: "small ghost push", onclick: (e) => guard(e.target, edit) }, "Edit"),
       h("button", { class: "small ghost", onclick: closePreview }, "Close")),
     h("ul", { class: "credlist" }, ...rows),
@@ -642,9 +652,10 @@ const dirty = () => !!state.dbEdit && state.dbEdit.db.mark() !== state.dbEdit.sa
 async function newDatabase() {
   if (!state.priv) throw new Error("Unlock first to create a database");
   const input = h("input", { value: "Untitled database", maxlength: 120 });
+  const pq = pqChoice();
   const title = await modal({
     title: "New database",
-    body: [h("p", { class: "muted" }, "An empty SQLite database, sealed into your vault. You edit it here, in memory; Save re-seals it."), input],
+    body: [h("p", { class: "muted" }, "An empty SQLite database, sealed into your vault. You edit it here, in memory; Save re-seals it."), input, pq.el],
     actions: [{ label: "Cancel", value: null }, { label: "Create", kind: "", run: async () => input.value.trim() || "Untitled database" }],
     onOpen: () => { input.focus(); input.select(); input.addEventListener("keydown", (e) => { if (e.key === "Enter") e.target.closest("dialog").querySelector("button:last-child").click(); }); },
     cancel: null,
@@ -653,7 +664,7 @@ async function newDatabase() {
   const db = await Database.open(null);
   const bytes = db.export();
   db.close();
-  const item = { kind: "db", title, bytes };
+  const item = { kind: "db", title, bytes, suite: pq.suite() };
   await upload([item]);
   const blobs = await get("/api/blobs");
   const b = blobs.find((x) => x.id === item.id);
@@ -744,7 +755,7 @@ function renderDatabase() {
 
   pv.replaceChildren(
     h("div", { class: "pv-head" }, h("strong", {}, `🗄️ ${d.title}`),
-      h("span", { class: "pill " + (isDirty ? "warn" : "ok"), id: "db-state" }, isDirty ? "unsaved changes" : `saved · v${d.version}`),
+      h("span", { class: "pill " + (isDirty ? "warn" : "ok"), id: "db-state" }, isDirty ? "unsaved changes" : `saved · v${d.version}`), suiteTag(d.b.suite),
       h("button", { class: "small" + (isDirty ? "" : " ghost"), id: "db-save", style: "margin-left:auto", onclick: (e) => guard(e.target, saveDatabase) }, "Save"),
       h("button", { class: "small ghost", onclick: () => { // export only when asked: it copies the whole database
         const a = h("a", { href: objectURL(db.export(), SQLITE_TYPE), download: /\.(sqlite3?|db)$/i.test(d.name) ? d.name : `${d.title}.sqlite` });
@@ -767,7 +778,8 @@ async function saveDatabase(force = false) {
   const bytes = d.db.export();
   if (bytes.length > MAX_ITEM) throw new Error(`The database is ${fmtBytes(bytes.length)}: over the ${MAX_ITEM >> 20} MB per-item limit`);
   const mark = d.db.mark();
-  const box = await C.seal(accountPub(), { name: d.name, type: SQLITE_TYPE, size: bytes.length, kind: "database", source: "browser", modified: Math.floor(Date.now() / 1000) }, bytes, suiteId());
+  const suite = d.b.suite ?? suiteId(); // a new version keeps the item's suite
+  const box = await C.seal(writePub(suite), { name: d.name, type: SQLITE_TYPE, size: bytes.length, kind: "database", source: "browser", modified: Math.floor(Date.now() / 1000) }, bytes, suite);
   const r = await fetch(`/api/blobs/${d.b.id}`, { method: "PUT", body: box, headers: { "Content-Type": "application/octet-stream", "If-Match": force ? "*" : String(d.version) } });
   const j = await r.json().catch(() => ({}));
   if (r.status === 409) {
@@ -779,9 +791,9 @@ async function saveDatabase(force = false) {
     });
     if (choice === "overwrite") return saveDatabase(true);
     if (choice === "copy") {
-      const item = { kind: "db", title: `${d.title} (copy)`, bytes };
+      const item = { kind: "db", title: `${d.title} (copy)`, bytes, suite };
       await upload([item]);
-      Object.assign(d, { b: { ...d.b, id: item.id }, title: item.title, version: 1, saved: mark });
+      Object.assign(d, { b: { ...d.b, id: item.id, suite }, title: item.title, version: 1, saved: mark });
       trace(`Saved a copy as “${item.title}”`);
       return renderDatabase();
     }
@@ -816,7 +828,7 @@ function startRename(row, b, label) {
   const done = async (save) => {
     const t = input.value.trim();
     if (save && t && t !== label.title) {
-      await relabel(b.id, { ...label, title: t });
+      await relabel(b.id, { ...label, title: t }, labelSuite(b));
       trace(`Renamed #${b.id}: only its small sealed label was replaced`);
     }
     renderVault();
@@ -861,7 +873,7 @@ async function renderVault() {
     const row = h("li", { class: "item vault" },
       h("span", { class: "icon" }, icon),
       h("div", {},
-        h("button", { class: "linkish", onclick: (e) => guard(e.target, () => openBlob(b)) }, title),
+        h("button", { class: "linkish", onclick: (e) => guard(e.target, () => openBlob(b)) }, title), pqMark(b),
         h("div", { class: "meta" }, h("span", { class: "id", title: `prfect download ${b.id}` }, `#${b.id}`), ` · ${what}${fmtBytes(b.size)} sealed · via ${b.source} · ${ago(b.createdAt)}`)),
       h("div", { class: "acts" },
         label && h("button", { class: "x edit", title: "Rename", onclick: () => startRename(row, b, label) }, "✎"),
@@ -877,6 +889,119 @@ async function renderVault() {
   if (!blobs.length) list.append(h("li", { class: "muted" }, "Nothing yet. Drop files or folders here, or use prfect upload."));
   $("#blob-hint").textContent = state.priv ? "Click an item to decrypt it in this tab. ✎ renames it." : "Locked: titles and contents are sealed. Uploading still works.";
 }
+
+// ---- post-quantum boxes: suite 3 (X-Wing), opt-in per item (docs/POST-QUANTUM.md) ----
+// The default stays suite 2 (P-256). "Enable post-quantum boxes" adds one
+// X-Wing key to the keyring, once; after that, every place an item is made
+// offers "Post-quantum (X-Wing)". Saves and renames keep an item's suite
+// (b.suite, read from the box), and the server checks that too.
+
+const PQ = 3;
+const PQ_COST = "About 1.1 KB bigger per item, and its key sits in this page's memory while unlocked (browsers have no ML-KEM yet).";
+const pqPrefKey = () => `prfect.pqDefault.${state.me?.user}`;
+/** The account's active suite-3 key as the server lists it ({ kid, pub }), or undefined. */
+const pqListed = () => state.me?.account?.keys?.find((k) => k.suite === PQ && !k.retired);
+const pqEnabled = () => !!pqListed();
+const pqDefault = () => pqEnabled() && localStorage.getItem(pqPrefKey()) === "1";
+/** The suite an item's label (and so the item) is sealed with, from its first byte. */
+const labelSuite = (b) => (b.label ? C.boxSuite(b64u.decode(b.label)) : suiteId());
+/** A cached ring without an active key the server lists (enabled on another device): unlock again. */
+const pqMissing = (ring, account) =>
+  !!account?.keys?.some((k) => k.suite === PQ && !k.retired && !C.ringKey(ring, b64u.decode(k.pub)));
+
+/**
+ * The public key to seal a suite to. Unlocked, the suite-3 key comes from the
+ * keyring (opened with the master key, its seed checked against it); locked,
+ * from the server's listing, as the default key does.
+ */
+function writePub(suite) {
+  if (suite !== PQ) return accountPub();
+  const k = C.activeKey(state.ring, PQ);
+  if (k) return k.pub;
+  const l = pqListed();
+  if (!l) throw new Error("Post-quantum boxes aren't enabled for this account");
+  return b64u.decode(l.pub);
+}
+
+/** The upload form's choice. */
+const uploadSuite = () => ($("#pq-upload")?.checked && pqEnabled() ? PQ : suiteId());
+
+/** Make the account's suite-3 key: once, while unlocked, never the default. */
+async function enablePQ() {
+  if (!state.amk) {
+    toast("Confirm with your passkey: the post-quantum key is wrapped under your master key.");
+    await unlockWithPasskey({ username: state.me.user }); // also reopens the keyring
+  }
+  if (C.activeKey(state.ring, PQ)) return;
+  const k = await C.newAccountKey(state.amk, PQ);
+  const { kid, fingerprint } = await send("POST", "/api/account/keys",
+    { suite: PQ, pub: b64u.encode(k.pub), wrappedPriv: b64u.encode(k.wrappedPriv), makeDefault: false });
+  state.ring = C.keyOrder([...state.ring, { kid, suite: PQ, pub: k.pub, priv: k.privateKey, retired: null }]);
+  await C.cache.put(state.me.user, { priv: state.priv, pub: state.pub, ring: state.ring, macKey: state.macKey });
+  trace(`Post-quantum boxes enabled: made an X-Wing (ML-KEM-768 + X25519) key ${fingerprint}, wrapped under your master key. Your default stays P-256.`, "key");
+  toast("Post-quantum boxes enabled");
+  await refresh();
+}
+
+/** A "Post-quantum (X-Wing)" checkbox for a form. Ticking it the first time enables the suite-3 key. */
+function pqChoice(input = h("input", { type: "checkbox", checked: pqDefault() })) {
+  input.classList.add("pq-box");
+  input.addEventListener("change", () => {
+    if (input.checked && !pqEnabled()) guard(null, async () => {
+      try { await enablePQ(); } finally { input.checked = pqEnabled(); }
+    });
+  });
+  const el = input.closest("label") || h("label", { class: "pq-choice" }, input, " Post-quantum (X-Wing) ", h("span", { class: "muted" }, PQ_COST));
+  return { el, suite: () => (input.checked && pqEnabled() ? PQ : suiteId()) };
+}
+
+/** The small marker on suite-3 items in the list. */
+const pqMark = (b) => labelSuite(b) === PQ && h("span", { class: "pill pq", title: "Post-quantum: sealed with X-Wing (ML-KEM-768 + X25519)" }, "PQ");
+
+/** The suite, in an item's details. */
+const suiteTag = (suite) => suite && h("span", { class: "pill " + (suite === PQ ? "pq" : "classic"), title: C.SUITES[suite] ? `box suite ${suite}` : "" },
+  suite === PQ ? "post-quantum · X-Wing" : "P-256");
+
+/** The account's Post-quantum boxes card. */
+async function renderPQ() {
+  const el = $("#pq-account");
+  if (!el) return;
+  const l = pqListed();
+  if (!l) {
+    el.replaceChildren(
+      h("p", { class: "sub" }, "Seal chosen items with X-Wing (ML-KEM-768 + X25519), so a copy of them taken today stays closed even to a future quantum computer."),
+      h("p", { class: "muted" }, PQ_COST),
+      h("button", { id: "btn-pq-enable", class: "small", onclick: (e) => guard(e.target, enablePQ) }, "Enable post-quantum boxes"));
+    return;
+  }
+  const fp = await C.fingerprint(b64u.decode(l.pub));
+  const pref = h("input", { type: "checkbox", id: "pq-default", checked: pqDefault() });
+  pref.addEventListener("change", () => {
+    localStorage.setItem(pqPrefKey(), pref.checked ? "1" : "0");
+    $("#pq-upload").checked = pref.checked;
+  });
+  el.replaceChildren(
+    h("p", { class: "sub" }, h("span", { class: "pill pq" }, "on"), " New items can be sealed post-quantum: tick ", h("em", {}, "Post-quantum (X-Wing)"), " when you add one. Your default stays P-256."),
+    h("label", { class: "pq-choice" }, pref, " Default new items to post-quantum (this browser)"),
+    h("p", { class: "muted mt6" }, "Post-quantum key ", h("code", { id: "pq-fp" }, fp), ". From a trusted device: ", h("code", {}, "prfect upload --pq"),
+      "; with a token add ", h("code", {}, `--pq-pin ${fp}`), "."));
+  if (!renderPQ.synced) { $("#pq-upload").checked = pqDefault(); renderPQ.synced = true; }
+}
+
+/** `prfect upload --pq` asks for the suite-3 key over the pairing channel (pq.go). */
+async function pairPQKey(pair) {
+  const k = C.activeKey(state.ring, PQ);
+  if (!k) {
+    const reason = pqEnabled() ? "this tab's keys predate post-quantum boxes: lock and unlock it, then try again" : "post-quantum boxes aren't enabled in this vault";
+    trace(`“${pair.device.label}” asked for the post-quantum key: ${reason}`, "bad");
+    return pair.send({ type: "deny", reason });
+  }
+  await pair.send({ type: "pqkey", suite: PQ, pub: b64u.encode(k.pub) });
+  trace(`Confirmed the post-quantum key ${await C.fingerprint(k.pub)} to “${pair.device.label}” for prfect upload --pq`, "key");
+}
+
+$("#pq-upload")?.parentElement?.append(h("span", { class: "muted" }, ` ${PQ_COST}`));
+pqChoice($("#pq-upload"));
 
 // ---- modals: anything that grants access gets the whole screen ----
 
@@ -1112,6 +1237,7 @@ async function accept(x) {
     for await (const m of pair.messages()) {
       if (m.type === "info") { pair.info = m; renderConnections(); }
       else if (m.type === "open") await pairOpen(pair, m.id, m.ttl);
+      else if (m.type === "pqkey") await pairPQKey(pair);
       else if (m.type === "bye") break;
     }
   } finally { await endPairing(pair); }
@@ -1287,6 +1413,7 @@ async function refresh() {
     h("button", { class: "x", title: "Revoke (click twice)", onclick: (e) => confirmThen(e.target, async () => { await send("DELETE", `/api/tokens/${t.id}`); refresh(); }) }, "×"))));
 
   renderDevices();
+  await renderPQ();
   await refreshRuns().catch(() => {});
   await renderVault();
   if ($("#server-details").open) await renderServerView();

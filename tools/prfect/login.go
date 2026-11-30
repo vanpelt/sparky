@@ -51,6 +51,7 @@ type deviceConfig struct {
 	KeyFile    string `json:"keyFile"`
 	AccountPub string `json:"accountPub"` // pinned when the enrollment was approved
 	Suite      byte   `json:"suite"`
+	PQPub      string `json:"pqPub,omitempty"` // the suite-3 key, as the tab confirmed it (pq.go)
 }
 
 func devicesPath() string { return filepath.Join(configDir(), "devices.json") }
