@@ -1062,45 +1062,40 @@ async function pairOpen(pair, id, ttl) {
   }
   pair.reqs.push(req);
   renderConnections();
-  let ok, grant = isCred ? DEFAULT_GRANT : 0;
-  const viaSet = pair.setGrants?.get(id);
-  if (viaSet && meta.kind === "credential") {
+  let ok;
+  if (pair.approvedViaSet?.has(id) && meta.kind === "credential") {
     ok = true;
-    grant = viaSet;
     trace(`Gave #${id} to “${pair.device.label}” as part of a set you approved`);
   } else if (trustedUntil(pair.device.id) > Date.now()) {
-    ok = true; // the trust window approves, but only for the default length
+    ok = true;
     trace(`Auto-approved #${id} for “${pair.device.label}” (trusted until ${new Date(trustedUntil(pair.device.id)).toLocaleTimeString()})`);
   } else {
-    const answer = await askToOpen(pair, req, ttl);
-    ok = !!answer;
-    if (isCred && answer) grant = answer.grant;
+    ok = await askToOpen(pair, req, ttl);
   }
   if (ok && !state.priv) ok = false;
   req.status = ok ? "allowed" : "denied";
   renderConnections();
   if (!ok) return deny("denied in the browser");
   if (req.set) {
-    pair.setGrants ??= new Map();
-    for (const c of req.creds) pair.setGrants.set(c.id, grant);
+    pair.approvedViaSet ??= new Set();
+    for (const c of req.creds) pair.approvedViaSet.add(c.id);
   }
   const { suite, secret } = await C.boxSecret(state.priv, state.pub, box);
   await pair.grant(id);
-  await pair.send({ type: "key", id, suite, secret: b64u.encode(secret), ...(isCred && { ttl: grant }) });
-  trace(`Gave “${pair.device.label}” the secret for #${id} (${meta.name}) only${isCred ? `, usable for ${fmtGrant(grant)}` : "; it downloads and decrypts the box itself"}`, "key");
+  await pair.send({ type: "key", id, suite, secret: b64u.encode(secret) });
+  trace(`Gave “${pair.device.label}” the secret for #${id} (${meta.name}) only${isCred ? `, ${usableFor(ttl)}` : "; it downloads and decrypts the box itself"}`, "key");
 }
 
-// How long a credential is usable: the person approving picks.
-const GRANTS = [[900, "15 minutes"], [3600, "1 hour"], [43200, "12 hours"]];
-const DEFAULT_GRANT = 900;
-const fmtGrant = (secs) => (GRANTS.find(([s]) => s === secs) || [0, `${Math.round(secs / 60)} minutes`])[1];
+/** How long a run asks to use credentials (--for), in words. 0: as long as its command runs. */
+function usableFor(ttl) {
+  if (!ttl) return "until the command exits";
+  const d = Math.floor(ttl / 86400), h = Math.floor((ttl % 86400) / 3600), m = Math.round((ttl % 3600) / 60);
+  return "for " + [d && `${d} day${d === 1 ? "" : "s"}`, h && `${h} hour${h === 1 ? "" : "s"}`, m && `${m} minute${m === 1 ? "" : "s"}`].filter(Boolean).join(" ");
+}
 
 function askToOpen(pair, req, ttl) {
   const d = pair.device;
   const creds = req.creds;
-  // Preselect the shortest choice that covers what the CLI asked for (--for).
-  const want = GRANTS.find(([s]) => s >= (ttl || 0)) || GRANTS.at(-1);
-  const length = creds && h("select", { class: "grant" }, ...GRANTS.map(([secs, label]) => h("option", { value: secs, selected: secs === want[0] }, label)));
   return modal({
     tone: "warn",
     title: !creds ? `${d.label} wants to decrypt a file` : creds.length > 1 || req.set ? `${d.label} wants to use ${creds.length} credential${creds.length === 1 ? "" : "s"}` : `${d.label} wants to use a credential`,
@@ -1110,13 +1105,13 @@ function askToOpen(pair, req, ttl) {
         ["Command", h("code", {}, pair.info?.cmd || "prfect download")],
         creds && !req.set && ["Sent only to", h("strong", {}, creds[0].hosts.join(", "))],
         req.set && ["Credentials", h("ul", { class: "credlist" }, ...creds.map((c) => h("li", {}, h("strong", {}, `🔑 ${c.name}`), h("span", { class: "muted" }, ` #${c.id} → `), c.hosts.join(", "))))],
-        creds && ["Usable for", length, ttl > 43200 ? "asked for longer; 12 hours is the most" : ""],
+        creds && ["Usable", h("strong", {}, usableFor(ttl))],
         ["Device", [d.info.host, d.info.os].filter(Boolean).join(" · "), `trusted since ${new Date(d.createdAt * 1000).toLocaleDateString()}`],
         ["Key", storageChip(d.storage)],
         ["Network", h("span", {}, h("code", {}, pair.ip), " ", netChip(pair.sameIP))],
       ]),
       creds
-        ? h("p", { class: "muted" }, `Allowing gives prfect on this device ${creds.length > 1 ? "these secrets" : "the secret"}, in memory, for this run. The command it runs gets a placeholder; a secret is added only to HTTPS requests to its hosts, and only for as long as you pick.`)
+        ? h("p", { class: "muted" }, `Allowing gives prfect on this device ${creds.length > 1 ? "these secrets" : "the secret"}, in memory, for this run. The command it runs gets a placeholder; a secret is added only to HTTPS requests to its hosts, and only ${usableFor(ttl)}.`)
         : h("p", { class: "muted" }, "Allowing sends a secret that opens this one file. Your private key never leaves this tab."),
     ],
     actions: [
@@ -1128,7 +1123,7 @@ function askToOpen(pair, req, ttl) {
     skip: () => pair.closed,
   }).then((v) => {
     if (v === "trust") { localStorage.setItem(trustKey(d.id), String(Date.now() + 15 * 60e3)); renderDevices(); v = true; }
-    return v && creds ? { grant: Number(length.value) } : v;
+    return v;
   });
 }
 

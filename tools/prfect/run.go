@@ -513,7 +513,7 @@ func newLocalCA(creds []*credential, expires time.Time) (*localCA, error) {
 	}
 	sort.Strings(domains)
 	domains = slices.Compact(domains)
-	notAfter := time.Now().Add(25 * time.Hour)
+	notAfter := time.Now().Add(30 * 24 * time.Hour) // no limit: until the command exits (the key dies with the process)
 	if !expires.IsZero() {
 		notAfter = expires.Add(time.Hour)
 	}
@@ -796,9 +796,71 @@ func parseCredentialSet(id int64, content []byte) ([]int64, error) {
 	return set.Members, nil
 }
 
-// defaultGrant is how long a credential is usable unless the person approving
-// picks longer (1h or 12h) in the tab.
-const defaultGrant = 15 * time.Minute
+// serveFor is how long the proxy lasts when nothing else ends it: no command
+// to wrap, or a detached container. A wrapped command needs no limit: the
+// proxy, CA, password and placeholders all end when it exits.
+const serveFor = time.Hour
+
+// parseFor reads --for: anything time.ParseDuration takes (90m, 6h, 1h30m),
+// plus whole days (2d).
+func parseFor(v string) (time.Duration, error) {
+	if v == "" {
+		return 0, nil
+	}
+	if n, ok := strings.CutSuffix(v, "d"); ok {
+		if days, err := strconv.Atoi(n); err == nil && days > 0 {
+			return time.Duration(days) * 24 * time.Hour, nil
+		}
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("--for %q: give a length like 30m, 6h, 1h30m or 2d", v)
+	}
+	return d, nil
+}
+
+// dockerValueFlags take a separate value, so the word after them isn't the image.
+var dockerValueFlags = map[string]bool{
+	"-e": true, "--env": true, "--env-file": true, "-v": true, "--volume": true, "--mount": true, "-p": true, "--publish": true,
+	"--name": true, "-w": true, "--workdir": true, "-u": true, "--user": true, "--network": true, "--net": true,
+	"--entrypoint": true, "-l": true, "--label": true, "--platform": true, "--add-host": true, "-h": true, "--hostname": true,
+	"--cpus": true, "-m": true, "--memory": true, "--restart": true, "--pull": true, "--cap-add": true, "--cap-drop": true,
+	"--device": true, "--dns": true, "--expose": true, "--gpus": true, "--ipc": true, "--pid": true, "--runtime": true,
+	"--security-opt": true, "--shm-size": true, "--stop-signal": true, "--tmpfs": true, "--ulimit": true,
+	"--log-driver": true, "--log-opt": true, "--cidfile": true, "--health-cmd": true, "--init-path": true,
+}
+
+// detachedDocker reports whether args is a `docker run` that detaches (-d),
+// whose CLI exits while the container keeps running. Only the options before
+// the image count: `docker run img ls -d` doesn't detach.
+func detachedDocker(args []string) bool {
+	if len(args) < 3 || !slices.Contains([]string{"docker", "podman", "nerdctl"}, filepath.Base(args[0])) {
+		return false
+	}
+	i := 1
+	if args[i] == "container" {
+		i++
+	}
+	if i >= len(args) || args[i] != "run" {
+		return false
+	}
+	for i++; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			return false
+		case a == "-d" || a == "--detach" || a == "--detach=true":
+			return true
+		case len(a) > 2 && a[0] == '-' && a[1] != '-' && strings.Trim(a[1:], "ditP") == "" && strings.Contains(a, "d"):
+			return true // -dit, -itd
+		case dockerValueFlags[a]:
+			i++ // its value
+		case !strings.HasPrefix(a, "-"):
+			return false // the image: the rest is the container's command
+		}
+	}
+	return false
+}
 
 func runCommand() *cobra.Command {
 	c := &cobra.Command{
@@ -810,29 +872,29 @@ placeholder instead (in the credential's env variable) and a proxy on
 127.0.0.1 that swaps in the real secret, only on requests to the
 credential's hosts, over HTTPS. Anywhere else the placeholder is useless.
 
---cred takes a credential or a credential set (approved together). The
-credentials work for 15 minutes unless you pick 1 hour or 12 hours when you
-approve; --for asks for a length up front.
+--cred takes a credential or a credential set (approved together).
+
+The credentials work until the command exits; --for sets a limit (30m, 6h,
+2d). With no command, the proxy prints the variables to use it from another
+shell and serves for --for, 1h by default.
 
 --docker lets containers use it too: ` + "`docker run`" + ` gets an env file and the
 CA bundle added; other tools can use $PRFECT_DOCKER_ENV and
-$PRFECT_DOCKER_CA_BUNDLE.
-
-With no command, the proxy keeps running and prints the variables to use it
-from another shell.
+$PRFECT_DOCKER_CA_BUNDLE. A detached container (docker run -d) keeps the
+proxy up for --for, 1h by default.
 
 Make credentials with “+ New credential” in the vault. See RUN.md.`,
 		Example: `prfect run --cred 12 -- gh api user
-prfect run --cred 14 --for 1h -- python agent.py     # 14: a credential set
+prfect run --cred 14 -- python agent.py              # 14: a credential set
 prfect run --cred 12 --docker -- docker run --rm my-image
-eval "$(prfect run --cred 12)"                       # no command: print exports, keep serving`,
+eval "$(prfect run --cred 12 --for 6h)"              # no command: print exports, keep serving`,
 		GroupID: "vault",
 	}
 	f := c.Flags()
 	f.SetInterspersed(false) // everything after the command's name is the command's
 	server := serverFlag(c)
 	ids := f.StringSlice("cred", nil, "credential or credential set id (repeat for more)")
-	ttl := f.Duration("for", defaultGrant, "how long to ask for; your tab offers 15m, 1h or 12h")
+	forFlag := f.String("for", "", "stop after this long: 30m, 6h, 1h30m, 2d (default: when the command exits; 1h with no command)")
 	docker := f.Bool("docker", false, "let containers use the proxy too (docker run gets the env file and CA)")
 	verbose := f.BoolP("verbose", "v", false, "log each request a credential is added to")
 	browser := f.Bool("browser", true, "open prfect in your browser if no tab is open")
@@ -840,13 +902,21 @@ eval "$(prfect run --cred 12)"                       # no command: print exports
 		if len(*ids) == 0 {
 			log.Fatal("give a credential: `prfect run --cred <id> -- command`")
 		}
+		limit, err := parseFor(*forFlag)
+		if err != nil {
+			log.Fatal(err)
+		}
+		detached := *docker && detachedDocker(args)
+		if limit == 0 && (len(args) == 0 || detached) {
+			limit = serveFor // nothing else would end it
+		}
 		credIDs := parseIDs(*ids)
 		shown := "prfect run"
 		for _, id := range credIDs {
 			shown += " --cred " + strconv.FormatInt(id, 10)
 		}
-		if *ttl != defaultGrant {
-			shown += " --for " + shortDur(*ttl)
+		if *forFlag != "" {
+			shown += " --for " + *forFlag
 		}
 		if *docker {
 			shown += " --docker"
@@ -865,25 +935,19 @@ eval "$(prfect run --cred 12)"                       # no command: print exports
 		fatal := func(format string, a ...any) { link.close(); log.Fatalf(format, a...) }
 		var creds []*credential
 		seen := map[int64]bool{}
-		grant := time.Duration(0) // the shortest the tab granted
-		take := func(g time.Duration) {
-			if g <= 0 {
-				g = defaultGrant // a tab from before durations
+		// The tab shows how long the run asks for: limit, or 0 for "until it exits".
+		open := func(id int64) (SealMeta, []byte) {
+			meta, content, err := link.openFor(id, limit)
+			if err != nil {
+				fatal("#%d: %v", id, err)
 			}
-			if grant == 0 || g < grant {
-				grant = g
-			}
+			return meta, content
 		}
-		openCred := func(id int64) {
+		addCred := func(id int64, meta SealMeta, content []byte) {
 			if seen[id] {
 				return
 			}
 			seen[id] = true
-			meta, content, g, err := link.openFor(id, *ttl)
-			if err != nil {
-				fatal("#%d: %v", id, err)
-			}
-			take(g)
 			cr, err := parseCredential(id, meta, content)
 			if err != nil {
 				fatal("%v", err)
@@ -891,34 +955,28 @@ eval "$(prfect run --cred 12)"                       # no command: print exports
 			creds = append(creds, cr)
 		}
 		for _, id := range credIDs {
-			meta, content, g, err := link.openFor(id, *ttl)
-			if err != nil {
-				fatal("#%d: %v", id, err)
-			}
+			meta, content := open(id)
 			if meta.Kind != credentialSetKind {
-				take(g)
-				cr, err := parseCredential(id, meta, content)
-				if err != nil {
-					fatal("%v", err)
-				}
-				if !seen[id] {
-					seen[id] = true
-					creds = append(creds, cr)
-				}
+				addCred(id, meta, content)
 				continue
 			}
 			members, err := parseCredentialSet(id, content)
 			if err != nil {
 				fatal("%v", err)
 			}
-			take(g)
 			notef("%s %s", dimStyle.Render("set"), boldStyle.Render(meta.Name))
 			for _, m := range members { // approved with the set: no more prompts
-				openCred(m)
+				if !seen[m] {
+					mm, mc := open(m)
+					addCred(m, mm, mc)
+				}
 			}
 		}
 		link.close() // the secrets are in memory; the tab is done
-		expires := time.Now().Add(grant)
+		var expires time.Time
+		if limit > 0 {
+			expires = time.Now().Add(limit)
+		}
 		s, err := startRunSession(creds, expires, *verbose, *docker)
 		if err != nil {
 			log.Fatal(err)
@@ -928,21 +986,28 @@ eval "$(prfect run --cred 12)"                       # no command: print exports
 			notef("%s %s for %s %s", okStyle.Render("✓"), boldStyle.Render(cr.name), strings.Join(cr.Hosts, ", "),
 				dimStyle.Render(map[bool]string{true: "as $" + cr.Env, false: "as a header"}[cr.Env != ""]))
 		}
-		notef("%s", dimStyle.Render(fmt.Sprintf("usable until %s (%s)", expires.Format("15:04"), shortDur(grant))))
+		if limit > 0 {
+			notef("%s", dimStyle.Render(fmt.Sprintf("usable until %s (%s)", expires.Format("15:04"), shortDur(limit))))
+		} else {
+			notef("%s", dimStyle.Render("usable until the command exits"))
+		}
 
 		sig := make(chan os.Signal, 2)
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-		if len(args) == 0 {
-			for _, kv := range s.env {
-				k, v, _ := strings.Cut(kv, "=")
-				fmt.Printf("export %s=%s\n", k, shellQuote(v))
-			}
-			notef("Serving until %s or Ctrl-C. Anything with these variables can use the credentials.", expires.Format("15:04"))
+		hold := func(why string) { // keep serving until the limit or Ctrl-C
+			notef("%s Serving until %s (Ctrl-C to stop sooner).", why, expires.Format("15:04"))
 			select {
 			case <-sig:
 			case <-time.After(time.Until(expires)):
 			}
 			s.summary()
+		}
+		if len(args) == 0 {
+			for _, kv := range s.env {
+				k, v, _ := strings.Cut(kv, "=")
+				fmt.Printf("export %s=%s\n", k, shellQuote(v))
+			}
+			hold("Anything with these variables can use the credentials.")
 			return
 		}
 
@@ -960,21 +1025,37 @@ eval "$(prfect run --cred 12)"                       # no command: print exports
 			s.close()
 			log.Fatal(err)
 		}
+		forward := make(chan struct{})
 		go func() {
-			for v := range sig {
-				cmd.Process.Signal(v)
+			for {
+				select {
+				case v := <-sig:
+					cmd.Process.Signal(v)
+				case <-forward:
+					return
+				}
 			}
 		}()
-		hosts := []string{}
-		for _, cr := range creds {
-			hosts = append(hosts, cr.Hosts...)
+		var ended *time.Timer
+		if limit > 0 {
+			hosts := []string{}
+			for _, cr := range creds {
+				hosts = append(hosts, cr.Hosts...)
+			}
+			ended = time.AfterFunc(time.Until(expires), func() {
+				warnf("prfect run: access ended at %s; requests to %s now get 403", expires.Format("15:04"), strings.Join(hosts, ", "))
+			})
 		}
-		ended := time.AfterFunc(time.Until(expires), func() {
-			warnf("prfect run: access ended at %s; requests to %s now get 403", expires.Format("15:04"), strings.Join(hosts, ", "))
-		})
 		err = cmd.Wait()
-		ended.Stop()
-		s.summary()
+		close(forward)
+		if detached && err == nil && time.Now().Before(expires) {
+			hold("The container runs detached, so the proxy stays up for it.")
+		} else {
+			s.summary()
+		}
+		if ended != nil {
+			ended.Stop()
+		}
 		s.close()
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {

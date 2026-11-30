@@ -131,7 +131,7 @@ console.log("3b. trusted device: prfect login, then prfect download through this
   const env = { ...process.env, HOME: join(tmp, "home"), PRFECT_KEYSTORE: "file" }; // CI has no Secure Enclave
   const run = (args) => {
     const p = spawn(BIN, args, { env });
-    const r = { stdout: "", stderr: "" };
+    const r = { stdout: "", stderr: "", proc: p };
     p.stdout.on("data", (d) => (r.stdout += d));
     p.stderr.on("data", (d) => (r.stderr += d));
     r.exited = new Promise((res) => p.on("exit", res));
@@ -222,7 +222,7 @@ console.log("3b. trusted device: prfect login, then prfect download through this
   const lines = r1.stdout.trim().split("\n");
   ok(lines[0].startsWith("ghp_prfect_placeholder_") && !r1.stdout.includes(SECRET.slice(4)), `the command got a placeholder (${lines[0].slice(0, 28)}…), not the secret`);
   ok(lines[1] === "0" && lines[2] === "proxied" && lines[3] === "ca", "the secret is nowhere in its environment; HTTPS_PROXY and a CA bundle are set");
-  ok(/usable until \d\d:\d\d \(15m\)/.test(r1.stderr), "by default the credential works for 15 minutes");
+  ok(cm.includes("until the command exits") && r1.stderr.includes("usable until the command exits"), "a wrapped command can use the credential until it exits");
 
   console.log("3b3. credential sets: one approval, a length to pick, and --docker");
   await js(`document.querySelector('#btn-newcred').click()`);
@@ -247,20 +247,32 @@ console.log("3b. trusted device: prfect login, then prfect download through this
   ok((await js(`document.querySelector('#preview').textContent`)).includes("api.anthropic.com"), "the set's preview lists its credentials and their hosts");
 
   await js(`Object.keys(localStorage).filter(k => k.startsWith('prfect.trust.')).forEach(k => localStorage.removeItem(k))`);
-  const r3 = run(["run", "--server", ORIGIN, "--browser=false", "--cred", setId, "--for", "1h", "--docker", "--", "sh", "-c",
+  const r3 = run(["run", "--server", ORIGIN, "--browser=false", "--cred", setId, "--for", "6h", "--docker", "--", "sh", "-c",
     'printf "%s\\n%s\\n" "$GH_TOKEN" "$ANTHROPIC_API_KEY"; grep -c "^GH_TOKEN=ghp_prfect_placeholder_" "$PRFECT_DOCKER_ENV"; grep -c "$0" "$PRFECT_DOCKER_ENV" || true', SECRET]);
   await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants to use 2 credentials')`, "set request");
   const sm = await modalText();
   ok(sm.includes("api.github.com") && sm.includes("api.anthropic.com"), "one dialog lists every credential in the set and where each goes");
-  ok(await js(`document.querySelector('#modal select.grant').value`) === "3600", "--for 1h preselects 1 hour");
+  ok(sm.includes("for 6 hours"), "--for 6h: the dialog says how long the run asks for");
   if (process.env.E2E_SHOTS) writeFileSync(join(process.env.E2E_SHOTS, "set-request.png"), Buffer.from((await cdp("Page.captureScreenshot", { format: "png" })).data, "base64"));
-  await js(`document.querySelector('#modal select.grant').value = '43200'`); // the person approving picks longer than asked
   await click("Allow once");
   ok((await r3.exited) === 0 && !(await js(`document.querySelector('#modal').open`)), "the set's credentials follow without more prompts: " + r3.stderr.trim().split("\n").pop());
   const l3 = r3.stdout.trim().split("\n");
   ok(l3[0].startsWith("ghp_prfect_placeholder_") && l3[1].startsWith("sk-ant-prfect_placeholder_"), "both credentials arrive as placeholders");
   ok(l3[2] === "1" && l3[3] === "0", "--docker writes an env file with the placeholders and never the secret");
-  ok(/\(12h\)/.test(r3.stderr), "the length picked in the tab (12 hours) is the length used, not what --for asked");
+  ok(/usable until \d\d:\d\d \(6h\)/.test(r3.stderr), "--for 6h limits the run to 6 hours");
+
+  // No command: nothing ends the run, so it serves for an hour (or --for).
+  const r4 = run(["run", "--server", ORIGIN, "--browser=false", "--cred", credId]);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants to use a credential')`, "serve request");
+  ok((await modalText()).includes("for 1 hour"), "with no command the dialog asks for 1 hour");
+  await click("Allow once");
+  await waitOut(r4, /Serving until/, "serve mode");
+  ok(/^export HTTPS_PROXY='http:\/\/prfect:[0-9a-f]+@127\.0\.0\.1:\d+'$/m.test(r4.stdout) && r4.stdout.includes("export GH_TOKEN='ghp_prfect_placeholder_") && !r4.stdout.includes(SECRET),
+    "with no command, run prints exports for another shell (placeholder, no secret)");
+  ok(/usable until \d\d:\d\d \(1h\)/.test(r4.stderr), "and serves for 1 hour by default");
+  r4.proc.kill("SIGINT");
+  ok((await r4.exited) === 0, "Ctrl-C stops it cleanly");
+
 
   await openItem("note.txt");
   const r2 = run(["run", "--server", ORIGIN, "--browser=false", "--cred", "1", "--", "true"]);

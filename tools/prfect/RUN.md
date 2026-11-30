@@ -4,9 +4,9 @@
 
 ```sh
 prfect run --cred 12 -- gh api user
-prfect run --cred 14 --for 1h -- python agent.py       # 14: a credential set
+prfect run --cred 14 -- python agent.py                # 14: a credential set
 prfect run --cred 12 --docker -- docker run --rm my-image
-eval "$(prfect run --cred 12)"                         # no command: print the variables, keep serving
+eval "$(prfect run --cred 12 --for 6h)"                # no command: print the variables, serve for 6h
 ```
 
 ## How it works
@@ -18,12 +18,15 @@ eval "$(prfect run --cred 12)"                         # no command: print the v
    - **The credential's hosts:** the proxy answers the TLS connection itself, with a certificate from a CA made for this run. It replaces the placeholder with the secret in headers, Basic auth (for git) and the query string, adds the header if the credential has one, and makes the real HTTPS request, checking the real certificate as usual.
    - **Every other host:** tunnelled untouched. A placeholder sent anywhere else is worthless.
    - **Responses:** if an API echoes the key back in a header, it's swapped back to the placeholder.
-5. **It works for 15 minutes,** unless the person approving picks **1 hour** or **12 hours** in the dialog. `--for` asks for a length, and the dialog starts on the shortest choice that covers it, but what's picked in the tab wins. After that, requests to the credential's hosts get `403`, and `prfect run` says so.
+5. **It works until the command exits.** That ends everything the run made, because each run gets its own placeholders, proxy password and CA, and none of them work after it. A timer on top would mostly break long jobs.
+   - **`--for` sets a limit when you want one.** It takes `30m`, `6h`, `1h30m` or `2d`. After that, requests to the credential's hosts get `403`, and `prfect run` says so.
+   - **With no command, or for a detached container (`docker run -d`),** nothing else would end the run, so it serves for `--for`, **1 hour** by default, or until Ctrl-C.
+   - **The dialog says which:** "until the command exits" or "for 6 hours". You approve or deny.
 6. **When the command exits,** the proxy stops, and the CA and secret go with the process. `prfect run` prints how many requests each credential went into, and to which hosts.
 
 ## Credential sets
 
-**+ Credential set** groups credentials, the way a folder groups files. `prfect run --cred <set>` asks for all of them in **one** dialog. It lists each credential and the hosts it goes to, and one length covers them all. The tab then hands over each member as the CLI asks, with no more prompts. Each secret still goes only to its own hosts.
+**+ Credential set** groups credentials, the way a folder groups files. `prfect run --cred <set>` asks for all of them in **one** dialog. It lists each credential and the hosts it goes to. The tab then hands over each member as the CLI asks, with no more prompts. Each secret still goes only to its own hosts.
 
 - **A set holds references, not copies.** It's a sealed list of credential ids, so one credential can be in several sets, and changing a credential changes every set it's in.
 - **Opening a set** shows its members, and **Edit** re-seals it in place.
@@ -35,6 +38,7 @@ eval "$(prfect run --cred 12)"                         # no command: print the v
 `--docker` lets containers use the proxy:
 
 - **`docker run …` is rewritten automatically.** That includes `docker container run`, `create`, podman and nerdctl. Two things are added: `--env-file` with the proxy, the placeholders and the CA variables, and a read-only mount of the CA bundle (system roots plus this run's CA) over `/etc/ssl/certs/ca-certificates.crt`. That's the standard bundle on Debian, Ubuntu and Alpine images, and `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS` and friends point at it for everything else. Nothing in the image changes, and nothing is installed into it.
+- **Detached containers (`docker run -d`):** the `docker` CLI exits right away while the container keeps running, so `prfect run` keeps the proxy up for `--for`, 1 hour by default (Ctrl-C to stop sooner). Only the options before the image count, so `docker run img ls -d` isn't treated as detached.
 - **Other tools** (Compose, scripts) get `$PRFECT_DOCKER_ENV`, `$PRFECT_DOCKER_CA_BUNDLE` and `$PRFECT_DOCKER_ARGS` to wire in themselves.
 - **How the container reaches the proxy:**
   - **Docker Desktop and OrbStack:** containers use `host.docker.internal`, which they forward to the host's 127.0.0.1.
@@ -85,7 +89,7 @@ http://127.0.0.1:PORT/<run password>/<host>/<path>   →   https://<host>/<path>
 
 ## Limits
 
-- **Your approval hands the secret to the device.** The tab gives the secret to `prfect` on that device for the run. A modified `prfect` binary could keep it, so the tab's trust in the device is what matters, as it is for downloads. For the same reason, the length you pick is enforced by `prfect` itself, not by the tab. The **Trust for 15 min** window auto-approves credentials too, but only for the default 15 minutes; anything longer needs the dialog.
+- **Your approval hands the secret to the device.** The tab gives the secret to `prfect` on that device for the run. A modified `prfect` binary could keep it, so the tab's trust in the device is what matters, as it is for downloads. For the same reason, `--for` is enforced by `prfect` itself, not by the tab. The **Trust for 15 min** window auto-approves credentials too, whatever length the run asks for.
 - **Only HTTP over TLS.** No SSH, database connections or other protocols.
 - **HTTP/1.1 only towards the command.** Upstream can use HTTP/2.
 - **Only headers and the query string are rewritten.** The placeholder isn't replaced in request bodies (e.g. an OAuth form post). Echoed secrets are only scrubbed from response headers, not bodies.

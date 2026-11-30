@@ -326,3 +326,39 @@ func TestShortDur(t *testing.T) {
 		}
 	}
 }
+
+func TestParseFor(t *testing.T) {
+	for in, want := range map[string]time.Duration{"": 0, "6h": 6 * time.Hour, "90m": 90 * time.Minute, "1h30m": 90 * time.Minute, "2d": 48 * time.Hour, "45s": 45 * time.Second} {
+		if got, err := parseFor(in); err != nil || got != want {
+			t.Errorf("parseFor(%q) = %v, %v; want %v", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{"6", "soon", "-1h", "0", "0d", "1.5d"} {
+		if _, err := parseFor(bad); err == nil {
+			t.Errorf("parseFor(%q) accepted", bad)
+		}
+	}
+}
+
+func TestDetachedDocker(t *testing.T) {
+	for in, want := range map[string]bool{
+		"docker run -d img":                         true,
+		"docker run --detach img":                   true,
+		"docker run -dit img sh":                    true,
+		"docker run -itd --name x img":              true,
+		"docker container run -d img":               true,
+		"podman run --rm -d img":                    true,
+		"docker run -e FOO=1 -v a:b -d img":         true,
+		"docker run img":                            false,
+		"docker run --rm -it img sh":                false,
+		"docker run img ls -d /":                    false, // the container's -d, not docker's
+		"docker run --name -d img":                  false, // -d is the container's name
+		"docker run --env-file x img sh -c 'cd -d'": false,
+		"docker compose up -d":                      false,
+		"curl -d x https://a":                       false,
+	} {
+		if got := detachedDocker(strings.Fields(in)); got != want {
+			t.Errorf("detachedDocker(%q) = %v, want %v", in, got, want)
+		}
+	}
+}

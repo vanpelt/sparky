@@ -84,7 +84,7 @@ prfect run --cred 12 -- gh api user
 prfect run --cred 14 --docker -- docker run --rm my-image   # 14: a credential set
 ```
 
-Credentials work for 15 minutes unless you pick 1 hour or 12 hours when you approve. **+ Credential set** groups several so they're approved in one dialog.
+Credentials work until the command exits, or for `--for` (`6h`, `2d`); with no command they serve for 1 hour. **+ Credential set** groups several so they're approved in one dialog.
 
 The protocol is documented at the top of `pair.go`. Enrollment and device sign-in are in `devices.go` and `login.go`, and the relay is `relay.go`.
 
