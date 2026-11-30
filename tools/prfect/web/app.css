@@ -171,6 +171,11 @@ textarea.sql { flex: 1; font: 12.5px/1.5 ui-monospace, "SF Mono", Menlo, monospa
 pre.err { color: var(--bad); }
 .req { font-size: 16px; padding: 10px 12px; background: var(--code); border-radius: 8px; }
 .pill.bad { background: color-mix(in srgb, var(--bad) 15%, transparent); color: var(--bad); }
+/* Post-quantum (suite 3) items and choices. */
+.pill.pq { background: color-mix(in srgb, var(--accent) 15%, transparent); color: var(--accent); margin-left: 6px; font-size: 10.5px; padding: 1px 7px; }
+.pill.classic { background: var(--code); color: var(--muted); margin-left: 6px; font-size: 10.5px; padding: 1px 7px; }
+label.pq-choice { display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; font-size: 13.5px; }
+label.pq-choice .muted { font-size: 12.5px; }
 
 /* Small utilities (no inline styles: the CSP allows only our own stylesheet). */
 .col { flex-direction: column; align-items: stretch; }
