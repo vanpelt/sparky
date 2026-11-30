@@ -62,7 +62,7 @@ export async function openMsg(key, th, n, wire) {
 
 /** Turn an /api/pair/incoming entry's base64 fields into bytes. */
 export function decodeIncoming(x) {
-  return { ...x, cliPub: b64u.decode(x.cliPub), sig: b64u.decode(x.sig),
+  return { ...x, cliPub: b64u.decode(x.cliPub), sig: b64u.decode(x.sig), pinned: x.pinned ? b64u.decode(x.pinned) : null,
     device: { ...x.device, pub: b64u.decode(x.device.pub), mac: b64u.decode(x.device.mac) } };
 }
 
@@ -103,7 +103,8 @@ export class Pairing {
     const ephemeral = new Uint8Array(await subtle.deriveBits({ name: "ECDH", public: cli }, kp.privateKey, 256));
     const statik = new Uint8Array(await subtle.deriveBits({ name: "ECDH", public: cli }, this.account.priv, 256));
     this.keys = await deriveKeys(this.id, this.device.pub, this.cliPub, tabPub, this.account.pub, ephemeral, statik);
-    await this.call("POST", "tab", { t: "hello", pub: b64u.encode(tabPub), mac: b64u.encode(this.keys.proof) });
+    // caps: "pin", this tab answers {type:"pin"} with the current key and the device's rotation hand-off key (pair.go confirmPin).
+    await this.call("POST", "tab", { t: "hello", pub: b64u.encode(tabPub), mac: b64u.encode(this.keys.proof), caps: ["pin"] });
   }
 
   async send(obj) {
