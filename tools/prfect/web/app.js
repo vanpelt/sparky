@@ -420,9 +420,11 @@ const CRED_TYPE = "application/vnd.prfect.credential+json";
 const HOST_RE = /^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:[0-9]{1,5})?$/;
 const ENV_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const CRED_PRESETS = {
-  GitHub: { hosts: "api.github.com, github.com, uploads.github.com", env: "GH_TOKEN" },
-  OpenAI: { hosts: "api.openai.com", env: "OPENAI_API_KEY" },
-  Anthropic: { hosts: "api.anthropic.com", env: "ANTHROPIC_API_KEY" },
+  // header: for requests that carry no key (plain curl). gh and the SDKs send
+  // their own, with the placeholder, so it's never added on top of theirs.
+  GitHub: { hosts: "api.github.com, github.com, uploads.github.com", env: "GH_TOKEN", header: "Authorization: Bearer {secret}" },
+  OpenAI: { hosts: "api.openai.com", env: "OPENAI_API_KEY", header: "Authorization: Bearer {secret}" },
+  Anthropic: { hosts: "api.anthropic.com", env: "ANTHROPIC_API_KEY", header: "x-api-key: {secret}" },
 };
 
 /** The same checks as parseCredential in run.go, so mistakes show up here. */
@@ -448,7 +450,7 @@ async function newCredential() {
   const header = h("input", { placeholder: "optional, e.g. Authorization: Bearer {secret}", spellcheck: "false" });
   const presets = h("div", { class: "row wrap" }, h("span", { class: "muted" }, "Presets:"),
     ...Object.entries(CRED_PRESETS).map(([k, v]) => h("button", { type: "button", class: "small ghost", onclick: () => {
-      hosts.value = v.hosts; env.value = v.env;
+      hosts.value = v.hosts; env.value = v.env; header.value = v.header;
       if (!name.value) name.value = k;
     } }, k)));
   const cred = await modal({
@@ -460,7 +462,7 @@ async function newCredential() {
       field("Secret", secret),
       field("Hosts", hosts, "Where the secret may go. Nowhere else ever gets it."),
       field("Env variable", env, "The command reads its key from here; it gets the placeholder."),
-      field("Header", header, "For tools that take no key: added when a request lacks it."),
+      field("Header", header, "Optional. Added only when a request has no such header, so plain curl works too. Tools that read the env variable send their own."),
     ],
     actions: [{ label: "Cancel", value: null }, { label: "Seal credential", kind: "", run: async () => {
       const c = { v: 1, secret: secret.value.trim(), hosts: hosts.value.toLowerCase().split(/[\s,]+/).filter(Boolean) };
