@@ -44,6 +44,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -592,31 +593,71 @@ func systemRoots() []byte {
 
 // session is a running proxy plus the files and variables a command needs.
 type runSession struct {
-	proxy *credProxy
-	ln    net.Listener
-	dir   string // CA files; removed at the end
-	env   []string
+	proxy  *credProxy
+	lns    []net.Listener
+	dir    string // CA files and the Docker env file; removed at the end
+	env    []string
+	docker *dockerSetup
 }
 
-func startRunSession(creds []*credential, expires time.Time, verbose bool) (*runSession, error) {
+// dockerSetup is what `docker run` needs to use the proxy from a container.
+type dockerSetup struct {
+	envFile, bundle string
+}
+
+const containerBundle = "/etc/ssl/certs/ca-certificates.crt" // Debian, Ubuntu and Alpine's bundle; SSL_CERT_FILE covers the rest
+
+func (d *dockerSetup) args() []string {
+	return []string{"--env-file", d.envFile, "-v", d.bundle + ":" + containerBundle + ":ro"}
+}
+
+// dockerHost is where containers reach this machine. Docker Desktop and
+// OrbStack forward host.docker.internal to the host's 127.0.0.1, so the
+// proxy's usual listener is enough there. On Linux the proxy also listens on
+// docker0's address (still behind the run's password).
+func dockerHost() (listen, host string, err error) {
+	if runtime.GOOS != "linux" {
+		return "", "host.docker.internal", nil
+	}
+	ifi, err := net.InterfaceByName("docker0")
+	if err != nil {
+		return "", "", fmt.Errorf("--docker: no docker0 interface (is Docker running?): %v", err)
+	}
+	addrs, _ := ifi.Addrs()
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil {
+			return n.IP.String() + ":0", n.IP.String(), nil
+		}
+	}
+	return "", "", errors.New("--docker: docker0 has no IPv4 address")
+}
+
+func startRunSession(creds []*credential, expires time.Time, verbose, docker bool) (*runSession, error) {
 	p, err := newCredProxy(creds, expires)
 	if err != nil {
 		return nil, err
 	}
 	p.verbose = verbose
 	p.upstream = expiredTransport{p.upstream}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	s := &runSession{proxy: p}
+	serve := func(addr string) (net.Listener, error) {
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			return nil, err
+		}
+		s.lns = append(s.lns, ln)
+		go (&http.Server{Handler: p, ReadHeaderTimeout: time.Minute, ErrorLog: log.New(io.Discard, "", 0)}).Serve(ln)
+		return ln, nil
+	}
+	ln, err := serve("127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
-	go (&http.Server{Handler: p, ReadHeaderTimeout: time.Minute, ErrorLog: log.New(io.Discard, "", 0)}).Serve(ln)
-
-	dir, err := os.MkdirTemp("", "prfect-run-")
-	if err != nil {
-		ln.Close()
+	if s.dir, err = os.MkdirTemp("", "prfect-run-"); err != nil {
+		s.close()
 		return nil, err
 	}
-	caFile, bundle := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "bundle.pem")
+	caFile, bundle := filepath.Join(s.dir, "ca.pem"), filepath.Join(s.dir, "bundle.pem")
 	roots := systemRoots()
 	if roots == nil {
 		warnf("prfect run: no system CA bundle found, so tools that read SSL_CERT_FILE may reject other hosts")
@@ -624,31 +665,86 @@ func startRunSession(creds []*credential, expires time.Time, verbose bool) (*run
 	os.WriteFile(caFile, p.ca.pem, 0o644)
 	os.WriteFile(bundle, append(append(roots, '\n'), p.ca.pem...), 0o644)
 
-	addr := ln.Addr().String()
-	proxyURL := fmt.Sprintf("http://prfect:%s@%s", p.nonce, addr)
-	base := fmt.Sprintf("http://%s/%s", addr, p.nonce)
-	env := []string{
-		"HTTPS_PROXY=" + proxyURL, "https_proxy=" + proxyURL, "HTTP_PROXY=" + proxyURL, "http_proxy=" + proxyURL,
-		"NO_PROXY=localhost,127.0.0.1,::1", "no_proxy=localhost,127.0.0.1,::1",
-		"SSL_CERT_FILE=" + bundle, "CURL_CA_BUNDLE=" + bundle, "REQUESTS_CA_BUNDLE=" + bundle, "GIT_SSL_CAINFO=" + bundle,
-		"NODE_EXTRA_CA_CERTS=" + caFile, "NODE_USE_ENV_PROXY=1",
-		"PRFECT_RUN_CA=" + caFile, "PRFECT_RUN_BASE=" + base,
-	}
-	for _, c := range creds {
-		if c.Env != "" {
-			env = append(env, c.Env+"="+c.placeholder)
+	// The variables for a command at addr that trusts the CA bundle at ca.
+	vars := func(addr, ca, extraNoProxy string) []string {
+		proxyURL := fmt.Sprintf("http://prfect:%s@%s", p.nonce, addr)
+		base := fmt.Sprintf("http://%s/%s", addr, p.nonce)
+		noProxy := "localhost,127.0.0.1,::1" + extraNoProxy
+		env := []string{
+			"HTTPS_PROXY=" + proxyURL, "https_proxy=" + proxyURL, "HTTP_PROXY=" + proxyURL, "http_proxy=" + proxyURL,
+			"NO_PROXY=" + noProxy, "no_proxy=" + noProxy,
+			"SSL_CERT_FILE=" + ca, "CURL_CA_BUNDLE=" + ca, "REQUESTS_CA_BUNDLE=" + ca, "GIT_SSL_CAINFO=" + ca,
+			"NODE_USE_ENV_PROXY=1", "PRFECT_RUN_BASE=" + base,
 		}
-		if c.BaseURLEnv != "" {
-			u, _ := url.Parse(c.BaseURL)
-			env = append(env, c.BaseURLEnv+"="+base+"/"+u.Host+u.Path)
+		for _, c := range creds {
+			if c.Env != "" {
+				env = append(env, c.Env+"="+c.placeholder)
+			}
+			if c.BaseURLEnv != "" {
+				u, _ := url.Parse(c.BaseURL)
+				env = append(env, c.BaseURLEnv+"="+base+"/"+u.Host+u.Path)
+			}
 		}
+		return env
 	}
-	return &runSession{proxy: p, ln: ln, dir: dir, env: env}, nil
+	s.env = append(vars(ln.Addr().String(), bundle, ""), "NODE_EXTRA_CA_CERTS="+caFile, "PRFECT_RUN_CA="+caFile)
+
+	if docker {
+		listen, host, err := dockerHost()
+		if err != nil {
+			s.close()
+			return nil, err
+		}
+		addr := ln.Addr().String()
+		if listen != "" {
+			dl, err := serve(listen)
+			if err != nil {
+				s.close()
+				return nil, fmt.Errorf("--docker: %v", err)
+			}
+			addr = dl.Addr().String()
+		}
+		_, port, _ := net.SplitHostPort(addr)
+		cenv := append(vars(net.JoinHostPort(host, port), containerBundle, ","+host), "NODE_EXTRA_CA_CERTS="+containerBundle)
+		s.docker = &dockerSetup{envFile: filepath.Join(s.dir, "docker.env"), bundle: bundle}
+		// --env-file: KEY=VALUE per line, no quoting. It holds the run's proxy
+		// password and placeholders, never a secret.
+		if err := os.WriteFile(s.docker.envFile, []byte(strings.Join(cenv, "\n")+"\n"), 0o600); err != nil {
+			s.close()
+			return nil, err
+		}
+		s.env = append(s.env, "PRFECT_DOCKER_ENV="+s.docker.envFile, "PRFECT_DOCKER_CA_BUNDLE="+bundle,
+			"PRFECT_DOCKER_ARGS="+strings.Join(s.docker.args(), " "))
+	}
+	return s, nil
 }
 
 func (s *runSession) close() {
-	s.ln.Close()
-	os.RemoveAll(s.dir)
+	for _, ln := range s.lns {
+		ln.Close()
+	}
+	if s.dir != "" {
+		os.RemoveAll(s.dir)
+	}
+}
+
+// withDockerArgs adds the env file and CA mount to `docker run …` (also
+// `docker container run`, podman and nerdctl). Anything else is left alone:
+// it can use $PRFECT_DOCKER_ENV and $PRFECT_DOCKER_CA_BUNDLE itself.
+func withDockerArgs(args []string, d *dockerSetup) ([]string, bool) {
+	if len(args) < 2 || !slices.Contains([]string{"docker", "podman", "nerdctl"}, filepath.Base(args[0])) {
+		return args, false
+	}
+	i := 1
+	if args[i] == "container" && len(args) > 2 {
+		i++
+	}
+	if args[i] != "run" && args[i] != "create" {
+		return args, false
+	}
+	out := append([]string{}, args[:i+1]...)
+	out = append(out, d.args()...)
+	return append(out, args[i+1:]...), true
 }
 
 // summary says where each secret went, so a surprise shows up.
@@ -682,6 +778,28 @@ func mergeEnv(base, extra []string) []string {
 	return append(out, extra...)
 }
 
+const credentialSetKind = "credential-set"
+
+// parseCredentialSet reads a set's member ids. The tab approves a set and its
+// members in one dialog, then hands over each member as it's asked for.
+func parseCredentialSet(id int64, content []byte) ([]int64, error) {
+	var set struct {
+		V       int     `json:"v"`
+		Members []int64 `json:"members"`
+	}
+	if err := json.Unmarshal(content, &set); err != nil || set.V != 1 {
+		return nil, fmt.Errorf("#%d: not a valid credential set", id)
+	}
+	if len(set.Members) == 0 {
+		return nil, fmt.Errorf("#%d: the credential set is empty", id)
+	}
+	return set.Members, nil
+}
+
+// defaultGrant is how long a credential is usable unless the person approving
+// picks longer (1h or 12h) in the tab.
+const defaultGrant = 15 * time.Minute
+
 func runCommand() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "run --cred <id> [flags] [--] [command...]",
@@ -692,20 +810,30 @@ placeholder instead (in the credential's env variable) and a proxy on
 127.0.0.1 that swaps in the real secret, only on requests to the
 credential's hosts, over HTTPS. Anywhere else the placeholder is useless.
 
-With no command, the proxy keeps running and prints the variables to use it
-from another shell (for --for, 1h by default).
+--cred takes a credential or a credential set (approved together). The
+credentials work for 15 minutes unless you pick 1 hour or 12 hours when you
+approve; --for asks for a length up front.
 
-Make a credential with “+ New credential” in the vault. See RUN.md.`,
+--docker lets containers use it too: ` + "`docker run`" + ` gets an env file and the
+CA bundle added; other tools can use $PRFECT_DOCKER_ENV and
+$PRFECT_DOCKER_CA_BUNDLE.
+
+With no command, the proxy keeps running and prints the variables to use it
+from another shell.
+
+Make credentials with “+ New credential” in the vault. See RUN.md.`,
 		Example: `prfect run --cred 12 -- gh api user
-prfect run --cred 12 --cred 13 -- python agent.py
-eval "$(prfect run --cred 12 --for 2h)"   # no command: print exports, keep serving`,
+prfect run --cred 14 --for 1h -- python agent.py     # 14: a credential set
+prfect run --cred 12 --docker -- docker run --rm my-image
+eval "$(prfect run --cred 12)"                       # no command: print exports, keep serving`,
 		GroupID: "vault",
 	}
 	f := c.Flags()
 	f.SetInterspersed(false) // everything after the command's name is the command's
 	server := serverFlag(c)
-	ids := f.StringSlice("cred", nil, "credential item id (repeat for more)")
-	ttl := f.Duration("for", 0, "stop adding the credential after this long (default: when the command exits; 1h without one)")
+	ids := f.StringSlice("cred", nil, "credential or credential set id (repeat for more)")
+	ttl := f.Duration("for", defaultGrant, "how long to ask for; your tab offers 15m, 1h or 12h")
+	docker := f.Bool("docker", false, "let containers use the proxy too (docker run gets the env file and CA)")
 	verbose := f.BoolP("verbose", "v", false, "log each request a credential is added to")
 	browser := f.Bool("browser", true, "open prfect in your browser if no tab is open")
 	c.Run = func(_ *cobra.Command, args []string) {
@@ -713,15 +841,15 @@ eval "$(prfect run --cred 12 --for 2h)"   # no command: print exports, keep serv
 			log.Fatal("give a credential: `prfect run --cred <id> -- command`")
 		}
 		credIDs := parseIDs(*ids)
-		expires := time.Time{}
-		if *ttl > 0 {
-			expires = time.Now().Add(*ttl)
-		} else if len(args) == 0 {
-			expires = time.Now().Add(time.Hour)
-		}
 		shown := "prfect run"
 		for _, id := range credIDs {
 			shown += " --cred " + strconv.FormatInt(id, 10)
+		}
+		if *ttl != defaultGrant {
+			shown += " --for " + shortDur(*ttl)
+		}
+		if *docker {
+			shown += " --docker"
 		}
 		if len(args) > 0 {
 			shown += " -- " + strings.Join(args, " ")
@@ -734,21 +862,64 @@ eval "$(prfect run --cred 12 --for 2h)"   # no command: print exports, keep serv
 		if err != nil {
 			log.Fatal(err)
 		}
+		fatal := func(format string, a ...any) { link.close(); log.Fatalf(format, a...) }
 		var creds []*credential
-		for _, id := range credIDs {
-			meta, content, err := link.open(id)
-			if err == nil {
-				var cr *credential
-				cr, err = parseCredential(id, meta, content)
-				creds = append(creds, cr)
+		seen := map[int64]bool{}
+		grant := time.Duration(0) // the shortest the tab granted
+		take := func(g time.Duration) {
+			if g <= 0 {
+				g = defaultGrant // a tab from before durations
 			}
+			if grant == 0 || g < grant {
+				grant = g
+			}
+		}
+		openCred := func(id int64) {
+			if seen[id] {
+				return
+			}
+			seen[id] = true
+			meta, content, g, err := link.openFor(id, *ttl)
 			if err != nil {
-				link.close()
-				log.Fatalf("#%d: %v", id, err)
+				fatal("#%d: %v", id, err)
+			}
+			take(g)
+			cr, err := parseCredential(id, meta, content)
+			if err != nil {
+				fatal("%v", err)
+			}
+			creds = append(creds, cr)
+		}
+		for _, id := range credIDs {
+			meta, content, g, err := link.openFor(id, *ttl)
+			if err != nil {
+				fatal("#%d: %v", id, err)
+			}
+			if meta.Kind != credentialSetKind {
+				take(g)
+				cr, err := parseCredential(id, meta, content)
+				if err != nil {
+					fatal("%v", err)
+				}
+				if !seen[id] {
+					seen[id] = true
+					creds = append(creds, cr)
+				}
+				continue
+			}
+			members, err := parseCredentialSet(id, content)
+			if err != nil {
+				fatal("%v", err)
+			}
+			take(g)
+			notef("%s %s", dimStyle.Render("set"), boldStyle.Render(meta.Name))
+			for _, m := range members { // approved with the set: no more prompts
+				openCred(m)
 			}
 		}
 		link.close() // the secrets are in memory; the tab is done
-		s, err := startRunSession(creds, expires, *verbose)
+		expires := time.Now().Add(grant)
+		s, err := startRunSession(creds, expires, *verbose, *docker)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -757,6 +928,7 @@ eval "$(prfect run --cred 12 --for 2h)"   # no command: print exports, keep serv
 			notef("%s %s for %s %s", okStyle.Render("✓"), boldStyle.Render(cr.name), strings.Join(cr.Hosts, ", "),
 				dimStyle.Render(map[bool]string{true: "as $" + cr.Env, false: "as a header"}[cr.Env != ""]))
 		}
+		notef("%s", dimStyle.Render(fmt.Sprintf("usable until %s (%s)", expires.Format("15:04"), shortDur(grant))))
 
 		sig := make(chan os.Signal, 2)
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
@@ -765,7 +937,7 @@ eval "$(prfect run --cred 12 --for 2h)"   # no command: print exports, keep serv
 				k, v, _ := strings.Cut(kv, "=")
 				fmt.Printf("export %s=%s\n", k, shellQuote(v))
 			}
-			notef("Serving until %s or Ctrl-C. Anything with these variables can use the credential.", expires.Format("15:04"))
+			notef("Serving until %s or Ctrl-C. Anything with these variables can use the credentials.", expires.Format("15:04"))
 			select {
 			case <-sig:
 			case <-time.After(time.Until(expires)):
@@ -774,6 +946,13 @@ eval "$(prfect run --cred 12 --for 2h)"   # no command: print exports, keep serv
 			return
 		}
 
+		if *docker {
+			if a, ok := withDockerArgs(args, s.docker); ok {
+				args = a
+			} else {
+				notef("%s", dimStyle.Render("--docker: not a `docker run`, so pass $PRFECT_DOCKER_ARGS (or $PRFECT_DOCKER_ENV and $PRFECT_DOCKER_CA_BUNDLE) yourself"))
+			}
+		}
 		cmd := exec.Command(args[0], args[1:]...)
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 		cmd.Env = mergeEnv(os.Environ(), s.env)
@@ -786,7 +965,15 @@ eval "$(prfect run --cred 12 --for 2h)"   # no command: print exports, keep serv
 				cmd.Process.Signal(v)
 			}
 		}()
+		hosts := []string{}
+		for _, cr := range creds {
+			hosts = append(hosts, cr.Hosts...)
+		}
+		ended := time.AfterFunc(time.Until(expires), func() {
+			warnf("prfect run: access ended at %s; requests to %s now get 403", expires.Format("15:04"), strings.Join(hosts, ", "))
+		})
 		err = cmd.Wait()
+		ended.Stop()
 		s.summary()
 		s.close()
 		var exit *exec.ExitError
@@ -797,6 +984,18 @@ eval "$(prfect run --cred 12 --for 2h)"   # no command: print exports, keep serv
 		}
 	}
 	return c
+}
+
+// shortDur: 1h, 15m, 1h30m rather than 1h0m0s.
+func shortDur(d time.Duration) string {
+	s := d.String()
+	if strings.HasSuffix(s, "m0s") {
+		s = strings.TrimSuffix(s, "0s")
+	}
+	if strings.HasSuffix(s, "h0m") {
+		s = strings.TrimSuffix(s, "0m")
+	}
+	return s
 }
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }

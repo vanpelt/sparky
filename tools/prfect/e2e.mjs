@@ -222,6 +222,46 @@ console.log("3b. trusted device: prfect login, then prfect download through this
   const lines = r1.stdout.trim().split("\n");
   ok(lines[0].startsWith("ghp_prfect_placeholder_") && !r1.stdout.includes(SECRET.slice(4)), `the command got a placeholder (${lines[0].slice(0, 28)}…), not the secret`);
   ok(lines[1] === "0" && lines[2] === "proxied" && lines[3] === "ca", "the secret is nowhere in its environment; HTTPS_PROXY and a CA bundle are set");
+  ok(/usable until \d\d:\d\d \(15m\)/.test(r1.stderr), "by default the credential works for 15 minutes");
+
+  console.log("3b3. credential sets: one approval, a length to pick, and --docker");
+  await js(`document.querySelector('#btn-newcred').click()`);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('New credential')`, "credential form");
+  await js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent === 'Anthropic').click()`);
+  const preset = await js(`[...document.querySelectorAll('#modal input')].map(i => i.value)`);
+  ok(preset[2] === "api.anthropic.com" && preset[3] === "ANTHROPIC_API_KEY" && preset[4] === "x-api-key: {secret}", "the Anthropic preset fills hosts, env variable and header");
+  await fill(["Anthropic (e2e)", "sk-ant-e2eSECRET"]);
+  await click("Seal credential");
+  const idOf = (title) => js(`[...document.querySelectorAll('#blobs li')].find(l => l.querySelector('button.linkish')?.textContent === ${JSON.stringify(title)})?.querySelector('.meta .id')?.textContent.slice(1)`);
+  await waitFor(`[...document.querySelectorAll('#blobs button.linkish')].some(b => b.textContent === 'Anthropic (e2e)')`, "second credential");
+  const cred2 = await idOf("Anthropic (e2e)");
+  await js(`document.querySelector('#btn-newset').click()`);
+  await waitFor(`document.querySelector('#modal').open && document.querySelectorAll('#modal ul.checks input').length === 2`, "set form");
+  await js(`(() => { document.querySelector('#modal input').value = 'Agent tools'; document.querySelectorAll('#modal ul.checks input').forEach(b => { b.checked = true; }); })()`);
+  await click("Seal set");
+  await waitFor(`[...document.querySelectorAll('#blobs li')].some(l => l.textContent.includes('Agent tools') && l.textContent.includes('2 credentials'))`, "set in the vault");
+  const setId = await idOf("Agent tools");
+  ok(true, `credential set #${setId} groups #${credId} and #${cred2}`);
+  await openItem("Agent tools");
+  await waitFor(`document.querySelector('#preview').textContent.includes('credential set #' + ${JSON.stringify(setId)}) && document.querySelector('#preview ul.credlist')`, "set preview");
+  ok((await js(`document.querySelector('#preview').textContent`)).includes("api.anthropic.com"), "the set's preview lists its credentials and their hosts");
+
+  await js(`Object.keys(localStorage).filter(k => k.startsWith('prfect.trust.')).forEach(k => localStorage.removeItem(k))`);
+  const r3 = run(["run", "--server", ORIGIN, "--browser=false", "--cred", setId, "--for", "1h", "--docker", "--", "sh", "-c",
+    'printf "%s\\n%s\\n" "$GH_TOKEN" "$ANTHROPIC_API_KEY"; grep -c "^GH_TOKEN=ghp_prfect_placeholder_" "$PRFECT_DOCKER_ENV"; grep -c "$0" "$PRFECT_DOCKER_ENV" || true', SECRET]);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants to use 2 credentials')`, "set request");
+  const sm = await modalText();
+  ok(sm.includes("api.github.com") && sm.includes("api.anthropic.com"), "one dialog lists every credential in the set and where each goes");
+  ok(await js(`document.querySelector('#modal select.grant').value`) === "3600", "--for 1h preselects 1 hour");
+  if (process.env.E2E_SHOTS) writeFileSync(join(process.env.E2E_SHOTS, "set-request.png"), Buffer.from((await cdp("Page.captureScreenshot", { format: "png" })).data, "base64"));
+  await js(`document.querySelector('#modal select.grant').value = '43200'`); // the person approving picks longer than asked
+  await click("Allow once");
+  ok((await r3.exited) === 0 && !(await js(`document.querySelector('#modal').open`)), "the set's credentials follow without more prompts: " + r3.stderr.trim().split("\n").pop());
+  const l3 = r3.stdout.trim().split("\n");
+  ok(l3[0].startsWith("ghp_prfect_placeholder_") && l3[1].startsWith("sk-ant-prfect_placeholder_"), "both credentials arrive as placeholders");
+  ok(l3[2] === "1" && l3[3] === "0", "--docker writes an env file with the placeholders and never the secret");
+  ok(/\(12h\)/.test(r3.stderr), "the length picked in the tab (12 hours) is the length used, not what --for asked");
+
   await openItem("note.txt");
   const r2 = run(["run", "--server", ORIGIN, "--browser=false", "--cred", "1", "--", "true"]);
   await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('note.txt')`, "non-credential request");

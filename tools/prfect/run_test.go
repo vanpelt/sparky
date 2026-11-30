@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -250,5 +252,77 @@ func TestParseCredential(t *testing.T) {
 	w := &credential{Hosts: []string{"*.github.com"}}
 	if !w.matches("uploads.github.com") || w.matches("github.com") || w.matches("evilgithub.com") {
 		t.Error("wildcard matching is wrong")
+	}
+}
+
+func TestWithDockerArgs(t *testing.T) {
+	d := &dockerSetup{envFile: "/tmp/r/docker.env", bundle: "/tmp/r/bundle.pem"}
+	add := []string{"--env-file", "/tmp/r/docker.env", "-v", "/tmp/r/bundle.pem:" + containerBundle + ":ro"}
+	for _, tc := range []struct {
+		in   []string
+		want []string
+		ok   bool
+	}{
+		{[]string{"docker", "run", "--rm", "img"}, append(append([]string{"docker", "run"}, add...), "--rm", "img"), true},
+		{[]string{"/usr/local/bin/docker", "container", "run", "img"}, append(append([]string{"/usr/local/bin/docker", "container", "run"}, add...), "img"), true},
+		{[]string{"podman", "create", "img"}, append(append([]string{"podman", "create"}, add...), "img"), true},
+		{[]string{"docker", "compose", "up"}, []string{"docker", "compose", "up"}, false},
+		{[]string{"curl", "run"}, []string{"curl", "run"}, false},
+	} {
+		got, ok := withDockerArgs(tc.in, d)
+		if ok != tc.ok || strings.Join(got, " ") != strings.Join(tc.want, " ") {
+			t.Errorf("withDockerArgs(%q) = %q, %v", tc.in, got, ok)
+		}
+	}
+}
+
+func TestDockerEnvFileHasNoSecret(t *testing.T) {
+	if runtime.GOOS == "linux" {
+		if _, err := net.InterfaceByName("docker0"); err != nil {
+			t.Skip("no docker0")
+		}
+	}
+	c, err := parseCredential(1, SealMeta{Name: "gh", Kind: credentialKind}, []byte(`{"v":1,"secret":"`+testSecret+`","hosts":["api.github.com"],"env":"GH_TOKEN"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := startRunSession([]*credential{c}, time.Now().Add(time.Minute), false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	b, _ := os.ReadFile(s.docker.envFile)
+	env := string(b)
+	if strings.Contains(env, testSecret) || !strings.Contains(env, "GH_TOKEN="+c.placeholder) {
+		t.Fatalf("env file:\n%s", env)
+	}
+	if !strings.Contains(env, "SSL_CERT_FILE="+containerBundle) || !strings.Contains(env, "@"+map[bool]string{true: "172.", false: "host.docker.internal:"}[runtime.GOOS == "linux"]) {
+		t.Fatalf("env file doesn't point the container at the proxy and bundle:\n%s", env)
+	}
+	if fi, _ := os.Stat(s.docker.envFile); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("env file mode %v: it holds the proxy password", fi.Mode().Perm())
+	}
+	s.close()
+	if _, err := os.Stat(s.docker.envFile); !os.IsNotExist(err) {
+		t.Fatal("env file left behind")
+	}
+}
+
+func TestParseCredentialSet(t *testing.T) {
+	if ids, err := parseCredentialSet(9, []byte(`{"v":1,"members":[4,7]}`)); err != nil || len(ids) != 2 || ids[1] != 7 {
+		t.Fatalf("got %v, %v", ids, err)
+	}
+	for _, bad := range []string{`{"v":1,"members":[]}`, `{"v":2,"members":[1]}`, `nope`} {
+		if _, err := parseCredentialSet(9, []byte(bad)); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+}
+
+func TestShortDur(t *testing.T) {
+	for d, want := range map[time.Duration]string{15 * time.Minute: "15m", time.Hour: "1h", 12 * time.Hour: "12h", 90 * time.Minute: "1h30m", 45 * time.Second: "45s"} {
+		if got := shortDur(d); got != want {
+			t.Errorf("shortDur(%v) = %q, want %q", d, got, want)
+		}
 	}
 }

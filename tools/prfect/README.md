@@ -81,7 +81,10 @@ go run . download 42 43        # writes the files to --dir (default .)
 
 ```sh
 prfect run --cred 12 -- gh api user
+prfect run --cred 14 --docker -- docker run --rm my-image   # 14: a credential set
 ```
+
+Credentials work for 15 minutes unless you pick 1 hour or 12 hours when you approve. **+ Credential set** groups several so they're approved in one dialog.
 
 The protocol is documented at the top of `pair.go`. Enrollment and device sign-in are in `devices.go` and `login.go`, and the relay is `relay.go`.
 
@@ -142,7 +145,7 @@ go test ./...   # RFC 9180 vector (Go + hpke-js), Go ⇄ web/crypto.js interop, 
                 # device enrollment and sign-in, the relay's access rules,
                 # both blob stores (S3 against an in-process gofakes3), HTTP upload/download/delete on S3
 go build -o /tmp/prfect . && node e2e.mjs /tmp/prfect   # E2E_SHOTS=dir also saves the pairing prompt
-PRFECT_TOOLS_TEST=1 go test -run RealTools -v           # curl, python, node and gh through prfect run's proxy (network)
+PRFECT_TOOLS_TEST=1 go test -run 'RealTools|InDocker' -v   # curl, python, node, gh and a container through prfect run's proxy (network)
 ```
 
 `e2e.mjs` drives the real UI in headless Chrome with a PRF-capable **virtual authenticator** over CDP. It covers:
@@ -164,6 +167,7 @@ PRFECT_TOOLS_TEST=1 go test -run RealTools -v           # curl, python, node and
   - the form rejects a URL where a host belongs
   - the approval dialog names the hosts
   - `prfect run` gives the command a placeholder, a proxy and a CA bundle, never the secret
+  - a credential set approved in one dialog, the length picked there, and `--docker`'s env file
 - remembering who to unlock as after signing out
 
 ## Known gaps (it's a prototype)

@@ -279,6 +279,7 @@ type pairMsg struct {
 	Reason string  `json:"reason,omitempty"`
 	Cmd    string  `json:"cmd,omitempty"`
 	IDs    []int64 `json:"ids,omitempty"`
+	TTL    int64   `json:"ttl,omitempty"` // credentials: seconds asked for (open), or granted (key)
 }
 
 // tabLink is an approved, end-to-end encrypted channel to the open tab.
@@ -384,30 +385,38 @@ func (s *tabLink) close() {
 // open asks the tab for one item. On approval the tab sends that box's HPKE
 // secret; this downloads the box and decrypts it here.
 func (s *tabLink) open(id int64) (SealMeta, []byte, error) {
-	if err := s.send(pairMsg{Type: "open", ID: id}); err != nil {
-		return SealMeta{}, nil, err
+	meta, content, _, err := s.openFor(id, 0)
+	return meta, content, err
+}
+
+// openFor is open for credentials: it asks for ttl, and returns how long the
+// tab granted (the person approving picks 15m, 1h or 12h).
+func (s *tabLink) openFor(id int64, ttl time.Duration) (SealMeta, []byte, time.Duration, error) {
+	if err := s.send(pairMsg{Type: "open", ID: id, TTL: int64(ttl / time.Second)}); err != nil {
+		return SealMeta{}, nil, 0, err
 	}
 	w, err := s.c.next(time.Now().Add(10 * time.Minute))
 	if err != nil {
-		return SealMeta{}, nil, err
+		return SealMeta{}, nil, 0, err
 	}
 	var reply pairMsg
 	if err := s.in.open(w, &reply); err != nil {
-		return SealMeta{}, nil, err
+		return SealMeta{}, nil, 0, err
 	}
 	switch {
 	case reply.Type == "bye":
-		return SealMeta{}, nil, errors.New("the browser ended the pairing")
+		return SealMeta{}, nil, 0, errors.New("the browser ended the pairing")
 	case reply.Type == "deny" && reply.ID == id:
-		return SealMeta{}, nil, errDenied{reply.Reason}
+		return SealMeta{}, nil, 0, errDenied{reply.Reason}
 	case reply.Type != "key" || reply.ID != id:
-		return SealMeta{}, nil, fmt.Errorf("unexpected reply %q for #%d", reply.Type, reply.ID)
+		return SealMeta{}, nil, 0, fmt.Errorf("unexpected reply %q for #%d", reply.Type, reply.ID)
 	}
 	ss, err := unb64u(reply.Secret)
 	if err != nil {
-		return SealMeta{}, nil, err
+		return SealMeta{}, nil, 0, err
 	}
-	return s.c.fetchAndOpen(id, reply.Suite, ss)
+	meta, content, err := s.c.fetchAndOpen(id, reply.Suite, ss)
+	return meta, content, time.Duration(reply.TTL) * time.Second, err
 }
 
 func parseIDs(args []string) []int64 {
