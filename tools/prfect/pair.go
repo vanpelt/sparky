@@ -57,7 +57,12 @@ import (
 //     it to show the user its name, and on approval tells the server to let
 //     this pairing download that one blob, then replies with the box's HPKE
 //     shared secret. The secret opens that box and nothing else, and the
-//     plaintext never crosses the relay.
+//     plaintext never crosses the relay. Suite-3 (X-Wing) boxes work the same
+//     way: the secret is X-Wing's shared secret, and the key schedule below
+//     takes the KEM id from the box's suite.
+//  5. `prfect upload --pq` asks {type:"pqkey"} and gets {type:"pqkey",
+//     suite: 3, pub}: the account's post-quantum public key, from the tab's
+//     own keyring, so the server can't substitute one (pq.go).
 
 const (
 	pairLabel    = "prfect/v2/pair"
@@ -276,6 +281,7 @@ type pairMsg struct {
 	ID     int64   `json:"id,omitempty"`
 	Suite  byte    `json:"suite,omitempty"`
 	Secret string  `json:"secret,omitempty"`
+	Pub    string  `json:"pub,omitempty"` // pqkey: the suite-3 public key (pq.go)
 	Reason string  `json:"reason,omitempty"`
 	Cmd    string  `json:"cmd,omitempty"`
 	IDs    []int64 `json:"ids,omitempty"`
