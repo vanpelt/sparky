@@ -16,11 +16,20 @@ import (
 //	plaintext = u32be(len(meta)) || meta JSON || content
 //
 // The first byte names a BoxSuite: the whole HPKE ciphersuite plus the info
-// string. Each account records the suite its key belongs to
-// (users.account_suite), so a new suite, such as the post-quantum one in
-// docs/POST-QUANTUM.md, is a new entry in boxSuites and in SUITES in crypto.js,
-// not a format change. Readers dispatch on the byte and keep old suites
-// readable forever; writers seal with the recipient account's suite.
+// string. A new suite, such as the post-quantum one in docs/POST-QUANTUM.md,
+// is a new entry in boxSuites and in SUITES in crypto.js, not a format change.
+// Readers dispatch on the byte and keep old suites readable forever.
+//
+// Keyring. An account has a keyring (account_keys in store.go): at most one
+// active key per suite, plus the retired keys it had before. Writers seal to
+// an active key, normally the one of the account's default suite
+// (users.account_suite). The box names its suite but not its key, on purpose:
+// a reader tries that suite's keys, active first and then retired, newest
+// first (openKeyring here, openAny in crypto.js). A wrong key fails AEAD
+// authentication at once, and an account has only a handful of keys, so the
+// search costs nothing, and boxes keep the format they have always had. The
+// server checks only the suite byte: it must be one the account has an active
+// key for.
 //
 // Suite 2 is RFC 9180 base mode, single-shot,
 // DHKEM(P-256, HKDF-SHA256) / HKDF-SHA256 / AES-256-GCM. Single-shot Seal
@@ -35,7 +44,7 @@ import (
 // still open it (crypto.js openV1), and nothing writes it.
 
 type BoxSuite struct {
-	ID     byte // first byte of every box, and users.account_suite
+	ID     byte // first byte of every box; account_keys.suite and users.account_suite
 	Name   string
 	KEM    hpke.KEM
 	KDF    hpke.KDF
@@ -123,6 +132,38 @@ func open(priv hpke.PrivateKey, box []byte) (SealMeta, []byte, error) {
 		return meta, nil, err
 	}
 	return parsePlaintext(pt)
+}
+
+// RingKey is a keyring private key, for openKeyring.
+type RingKey struct {
+	KID  int64
+	Priv hpke.PrivateKey
+}
+
+// openKeyring opens a box with whichever of keys sealed it. keys are in
+// keyring order (Store.AccountKeys: active first, then retired, newest
+// first); only those whose KEM matches the box's suite are tried. Like open,
+// only tests and selftest use it: the server never holds a private key.
+func openKeyring(keys []RingKey, box []byte) (SealMeta, []byte, int64, error) {
+	if len(box) == 0 {
+		return SealMeta{}, nil, 0, errors.New("empty box")
+	}
+	suite, err := suiteByID(box[0])
+	if err != nil {
+		return SealMeta{}, nil, 0, err
+	}
+	lastErr := fmt.Errorf("no key for suite %d in the keyring", suite.ID)
+	for _, k := range keys {
+		if k.Priv.KEM().ID() != suite.KEM.ID() {
+			continue
+		}
+		meta, content, err := open(k.Priv, box)
+		if err == nil {
+			return meta, content, k.KID, nil
+		}
+		lastErr = err
+	}
+	return SealMeta{}, nil, 0, lastErr
 }
 
 // parsePlaintext splits u32be(len meta) || meta JSON || content.

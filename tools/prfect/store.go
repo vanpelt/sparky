@@ -20,13 +20,29 @@ CREATE TABLE IF NOT EXISTS users (
 	id            INTEGER PRIMARY KEY,
 	handle        BLOB NOT NULL UNIQUE,      -- WebAuthn user handle (random)
 	name          TEXT NOT NULL UNIQUE,
-	account_suite INTEGER NOT NULL DEFAULT 2, -- box suite of the account key (seal.go boxSuites)
-	account_pub   BLOB,                      -- suite 2: P-256 public key, uncompressed (65 bytes). Anyone may encrypt to it.
-	wrapped_priv  BLOB,                      -- account private key (pkcs8), AES-GCM under the AMK: iv || ct
+	account_suite INTEGER NOT NULL DEFAULT 2, -- the account's default suite: writers seal with it unless told otherwise (seal.go boxSuites)
+	account_pub   BLOB,                      -- DERIVED: mirror of the active account_keys row of account_suite, for older code paths.
+	wrapped_priv  BLOB,                      --   Same mirror. Write them only through SetupAccount and AddAccountKey.
 	recovery_slot BLOB,                      -- AMK wrapped (AES-KW) by a KEK derived from the recovery code
 	recovery_auth BLOB,                      -- sha256 of an auth secret derived from the recovery code
 	created_at    INTEGER NOT NULL
 );
+-- The keyring: every account key pair the account has had. Boxes carry no
+-- key id, so a reader tries the box's suite's keys, active first and then
+-- retired, newest first (seal.go). Retired rows are kept forever, to open
+-- old boxes.
+CREATE TABLE IF NOT EXISTS account_keys (
+	user_id      INTEGER REFERENCES users(id) ON DELETE CASCADE,
+	kid          INTEGER,                    -- 1, 2, 3… per user
+	suite        INTEGER NOT NULL,           -- box suite of this key (seal.go boxSuites)
+	pub          BLOB NOT NULL,              -- public key in the suite's format (suite 2: P-256, uncompressed, 65 bytes). Anyone may encrypt to it.
+	wrapped_priv BLOB NOT NULL,              -- private key in the suite's format, AES-GCM under the AMK: iv || ct (crypto.js openAccount)
+	created_at   INTEGER NOT NULL,
+	retired_at   INTEGER,                    -- NULL: active. Retired keys only open old boxes; nothing new is sealed to them.
+	PRIMARY KEY (user_id, kid)
+);
+-- At most one active key per (user, suite).
+CREATE UNIQUE INDEX IF NOT EXISTS account_keys_active ON account_keys(user_id, suite) WHERE retired_at IS NULL;
 CREATE TABLE IF NOT EXISTS credentials (
 	id          BLOB PRIMARY KEY,            -- WebAuthn credential id
 	user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -93,7 +109,19 @@ func OpenStore(path string) (*Store, error) {
 	if err := addColumn(db, "blobs", "version", "INTEGER NOT NULL DEFAULT 1"); err != nil {
 		return nil, err
 	}
+	if err := migrateKeyring(db); err != nil {
+		return nil, err
+	}
 	return &Store{db}, nil
+}
+
+// migrateKeyring gives every account set up before the keyring existed its
+// one key as kid 1, dated when the account was made. Safe to rerun.
+func migrateKeyring(db *sql.DB) error {
+	_, err := db.Exec(`INSERT INTO account_keys (user_id, kid, suite, pub, wrapped_priv, created_at)
+		SELECT id, 1, account_suite, account_pub, coalesce(wrapped_priv, X''), created_at FROM users
+		WHERE account_pub IS NOT NULL AND NOT EXISTS (SELECT 1 FROM account_keys k WHERE k.user_id = users.id)`)
+	return err
 }
 
 // addColumn brings databases made before a column existed up to date.
@@ -182,7 +210,28 @@ type User struct {
 	RecoverySlot []byte
 	RecoveryAuth []byte
 	CreatedAt    int64
+	Keys         []AccountKey // the keyring, in the order to try them (AccountKeys)
 	creds        []webauthn.Credential
+}
+
+// AccountKey is one row of the keyring, as the API returns it.
+type AccountKey struct {
+	KID         int64  `json:"kid"`
+	Suite       byte   `json:"suite"`
+	Pub         b64    `json:"pub"`
+	WrappedPriv b64    `json:"wrappedPriv"`
+	Created     int64  `json:"created"`
+	Retired     *int64 `json:"retired"` // nil: active
+}
+
+// ActiveKey is the account's active key for a suite, or nil.
+func (u *User) ActiveKey(suite byte) *AccountKey {
+	for i, k := range u.Keys {
+		if k.Suite == suite && k.Retired == nil {
+			return &u.Keys[i]
+		}
+	}
+	return nil
 }
 
 func (u *User) WebAuthnID() []byte                         { return u.Handle }
@@ -210,6 +259,9 @@ func (s *Store) scanUser(row *sql.Row) (*User, error) {
 	for _, c := range creds {
 		u.creds = append(u.creds, c.Cred)
 	}
+	if u.Keys, err = s.AccountKeys(u.ID); err != nil {
+		return nil, err
+	}
 	return u, nil
 }
 
@@ -232,9 +284,15 @@ func (s *Store) CreateUser(u *User) error {
 	return err
 }
 
-// SetupAccount stores the account keypair and recovery slot exactly once.
+// SetupAccount stores the account keypair (keyring kid 1, and the default
+// suite with its mirror) and the recovery slot, exactly once.
 func (s *Store) SetupAccount(userID int64, suite byte, pub, wrappedPriv, recoverySlot, recoveryAuth []byte) error {
-	res, err := s.db.Exec(`UPDATE users SET account_suite = ?, account_pub = ?, wrapped_priv = ?, recovery_slot = ?, recovery_auth = ?
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE users SET account_suite = ?, account_pub = ?, wrapped_priv = ?, recovery_slot = ?, recovery_auth = ?
 		WHERE id = ? AND account_pub IS NULL`, suite, pub, wrappedPriv, recoverySlot, recoveryAuth, userID)
 	if err != nil {
 		return err
@@ -242,7 +300,77 @@ func (s *Store) SetupAccount(userID int64, suite byte, pub, wrappedPriv, recover
 	if n, _ := res.RowsAffected(); n == 0 {
 		return errors.New("account already set up")
 	}
-	return nil
+	if _, err := tx.Exec(`INSERT INTO account_keys (user_id, kid, suite, pub, wrapped_priv, created_at) VALUES (?, 1, ?, ?, ?, ?)`,
+		userID, suite, pub, wrappedPriv, time.Now().Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// AccountKeys returns the keyring in the order a reader tries keys: active
+// first, then retired, newest (highest kid) first within each.
+func (s *Store) AccountKeys(userID int64) ([]AccountKey, error) {
+	rows, err := s.db.Query(`SELECT kid, suite, pub, wrapped_priv, created_at, retired_at FROM account_keys
+		WHERE user_id = ? ORDER BY retired_at IS NOT NULL, kid DESC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []AccountKey{}
+	for rows.Next() {
+		var k AccountKey
+		var pub, wp []byte
+		var retired sql.NullInt64
+		if err := rows.Scan(&k.KID, &k.Suite, &pub, &wp, &k.Created, &retired); err != nil {
+			return nil, err
+		}
+		k.Pub, k.WrappedPriv = pub, wp
+		if retired.Valid {
+			k.Retired = &retired.Int64
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+// AddAccountKey adds a key to the keyring as the next kid, in one
+// transaction: it retires the suite's active key, if any, and when
+// makeDefault is set or the suite already is the default, it makes the suite
+// the default and points the users mirror at the new key. The caller checks
+// the suite and the public key.
+func (s *Store) AddAccountKey(userID int64, suite byte, pub, wrappedPriv []byte, makeDefault bool) (int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var current byte
+	var hasKey bool
+	if err := tx.QueryRow(`SELECT account_suite, account_pub IS NOT NULL FROM users WHERE id = ?`, userID).Scan(&current, &hasKey); err != nil {
+		return 0, ErrNotFound
+	}
+	if !hasKey {
+		return 0, errors.New("account has no key yet")
+	}
+	now := time.Now().Unix()
+	if _, err := tx.Exec(`UPDATE account_keys SET retired_at = ? WHERE user_id = ? AND suite = ? AND retired_at IS NULL`, now, userID, suite); err != nil {
+		return 0, err
+	}
+	var kid int64
+	if err := tx.QueryRow(`SELECT coalesce(max(kid), 0) + 1 FROM account_keys WHERE user_id = ?`, userID).Scan(&kid); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`INSERT INTO account_keys (user_id, kid, suite, pub, wrapped_priv, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		userID, kid, suite, pub, wrappedPriv, now); err != nil {
+		return 0, err
+	}
+	if makeDefault || suite == current {
+		if _, err := tx.Exec(`UPDATE users SET account_suite = ?, account_pub = ?, wrapped_priv = ? WHERE id = ?`,
+			suite, pub, wrappedPriv, userID); err != nil {
+			return 0, err
+		}
+	}
+	return kid, tx.Commit()
 }
 
 func (s *Store) SetRecovery(userID int64, slot, auth []byte) error {
@@ -497,6 +625,11 @@ func (s *Store) RawRows(userID int64) (map[string]any, error) {
 	for _, d := range devs {
 		ds = append(ds, map[string]any{"id": d.ID, "label": d.Label, "pub": []byte(d.Pub), "storage": d.Storage, "mac": []byte(d.MAC), "last_ip": d.LastIP})
 	}
+	keys := []map[string]any{}
+	for _, k := range u.Keys {
+		keys = append(keys, map[string]any{"kid": k.KID, "suite": k.Suite, "pub": k.Pub, "wrapped_priv": k.WrappedPriv,
+			"created_at": k.Created, "retired_at": k.Retired})
+	}
 	tokens, _ := s.Tokens(userID)
 	var sessions int
 	s.db.QueryRow(`SELECT count(*) FROM sessions WHERE user_id = ? AND expires_at > ?`, userID, time.Now().Unix()).Scan(&sessions)
@@ -505,6 +638,7 @@ func (s *Store) RawRows(userID int64) (map[string]any, error) {
 	return map[string]any{
 		"user": map[string]any{"name": u.Name, "handle": u.Handle, "account_suite": u.AccountSuite, "account_pub": u.AccountPub,
 			"wrapped_priv": u.WrappedPriv, "recovery_slot": u.RecoverySlot, "recovery_auth": u.RecoveryAuth},
+		"account_keys":  keys,
 		"credentials":   cs,
 		"devices":       ds,
 		"ingest_tokens": tokens,
