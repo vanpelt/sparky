@@ -776,9 +776,16 @@ function renderDevices() {
       }) }, "×"));
   }));
   if (!devs.length) $("#devices").append(h("li", { class: "muted" }, "No trusted devices yet."));
+  $("#install-cmd").textContent = `curl -fsSL ${location.origin}/install | sh`;
   $("#login-cmd").textContent = `prfect login${serverFlag()}`;
   renderConnections();
 }
+
+// Copy buttons for the commands above (data-copy names the element to copy).
+document.addEventListener("click", (e) => {
+  const id = e.target.closest?.("[data-copy]")?.dataset.copy;
+  if (id) navigator.clipboard.writeText($("#" + id).textContent).then(() => toast("Copied"), () => toast("Couldn't copy", true));
+});
 
 // ---- pairing: trusted devices ask this tab to open files (pair.go, pair.js) ----
 
