@@ -598,7 +598,8 @@ type runSession struct {
 	dir    string // CA files and the Docker env file; removed at the end
 	env    []string
 	docker *dockerSetup
-	track  *runTracker // the record `prfect runs` reads
+	track  *runTracker  // the record `prfect runs` reads
+	report *runReporter // what your tab sees (and can stop)
 }
 
 // dockerSetup is what `docker run` needs to use the proxy from a container.
@@ -721,6 +722,7 @@ func startRunSession(creds []*credential, expires time.Time, verbose, docker boo
 }
 
 func (s *runSession) close() {
+	s.report.close()
 	s.track.close()
 	for _, ln := range s.lns {
 		ln.Close()
@@ -974,6 +976,7 @@ eval "$(prfect run --cred 12 --for 6h)"              # no command: print exports
 				}
 			}
 		}
+		token, dev := link.c.token, link.dev
 		link.close() // the secrets are in memory; the tab is done
 		var expires time.Time
 		if limit > 0 {
@@ -998,6 +1001,12 @@ eval "$(prfect run --cred 12 --for 6h)"              # no command: print exports
 			rec.Creds = append(rec.Creds, runCred{ID: cr.id, Name: cr.name, Hosts: cr.Hosts})
 		}
 		s.track = trackRun(s.proxy, rec)
+		rec.PID, rec.Started = os.Getpid(), time.Now().Truncate(time.Second)
+		s.report = startReporter(strings.TrimRight(*server, "/"), token, dev, func() runRecord {
+			r := rec
+			r.Used = s.proxy.usage()
+			return r
+		})
 		for _, cr := range creds {
 			notef("%s %s for %s %s", okStyle.Render("✓"), boldStyle.Render(cr.name), strings.Join(cr.Hosts, ", "),
 				dimStyle.Render(map[bool]string{true: "as $" + cr.Env, false: "as a header"}[cr.Env != ""]))
@@ -1010,6 +1019,14 @@ eval "$(prfect run --cred 12 --for 6h)"              # no command: print exports
 
 		sig := make(chan os.Signal, 2)
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+		go func() { // Stop in the tab: the same as `prfect runs stop`
+			<-s.report.stopped
+			notef("%s", warnStyle.Render("prfect run: stopped from your prfect tab"))
+			select {
+			case sig <- syscall.SIGTERM:
+			default:
+			}
+		}()
 		hold := func(why string) { // keep serving until the limit or Ctrl-C
 			notef("%s Serving until %s (Ctrl-C to stop sooner).", why, expires.Format("15:04"))
 			select {

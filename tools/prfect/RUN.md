@@ -39,7 +39,16 @@ $ prfect runs stop 41301      # or --all
 - **The record goes when the run exits.** If a run was killed outright, `prfect runs` notices that the process is gone, or that its pid now belongs to another program, and clears the record.
 - **`prfect runs stop` sends the run SIGTERM.** The run passes it on to the command it wraps, so stopping a run stops its command too. A detached container keeps running, but without the proxy.
 - **`--json`** prints the records for scripts.
-- **Not yet:** seeing and stopping runs from the tab, for every device. Each run would report in, encrypted to the account key, and the tab would get a **Stop** button the run checks for.
+
+### From the tab
+
+Runs also show up in the vault under **Trusted devices**, under the device running them, with a **Stop** button. The listing shows the command, credentials, limit and requests, and works from any browser signed in to the vault.
+
+- **What a run reports:** a run registers with the server and checks in every 5 seconds (`runs.go`; the server's side is `runreg.go`). Its report is the same record as `prfect runs`, plus the machine's name, sealed to the account key. The server learns only that a device has a run and when it last checked in. It keeps that in memory, so after a restart each run registers again.
+- **Its own key:** registering returns a key that only checks this run in or ends it. A long run doesn't need the device key again, so it doesn't prompt for Touch ID. The exception is registering again after a server restart, once its 30-minute device token has expired.
+- **How Stop works:** Stop marks the run on the server. The run sees it at its next check-in, within about 5 seconds, and stops as if `prfect runs stop` had been run: the command it wraps gets SIGTERM.
+- **Stopping is best-effort.** A run that can't reach the server keeps working, since the secret is already in its memory, and shows as **not checking in**. A server could also hold back a Stop. On the machine, `prfect runs stop` is the sure way.
+- **Other limits:** removing a device removes its runs from the list, and a run that's been silent for 10 minutes is dropped.
 
 ## Credential sets
 

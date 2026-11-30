@@ -84,7 +84,7 @@ prfect run --cred 12 -- gh api user
 prfect run --cred 14 --docker -- docker run --rm my-image   # 14: a credential set
 ```
 
-Credentials work until the command exits, or for `--for` (`6h`, `2d`); with no command they serve for 1 hour. `prfect runs` lists the runs on a machine, and `prfect runs stop` ends them. **+ Credential set** groups several so they're approved in one dialog.
+Credentials work until the command exits, or for `--for` (`6h`, `2d`); with no command they serve for 1 hour. `prfect runs` lists the runs on a machine, and `prfect runs stop` ends them. They also show under each trusted device in the vault, with a **Stop** button. **+ Credential set** groups several so they're approved in one dialog.
 
 The protocol is documented at the top of `pair.go`. Enrollment and device sign-in are in `devices.go` and `login.go`, and the relay is `relay.go`.
 
@@ -129,7 +129,7 @@ The protocol is documented at the top of `pair.go`. Enrollment and device sign-i
   - `devices.go`: the server side.
 - Pairing:
   - `pair.go`: the CLI side of pairing and remote open.
-  - `run.go`: `prfect run`, the credential proxy and the per-run CA (RUN.md). `runs.go`: `prfect runs`.
+  - `run.go`: `prfect run`, the credential proxy and the per-run CA (RUN.md). `runs.go`: `prfect runs`, and the reports the tab lists. `runreg.go`: the server's in-memory registry of runs, for the tab's Stop.
   - `relay.go`: the server's relay.
   - `web/pair.js`: the tab side.
 - Hosting: `security.go` (the CSP and other headers; client IP behind a proxy), `backup.go` (the database copy kept in the blob store), `Dockerfile`, and `cloud/` (the Worker, the Durable Object that owns the container, and `cloudflare.config.ts`). Notes in `DEPLOY.md`.

@@ -9,16 +9,21 @@ package main
 // clears records whose process has died.
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -320,4 +325,158 @@ func stopRun(r runRecord) error {
 		time.Sleep(100 * time.Millisecond)
 	}
 	return errors.New("still running after 5s (its command may be ignoring SIGTERM)")
+}
+
+// ---- reporting to the tab (runreg.go is the server's side) ----
+
+// runReporter tells the server this run is alive, as a box sealed to the
+// account key (so only your tab can read it), and hears whether the tab
+// asked it to stop.
+type runReporter struct {
+	srv, token string
+	dev        *deviceConfig
+	snapshot   func() runRecord
+	id, key    string
+	stopped    chan struct{} // closed when the tab asks this run to stop
+	quit, done chan struct{}
+	once       sync.Once
+}
+
+// reportEvery is how often a run checks in, and so how quickly a Stop lands.
+var reportEvery = 5 * time.Second
+
+func startReporter(srv, token string, dev *deviceConfig, snapshot func() runRecord) *runReporter {
+	rp := &runReporter{srv: srv, token: token, dev: dev, snapshot: snapshot,
+		stopped: make(chan struct{}), quit: make(chan struct{}), done: make(chan struct{})}
+	go rp.loop()
+	return rp
+}
+
+func (rp *runReporter) sealed() ([]byte, error) {
+	rec := rp.snapshot()
+	host, _ := os.Hostname()
+	content, _ := json.Marshal(struct {
+		runRecord
+		Host string `json:"host"`
+	}{rec, host})
+	suiteID := rp.dev.Suite
+	if suiteID == 0 {
+		suiteID = defaultSuite
+	}
+	suite, err := suiteByID(suiteID)
+	if err != nil {
+		return nil, err
+	}
+	pub, err := unb64u(rp.dev.AccountPub)
+	if err != nil {
+		return nil, err
+	}
+	return seal(suite, pub, SealMeta{Name: "run", Type: "application/json", Size: len(content), Kind: "run"}, content)
+}
+
+// call makes one request with a bearer; out may be nil. It returns the status.
+func (rp *runReporter) call(method, path, bearer string, body, out any) (int, error) {
+	var rd io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rd = bytes.NewReader(b)
+	}
+	req, _ := http.NewRequest(method, rp.srv+path, rd)
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	req.Header.Set("Content-Type", "application/json")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	resp, err := http.DefaultClient.Do(req.WithContext(ctx))
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if out != nil && resp.StatusCode == 200 {
+		json.NewDecoder(resp.Body).Decode(out)
+	}
+	return resp.StatusCode, nil
+}
+
+// register (again, after a server restart). The device token lasts 30 min,
+// so a late re-register signs in with the device key first.
+func (rp *runReporter) register() error {
+	box, err := rp.sealed()
+	if err != nil {
+		return err
+	}
+	var r struct{ ID, Key string }
+	code, err := rp.call("POST", "/api/runs", rp.token, map[string]any{"sealed": b64u(box)}, &r)
+	if code == 401 {
+		if _, _, tok, err := deviceSession(rp.srv); err == nil {
+			rp.token = tok
+			code, err = rp.call("POST", "/api/runs", rp.token, map[string]any{"sealed": b64u(box)}, &r)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if code != 200 {
+		return fmt.Errorf("registering the run: %d", code)
+	}
+	rp.id, rp.key = r.ID, r.Key
+	return nil
+}
+
+func (rp *runReporter) loop() {
+	defer close(rp.done)
+	warned := false
+	if err := rp.register(); err != nil && !warned {
+		warnf("prfect run: your tab won't see this run: %v", err)
+		warned = true
+	}
+	tick := time.NewTicker(reportEvery)
+	defer tick.Stop()
+	last := ""
+	for {
+		select {
+		case <-rp.quit:
+			if rp.id != "" {
+				rp.call("DELETE", "/api/runs/"+rp.id, rp.key, nil, nil)
+			}
+			return
+		case <-tick.C:
+		}
+		if rp.id == "" {
+			rp.register()
+			continue
+		}
+		body := map[string]any{}
+		if u, _ := json.Marshal(rp.snapshot().Used); string(u) != last { // re-seal only when counts change
+			if box, err := rp.sealed(); err == nil {
+				body["sealed"] = b64u(box)
+				last = string(u)
+			}
+		}
+		var r struct{ Stop bool }
+		code, err := rp.call("PUT", "/api/runs/"+rp.id, rp.key, body, &r)
+		switch {
+		case err != nil: // offline: keep working, try again
+		case code == 404:
+			rp.id = "" // the server forgot us (restart): register again
+			last = ""
+		case r.Stop:
+			rp.once.Do(func() { close(rp.stopped) })
+		}
+	}
+}
+
+func (rp *runReporter) close() {
+	if rp == nil {
+		return
+	}
+	select {
+	case <-rp.quit:
+		return
+	default:
+	}
+	close(rp.quit)
+	select {
+	case <-rp.done:
+	case <-time.After(5 * time.Second): // don't hang an exit on a slow server
+	}
 }

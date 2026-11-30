@@ -54,9 +54,10 @@ type Server struct {
 
 	mu         sync.Mutex
 	ceremonies map[string]*ceremony
-	pairs      *pairHub    // CLI <-> browser relay (relay.go)
-	devs       *deviceAuth // enrollments, challenges, device tokens (devices.go)
-	secure     bool        // served over https: HSTS, Secure cookies
+	pairs      *pairHub     // CLI <-> browser relay (relay.go)
+	devs       *deviceAuth  // enrollments, challenges, device tokens (devices.go)
+	runs       *runRegistry // `prfect run`s the tab can see and stop (runreg.go)
+	secure     bool         // served over https: HSTS, Secure cookies
 }
 
 func NewServer(store *Store, blobs BlobStore, rpID string, origins []string) (*Server, error) {
@@ -68,7 +69,7 @@ func NewServer(store *Store, blobs BlobStore, rpID string, origins []string) (*S
 	if err != nil {
 		return nil, err
 	}
-	return &Server{store: store, blobs: blobs, wa: wa, ceremonies: map[string]*ceremony{}, pairs: newPairHub(), devs: newDeviceAuth(),
+	return &Server{store: store, blobs: blobs, wa: wa, ceremonies: map[string]*ceremony{}, pairs: newPairHub(), devs: newDeviceAuth(), runs: newRunRegistry(),
 		secure: strings.HasPrefix(origins[0], "https://")}, nil
 }
 
@@ -110,6 +111,7 @@ func (s *Server) Routes() http.Handler {
 
 	s.pairRoutes(mux)
 	s.deviceRoutes(mux)
+	s.runRoutes(mux)
 	mux.HandleFunc("GET /install", serveInstall)
 	mux.HandleFunc("GET /install.sh", serveInstall)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })

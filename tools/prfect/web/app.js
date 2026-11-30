@@ -27,6 +27,7 @@ const state = {
   dbEdit: null, // the open database: { b, db, title, name, version, saved (mark), table }
   macKey: null,      // HMAC key from the master key: vouches for trusted devices
   pairs: new Map(),  // live CLI connections, by pairing id
+  runs: [],          // `prfect run`s reported by trusted devices (runreg.go), decrypted
   enroll: null,      // a pending `prfect login` approval from the URL
   listening: false,  // long-polling /api/pair/incoming
   autofill: null,    // AbortController for the passkey-autofill request
@@ -955,24 +956,79 @@ const trustedUntil = (id) => Number(localStorage.getItem(trustKey(id)) || 0);
 
 function renderDevices() {
   const devs = state.me?.devices || [];
-  $("#devices").replaceChildren(...devs.map((d) => {
-    const until = trustedUntil(d.id);
-    const live = [...state.pairs.values()].some((p) => p.device.id === d.id);
-    return item(live ? "ok" : "", d.label,
-      `${d.storage === "secure-enclave" ? "Secure Enclave" : "software key ⚠"} · ${d.info.os || "?"} · ${live ? "connected" : `seen ${d.lastSeen ? ago(d.lastSeen) : "never"}`}`,
-      until > Date.now() && h("button", { class: "small ghost", title: "Stop auto-approving", onclick: () => { localStorage.removeItem(trustKey(d.id)); renderDevices(); } },
-        `auto-approving until ${new Date(until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} ✕`),
-      h("button", { class: "x", title: "Remove device (click twice)", onclick: (e) => confirmThen(e.target, async () => {
-        await send("DELETE", `/api/devices/${d.id}`);
-        localStorage.removeItem(trustKey(d.id));
-        trace(`Removed trusted device “${d.label}”: its key no longer signs in`);
-        refresh();
-      }) }, "×"));
-  }));
+  $("#devices").replaceChildren(...devs.flatMap((d) => [deviceRow(d), ...state.runs.filter((r) => r.device === d.id).map(runRow)]));
   if (!devs.length) $("#devices").append(h("li", { class: "muted" }, "No trusted devices yet."));
   $("#install-cmd").textContent = `curl -fsSL ${location.origin}/install | sh`;
   $("#login-cmd").textContent = `prfect login${serverFlag()}`;
   renderConnections();
+}
+
+function deviceRow(d) {
+  const until = trustedUntil(d.id);
+  const live = [...state.pairs.values()].some((p) => p.device.id === d.id);
+  return item(live ? "ok" : "", d.label,
+    `${d.storage === "secure-enclave" ? "Secure Enclave" : "software key ⚠"} · ${d.info.os || "?"} · ${live ? "connected" : `seen ${d.lastSeen ? ago(d.lastSeen) : "never"}`}`,
+    until > Date.now() && h("button", { class: "small ghost", title: "Stop auto-approving", onclick: () => { localStorage.removeItem(trustKey(d.id)); renderDevices(); } },
+      `auto-approving until ${new Date(until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} ✕`),
+    h("button", { class: "x", title: "Remove device (click twice)", onclick: (e) => confirmThen(e.target, async () => {
+      await send("DELETE", `/api/devices/${d.id}`);
+      localStorage.removeItem(trustKey(d.id));
+      trace(`Removed trusted device “${d.label}”: its key no longer signs in`);
+      refresh();
+    }) }, "×"));
+}
+
+// ---- runs: `prfect run`s on trusted devices, which the tab can stop ----
+
+const RUN_STALE = 20; // seconds without a check-in before a run reads as "not checking in"
+const runReports = new Map(); // sealed report -> decrypted, so polling doesn't re-decrypt
+
+async function refreshRuns() {
+  if (!state.me) return;
+  const r = await get("/api/runs");
+  if (!r) return;
+  const runs = [];
+  for (const x of r.runs) {
+    let rep = null;
+    if (state.priv) {
+      if (!runReports.has(x.sealed)) {
+        runReports.set(x.sealed, await C.open(state.priv, state.pub, b64u.decode(x.sealed))
+          .then(({ meta, content }) => (meta.kind === "run" ? JSON.parse(dec.decode(content)) : null)).catch(() => null));
+      }
+      rep = runReports.get(x.sealed);
+    }
+    runs.push({ ...x, rep, stale: r.now - x.lastSeen > RUN_STALE });
+  }
+  runs.sort((a, b) => a.created - b.created);
+  const before = JSON.stringify(state.runs.map((x) => [x.id, x.sealed, x.stale, x.stop]));
+  state.runs = runs;
+  if (JSON.stringify(runs.map((x) => [x.id, x.sealed, x.stale, x.stop])) !== before) renderDevices();
+}
+
+function runRow(run) {
+  const rep = run.rep;
+  const used = rep ? Object.values(rep.used || {}).reduce((a, b) => a + b, 0) : 0;
+  const what = !rep ? (state.priv ? "a run (its report didn't open)" : "a run: unlock to see which credentials")
+    : rep.mode === "serve" ? "serving exports (no command)" : rep.command;
+  const until = !rep ? "" : !rep.expires ? "until the command exits" : `until ${new Date(rep.expires).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}${rep.mode === "detached" ? " (detached)" : ""}`;
+  const meta = [
+    rep && rep.creds.map((c) => `${c.name} #${c.id}`).join(", "),
+    until,
+    rep && `${used} request${used === 1 ? "" : "s"}`,
+    `started ${ago(run.created)}`,
+    run.stale && `not checking in (last ${ago(run.lastSeen)})`,
+  ].filter(Boolean).join(" · ");
+  const li = h("li", { class: "item run" },
+    h("span", { class: "dot " + (run.stale ? "warn" : "ok") }),
+    h("div", {}, h("code", { class: "runcmd" }, `▸ ${what}`), h("div", { class: "meta" }, meta)),
+    h("div", { class: "acts" }, run.stop
+      ? h("span", { class: "muted" }, run.stale ? "asked to stop" : "stopping…")
+      : h("button", { class: "small ghost", title: "Stop this run, and the command it wraps", onclick: (e) => guard(e.target, async () => {
+        await send("POST", `/api/runs/${run.id}/stop`);
+        trace(`Asked a run on “${(state.me.devices.find((d) => d.id === run.device) || {}).label}” to stop${rep ? ` (${what})` : ""}`);
+        await refreshRuns();
+      }) }, "Stop")));
+  return li;
 }
 
 // Copy buttons for the commands above (data-copy names the element to copy).
@@ -1190,6 +1246,7 @@ async function refresh() {
     h("button", { class: "x", title: "Revoke (click twice)", onclick: (e) => confirmThen(e.target, async () => { await send("DELETE", `/api/tokens/${t.id}`); refresh(); }) }, "×"))));
 
   renderDevices();
+  await refreshRuns().catch(() => {});
   await renderVault();
   if ($("#server-details").open) await renderServerView();
   if (state.priv) listen();
@@ -1393,4 +1450,5 @@ const refreshVault = () => { if (state.me && !document.hidden && !$("#blobs inpu
 window.addEventListener("focus", refreshVault);
 document.addEventListener("visibilitychange", refreshVault);
 setInterval(refreshVault, 20_000);
+setInterval(() => { if (state.me && !document.hidden) refreshRuns().catch(() => {}); }, 5_000); // runs come and go
 refresh().catch((e) => toast(e.message, true));

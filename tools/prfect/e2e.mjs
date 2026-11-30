@@ -284,10 +284,27 @@ console.log("3b. trusted device: prfect login, then prfect download through this
   await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants to use a credential')`, "wrapped request");
   await click("Allow once");
   await waitOut(r5, /usable until the command exits/, "wrapped run");
-  const t0 = Date.now();
   ok(runs().some((r) => r.pid === r5.proc.pid && r.command === "sleep 30" && !r.expires), "a wrapped run is listed with its command and no limit");
+
+  // The tab: runs show up under their device, and Stop ends them.
+  await waitFor(`[...document.querySelectorAll('#devices li.run')].some(l => l.textContent.includes('sleep 30') && l.textContent.includes('until the command exits'))`, "run in the tab", 15000);
+  ok(true, "the tab lists the run under its device, with its command and credentials");
+  await shot("runs", "#devices");
+  const wire = await js(`fetch('/api/runs').then(r => r.text())`);
+  ok(!wire.includes("sleep") && !wire.includes("GitHub") && !wire.includes("api.github.com"), "the server only holds the run's report sealed: no command, credential or host");
+  const t0 = Date.now();
+  await js(`[...document.querySelectorAll('#devices li.run')].find(l => l.textContent.includes('sleep 30')).querySelector('button').click()`);
+  ok((await r5.exited) !== 0 && Date.now() - t0 < 15000 && r5.stderr.includes("stopped from your prfect tab"), `Stop in the tab ends the run and its command (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+  await waitFor(`![...document.querySelectorAll('#devices li.run')].length`, "run gone from the tab", 15000);
+  ok(runs().length === 0, "and it's gone from the tab and from `prfect runs`");
+
+  const r6 = run(["run", "--server", ORIGIN, "--browser=false", "--cred", credId, "--", "sleep", "30"]);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants to use a credential')`, "second wrapped request");
+  await click("Allow once");
+  await waitOut(r6, /usable until the command exits/, "second wrapped run");
+  const t1 = Date.now();
   execFileSync(BIN, ["runs", "stop", "--all"], { env });
-  ok((await r5.exited) !== 0 && Date.now() - t0 < 5000 && runs().length === 0, "`prfect runs stop --all` stops the run and the command it wraps");
+  ok((await r6.exited) !== 0 && Date.now() - t1 < 5000 && runs().length === 0, "`prfect runs stop --all` stops the run and the command it wraps");
 
 
   await openItem("note.txt");

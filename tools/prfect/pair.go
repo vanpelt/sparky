@@ -287,6 +287,7 @@ type pairMsg struct {
 type tabLink struct {
 	c       *pairClient
 	in, out *pairCipher
+	dev     *deviceConfig // who we signed in as (run reports seal to its pinned account key)
 }
 
 // errDenied means the tab said no to one item; the session stays usable.
@@ -322,7 +323,7 @@ func startPairing(srv, cmd string, ids []int64, browser bool) (*tabLink, error) 
 		return nil, err
 	}
 	c.id = created.ID
-	s := &tabLink{c: c}
+	s := &tabLink{c: c, dev: dev}
 	fail := func(err error) (*tabLink, error) { c.do("DELETE", "/api/pair/"+c.id+"/cli", nil, nil); return nil, err }
 	if created.TabOnline {
 		notef("Waiting for your prfect tab to answer…")

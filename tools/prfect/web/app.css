@@ -239,3 +239,6 @@ ul.checks { list-style: none; margin: 0; padding: 0; max-height: 240px; overflow
 ul.checks li { padding: 4px 0; }
 ul.checks label { display: flex; gap: 8px; align-items: center; cursor: pointer; }
 div.field { display: flex; flex-direction: column; gap: 4px; font-size: 13.5px; font-weight: 600; }
+/* runs listed under their device */
+li.item.run { padding-left: 18px; }
+li.item.run .runcmd { font-size: 12.5px; background: none; padding: 0; overflow-wrap: anywhere; white-space: normal; }
