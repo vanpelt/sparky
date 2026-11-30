@@ -3,6 +3,7 @@ import { b64u } from "./crypto.js";
 import * as W from "./webauthn.js";
 import * as P from "./pair.js";
 import { provider, independence } from "./providers.js";
+import { writeTarGz, readTarAny } from "./tar.js";
 
 const $ = (s, el = document) => el.querySelector(s);
 const h = (tag, attrs = {}, ...kids) => {
@@ -17,6 +18,7 @@ const h = (tag, attrs = {}, ...kids) => {
 
 const state = {
   me: null, amk: null, priv: null, pub: null,
+  openId: null, openUrls: [], // what the preview is showing, so Close/Lock can drop it
   macKey: null,      // HMAC key from the master key: vouches for trusted devices
   pairs: new Map(),  // live CLI connections, by pairing id
   enroll: null,      // a pending `prfect login` approval from the URL
@@ -225,49 +227,183 @@ async function lock() {
 }
 
 // ---- vault ----
+// An item is one file, or one folder sealed as a .tar.gz (folder.go, tar.js).
+// Its title lives in a separate small sealed box (the label), so the list can
+// show names as soon as you unlock, and renaming never re-encrypts the item.
 
-async function upload(files) {
-  const pub = state.pub || (state.me?.account && b64u.decode(state.me.account.publicKey));
-  for (const f of files) {
-    const content = new Uint8Array(await f.arrayBuffer());
-    const box = await C.seal(pub, { name: f.name, type: f.type, size: f.size, source: "browser", modified: Math.floor(f.lastModified / 1000) }, content,
-      state.me?.account?.suite ?? C.DEFAULT_SUITE);
-    const r = await fetch("/api/blobs", { method: "POST", body: box, headers: { "Content-Type": "application/octet-stream" } });
+const MAX_ITEM = 64 << 20; // must match maxBlob in server.go
+const accountPub = () => state.pub || (state.me?.account && b64u.decode(state.me.account.publicKey));
+const suiteId = () => state.me?.account?.suite ?? C.DEFAULT_SUITE;
+
+/** Read a dropped directory entry recursively: [{ path, file }]. */
+async function walkEntry(entry, prefix = "") {
+  if (entry.isFile) return [{ path: prefix + entry.name, file: await new Promise((res, rej) => entry.file(res, rej)) }];
+  const reader = entry.createReader();
+  const out = [];
+  for (;;) { // readEntries returns batches until an empty one
+    const batch = await new Promise((res, rej) => reader.readEntries(res, rej));
+    if (!batch.length) break;
+    for (const e of batch) out.push(...(await walkEntry(e, `${prefix}${entry.name}/`)));
+  }
+  return out;
+}
+
+/** Top-level dropped things -> items: { kind: "file", file } | { kind: "folder", name, files }. */
+async function itemsFromDrop(dt) {
+  const entries = [...dt.items].map((i) => ({ entry: i.webkitGetAsEntry?.(), file: i.getAsFile() }));
+  const items = [];
+  for (const { entry, file } of entries) {
+    if (entry?.isDirectory) {
+      const files = (await walkEntry(entry)).map((f) => ({ ...f, path: f.path.slice(entry.name.length + 1) }));
+      items.push({ kind: "folder", name: entry.name, files });
+    } else if (file) items.push({ kind: "file", file });
+  }
+  return items;
+}
+
+/** <input webkitdirectory> gives a flat list with relative paths; group by top folder. */
+function itemsFromFolderInput(fileList) {
+  const folders = new Map();
+  for (const file of fileList) {
+    const [top, ...rest] = file.webkitRelativePath.split("/");
+    if (!folders.has(top)) folders.set(top, []);
+    folders.get(top).push({ path: rest.join("/"), file });
+  }
+  return [...folders].map(([name, files]) => ({ kind: "folder", name, files }));
+}
+
+async function sealItem(item) {
+  const pub = accountPub();
+  if (item.kind === "folder") {
+    const files = [];
+    for (const f of item.files) files.push({ path: f.path, data: new Uint8Array(await f.file.arrayBuffer()), mtime: f.file.lastModified / 1000 });
+    const tgz = await writeTarGz(files);
+    const meta = { name: item.name, type: "application/gzip", size: tgz.length, kind: "folder", files: files.length, source: "browser", modified: Math.floor(Date.now() / 1000) };
+    return { title: item.name, content: tgz, meta, label: { title: item.name, kind: "folder", files: files.length }, pub };
+  }
+  const f = item.file;
+  const content = new Uint8Array(await f.arrayBuffer());
+  return { title: f.name, content, meta: { name: f.name, type: f.type, size: f.size, source: "browser", modified: Math.floor(f.lastModified / 1000) }, label: { title: f.name, kind: "file" }, pub };
+}
+
+async function upload(items) {
+  for (const item of items) {
+    const it = await sealItem(item);
+    if (it.content.length > MAX_ITEM) throw new Error(`${it.title} is ${fmtBytes(it.content.length)}${item.kind === "folder" ? " compressed" : ""}: over the ${MAX_ITEM >> 20} MB per-item limit`);
+    const box = await C.seal(it.pub, it.meta, it.content, suiteId());
+    const label = await C.sealLabel(it.pub, it.label, suiteId());
+    const r = await fetch("/api/blobs", { method: "POST", body: box, headers: { "Content-Type": "application/octet-stream", "X-Prfect-Label": b64u.encode(label) } });
     if (!r.ok) throw new Error((await r.json()).error);
-    trace(`Sealed ${f.name} to the account public key${state.priv ? "" : " (while locked: sealing needs no secret)"}`);
+    trace(`Sealed ${item.kind === "folder" ? `folder “${it.title}” (${it.label.files} files, gzipped tar)` : it.title} to the account public key${state.priv ? "" : " (while locked: sealing needs no secret)"}`);
   }
   await renderVault();
 }
 
-async function openBlob(id) {
+// Decrypted labels, keyed by the sealed bytes so a rename shows up.
+const labels = new Map();
+async function labelOf(b) {
+  if (!b.label || !state.priv) return null;
+  if (!labels.has(b.label)) labels.set(b.label, await C.openLabel(state.priv, state.pub, b64u.decode(b.label)).catch(() => null));
+  return labels.get(b.label);
+}
+
+async function relabel(id, label) {
+  const sealed = await C.sealLabel(accountPub(), label, suiteId());
+  await send("PATCH", `/api/blobs/${id}`, { label: b64u.encode(sealed) });
+}
+
+const MIME = { txt: "text/plain", md: "text/plain", csv: "text/plain", json: "application/json", js: "text/plain", go: "text/plain", py: "text/plain",
+  html: "text/plain", css: "text/plain", yml: "text/plain", yaml: "text/plain", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg",
+  gif: "image/gif", webp: "image/webp", svg: "image/svg+xml", heic: "image/heic", mp4: "video/mp4", mov: "video/quicktime", webm: "video/webm", pdf: "application/pdf" };
+const mimeOf = (name) => MIME[name.split(".").pop().toLowerCase()] || "";
+
+/** Image, video or text preview of decrypted bytes (or nothing). */
+function previewNode(url, type, content) {
+  if (type?.startsWith("image/") && type !== "image/svg+xml") return h("img", { src: url });
+  if (type?.startsWith("video/")) return h("video", { src: url, controls: true });
+  if (!type || type.startsWith("text/") || /json|xml|javascript|svg/.test(type)) return h("pre", {}, dec.decode(content.slice(0, 64 * 1024)));
+  return null;
+}
+const dec = new TextDecoder();
+
+function objectURL(bytes, type) {
+  const url = URL.createObjectURL(new Blob([bytes], { type: type || "application/octet-stream" }));
+  state.openUrls.push(url);
+  return url;
+}
+
+async function openBlob(b) {
   if (!state.priv) { toast("Locked: unlock with a passkey to decrypt", true); return; }
-  const box = await (await fetch(`/api/blobs/${id}`)).arrayBuffer();
+  const box = await (await fetch(`/api/blobs/${b.id}`)).arrayBuffer();
   const { meta, content } = await C.open(state.priv, state.pub, box);
-  trace(`Opened #${id} (${meta.name}) locally`, "key");
-  const blob = new Blob([content], { type: meta.type || "application/octet-stream" });
+  const label = await labelOf(b);
+  const title = label?.title || meta.name;
+  trace(`Opened #${b.id} (${title}) locally`, "key");
+  if (!b.label && new Uint8Array(box)[0] !== 1) { // older item: give it a title now that we know its name
+    await relabel(b.id, { title: meta.name, kind: meta.kind === "folder" ? "folder" : "file", files: meta.files });
+    renderVault();
+  }
   closePreview();
-  const url = (state.openUrl = URL.createObjectURL(blob));
-  state.openId = id;
+  state.openId = b.id;
   const pv = $("#preview");
-  pv.replaceChildren(h("div", { class: "pv-head" },
-    h("strong", {}, meta.name),
-    h("span", { class: "muted" }, ` ${fmtBytes(meta.size)} · from ${meta.source || "?"}`),
-    h("a", { href: url, download: meta.name, class: "btn small" }, "Download"),
-    h("button", { class: "small ghost", onclick: closePreview }, "Close")));
-  if (meta.type?.startsWith("image/")) pv.append(h("img", { src: url }));
-  else if (meta.type?.startsWith("video/")) pv.append(h("video", { src: url, controls: true }));
-  else if (!meta.type || meta.type.startsWith("text/") || /json|xml|javascript/.test(meta.type))
-    pv.append(h("pre", {}, new TextDecoder().decode(content.slice(0, 64 * 1024))));
+  if (meta.kind === "folder") {
+    const files = await readTarAny(content);
+    const total = files.reduce((n, f) => n + f.data.length, 0);
+    const shown = h("div", { class: "pv-file" });
+    pv.replaceChildren(
+      h("div", { class: "pv-head" }, h("strong", {}, `📁 ${title}`),
+        h("span", { class: "muted" }, ` ${files.length} files · ${fmtBytes(total)} · from ${meta.source || "?"}`),
+        h("a", { href: objectURL(content, "application/gzip"), download: `${meta.name}.tar.gz`, class: "btn small" }, "Download .tar.gz"),
+        h("button", { class: "small ghost", onclick: closePreview }, "Close")),
+      h("ul", { class: "list files" }, ...files.map((f) => {
+        const type = mimeOf(f.path);
+        const url = objectURL(f.data, type);
+        return h("li", { class: "item" }, h("span", { class: "dot" }),
+          h("div", {}, h("button", { class: "linkish", onclick: () => shown.replaceChildren(previewNode(url, type, f.data) || h("p", { class: "muted" }, "No preview for this type.")) }, f.path),
+            h("div", { class: "meta" }, fmtBytes(f.data.length))),
+          h("div", { class: "acts" }, h("a", { href: url, download: f.path.split("/").pop(), class: "btn small ghost" }, "Download")));
+      })),
+      shown);
+  } else {
+    const url = objectURL(content, meta.type);
+    pv.replaceChildren(h("div", { class: "pv-head" },
+      h("strong", {}, title),
+      h("span", { class: "muted" }, ` ${fmtBytes(meta.size)} · from ${meta.source || "?"}`),
+      h("a", { href: url, download: meta.name, class: "btn small" }, "Download"),
+      h("button", { class: "small ghost", onclick: closePreview }, "Close")));
+    const node = previewNode(url, meta.type, content);
+    if (node) pv.append(node);
+  }
   pv.hidden = false;
 }
 
-/** Drop decrypted plaintext from the page: the DOM node and the blob: URL. */
+/** Drop decrypted plaintext from the page: the DOM nodes and every blob: URL. */
 function closePreview() {
   const pv = $("#preview");
   pv.replaceChildren();
   pv.hidden = true;
-  if (state.openUrl) URL.revokeObjectURL(state.openUrl);
-  state.openUrl = state.openId = null;
+  for (const u of state.openUrls) URL.revokeObjectURL(u);
+  state.openUrls = [];
+  state.openId = null;
+}
+
+/** Swap an item's title for an input; Enter saves, Esc cancels. */
+function startRename(row, b, label) {
+  const titleEl = row.querySelector("button.linkish");
+  const input = h("input", { value: label.title, maxlength: 120, class: "rename" });
+  const done = async (save) => {
+    const t = input.value.trim();
+    if (save && t && t !== label.title) {
+      await relabel(b.id, { ...label, title: t });
+      trace(`Renamed #${b.id}: only its small sealed label was replaced`);
+    }
+    renderVault();
+  };
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") guard(null, () => done(true)); if (e.key === "Escape") done(false); });
+  input.addEventListener("blur", () => guard(null, () => done(true)));
+  titleEl.replaceWith(input);
+  input.focus();
+  input.select();
 }
 
 /** Destructive buttons need a second click within 3s. */
@@ -293,19 +429,31 @@ const ago = (t) => {
 };
 
 async function renderVault() {
-  const blobs = await get("/api/blobs");
+  const blobs = (await get("/api/blobs")) || [];
   const list = $("#blobs");
-  list.replaceChildren(...(blobs || []).map((b) => h("li", {},
-    h("button", { class: "linkish", onclick: (e) => guard(e.target, () => openBlob(b.id)) }, `#${b.id}`),
-    h("span", { class: "muted" }, ` ${fmtBytes(b.size)} sealed · via ${b.source} · ${ago(b.createdAt)}`),
-    h("button", { class: "x", title: "Delete (click twice)", onclick: (e) => confirmThen(e.target, async () => {
-      await send("DELETE", `/api/blobs/${b.id}`);
-      if (state.openId === b.id) closePreview();
-      trace(`Deleted sealed item #${b.id}`);
-      renderVault();
-    }) }, "×"))));
-  if (!blobs?.length) list.append(h("li", { class: "muted" }, "Nothing yet. Drop a file here, or run the ingest command below."));
-  $("#blob-hint").textContent = state.priv ? "Click an item to decrypt it in this tab." : "Locked: names and contents are sealed. Uploading still works.";
+  const rows = await Promise.all(blobs.map(async (b) => {
+    const label = await labelOf(b);
+    const icon = !state.priv ? "🔒" : label?.kind === "folder" ? "📁" : "📄";
+    const title = label?.title || (state.priv ? `#${b.id} (untitled: open it to name it)` : `Sealed item #${b.id}`);
+    const what = label?.kind === "folder" ? `${label.files} file${label.files === 1 ? "" : "s"} · ` : "";
+    const row = h("li", { class: "item vault" },
+      h("span", { class: "icon" }, icon),
+      h("div", {},
+        h("button", { class: "linkish", onclick: (e) => guard(e.target, () => openBlob(b)) }, title),
+        h("div", { class: "meta" }, `${what}${fmtBytes(b.size)} sealed · via ${b.source} · ${ago(b.createdAt)}`)),
+      h("div", { class: "acts" },
+        label && h("button", { class: "x edit", title: "Rename", onclick: () => startRename(row, b, label) }, "✎"),
+        h("button", { class: "x", title: "Delete (click twice)", onclick: (e) => confirmThen(e.target, async () => {
+          await send("DELETE", `/api/blobs/${b.id}`);
+          if (state.openId === b.id) closePreview();
+          trace(`Deleted sealed item #${b.id}`);
+          renderVault();
+        }) }, "×")));
+    return row;
+  }));
+  list.replaceChildren(...rows);
+  if (!blobs.length) list.append(h("li", { class: "muted" }, "Nothing yet. Drop files or folders here, or use prfect ingest."));
+  $("#blob-hint").textContent = state.priv ? "Click an item to decrypt it in this tab. ✎ renames it." : "Locked: titles and contents are sealed. Uploading still works.";
 }
 
 // ---- modals: anything that grants access gets the whole screen ----
@@ -495,7 +643,7 @@ async function pairOpen(pair, id) {
   try { ({ meta } = await C.open(state.priv, state.pub, box)); }
   catch (e) { return deny(e.message); }
   if (box[0] === 1) return deny("it's a legacy v1 item: open it in the browser and upload it again");
-  const req = { id, name: meta.name, size: meta.size, status: "asking" };
+  const req = { id, name: meta.kind === "folder" ? `📁 ${meta.name} (folder, ${meta.files} files)` : meta.name, size: meta.size, status: "asking" };
   pair.reqs.push(req);
   renderConnections();
   let ok = trustedUntil(pair.device.id) > Date.now();
@@ -770,10 +918,11 @@ $("#btn-server-view").addEventListener("click", (e) => guard(e.target, renderSer
 $("#server-details").addEventListener("toggle", (e) => { if (e.target.open) guard(null, renderServerView); });
 
 const drop = $("#drop");
-$("#file").addEventListener("change", (e) => guard(null, () => upload(e.target.files)));
+$("#file").addEventListener("change", (e) => guard(null, () => upload([...e.target.files].map((file) => ({ kind: "file", file })))));
+$("#folder").addEventListener("change", (e) => guard(null, () => upload(itemsFromFolderInput(e.target.files))));
 drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
 drop.addEventListener("dragleave", () => drop.classList.remove("over"));
-drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); guard(null, () => upload(e.dataTransfer.files)); });
+drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); const dt = e.dataTransfer; guard(null, async () => upload(await itemsFromDrop(dt))); });
 
 W.capabilities().then((c) => {
   $("#caps").textContent = !c.webauthn ? "This browser has no WebAuthn." :
@@ -783,4 +932,10 @@ takeEnrollLink();
 window.addEventListener("hashchange", () => { takeEnrollLink(); reviewEnrollment(); });
 // Closing the tab ends its pairings, so CLIs stop waiting.
 window.addEventListener("pagehide", () => { for (const id of state.pairs.keys()) fetch(`/api/pair/${id}/tab`, { method: "DELETE", keepalive: true }); });
+// Items can arrive from other devices (prfect ingest): refresh the list when the
+// tab comes back into view, and now and then while it's visible.
+const refreshVault = () => { if (state.me && !document.hidden && !$("#blobs input.rename")) renderVault().catch(() => {}); };
+window.addEventListener("focus", refreshVault);
+document.addEventListener("visibilitychange", refreshVault);
+setInterval(refreshVault, 20_000);
 refresh().catch((e) => toast(e.message, true));

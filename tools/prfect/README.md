@@ -44,10 +44,10 @@ go run . login -server http://localhost:8787     # add -touchid to require Touch
 - **Approving takes a fresh passkey Touch ID.** That unlock gives the tab a device-check key derived from the master key, and the tab uses it to MAC the device record. The server stores the MAC but can't make one, so it can't add a device of its own: every tab checks the MAC before talking to a device.
 - **After that, the device signs in by itself** (a challenge-response with its key, giving a 30-minute token). There's nothing to copy around. Remove a device under **Trusted devices** to revoke it.
 
-**Ingest.** The ingest side only ever has the account **public** key. It can seal files, but it can't open anything, including what it uploaded itself:
+**Ingest.** The ingest side only ever has the account **public** key. It can seal files and folders, but it can't open anything, including what it uploaded itself:
 
 ```sh
-go run . ingest file…                                   # as this trusted device
+go run . ingest file… folder/…                          # as this trusted device; -title "…" for one path
 go run . ingest -token prf_… -pin <fingerprint> file…   # or with an upload-only token, for scripts and servers
 ```
 
@@ -87,13 +87,19 @@ The protocol is documented at the top of `pair.go`. Enrollment and device sign-i
 - **HPKE on both sides.** Go uses the standard library's `crypto/hpke`. The browser uses [hpke-js](https://github.com/dajiaji/hpke-js), vendored unminified at `web/vendor/hpke.js` (rebuild it with `hpke-build/`). hpke-js does the work with WebCrypto and gets the key pair, so it uses the cached private key only for ECDH `deriveBits`, and that key stays non-extractable. Both implementations are tested against the RFC 9180 test vector for this ciphersuite (`testdata/`).
 - **Blob storage.** `BlobStore` is a small interface (`Put`/`Get`/`Delete`) with directory and S3-compatible implementations. Uploads stream through the server into the store, and they need a `Content-Length`. Object keys are random, so listing the bucket shows nothing about who owns what. A leaked bucket exposes only ciphertext, sizes and timestamps. Delete removes the row before the object, so a failure leaves an orphaned ciphertext object, never a dangling row.
 - **Swappable box suites.** The first byte of a box names its suite (`boxSuites` in `seal.go`, `SUITES` in `crypto.js`, kept identical by a test). Each account records its suite (`users.account_suite`), and the server and ingest CLI refuse suites they don't know. That makes the post-quantum upgrade a new suite rather than a new format. See [POST-QUANTUM.md](POST-QUANTUM.md).
+- **Items are files or folders, each with a title.**
+  - A folder is sealed as **one** item: a gzipped tar (`folder.go`, `web/tar.js`). The server then learns a single size, not how many files the folder has or how big each one is.
+  - `prfect open` extracts a folder into a new directory and refuses paths that would escape it. Extraction stops past 2 GB, so a tiny "gzip bomb" sealed by a token holder can't fill the disk.
+  - Single files aren't compressed, since they usually already are. Compressing before encrypting is safe here: the CRIME/BREACH attacks need repeated sealing of data an attacker can influence.
+  - Each item's **title** is its own small sealed box (`blobs.label`). The vault lists titles as soon as you unlock, and renaming replaces only that box. Anyone with the public key can set a title at upload (`ingest -title`), but only the vault holder can read one.
+  - Limit: the server could swap labels between items (cosmetic, not a leak). Binding a label to its item is future work.
 - **Versioned everything.** HKDF info strings (`prfect/v1/…`), the PRF salt and the box format all carry `v1`, so they can be rotated. To rotate the PRF salt, evaluate `first` (old) and `second` (new) in one ceremony and re-wrap.
 
 ## Files
 
 - `server.go`: HTTP API and WebAuthn ceremonies (go-webauthn). `store.go`: SQLite metadata (modernc, pure Go). `blobstore.go`: directory and S3 (minio-go) blob stores. `seal.go`: the sealed-box format.
 - `web/crypto.js`: all key handling (WebCrypto, plus hpke-js for the box format). `web/webauthn.js`: ceremonies plus PRF. `web/app.js`: UI. `web/how.html`: the How it works page.
-- `main.go`: `serve`, `ingest`, `login`, `logout`, `open`, `selftest`.
+- `main.go`: `serve`, `ingest`, `login`, `logout`, `open`, `selftest`. `folder.go` + `web/tar.js`: folders as .tar.gz, and item labels.
 - Trusted devices:
   - `login.go`: the CLI side (key storage, enrollment, device sign-in).
   - `se.swift`: the Secure Enclave helper.

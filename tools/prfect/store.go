@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS blobs (
 	source      TEXT NOT NULL,               -- "web" or the ingest token's label
 	object_key  TEXT NOT NULL UNIQUE,        -- where the sealed box lives in the BlobStore (random)
 	size        INTEGER NOT NULL,
+	label       BLOB,                        -- title etc. as its own small sealed box: renaming needn't touch the item
 	created_at  INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sessions (
@@ -83,6 +84,9 @@ func OpenStore(path string) (*Store, error) {
 		return nil, err
 	}
 	if err := addColumn(db, "users", "account_suite", "INTEGER NOT NULL DEFAULT 2"); err != nil {
+		return nil, err
+	}
+	if err := addColumn(db, "blobs", "label", "BLOB"); err != nil {
 		return nil, err
 	}
 	return &Store{db}, nil
@@ -319,12 +323,13 @@ type BlobRow struct {
 	ID        int64  `json:"id"`
 	Source    string `json:"source"`
 	Size      int    `json:"size"`
+	Label     b64    `json:"label,omitempty"` // sealed: only the vault holder can read the title
 	CreatedAt int64  `json:"createdAt"`
 }
 
-func (s *Store) AddBlob(userID int64, source, key string, size int64) (int64, error) {
-	res, err := s.db.Exec(`INSERT INTO blobs (user_id, source, object_key, size, created_at) VALUES (?, ?, ?, ?, ?)`,
-		userID, source, key, size, time.Now().Unix())
+func (s *Store) AddBlob(userID int64, source, key string, size int64, label []byte) (int64, error) {
+	res, err := s.db.Exec(`INSERT INTO blobs (user_id, source, object_key, size, label, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		userID, source, key, size, label, time.Now().Unix())
 	if err != nil {
 		return 0, err
 	}
@@ -332,7 +337,7 @@ func (s *Store) AddBlob(userID int64, source, key string, size int64) (int64, er
 }
 
 func (s *Store) Blobs(userID int64) ([]BlobRow, error) {
-	rows, err := s.db.Query(`SELECT id, source, size, created_at FROM blobs WHERE user_id = ? ORDER BY id DESC`, userID)
+	rows, err := s.db.Query(`SELECT id, source, size, label, created_at FROM blobs WHERE user_id = ? ORDER BY id DESC`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -340,12 +345,25 @@ func (s *Store) Blobs(userID int64) ([]BlobRow, error) {
 	out := []BlobRow{}
 	for rows.Next() {
 		var b BlobRow
-		if err := rows.Scan(&b.ID, &b.Source, &b.Size, &b.CreatedAt); err != nil {
+		var label []byte
+		if err := rows.Scan(&b.ID, &b.Source, &b.Size, &label, &b.CreatedAt); err != nil {
 			return nil, err
 		}
+		b.Label = label
 		out = append(out, b)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) SetBlobLabel(userID, id int64, label []byte) error {
+	res, err := s.db.Exec(`UPDATE blobs SET label = ? WHERE id = ? AND user_id = ?`, label, id, userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // BlobKey returns the object key and size of one of the user's blobs.

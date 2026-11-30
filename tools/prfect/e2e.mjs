@@ -54,6 +54,7 @@ const shot = async (name, selector) => { // E2E_SHOTS=dir saves screenshots of t
   await sleep(150);
   writeFileSync(join(process.env.E2E_SHOTS, `${name}.png`), Buffer.from((await cdp("Page.captureScreenshot", { format: "png" })).data, "base64"));
 };
+const openItem = (title) => js(`[...document.querySelectorAll('#blobs li button.linkish')].find(b => b.textContent.includes(${JSON.stringify(title)})).click()`);
 const ok = (cond, msg) => { if (!cond) throw new Error("FAIL: " + msg); console.log("  ✓", msg); };
 
 await cdp("Runtime.enable");
@@ -104,13 +105,14 @@ console.log("3. decrypt both");
 await js(`location.reload()`);
 await waitFor(`document.querySelectorAll('#blobs li button.linkish').length===2`, "2 blobs");
 ok(await js(`document.querySelector('#lock-pill').textContent`) === "unlocked · device cache", "after reload: unlocked from non-extractable IndexedDB key");
-await js(`document.querySelectorAll('#blobs li button.linkish')[1].click()`);
+ok((await js(`document.querySelector('#blobs').textContent`)).includes("note.txt") && (await js(`document.querySelector('#blobs').textContent`)).includes("e2e.mjs"), "vault lists decrypted titles, not just ids");
+await openItem("note.txt");
 await waitFor(`document.querySelector('#preview pre')?.textContent.includes('secret browser note')`, "decrypt browser note");
 ok(true, "decrypted browser-sealed note");
-await js(`document.querySelectorAll('#blobs li button.linkish')[0].click()`);
+await openItem("e2e.mjs");
 await waitFor(`document.querySelector('#preview pre')?.textContent.includes('PRF-capable virtual authenticator')`, "decrypt ingested file");
 ok(true, "decrypted CLI-sealed file in the browser");
-await js(`document.querySelector('#blobs li button.x').click()`);
+await js(`document.querySelector('#blobs li button.x:not(.edit)').click()`);
 await sleep(400);
 ok(await js(`document.querySelectorAll('#blobs li button.linkish').length`) === 2, "a single click on × does not delete");
 
@@ -176,6 +178,57 @@ console.log("3b. trusted device: prfect login, then prfect open through this tab
   ok(true, "connections close when the CLI exits");
 }
 
+console.log("3c. folders: one sealed .tar.gz item with an editable title");
+{
+  const env = { ...process.env, HOME: join(tmp, "home"), PRFECT_KEYSTORE: "file" };
+  const dir = join(tmp, "Project");
+  mkdirSync(join(dir, "docs", "deep"), { recursive: true });
+  writeFileSync(join(dir, "readme.md"), "# project readme");
+  writeFileSync(join(dir, "docs", "plan.txt"), "the secret plan");
+  writeFileSync(join(dir, "docs", "deep", "x.json"), JSON.stringify({ a: 1 }));
+  const out = execFileSync(BIN, ["ingest", "-server", ORIGIN, "-title", "Project notes", dir], { encoding: "utf8", env });
+  ok(out.includes("Project/ (3 files)"), "ingest seals a folder as one item (as the trusted device, no token): " + out.trim().split("\n").pop());
+  await js(`location.reload()`);
+  await waitFor(`document.querySelector('#blobs').textContent.includes('Project notes')`, "folder listed", 10000);
+  const row = await js(`[...document.querySelectorAll('#blobs li')].find(l => l.textContent.includes('Project notes')).textContent`);
+  ok(row.includes("📁") && row.includes("3 files"), "vault shows the folder's title, icon and file count");
+  await openItem("Project notes");
+  await waitFor(`document.querySelectorAll('#preview ul.files li').length === 3`, "folder contents");
+  await js(`[...document.querySelectorAll('#preview ul.files button.linkish')].find(b => b.textContent === 'docs/plan.txt').click()`);
+  await waitFor(`document.querySelector('#preview .pv-file pre')?.textContent === 'the secret plan'`, "file inside folder");
+  ok(true, "opening a folder lists its files; clicking one previews it");
+  await shot("folder", "#preview");
+
+  // Rename: only the label changes, and it sticks.
+  await js(`[...document.querySelectorAll('#blobs li')].find(l => l.textContent.includes('Project notes')).querySelector('button.edit').click()`);
+  await js(`(() => { const i = document.querySelector('#blobs input.rename'); i.value = 'Q4 plans'; i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); })()`);
+  await waitFor(`document.querySelector('#blobs').textContent.includes('Q4 plans')`, "renamed");
+  await js(`location.reload()`);
+  await waitFor(`document.querySelector('#blobs').textContent.includes('Q4 plans')`, "rename after reload");
+  ok(true, "rename persists (re-sealed label only)");
+
+  // prfect open extracts it (the device is still trusted from 3b: no prompt).
+  const dest = join(tmp, "opened-folder");
+  mkdirSync(dest);
+  const o = spawn(BIN, ["open", "-server", ORIGIN, "-browser=false", "-dir", dest, "3"], { env });
+  let ostd = "";
+  o.stdout.on("data", (d) => (ostd += d));
+  await new Promise((r) => o.on("exit", r));
+  ok(readFileSync(join(dest, "Project", "docs", "plan.txt"), "utf8") === "the secret plan" && ostd.includes("(3 files)"), "prfect open extracts the folder: " + ostd.trim());
+
+  // A folder chosen in the browser (<input webkitdirectory>).
+  const { root } = await cdp("DOM.getDocument");
+  const { nodeId } = await cdp("DOM.querySelector", { nodeId: root.nodeId, selector: "#folder" });
+  await cdp("DOM.setFileInputFiles", { nodeId, files: [dir] });
+  await waitFor(`[...document.querySelectorAll('#blobs li')].some(l => l.textContent.includes('📁Project') && l.textContent.includes('3 files'))`, "browser folder upload", 10000);
+  ok(true, "a folder chosen in the browser is sealed as one item");
+  for (const t of ["Q4 plans", "Project"]) { // back to the two items the later steps expect
+    const del = `[...document.querySelectorAll('#blobs li')].find(l => l.querySelector('button.linkish')?.textContent === ${JSON.stringify(t)}).querySelector('button.x:not(.edit)')`;
+    await js(`${del}.click()`); await js(`${del}.click()`);
+    await waitFor(`![...document.querySelectorAll('#blobs li button.linkish')].some(b => b.textContent === ${JSON.stringify(t)})`, `delete ${t}`);
+  }
+}
+
 console.log("4. add a second passkey (new authenticator = e.g. a YubiKey)");
 // lock + unlock with passkey #1 so the master key is in memory, then make #2 the only one answering
 await js(`document.querySelector('#btn-lock').click()`);
@@ -218,7 +271,7 @@ ok((await js(`document.querySelector('#btn-signin').textContent`)) === "Unlock a
 await cdp("WebAuthn.removeVirtualAuthenticator", { authenticatorId });
 await js(`document.querySelector('#btn-signin').click()`);
 await waitFor(`document.querySelector('#lock-pill')?.textContent==='unlocked'`, "unlocked via yubikey");
-await js(`document.querySelectorAll('#blobs li button.linkish')[1].click()`);
+await openItem("note.txt");
 await waitFor(`document.querySelector('#preview pre')?.textContent.includes('secret browser note')`, "decrypt w/ 2nd key");
 ok(true, "second passkey unlocks the same vault");
 
@@ -231,7 +284,7 @@ await sleep(400);
 ok((await js(`document.querySelector('#toast').textContent`)).includes("32 characters"), "rejects malformed code client-side");
 await js(`document.querySelector('#rec-code').value=${JSON.stringify(code.toLowerCase())}; document.querySelector('#form-recover button').click()`);
 await waitFor(`document.querySelector('#lock-pill')?.textContent==='unlocked'`, "unlocked via recovery");
-await js(`document.querySelectorAll('#blobs li button.linkish')[1].click()`);
+await openItem("note.txt");
 await waitFor(`document.querySelector('#preview pre')?.textContent.includes('secret browser note')`, "decrypt after recovery");
 ok(true, "recovery code (typed lowercase) unlocks the vault");
 

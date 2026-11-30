@@ -41,7 +41,7 @@
   input[type=text], input:not([type]) { font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); min-width: 0; flex: 1; }
   form, .row { display: flex; gap: 8px; align-items: center; }
   button, .btn { font: inherit; font-weight: 550; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; text-decoration: none; white-space: nowrap; }
-  button.ghost { background: transparent; color: var(--accent); }
+  button.ghost, .btn.ghost { background: transparent; color: var(--accent); }
   button:disabled { opacity: .5; cursor: progress; }
   .btn.small, button.small { padding: 3px 10px; font-size: 13px; }
   button.x { margin-left: auto; background: none; border: none; color: var(--muted); font-size: 18px; padding: 0 6px; }
@@ -137,6 +137,14 @@
   .sv .bytes b { font-weight: 600; color: var(--muted); margin-right: 6px; }
   .sv .note { color: var(--muted); font-size: 12.5px; }
   .sv .scroll { overflow-x: auto; }
+  ul.list li.item.vault { grid-template-columns: 22px minmax(0, 1fr) auto; }
+  li.item .icon { font-size: 16px; text-align: center; }
+  li.item button.linkish { text-align: left; overflow-wrap: anywhere; }
+  button.x.edit { font-size: 15px; }
+  input.rename { font: inherit; font-weight: 600; padding: 2px 6px; border: 1px solid var(--accent); border-radius: 6px; background: var(--bg); color: var(--ink); width: 100%; }
+  ul.files { margin: 10px 0 0; max-height: 320px; overflow: auto; }
+  ul.files li.item { padding: 4px 0; }
+  .pv-file > * { margin-top: 10px; }
   .req { font-size: 16px; padding: 10px 12px; background: var(--code); border-radius: 8px; }
   .pill.bad { background: color-mix(in srgb, var(--bad) 15%, transparent); color: var(--bad); }
 </style>
@@ -206,7 +214,7 @@ ingest CLI / browser ──seal(account PUBLIC key)──▶ server ◀── ac
       <div class="card wide">
         <h2>Vault</h2>
         <p class="sub" id="blob-hint"></p>
-        <div id="drop">Drop files to seal them, or <label>choose<input id="file" type="file" multiple hidden></label>. Only your public key is used.</div>
+        <div id="drop">Drop files or folders to seal them, or choose <label>files<input id="file" type="file" multiple hidden></label> or <label>a folder<input id="folder" type="file" webkitdirectory hidden></label>. Only your public key is used.</div>
         <ul class="list" id="blobs"></ul>
         <div id="preview" hidden></div>
       </div>

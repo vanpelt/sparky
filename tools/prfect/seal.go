@@ -82,6 +82,8 @@ type SealMeta struct {
 	Size     int    `json:"size"`
 	Source   string `json:"source,omitempty"`
 	Modified int64  `json:"modified,omitempty"`
+	Kind     string `json:"kind,omitempty"`  // "folder": content is a tar of the folder (folder.go)
+	Files    int    `json:"files,omitempty"` // folders: how many files
 }
 
 func seal(suite *BoxSuite, recipientPub []byte, meta SealMeta, content []byte) ([]byte, error) {

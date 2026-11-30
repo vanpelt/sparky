@@ -412,7 +412,11 @@ func openCmd(args []string) {
 			failed++
 			continue
 		}
-		fmt.Printf("opened #%d -> %s (%d bytes)\n", id, path, n)
+		unit := "bytes"
+		if strings.HasSuffix(path, string(os.PathSeparator)) {
+			unit = "files"
+		}
+		fmt.Printf("opened #%d -> %s (%d %s)\n", id, path, n, unit)
 	}
 	if failed > 0 {
 		send(pairMsg{Type: "bye"})
@@ -452,6 +456,17 @@ func (c *pairClient) fetchAndOpen(id int64, suite byte, ss []byte, dir string, f
 		return "", 0, err
 	}
 	path := outputPath(dir, meta.Name, id, force)
+	if meta.Kind == "folder" {
+		// Extract into a fresh directory named after the folder.
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			return "", 0, err
+		}
+		n, err := extractTar(content, path)
+		if err != nil {
+			return "", 0, fmt.Errorf("extracting folder: %v", err)
+		}
+		return path + string(os.PathSeparator), n, nil
+	}
 	if err := os.WriteFile(path, content, 0o600); err != nil {
 		return "", 0, err
 	}

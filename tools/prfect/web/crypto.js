@@ -173,6 +173,24 @@ export async function open(privateKey, recipientPub, box) {
   return { meta: JSON.parse(dec.decode(pt.slice(4, 4 + n))), content: pt.slice(4 + n) };
 }
 
+// ---- item labels: the title (and kind) of a vault item, as its own small box ----
+// Sealed to the account public key like the item itself, so the server can't
+// read it, anyone with the public key can set it, and renaming re-seals only
+// this, never the item. Must match ItemLabel in folder.go.
+
+const LABEL = "prfect-label";
+
+export async function sealLabel(recipientPub, label, suiteId = DEFAULT_SUITE) {
+  const body = enc.encode(JSON.stringify(label));
+  return seal(recipientPub, { name: LABEL, size: body.length }, body, suiteId);
+}
+
+export async function openLabel(privateKey, recipientPub, box) {
+  const { meta, content } = await open(privateKey, recipientPub, box);
+  if (meta.name !== LABEL) throw new Error("not a label");
+  return JSON.parse(dec.decode(content));
+}
+
 /**
  * The HPKE shared secret for one box, for `prfect open` (pair.go). The CLI
  * runs the rest of the key schedule itself. The secret opens this box only:

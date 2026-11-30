@@ -130,7 +130,7 @@ func TestServerBlobsOnS3(t *testing.T) {
 	var key string
 	var inline int
 	store.db.QueryRow(`SELECT object_key FROM blobs`).Scan(&key)
-	store.db.QueryRow(`SELECT count(*) FROM pragma_table_info('blobs') WHERE type = 'BLOB'`).Scan(&inline)
+	store.db.QueryRow(`SELECT count(*) FROM pragma_table_info('blobs') WHERE type = 'BLOB' AND name != 'label'`).Scan(&inline) // label: a small sealed title, never content
 	if key == "" || inline != 0 {
 		t.Fatalf("expected an object key and no blob columns; key=%q blobcols=%d", key, inline)
 	}

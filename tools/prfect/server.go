@@ -90,6 +90,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/blobs", s.authed(s.listBlobs))
 	mux.HandleFunc("GET /api/blobs/{id}", s.authed(s.getBlob))
 	mux.HandleFunc("DELETE /api/blobs/{id}", s.authed(s.deleteBlob))
+	mux.HandleFunc("PATCH /api/blobs/{id}", s.authed(s.relabelBlob))
 	mux.HandleFunc("POST /api/tokens", s.authed(s.createToken))
 	mux.HandleFunc("DELETE /api/tokens/{id}", s.authed(s.deleteToken))
 	mux.HandleFunc("GET /api/debug/rows", s.authed(s.rawRows))
@@ -583,19 +584,62 @@ func (s *Server) uploadBlob(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, fmt.Sprintf("not a sealed box for this account (want suite %d)", suite.ID))
 		return
 	}
+	label, err := parseLabel(suite, r.Header.Get("X-Prfect-Label"))
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
 	key := newObjectKey()
 	if err := s.blobs.Put(r.Context(), key, body, size); err != nil {
 		log.Printf("blob put %s: %v", key, err)
 		fail(w, 502, "storing the object failed")
 		return
 	}
-	id, err := s.store.AddBlob(u.ID, source, key, size)
+	id, err := s.store.AddBlob(u.ID, source, key, size, label)
 	if err != nil {
 		s.blobs.Delete(r.Context(), key)
 		fail(w, 500, err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]any{"id": id})
+}
+
+const maxLabel = 4 << 10
+
+// parseLabel checks an item's sealed label: base64url, small, and a box for
+// the account's suite. The server can't read it, only check its shape.
+func parseLabel(suite *BoxSuite, v string) ([]byte, error) {
+	if v == "" {
+		return nil, nil
+	}
+	b, err := unb64u(v)
+	if err != nil || len(b) > maxLabel || len(b) < suite.MinBox() || b[0] != suite.ID {
+		return nil, errors.New("label must be a small sealed box for this account")
+	}
+	return b, nil
+}
+
+// relabelBlob replaces an item's sealed label (rename) without touching the item.
+func (s *Server) relabelBlob(w http.ResponseWriter, r *http.Request, u *User) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	var req struct {
+		Label string `json:"label"`
+	}
+	suite, err := suiteByID(u.AccountSuite)
+	if err != nil || readJSON(r, &req) != nil {
+		fail(w, 400, "bad request")
+		return
+	}
+	label, err := parseLabel(suite, req.Label)
+	if err != nil || label == nil {
+		fail(w, 400, "label must be a small sealed box for this account")
+		return
+	}
+	if err := s.store.SetBlobLabel(u.ID, id, label); err != nil {
+		fail(w, 404, "not found")
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
 func (s *Server) listBlobs(w http.ResponseWriter, r *http.Request, u *User) {

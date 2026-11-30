@@ -108,9 +108,13 @@ func ingest(args []string) {
 	server := fs.String("server", "http://localhost:8787", "prfect server URL")
 	token := fs.String("token", os.Getenv("PRFECT_TOKEN"), "ingest token (or $PRFECT_TOKEN); default: this machine's trusted device")
 	pin := fs.String("pin", "", "expected account key fingerprint (default: trust on first use)")
+	title := fs.String("title", "", "title shown in the vault (default: the file or folder name; one path only)")
 	fs.Parse(args)
 	if fs.NArg() == 0 {
 		usage()
+	}
+	if *title != "" && fs.NArg() > 1 {
+		log.Fatal("-title applies to a single file or folder")
 	}
 	*server = strings.TrimRight(*server, "/")
 	if *token == "" {
@@ -179,23 +183,46 @@ func ingest(args []string) {
 
 	// 3. Seal and upload each file. After this the plaintext only exists on
 	//    this machine and on whichever device holds the passkey.
+	host, _ := os.Hostname()
 	for _, path := range fs.Args() {
-		content, err := os.ReadFile(path)
+		st, err := os.Stat(path)
 		if err != nil {
 			log.Fatal(err)
 		}
-		st, _ := os.Stat(path)
-		host, _ := os.Hostname()
-		box, err := seal(suite, raw, SealMeta{
-			Name: filepath.Base(path), Type: mime.TypeByExtension(filepath.Ext(path)),
-			Size: len(content), Source: host, Modified: st.ModTime().Unix(),
-		}, content)
+		name := filepath.Base(filepath.Clean(path))
+		meta := SealMeta{Name: name, Source: host, Modified: st.ModTime().Unix()}
+		label := ItemLabel{Title: name, Kind: "file"}
+		var content []byte
+		if st.IsDir() {
+			// A folder is one item: a tar of its files (folder.go).
+			var n int
+			if content, n, err = tarDir(path, maxBlob); err != nil {
+				log.Fatalf("%s: %v", path, err)
+			}
+			meta.Type, meta.Kind, meta.Files = folderType, "folder", n
+			label.Kind, label.Files = "folder", n
+		} else {
+			if content, err = os.ReadFile(path); err != nil {
+				log.Fatal(err)
+			}
+			meta.Type = mime.TypeByExtension(filepath.Ext(path))
+		}
+		meta.Size = len(content)
+		if *title != "" {
+			label.Title = *title
+		}
+		box, err := seal(suite, raw, meta, content)
+		if err != nil {
+			log.Fatal(err)
+		}
+		sealedLabel, err := sealLabel(suite, raw, label)
 		if err != nil {
 			log.Fatal(err)
 		}
 		req, _ := http.NewRequest("POST", *server+"/api/blobs", bytes.NewReader(box))
 		req.Header.Set("Authorization", "Bearer "+*token)
 		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("X-Prfect-Label", b64u(sealedLabel))
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			log.Fatal(err)
@@ -205,7 +232,11 @@ func ingest(args []string) {
 		if resp.StatusCode != 200 {
 			log.Fatalf("%s: %s", path, body)
 		}
-		fmt.Printf("sealed %s (%d bytes -> %d) %s", filepath.Base(path), len(content), len(box), body)
+		what := name
+		if meta.Kind == "folder" {
+			what = fmt.Sprintf("%s/ (%d files)", name, meta.Files)
+		}
+		fmt.Printf("sealed %s (%d bytes -> %d) %s", what, len(content), len(box), body)
 	}
 }
 
