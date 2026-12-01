@@ -392,7 +392,7 @@ func (s *Server) pairGrant(w http.ResponseWriter, r *http.Request, p *pairSessio
 		fail(w, 400, "bad request")
 		return
 	}
-	if _, _, err := s.store.BlobKey(p.userID, req.Blob); err != nil {
+	if _, err := s.store.BlobAccess(p.userID, req.Blob); err != nil { // its own, its team's, or shared with it (teams.go)
 		fail(w, 404, "no such blob")
 		return
 	}
@@ -406,7 +406,7 @@ func (s *Server) pairBlob(w http.ResponseWriter, r *http.Request, p *pairSession
 		fail(w, 403, "not approved in the browser")
 		return
 	}
-	s.serveBlob(w, r, p.userID, id)
+	s.serveBlob(w, r, id)
 }
 
 func (s *Server) pairEnd(w http.ResponseWriter, r *http.Request, p *pairSession, _ int) {

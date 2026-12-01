@@ -7,6 +7,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log"
+	"regexp"
 	"time"
 
 	"github.com/go-webauthn/webauthn/webauthn"
@@ -115,6 +117,10 @@ func OpenStore(path string) (*Store, error) {
 	if err := migrateRotation(db); err != nil { // rotation.go
 		return nil, err
 	}
+	if err := migrateTeams(db); err != nil { // teams.go
+		return nil, err
+	}
+	usernameIndex(db)
 	return &Store{db}, nil
 }
 
@@ -274,8 +280,25 @@ func (s *Store) UserByID(id int64) (*User, error) {
 func (s *Store) UserByHandle(h []byte) (*User, error) {
 	return s.scanUser(s.db.QueryRow(`SELECT `+userCols+` FROM users WHERE handle = ?`, h))
 }
+
+// UserByName ignores case: "Bob" and "bob" are the same account
+// (usernameIndex keeps them unique that way).
 func (s *Store) UserByName(name string) (*User, error) {
-	return s.scanUser(s.db.QueryRow(`SELECT `+userCols+` FROM users WHERE name = ?`, name))
+	return s.scanUser(s.db.QueryRow(`SELECT `+userCols+` FROM users WHERE name = ? COLLATE NOCASE`, name))
+}
+
+// validUsername: what a new account may be called. Plain ASCII, so nobody
+// can register a lookalike ("bоb" with a Cyrillic о) of a name you share with.
+// It allows . @ + so an email address works as a name too.
+var validUsername = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@+-]{1,63}$`)
+
+// usernameIndex makes names unique regardless of case. A database that
+// already holds two names differing only in case keeps working without it:
+// registration checks case-insensitively anyway (registerBegin).
+func usernameIndex(db *sql.DB) {
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS users_name_nocase ON users(name COLLATE NOCASE)`); err != nil {
+		log.Printf("usernames: no case-insensitive unique index (%v); check for names that differ only in case", err)
+	}
 }
 
 func (s *Store) CreateUser(u *User) error {
@@ -465,12 +488,14 @@ func (s *Store) DeleteCredential(userID int64, credID []byte) error {
 }
 
 type BlobRow struct {
-	ID        int64  `json:"id"`
-	Source    string `json:"source"`
-	Size      int    `json:"size"`
-	Label     b64    `json:"label,omitempty"` // sealed: only the vault holder can read the title
-	Version   int64  `json:"version"`
-	CreatedAt int64  `json:"createdAt"`
+	ID          int64  `json:"id"`
+	Source      string `json:"source"`
+	Size        int    `json:"size"`
+	Label       b64    `json:"label,omitempty"` // sealed: only the vault holder can read the title
+	Version     int64  `json:"version"`
+	CreatedAt   int64  `json:"createdAt"`
+	Shares      int    `json:"shares,omitempty"`      // how many accounts it's shared with (teams.go)
+	StaleShares int    `json:"staleShares,omitempty"` // of those, envelopes the owner's tab must re-seal
 }
 
 func (s *Store) AddBlob(userID int64, source, key string, size int64, label []byte) (int64, error) {
@@ -483,7 +508,12 @@ func (s *Store) AddBlob(userID int64, source, key string, size int64, label []by
 }
 
 func (s *Store) Blobs(userID int64) ([]BlobRow, error) {
-	rows, err := s.db.Query(`SELECT id, source, size, label, version, created_at FROM blobs WHERE user_id = ? ORDER BY id DESC`, userID)
+	counts, err := s.shareCounts(userID)
+	if err != nil {
+		return nil, err
+	}
+	// Personal items only: team items are listed per team (teams.go).
+	rows, err := s.db.Query(`SELECT id, source, size, label, version, created_at FROM blobs WHERE user_id = ? AND team_id IS NULL ORDER BY id DESC`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -496,6 +526,7 @@ func (s *Store) Blobs(userID int64) ([]BlobRow, error) {
 			return nil, err
 		}
 		b.Label = label
+		b.Shares, b.StaleShares = counts[b.ID][0], counts[b.ID][1]
 		out = append(out, b)
 	}
 	return out, rows.Err()
@@ -503,67 +534,9 @@ func (s *Store) Blobs(userID int64) ([]BlobRow, error) {
 
 var ErrConflict = errors.New("version conflict")
 
-// ReplaceBlob points an item at a new object, if its version is still expect
-// (-1: any). It returns the old object key (for the caller to delete) and the
-// new version, or ErrConflict and the current version.
-func (s *Store) ReplaceBlob(userID, id, expect int64, key string, size int64, label []byte) (string, int64, error) {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return "", 0, err
-	}
-	defer tx.Rollback()
-	var oldKey string
-	var version int64
-	if err := tx.QueryRow(`SELECT object_key, version FROM blobs WHERE id = ? AND user_id = ?`, id, userID).Scan(&oldKey, &version); err != nil {
-		return "", 0, ErrNotFound
-	}
-	if expect >= 0 && expect != version {
-		return "", version, ErrConflict
-	}
-	if _, err := tx.Exec(`UPDATE blobs SET object_key = ?, size = ?, version = version + 1, label = coalesce(?, label) WHERE id = ?`,
-		key, size, label, id); err != nil {
-		return "", 0, err
-	}
-	return oldKey, version + 1, tx.Commit()
-}
-
-func (s *Store) BlobVersion(userID, id int64) (int64, error) {
-	var v int64
-	err := s.db.QueryRow(`SELECT version FROM blobs WHERE id = ? AND user_id = ?`, id, userID).Scan(&v)
-	return v, err
-}
-
-func (s *Store) SetBlobLabel(userID, id int64, label []byte) error {
-	res, err := s.db.Exec(`UPDATE blobs SET label = ? WHERE id = ? AND user_id = ?`, label, id, userID)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
-// BlobKey returns the object key and size of one of the user's blobs.
-func (s *Store) BlobKey(userID, id int64) (string, int64, error) {
-	var key string
-	var size int64
-	err := s.db.QueryRow(`SELECT object_key, size FROM blobs WHERE id = ? AND user_id = ?`, id, userID).Scan(&key, &size)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", 0, ErrNotFound
-	}
-	return key, size, err
-}
-
-// DeleteBlob removes the row and returns its object key for the caller to delete.
-func (s *Store) DeleteBlob(userID, id int64) (string, error) {
-	var key string
-	err := s.db.QueryRow(`DELETE FROM blobs WHERE id = ? AND user_id = ? RETURNING object_key`, id, userID).Scan(&key)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", ErrNotFound
-	}
-	return key, err
-}
+// The functions that read, replace, relabel or delete one item by id are in
+// teams.go (ItemKey, ReplaceItem, …): an item may belong to a team or be
+// shared, so callers check BlobAccess first instead of scoping by owner.
 
 func tokenHash(tok string) []byte { h := sha256.Sum256([]byte(tok)); return h[:] }
 
@@ -646,6 +619,40 @@ func (s *Store) RawRows(userID int64) (map[string]any, error) {
 			"created_at": k.Created, "retired_at": k.Retired})
 	}
 	tokens, _ := s.Tokens(userID)
+	shares, teams, envs := []map[string]any{}, []map[string]any{}, []map[string]any{} // teams.go
+	if rows, err := s.db.Query(`SELECT sh.blob_id, u.name, sh.sealed, sh.stale FROM shares sh JOIN blobs b ON b.id = sh.blob_id
+		JOIN users u ON u.id = sh.user_id WHERE b.user_id = ? AND b.team_id IS NULL ORDER BY sh.blob_id DESC LIMIT 5`, userID); err == nil {
+		for rows.Next() {
+			var id int64
+			var name string
+			var sealed []byte
+			var stale bool
+			rows.Scan(&id, &name, &sealed, &stale)
+			shares = append(shares, map[string]any{"blob_id": id, "recipient": name, "sealed": sealed, "stale": stale})
+		}
+		rows.Close()
+	}
+	if rows, err := s.db.Query(`SELECT t.name, m.role, (SELECT count(*) FROM team_members x WHERE x.team_id = t.id) FROM teams t
+		JOIN team_members m ON m.team_id = t.id WHERE m.user_id = ? ORDER BY t.id`, userID); err == nil {
+		for rows.Next() {
+			var name, role string
+			var n int
+			rows.Scan(&name, &role, &n)
+			teams = append(teams, map[string]any{"name": name, "role": role, "members": n})
+		}
+		rows.Close()
+	}
+	if rows, err := s.db.Query(`SELECT t.name, e.kid, e.sealed FROM team_envelopes e JOIN teams t ON t.id = e.team_id
+		WHERE e.user_id = ? ORDER BY t.id, e.kid`, userID); err == nil {
+		for rows.Next() {
+			var name string
+			var kid int64
+			var sealed []byte
+			rows.Scan(&name, &kid, &sealed)
+			envs = append(envs, map[string]any{"team": name, "kid": kid, "sealed": sealed})
+		}
+		rows.Close()
+	}
 	var sessions int
 	s.db.QueryRow(`SELECT count(*) FROM sessions WHERE user_id = ? AND expires_at > ?`, userID, time.Now().Unix()).Scan(&sessions)
 	var blobCount int
@@ -653,14 +660,17 @@ func (s *Store) RawRows(userID int64) (map[string]any, error) {
 	return map[string]any{
 		"user": map[string]any{"name": u.Name, "handle": u.Handle, "account_suite": u.AccountSuite, "account_pub": u.AccountPub,
 			"wrapped_priv": u.WrappedPriv, "recovery_slot": u.RecoverySlot, "recovery_auth": u.RecoveryAuth},
-		"account_keys":  keys,
-		"credentials":   cs,
-		"devices":       ds,
-		"ingest_tokens": tokens,
-		"blobs":         blobs,
-		"blobCount":     blobCount,
-		"settings":      settingsRow(s, userID), // settings.go: sealed, so only its size means anything
-		"sessions":      sessions,
+		"account_keys":   keys,
+		"credentials":    cs,
+		"devices":        ds,
+		"ingest_tokens":  tokens,
+		"blobs":          blobs,
+		"blobCount":      blobCount,
+		"settings":       settingsRow(s, userID), // settings.go: sealed, so only its size means anything
+		"shares":         shares,
+		"teams":          teams,
+		"team_envelopes": envs,
+		"sessions":       sessions,
 	}, nil
 }
 

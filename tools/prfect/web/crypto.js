@@ -145,11 +145,11 @@ export async function fingerprint(pub) {
 export const SUITES = {
   2: { // DHKEM(P-256, HKDF-SHA256) / HKDF-SHA256 / AES-256-GCM
     cs: new CipherSuite({ kem: new DhkemP256HkdfSha256(), kdf: new HkdfSha256(), aead: new Aes256Gcm() }),
-    info: enc.encode("prfect/v2/box"), pubLen: 65, encLen: 65,
+    info: enc.encode("prfect/v2/box"), pubLen: 65, encLen: 65, kem: 0x0010,
   },
   3: { // X-Wing: MLKEM768-X25519 (0x647a) / HKDF-SHA256 / AES-256-GCM. Opt-in per box; see "post-quantum" below.
     cs: new CipherSuite({ kem: new XWing(), kdf: new HkdfSha256(), aead: new Aes256Gcm() }),
-    info: enc.encode("prfect/v3/box"), pubLen: 1216, encLen: 1120,
+    info: enc.encode("prfect/v3/box"), pubLen: 1216, encLen: 1120, kem: 0x647a,
   },
 };
 export const DEFAULT_SUITE = 2;
@@ -486,4 +486,120 @@ export async function keyMatches(priv, pub) {
     const b = new Uint8Array(await subtle.deriveBits({ name: "ECDH", public: await imp(pub) }, e.privateKey, 256));
     return sameBytes(a, b);
   } catch { return false; }
+}
+
+// ---- opening a box from its HPKE shared secret (shares, docs/SHARING.md) ----
+// boxSecret (above) is what `prfect download` gives the CLI, and what a share
+// gives another account: it opens that one box and nothing else. This runs
+// the rest of RFC 9180's key schedule (base mode, single shot: sequence 0, so
+// the nonce is base_nonce, and no AAD). Must match hpkeKeyNonce in pair.go.
+// Both suites use HKDF-SHA256 (KDF 0x0001) and AES-256-GCM (AEAD 0x0002).
+
+const hmac = async (key, data) => {
+  // HMAC pads a short key with zeros, so RFC 9180's empty salt is 32 zero bytes
+  // (WebCrypto refuses a zero-length HMAC key).
+  const k = await subtle.importKey("raw", key.length ? key : new Uint8Array(32), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await subtle.sign("HMAC", k, data));
+};
+
+async function hpkeKeyNonce(suiteId, secret) {
+  const s = suiteFor(suiteId);
+  const u16 = (n) => new Uint8Array([n >> 8, n & 255]);
+  const sid = concat(enc.encode("HPKE"), u16(s.kem), u16(0x0001), u16(0x0002));
+  const extract = (salt, label, ikm) => hmac(salt, concat(enc.encode("HPKE-v1"), sid, enc.encode(label), ikm));
+  const expand = async (prk, label, info, n) =>
+    (await hmac(prk, concat(u16(n), enc.encode("HPKE-v1"), sid, enc.encode(label), info, new Uint8Array([1])))).slice(0, n);
+  const none = new Uint8Array();
+  const ctx = concat(new Uint8Array([0]), await extract(none, "psk_id_hash", none), await extract(none, "info_hash", s.info));
+  const prk = await extract(secret, "secret", none); // RFC 9180: the shared secret is the salt here, the (empty) PSK the input
+  return { key: await expand(prk, "key", ctx, 32), nonce: await expand(prk, "base_nonce", ctx, 12) };
+}
+
+/** Open a box with its HPKE shared secret instead of a private key: { meta, content }. */
+export async function openWithSecret(secret, box) {
+  box = new Uint8Array(box);
+  const s = suiteFor(box[0]);
+  const { key, nonce } = await hpkeKeyNonce(box[0], secret);
+  const k = await subtle.importKey("raw", key, "AES-GCM", false, ["decrypt"]);
+  wipe(key);
+  const pt = new Uint8Array(await subtle.decrypt({ name: "AES-GCM", iv: nonce }, k, box.slice(1 + s.encLen)));
+  const n = new DataView(pt.buffer).getUint32(0);
+  return { meta: JSON.parse(dec.decode(pt.slice(4, 4 + n))), content: pt.slice(4 + n) };
+}
+
+// ---- envelopes: small JSON secrets sealed to another account's key ----
+// A team key reaches each member, and a shared item's secrets reach their
+// reader, as an ordinary sealed box to that account's public key, with a
+// name in its meta saying what it is, so one kind can't pass for another.
+
+export const TEAM_KEY = "prfect-team-key";
+export const SHARE = "prfect-share";
+
+const b64 = (x) => b64u.encode(x);
+
+/** Seal obj (JSON, with byte fields already base64url) to an account public key. */
+export async function sealEnvelope(recipientPub, recipientSuite, name, obj) {
+  const body = enc.encode(JSON.stringify(obj));
+  try { return await seal(recipientPub, { name, size: body.length }, body, recipientSuite); }
+  finally { wipe(body); }
+}
+
+/** Open an envelope with the account keyring; refuses one of another kind. */
+export async function openEnvelope(ring, sealed, name) {
+  const { meta, content } = await openAny(ring, sealed);
+  if (meta.name !== name) throw new Error(`not a ${name} envelope`);
+  try { return JSON.parse(dec.decode(content)); }
+  finally { wipe(content); }
+}
+
+// ---- team keys (teams.go) ----
+// A team key pair is P-256, like an account key. Its private half never
+// reaches the server except inside envelopes, and its hand-off secret (32
+// random bytes, made with it) lets members check "this key → the next one"
+// statements at a rotation, as follow keys do for devices (rotation, above).
+
+/** A new team key: { suite, pub, pkcs8, handoff } (the last two are secret bytes: wipe them after sealing). */
+export async function newTeamKey() {
+  const kp = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+  return {
+    suite: 2,
+    pub: new Uint8Array(await subtle.exportKey("raw", kp.publicKey)),
+    pkcs8: new Uint8Array(await subtle.exportKey("pkcs8", kp.privateKey)),
+    handoff: crypto.getRandomValues(new Uint8Array(32)),
+  };
+}
+
+/** What a member's envelope for team key `kid` holds. */
+export const teamKeyBody = (team, kid, k) =>
+  ({ v: 1, team, kid, suite: k.suite, pub: b64(k.pub), priv: b64(k.pkcs8), handoff: b64(k.handoff) });
+
+/**
+ * Open a member's envelope for one team key, and check it is the key the
+ * server lists (team, kid and public key), and that its private key really
+ * belongs to that public key. Returns a ring entry { kid, suite, pub, priv,
+ * retired } plus the hand-off secret, and the raw private key for sealing it
+ * to someone else (wipe it after).
+ */
+export async function openTeamKey(ring, sealed, expect) {
+  const e = await openEnvelope(ring, sealed, TEAM_KEY);
+  const pub = b64u.decode(e.pub);
+  if (e.team !== expect.team || e.kid !== expect.kid || e.suite !== 2 || !sameBytes(pub, expect.pub)) {
+    throw new Error(`team key ${expect.kid}: the envelope is for a different key than the server lists`);
+  }
+  const pkcs8 = b64u.decode(e.priv);
+  const priv = await importPriv(pkcs8);
+  if (!(await keyMatches(priv, pub))) throw new Error(`team key ${expect.kid}: its private key doesn't match its public key`);
+  return { kid: e.kid, suite: e.suite, pub, priv, retired: expect.retired ?? null, handoff: b64u.decode(e.handoff), pkcs8 };
+}
+
+/** What a team rotation MAC covers. Must match teamRotationMessage in teams_test.go. */
+export function teamRotationStatement(team, kid, oldSuite, oldPub, newSuite, newPub, at) {
+  return concat(enc.encode(`prfect/v1/team-rotation\0${team}\0${kid}\0`), rotationStatement(oldSuite, oldPub, newSuite, newPub, at));
+}
+
+// ---- shares ----
+
+/** The HPKE secrets that open an item and its label, for a share envelope. */
+export function shareBody(blob, owner, item, label) {
+  return { v: 1, blob, owner, item: { suite: item.suite, secret: b64(item.secret) }, ...(label && { label: { suite: label.suite, secret: b64(label.secret) } }) };
 }

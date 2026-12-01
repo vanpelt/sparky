@@ -1,5 +1,6 @@
 import * as C from "./crypto.js";
 import { b64u } from "./crypto.js";
+import qrcode from "./vendor/qrcode.mjs";
 import * as W from "./webauthn.js";
 import * as P from "./pair.js";
 import { provider, independence } from "./providers.js";
@@ -21,6 +22,35 @@ const h = (tag, attrs = {}, ...kids) => {
   return el;
 };
 
+// ---- icons: drawn here, so the CSP needs nothing new. Icon-only buttons carry
+// aria-label and a matching title.
+const ICONS = {
+  lock: [["rect", { x: 4, y: 11, width: 16, height: 10, rx: 2 }], ["path", { d: "M8 11V7a4 4 0 0 1 8 0v4" }]],
+  unlock: [["rect", { x: 4, y: 11, width: 16, height: 10, rx: 2 }], ["path", { d: "M8 11V7a4 4 0 0 1 7.75-1.4" }]],
+  signout: [["path", { d: "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" }], ["path", { d: "M16 17l5-5-5-5" }], ["path", { d: "M21 12H9" }]],
+  share: [["path", { d: "M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7" }], ["path", { d: "M16 6l-4-4-4 4" }], ["path", { d: "M12 2v13" }]],
+  userplus: [["circle", { cx: 9, cy: 8, r: 4 }], ["path", { d: "M2 21v-1a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v1" }], ["path", { d: "M19 8v6M16 11h6" }]],
+  trash: [["path", { d: "M3 6h18" }], ["path", { d: "M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" }], ["path", { d: "M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" }]],
+  copy: [["rect", { x: 9, y: 9, width: 12, height: 12, rx: 2 }], ["path", { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" }]],
+  pencil: [["path", { d: "M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" }]],
+  x: [["path", { d: "M18 6 6 18M6 6l12 12" }]],
+  qr: [["rect", { x: 3, y: 3, width: 7, height: 7, rx: 1 }], ["rect", { x: 14, y: 3, width: 7, height: 7, rx: 1 }], ["rect", { x: 3, y: 14, width: 7, height: 7, rx: 1 }],
+    ["path", { d: "M14 14h3v3h-3zM21 14v.01M14 21h.01M18 18h3v3h-3z" }]],
+};
+function icon(name) {
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(NS, "svg");
+  for (const [k, v] of Object.entries({ class: "i", viewBox: "0 0 24 24", "aria-hidden": "true", focusable: "false" })) svg.setAttribute(k, v);
+  for (const [tag, attrs] of ICONS[name]) {
+    const e = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+    svg.append(e);
+  }
+  return svg;
+}
+/** A button that shows only an icon. label is what screen readers say and the tooltip shows. */
+const iconButton = (name, label, attrs = {}) => h("button", { type: "button", ...attrs, class: `icon ${attrs.class || ""}`.trim(), "aria-label": label, title: label }, icon(name));
+
 const state = {
   me: null, amk: null,
   priv: null, pub: null, // the default write key: what devices and ingest pin, and what the pairing handshake proves
@@ -33,6 +63,8 @@ const state = {
   enroll: null,      // a pending `prfect login` approval from the URL
   listening: false,  // long-polling /api/pair/incoming
   autofill: null,    // AbortController for the passkey-autofill request
+  teams: [],         // team vaults this account is in, each with its opened ring (teams section)
+  items: new Map(),  // team and shared items by id, as last listed: pairing needs to know how to open one
 };
 
 // ---- activity trace: what just happened, cryptographically ----
@@ -84,7 +116,7 @@ async function prfForNewPasskey(reg) {
 }
 
 async function createAccount(username) {
-  stopAutofill();
+  await stopAutofill();
   const reg = await W.register({ username, label: "first passkey" });
   trace(`Passkey created for ${username}`);
   const prf = await prfForNewPasskey(reg);
@@ -109,10 +141,20 @@ async function createAccount(username) {
 }
 
 /** Unlock with any of this account's passkeys (or sign in, if signed out). */
-function stopAutofill() { state.autofill?.abort(); state.autofill = null; } // one WebAuthn request at a time
+/**
+ * One WebAuthn request at a time: abort the autofill request, and wait until
+ * it has settled. Starting another before then fails with "A request is
+ * already pending".
+ */
+async function stopAutofill() {
+  const pending = state.autofillDone;
+  state.autofill?.abort();
+  state.autofill = null;
+  await pending;
+}
 
 async function unlockWithPasskey(opts = {}) {
-  stopAutofill();
+  await stopAutofill();
   return finishUnlock(await W.authenticate(undefined, opts));
 }
 
@@ -122,11 +164,18 @@ async function unlockWithPasskey(opts = {}) {
  * and unlocks in a single step, with no button press.
  */
 async function startAutofill() {
-  if (state.autofill || state.me || localStorage.getItem("prfect.autofill") === "off" || !(await W.conditionalAvailable())) return;
+  if (state.autofill || state.me || localStorage.getItem("prfect.autofill") === "off") return;
+  // Claimed before the first await, so a click meanwhile (stopAutofill) sees it and waits.
   const ac = new AbortController();
   state.autofill = ac;
+  let settled;
+  state.autofillDone = new Promise((r) => (settled = r));
+  if (!(await W.conditionalAvailable()) || ac.signal.aborted) {
+    if (state.autofill === ac) state.autofill = null;
+    return settled();
+  }
   try {
-    const res = await W.authenticate(undefined, { mediation: "conditional", signal: ac.signal });
+    const res = await W.authenticate(undefined, { mediation: "conditional", signal: ac.signal }).finally(settled); // the request is over
     if (state.autofill === ac) state.autofill = null;
     await finishUnlock(res);
   } catch (e) {
@@ -267,6 +316,7 @@ async function lock() {
   if (!(await leaveDatabase("lock"))) return;
   if (state.me) await C.cache.del(state.me.user);
   state.amk = state.priv = state.pub = state.ring = state.macKey = null;
+  state.teams = []; state.items.clear(); teamKeyCache.clear(); shareCache.clear(); labels.clear();
   closePreview();
   for (const pair of [...state.pairs.values()]) await endPairing(pair, "tab locked");
   trace("Locked: dropped master key from memory and the private key from IndexedDB");
@@ -351,18 +401,20 @@ async function sealItem(item) {
   return { title: f.name, content, meta, label: { title: f.name, kind }, pub };
 }
 
-async function upload(items) {
+/** Seal items into the vault, or into a team's vault (team: an entry of state.teams). */
+async function upload(items, team = null) {
   for (const item of items) {
     const it = await sealItem(item);
     if (it.content.length > MAX_ITEM) throw new Error(`${it.title} is ${fmtBytes(it.content.length)}${item.kind === "folder" ? " compressed" : ""}: over the ${MAX_ITEM >> 20} MB per-item limit`);
-    const suite = item.suite ?? uploadSuite(); // the item's own choice, else the upload form's (post-quantum section)
-    const pub = writePub(suite);
+    // A team item goes to the team's key; else the item's own choice, else the upload form's (post-quantum section).
+    const suite = team ? TEAM_SUITE : item.suite ?? uploadSuite();
+    const pub = team ? teamWriteKey(team).pub : writePub(suite);
     const box = await C.seal(pub, it.meta, it.content, suite);
     const label = await C.sealLabel(pub, it.label, suite);
-    const r = await fetch("/api/blobs", { method: "POST", body: box, headers: { "Content-Type": "application/octet-stream", "X-Prfect-Label": b64u.encode(label) } });
+    const r = await fetch(team ? `/api/teams/${team.id}/blobs` : "/api/blobs", { method: "POST", body: box, headers: { "Content-Type": "application/octet-stream", "X-Prfect-Label": b64u.encode(label) } });
     if (!r.ok) throw new Error((await r.json()).error);
     item.id = (await r.json()).id;
-    trace(`Sealed ${item.kind === "folder" ? `folder “${it.title}” (${it.label.files} files, gzipped tar)` : it.title} to the account ${suite === PQ ? "post-quantum (X-Wing) " : ""}public key${state.priv ? "" : " (while locked: sealing needs no secret)"}`);
+    trace(`Sealed ${item.kind === "folder" ? `folder “${it.title}” (${it.label.files} files, gzipped tar)` : it.title} to ${team ? `team “${team.name}”'s key: every member can open it` : `the account ${suite === PQ ? "post-quantum (X-Wing) " : ""}public key`}${state.priv ? "" : " (while locked: sealing needs no secret)"}`);
   }
   await renderVault();
 }
@@ -371,14 +423,24 @@ async function upload(items) {
 const labels = new Map();
 async function labelOf(b) {
   if (!b.label || !state.priv) return null;
-  if (!labels.has(b.label)) labels.set(b.label, await C.openLabelAny(state.ring, b64u.decode(b.label)).catch(() => null));
+  if (!labels.has(b.label)) labels.set(b.label, await openLabelOf(b).catch(() => null));
   return labels.get(b.label);
 }
 
+/** A label opens with the item's ring (the account's or its team's), or a share's label secret. */
+async function openLabelOf(b) {
+  const box = b64u.decode(b.label);
+  if (!b.share) return C.openLabelAny(ringOf(b), box);
+  if (!b.share.label) throw new Error("no label secret");
+  const { meta, content } = await C.openWithSecret(b.share.label, box);
+  if (meta.name !== "prfect-label") throw new Error("not a label");
+  return JSON.parse(dec.decode(content));
+}
+
 /** suite: the item's own (a label is sealed with its item's suite; the server checks). */
-async function relabel(id, label, suite = suiteId()) {
-  const sealed = await C.sealLabel(writePub(suite), label, suite);
-  await send("PATCH", `/api/blobs/${id}`, { label: b64u.encode(sealed) });
+async function relabel(b, label, suite = suiteId()) {
+  const sealed = await C.sealLabel(pubFor(b, suite), label, suite);
+  await send("PATCH", `/api/blobs/${b.id}`, { label: b64u.encode(sealed) });
 }
 
 const MIME = { txt: "text/plain", md: "text/plain", csv: "text/plain", json: "application/json", js: "text/plain", go: "text/plain", py: "text/plain",
@@ -408,12 +470,12 @@ async function openBlob(b) {
   const version = Number(resp.headers.get("X-Prfect-Version") || 1);
   const box = await resp.arrayBuffer();
   b.suite = C.boxSuite(box); // saves and renames keep it
-  const { meta, content } = await C.openAny(state.ring, box);
+  const { meta, content } = await openBox(b, box);
   const label = await labelOf(b);
   const title = label?.title || meta.name;
-  trace(`Opened #${b.id} (${title}) locally`, "key");
-  if (!b.label && new Uint8Array(box)[0] !== 1) { // older item: give it a title now that we know its name
-    await relabel(b.id, { title: meta.name, kind: meta.kind === "folder" ? "folder" : "file", files: meta.files }, b.suite);
+  trace(`Opened #${b.id} (${title}) locally${b.share ? ` with the secret ${b.owner} shared: it opens this item only` : b.team ? ` with team “${b.team.name}”'s key` : ""}`, "key");
+  if (!b.label && !b.share && new Uint8Array(box)[0] !== 1) { // older item: give it a title now that we know its name
+    await relabel(b, { title: meta.name, kind: meta.kind === "folder" ? "folder" : "file", files: meta.files }, b.suite);
     renderVault();
   }
   closePreview();
@@ -491,23 +553,23 @@ function checkCredential(c) {
   return c;
 }
 
-async function newCredential() {
+async function newCredential(team = null) {
   const field = (label, input, hint) => h("label", { class: "field" }, h("span", {}, label), input, hint && h("span", { class: "muted" }, hint));
   const name = h("input", { placeholder: "e.g. GitHub (work)", maxlength: 120 });
   const secret = h("input", { type: "password", autocomplete: "off", spellcheck: "false", placeholder: "the API key or token" });
   const hosts = h("input", { placeholder: "api.example.com, *.example.com", spellcheck: "false" });
   const env = h("input", { placeholder: "e.g. GH_TOKEN", spellcheck: "false" });
   const header = h("input", { placeholder: "optional, e.g. Authorization: Bearer {secret}", spellcheck: "false" });
-  const pq = pqChoice();
+  const pq = team ? { el: null, suite: () => TEAM_SUITE } : pqChoice(); // team keys are P-256 for now
   const presets = h("div", { class: "row wrap" }, h("span", { class: "muted" }, "Presets:"),
     ...Object.entries(CRED_PRESETS).map(([k, v]) => h("button", { type: "button", class: "small ghost", onclick: () => {
       hosts.value = v.hosts; env.value = v.env; header.value = v.header;
       if (!name.value) name.value = k;
     } }, k)));
   const cred = await modal({
-    title: "New credential",
+    title: team ? `New credential for “${team.name}”` : "New credential",
     body: [
-      h("p", { class: "muted" }, "Sealed into your vault like any item. ", h("code", {}, "prfect run"), " gives the command a placeholder, and adds the real secret only to HTTPS requests to these hosts."),
+      h("p", { class: "muted" }, team ? "Sealed to the team's key: every member can use it, and see it. " : "Sealed into your vault like any item. ", h("code", {}, "prfect run"), " gives the command a placeholder, and adds the real secret only to HTTPS requests to these hosts."),
       presets,
       field("Name", name),
       field("Secret", secret),
@@ -527,7 +589,7 @@ async function newCredential() {
   });
   if (!cred) return;
   const item = { kind: "cred", ...cred, suite: pq.suite() };
-  await upload([item]);
+  await upload([item], team);
   toast(`Sealed. Use it with: prfect run --cred ${item.id} -- <command>`);
 }
 
@@ -557,7 +619,7 @@ function openCredential(b, content, title) {
 /** The Use and In Docker lines for a credential or set. */
 function runCmds(id, example) {
   const line = (step, elId, text) => h("li", {}, h("span", { class: "step" }, step), h("code", { id: elId }, text),
-    h("button", { type: "button", class: "small ghost", "data-copy": elId }, "Copy"));
+    iconButton("copy", `Copy the ${step.toLowerCase()} command`, { "data-copy": elId }));
   return h("ol", { class: "cmds mt12" },
     line("Use", "cred-cmd", `prfect run${serverFlag()} --cred ${id} -- ${example}`),
     line("In Docker", "cred-docker", `prfect run${serverFlag()} --cred ${id} --docker -- docker run --rm your-image`));
@@ -567,33 +629,42 @@ function runCmds(id, example) {
 const CRED_SET_KIND = "credential-set";
 const CRED_SET_TYPE = "application/vnd.prfect.credential-set+json";
 
-/** Every credential in the vault, by title. */
-async function vaultCredentials() {
-  const blobs = (await get("/api/blobs")) || [];
+/**
+ * The credentials a set can hold, by title. A team's set holds only that
+ * team's, so every member can open all of it. Your own set holds yours and
+ * your teams' (from: the team's name): when a run has both, yours replace the
+ * team's for the same env variable or header (run.go, preferOwn).
+ */
+async function vaultCredentials(team = null) {
+  const lists = team ? [[team, await get(`/api/teams/${team.id}/blobs`)]]
+    : [[null, await get("/api/blobs")], ...(await Promise.all(state.teams.filter((t) => t.ring).map(async (t) => [t, await get(`/api/teams/${t.id}/blobs`)])))];
   const out = [];
-  for (const b of blobs) {
-    const label = await labelOf(b);
-    if (label?.kind === "credential") out.push({ id: b.id, title: label.title });
+  for (const [t, blobs] of lists) {
+    for (const b of blobs || []) {
+      const label = await labelOf(t ? { ...b, team: t } : b);
+      if (label?.kind === "credential") out.push({ id: b.id, title: label.title, from: !team && t ? t.name : "" });
+    }
   }
   return out;
 }
 
 /** The form for a new set, or for editing one ({ b, title, members, version }). */
-async function credentialSetForm(existing) {
-  const creds = await vaultCredentials();
-  if (!creds.length) throw new Error("Make a credential first: a set groups credentials");
+async function credentialSetForm(existing, team = null) {
+  const creds = await vaultCredentials(team);
+  if (!creds.length) throw new Error(team ? `Add a credential to “${team.name}” first: a team set groups the team's credentials` : "Make a credential first: a set groups credentials");
   const name = h("input", { value: existing?.title || "", placeholder: "e.g. Agent tools", maxlength: 120 });
   const boxes = creds.map((c) => h("input", { type: "checkbox", value: c.id, checked: !!existing?.members.includes(c.id) }));
   const missing = existing?.members.filter((m) => !creds.some((c) => c.id === m)) || [];
-  const pq = existing ? null : pqChoice(); // an edit keeps the set's suite
+  const pq = existing || team ? null : pqChoice(); // an edit keeps the set's suite; team keys are P-256
   return modal({
-    title: existing ? `Edit “${existing.title}”` : "New credential set",
+    title: existing ? `Edit “${existing.title}”` : team ? `New credential set for “${team.name}”` : "New credential set",
     body: [
-      h("p", { class: "muted" }, h("code", {}, "prfect run --cred <set>"), " asks for all of these at once, in one approval. Each secret still goes only to its own hosts."),
+      h("p", { class: "muted" }, h("code", {}, "prfect run --cred <set>"), " asks for all of these at once, in one approval. Each secret still goes only to its own hosts.", team ? " Any member can use the set; it holds only this team's credentials." : ""),
       h("label", { class: "field" }, h("span", {}, "Name"), name),
       h("div", { class: "field" }, h("span", {}, "Credentials"),
-        h("ul", { class: "checks" }, ...creds.map((c, i) => h("li", {}, h("label", {}, boxes[i], ` 🔑 ${c.title} `, h("span", { class: "muted" }, `#${c.id}`)))))),
-      missing.length > 0 && h("p", { class: "muted" }, `Saving drops ${missing.map((m) => `#${m}`).join(", ")}: no longer in the vault.`),
+        h("ul", { class: "checks" }, ...creds.map((c, i) => h("li", {}, h("label", {}, boxes[i], ` 🔑 ${c.title} `, h("span", { class: "muted" }, c.from ? `#${c.id}, team ${c.from}` : `#${c.id}`)))))),
+      !team && creds.some((c) => c.from) && h("p", { class: "muted" }, "Mix in your teams' credentials if you like. When one of yours uses the same env variable or header as a team's, prfect run uses yours."),
+      missing.length > 0 && h("p", { class: "muted" }, `Saving drops ${missing.map((m) => `#${m}`).join(", ")}: no longer in ${team ? "the team vault" : "the vault"}.`),
       pq?.el,
     ],
     actions: [{ label: "Cancel", value: null }, { label: existing ? "Save" : "Seal set", kind: "", run: async () => {
@@ -606,11 +677,11 @@ async function credentialSetForm(existing) {
   });
 }
 
-async function newCredentialSet() {
-  const set = await credentialSetForm();
+async function newCredentialSet(team = null) {
+  const set = await credentialSetForm(null, team);
   if (!set) return;
   const item = { kind: "credset", ...set };
-  await upload([item]);
+  await upload([item], team);
   toast(`Sealed. Use it with: prfect run --cred ${item.id} -- <command>`);
 }
 
@@ -627,25 +698,25 @@ async function openCredentialSet(b, content, title, version) {
       : h("li", { class: "muted" }, `#${m}: missing or not a credential`));
   }
   const edit = async () => {
-    const set = await credentialSetForm({ b, title, members, version });
+    const set = await credentialSetForm({ b, title, members, version }, b.team || null);
     if (!set) return;
     const it = await sealItem({ kind: "credset", ...set });
-    const suite = b.suite ?? suiteId(); // a new version keeps the item's suite
-    const box = await C.seal(writePub(suite), it.meta, it.content, suite);
+    const suite = b.team ? TEAM_SUITE : b.suite ?? suiteId(); // a new version keeps the item's suite
+    const box = await C.seal(pubFor(b, suite), it.meta, it.content, suite);
     const r = await fetch(`/api/blobs/${b.id}`, { method: "PUT", body: box, headers: { "Content-Type": "application/octet-stream", "If-Match": String(version) } });
     const j = await r.json().catch(() => ({}));
     if (r.status === 409) throw new Error("This set changed in another tab: close it and open it again");
     if (!r.ok) throw new Error(j.error || `save failed (${r.status})`);
-    await relabel(b.id, it.label, suite);
+    await relabel(b, it.label, suite);
     trace(`Re-sealed credential set “${set.title}” (${set.members.length} credentials)`, "key");
     await renderVault();
-    const fresh = ((await get("/api/blobs")) || []).find((x) => x.id === b.id);
+    const fresh = await findItem(b.id, b.team);
     if (fresh) await openBlob(fresh);
   };
   $("#preview").replaceChildren(
     h("div", { class: "pv-head" }, h("strong", {}, `🗝️ ${title}`), h("span", { class: "muted" }, ` credential set #${b.id}`), suiteTag(b.suite),
-      h("button", { class: "small ghost push", onclick: (e) => guard(e.target, edit) }, "Edit"),
-      h("button", { class: "small ghost", onclick: closePreview }, "Close")),
+      !b.share && h("button", { class: "small ghost push", onclick: (e) => guard(e.target, edit) }, "Edit"),
+      h("button", { class: "small ghost" + (b.share ? " push" : ""), onclick: closePreview }, "Close")),
     h("ul", { class: "credlist" }, ...rows),
     runCmds(b.id, "your-command"));
   $("#preview").hidden = false;
@@ -655,10 +726,10 @@ async function openCredentialSet(b, content, title, version) {
 
 const dirty = () => !!state.dbEdit && state.dbEdit.db.mark() !== state.dbEdit.saved;
 
-async function newDatabase() {
+async function newDatabase(team = null) {
   if (!state.priv) throw new Error("Unlock first to create a database");
   const input = h("input", { value: "Untitled database", maxlength: 120 });
-  const pq = pqChoice();
+  const pq = team ? { el: null, suite: () => TEAM_SUITE } : pqChoice();
   const title = await modal({
     title: "New database",
     body: [h("p", { class: "muted" }, "An empty SQLite database, sealed into your vault. You edit it here, in memory; Save re-seals it."), input, pq.el],
@@ -671,9 +742,8 @@ async function newDatabase() {
   const bytes = db.export();
   db.close();
   const item = { kind: "db", title, bytes, suite: pq.suite() };
-  await upload([item]);
-  const blobs = await get("/api/blobs");
-  const b = blobs.find((x) => x.id === item.id);
+  await upload([item], team);
+  const b = await findItem(item.id, team);
   if (b) await openBlob(b);
 }
 
@@ -761,8 +831,9 @@ function renderDatabase() {
 
   pv.replaceChildren(
     h("div", { class: "pv-head" }, h("strong", {}, `🗄️ ${d.title}`),
-      h("span", { class: "pill " + (isDirty ? "warn" : "ok"), id: "db-state" }, isDirty ? "unsaved changes" : `saved · v${d.version}`), suiteTag(d.b.suite),
-      h("button", { class: "small" + (isDirty ? "" : " ghost"), id: "db-save", style: "margin-left:auto", onclick: (e) => guard(e.target, saveDatabase) }, "Save"),
+      d.b.share ? h("span", { class: "pill", id: "db-state" }, `read-only · shared by ${d.b.owner}${isDirty ? " · changes stay in this tab" : ""}`)
+        : h("span", { class: "pill " + (isDirty ? "warn" : "ok"), id: "db-state" }, isDirty ? "unsaved changes" : `saved · v${d.version}`), suiteTag(d.b.suite),
+      !d.b.share && h("button", { class: "small" + (isDirty ? "" : " ghost"), id: "db-save", style: "margin-left:auto", onclick: (e) => guard(e.target, saveDatabase) }, "Save"),
       h("button", { class: "small ghost", onclick: () => { // export only when asked: it copies the whole database
         const a = h("a", { href: objectURL(db.export(), SQLITE_TYPE), download: /\.(sqlite3?|db)$/i.test(d.name) ? d.name : `${d.title}.sqlite` });
         a.click();
@@ -781,11 +852,12 @@ function renderDatabase() {
 async function saveDatabase(force = false) {
   const d = state.dbEdit;
   if (!d) return;
+  if (d.b.share) throw new Error(`Shared with you read-only: download it to keep a copy`);
   const bytes = d.db.export();
   if (bytes.length > MAX_ITEM) throw new Error(`The database is ${fmtBytes(bytes.length)}: over the ${MAX_ITEM >> 20} MB per-item limit`);
   const mark = d.db.mark();
   const suite = d.b.suite ?? suiteId(); // a new version keeps the item's suite
-  const box = await C.seal(writePub(suite), { name: d.name, type: SQLITE_TYPE, size: bytes.length, kind: "database", source: "browser", modified: Math.floor(Date.now() / 1000) }, bytes, suite);
+  const box = await C.seal(pubFor(d.b, suite), { name: d.name, type: SQLITE_TYPE, size: bytes.length, kind: "database", source: "browser", modified: Math.floor(Date.now() / 1000) }, bytes, suite);
   const r = await fetch(`/api/blobs/${d.b.id}`, { method: "PUT", body: box, headers: { "Content-Type": "application/octet-stream", "If-Match": force ? "*" : String(d.version) } });
   const j = await r.json().catch(() => ({}));
   if (r.status === 409) {
@@ -798,7 +870,7 @@ async function saveDatabase(force = false) {
     if (choice === "overwrite") return saveDatabase(true);
     if (choice === "copy") {
       const item = { kind: "db", title: `${d.title} (copy)`, bytes, suite };
-      await upload([item]);
+      await upload([item], d.b.team);
       Object.assign(d, { b: { ...d.b, id: item.id, suite }, title: item.title, version: 1, saved: mark });
       trace(`Saved a copy as “${item.title}”`);
       return renderDatabase();
@@ -808,14 +880,14 @@ async function saveDatabase(force = false) {
   if (!r.ok) throw new Error(j.error || `save failed (${r.status})`);
   d.version = j.version;
   d.saved = mark;
-  trace(`Saved “${d.title}” as v${d.version}: the whole database re-sealed to your public key (${fmtBytes(bytes.length)})`, "key");
+  trace(`Saved “${d.title}” as v${d.version}: the whole database re-sealed to ${d.b.team ? `team “${d.b.team.name}”'s key` : "your public key"} (${fmtBytes(bytes.length)})`, "key");
   renderDatabase();
   renderVault();
 }
 
 /** Before closing/locking/switching away from a database with unsaved changes, ask. */
 async function leaveDatabase(action = "close") {
-  if (!dirty()) return true;
+  if (!dirty() || state.dbEdit.b.share) return true; // a shared one can't be saved anyway
   const d = state.dbEdit;
   const choice = await modal({
     tone: "warn", title: `Unsaved changes in “${d.title}”`,
@@ -831,10 +903,13 @@ async function leaveDatabase(action = "close") {
 function startRename(row, b, label) {
   const titleEl = row.querySelector("button.linkish");
   const input = h("input", { value: label.title, maxlength: 120, class: "rename" });
+  let finished = false; // Enter saves, and the blur that follows mustn't save again
   const done = async (save) => {
+    if (finished) return;
+    finished = true;
     const t = input.value.trim();
     if (save && t && t !== label.title) {
-      await relabel(b.id, { ...label, title: t }, labelSuite(b));
+      await relabel(b, { ...label, title: t }, labelSuite(b));
       trace(`Renamed #${b.id}: only its small sealed label was replaced`);
     }
     renderVault();
@@ -850,10 +925,10 @@ function startRename(row, b, label) {
 function confirmThen(btn, fn) {
   if (btn.dataset.armed) return guard(btn, fn);
   btn.dataset.armed = "1";
-  const prev = btn.textContent;
+  const prev = [...btn.childNodes];
   btn.textContent = "Delete?";
   btn.classList.add("armed");
-  setTimeout(() => { delete btn.dataset.armed; btn.textContent = prev; btn.classList.remove("armed"); }, 3000);
+  setTimeout(() => { delete btn.dataset.armed; btn.replaceChildren(...prev); btn.classList.remove("armed"); }, 3000);
 }
 
 /** A list row: dot, name with details under it, then actions on the right. */
@@ -868,32 +943,52 @@ const ago = (t) => {
   return s < 60 ? "just now" : s < 3600 ? `${Math.floor(s / 60)}m ago` : s < 86400 ? `${Math.floor(s / 3600)}h ago` : new Date(t * 1000).toLocaleDateString();
 };
 
+/**
+ * One item in a list. b is a row from /api/blobs, a team's list (b.team set),
+ * or /api/shares (b.share set: its secrets, or null secrets while stale).
+ */
+async function vaultRow(b) {
+  const label = await labelOf(b);
+  const icon = !state.priv ? "🔒" : { folder: "📁", database: "🗄️", credential: "🔑", [CRED_SET_KIND]: "🗝️" }[label?.kind] || "📄";
+  const stale = b.share && !b.share.item;
+  const title = label?.title || (stale ? `#${b.id} (${b.owner} changed it: it opens once their vault re-shares it)`
+    : state.priv ? `#${b.id} (untitled${b.share ? "" : ": open it to name it"})` : `Sealed item #${b.id}`);
+  const what = label?.kind === "folder" ? `${label.files} file${label.files === 1 ? "" : "s"} · ` : label?.kind === "database" ? `database · v${b.version} · ` : label?.kind === "credential" ? "credential · " : label?.kind === CRED_SET_KIND ? `credential set · ${label.files} credential${label.files === 1 ? "" : "s"} · ` : "";
+  const from = b.share ? `shared by ${b.owner}` : b.team ? `added by ${b.by}` : `via ${b.source}`;
+  const shared = b.shares ? ` · shared with ${b.shares}${b.staleShares ? " (updating)" : ""}` : "";
+  const row = h("li", { class: "item vault" },
+    h("span", { class: "icon" }, icon),
+    h("div", {},
+      h("button", { class: "linkish", disabled: stale, onclick: (e) => guard(e.target, () => openBlob(b)) }, title), pqMark(b),
+      h("div", { class: "meta" }, h("span", { class: "id", title: `prfect download ${b.id}` }, `#${b.id}`), ` · ${what}${fmtBytes(b.size)} sealed · ${from} · ${ago(b.createdAt)}${shared}`)),
+    h("div", { class: "acts" },
+      !b.team && !b.share && state.priv && iconButton("share", `Share “${label?.title || `#${b.id}`}” with another prfect account`, { class: "share", onclick: (e) => guard(e.currentTarget, () => shareDialog(b, label?.title || `#${b.id}`)) }),
+      label && !b.share && iconButton("pencil", `Rename “${label.title}”`, { class: "edit", onclick: () => startRename(row, b, label) }),
+      b.share
+        ? iconButton("x", "Remove from your list (click twice)", { class: "del danger", onclick: (e) => confirmThen(e.currentTarget, async () => {
+          await send("DELETE", `/api/blobs/${b.id}/shares/${state.me.id}`);
+          if (state.openId === b.id) closePreview();
+          trace(`Removed #${b.id}, shared by ${b.owner}, from your list`);
+          renderVault();
+        }) })
+        : iconButton("trash", `Delete “${label?.title || `#${b.id}`}” (click twice)`, { class: "del danger", onclick: (e) => confirmThen(e.currentTarget, async () => {
+          await send("DELETE", `/api/blobs/${b.id}`);
+          if (state.openId === b.id) closePreview();
+          trace(`Deleted sealed item #${b.id}${b.team ? ` from team “${b.team.name}”` : ""}`);
+          renderVault();
+        }) })));
+  return row;
+}
+
 async function renderVault() {
   const blobs = (await get("/api/blobs")) || [];
   const list = $("#blobs");
-  const rows = await Promise.all(blobs.map(async (b) => {
-    const label = await labelOf(b);
-    const icon = !state.priv ? "🔒" : { folder: "📁", database: "🗄️", credential: "🔑", [CRED_SET_KIND]: "🗝️" }[label?.kind] || "📄";
-    const title = label?.title || (state.priv ? `#${b.id} (untitled: open it to name it)` : `Sealed item #${b.id}`);
-    const what = label?.kind === "folder" ? `${label.files} file${label.files === 1 ? "" : "s"} · ` : label?.kind === "database" ? `database · v${b.version} · ` : label?.kind === "credential" ? "credential · " : label?.kind === CRED_SET_KIND ? `credential set · ${label.files} credential${label.files === 1 ? "" : "s"} · ` : "";
-    const row = h("li", { class: "item vault" },
-      h("span", { class: "icon" }, icon),
-      h("div", {},
-        h("button", { class: "linkish", onclick: (e) => guard(e.target, () => openBlob(b)) }, title), pqMark(b),
-        h("div", { class: "meta" }, h("span", { class: "id", title: `prfect download ${b.id}` }, `#${b.id}`), ` · ${what}${fmtBytes(b.size)} sealed · via ${b.source} · ${ago(b.createdAt)}`)),
-      h("div", { class: "acts" },
-        label && h("button", { class: "x edit", title: "Rename", onclick: () => startRename(row, b, label) }, "✎"),
-        h("button", { class: "x", title: "Delete (click twice)", onclick: (e) => confirmThen(e.target, async () => {
-          await send("DELETE", `/api/blobs/${b.id}`);
-          if (state.openId === b.id) closePreview();
-          trace(`Deleted sealed item #${b.id}`);
-          renderVault();
-        }) }, "×")));
-    return row;
-  }));
-  list.replaceChildren(...rows);
-  if (!blobs.length) list.append(h("li", { class: "muted" }, "Nothing yet. Drop files or folders here, or use prfect upload."));
-  $("#blob-hint").textContent = state.priv ? "Click an item to decrypt it in this tab. ✎ renames it." : "Locked: titles and contents are sealed. Uploading still works.";
+  list.replaceChildren(...(await Promise.all(blobs.map(vaultRow))));
+  if (!blobs.length) list.append(h("li", { class: "empty" }, "Your vault is empty. Drop a file above, or seal one from a terminal with prfect upload."));
+  $("#blob-hint").textContent = state.priv ? "Only your public key seals; opening happens in this tab." : "Locked: titles and contents stay sealed. You can still add items.";
+  await renderTeamVaults();
+  await renderShared();
+  reshareStale(blobs); // not awaited: owners keep shares current in the background
 }
 
 // ---- post-quantum boxes: suite 3 (X-Wing), opt-in per item (docs/POST-QUANTUM.md) ----
@@ -903,12 +998,14 @@ async function renderVault() {
 // (b.suite, read from the box), and the server checks that too.
 
 const PQ = 3;
-const PQ_COST = "About 1.1 KB bigger per item, and its key sits in this page's memory while unlocked (browsers have no ML-KEM yet).";
+const PQ_COST = "About 1.1 KB more per item. Its key sits in this page's memory while unlocked, since browsers have no ML-KEM yet.";
+const PQ_TIP = "Seal with X-Wing (ML-KEM-768 + X25519): a copy taken today stays shut even to a future quantum computer, unless it's a galactic one. " + PQ_COST;
 const pqPrefKey = () => `prfect.pqDefault.${state.me?.user}`;
 /** The account's active suite-3 key as the server lists it ({ kid, pub }), or undefined. */
 const pqListed = () => state.me?.account?.keys?.find((k) => k.suite === PQ && !k.retired);
 const pqEnabled = () => !!pqListed();
-const pqDefault = () => pqEnabled() && !!state.settings?.pqDefault; // synced settings (rotation section); was localStorage
+// Once enabled, new items default to post-quantum unless the synced setting says otherwise (was localStorage).
+const pqDefault = () => pqEnabled() && state.settings?.pqDefault !== false; // before settings load: on
 /** The suite an item's label (and so the item) is sealed with, from its first byte. */
 const labelSuite = (b) => (b.label ? C.boxSuite(b64u.decode(b.label)) : suiteId());
 /** A cached ring without an active key the server lists (enabled on another device): unlock again. */
@@ -949,16 +1046,15 @@ async function enablePQ() {
   await refresh();
 }
 
-/** A "Post-quantum (X-Wing)" checkbox for a form. Ticking it the first time enables the suite-3 key. */
-function pqChoice(input = h("input", { type: "checkbox", checked: pqDefault() })) {
-  input.classList.add("pq-box");
-  input.addEventListener("change", () => {
-    if (input.checked && !pqEnabled()) guard(null, async () => {
-      try { await enablePQ(); } finally { input.checked = pqEnabled(); }
-    });
-  });
-  const el = input.closest("label") || h("label", { class: "pq-choice" }, input, " Post-quantum (X-Wing) ", h("span", { class: "muted" }, PQ_COST));
-  return { el, suite: () => (input.checked && pqEnabled() ? PQ : suiteId()) };
+/**
+ * A "Post-quantum" switch for a form, on by default. Shown only once the
+ * account has post-quantum boxes (the Post-quantum card enables them).
+ */
+function pqChoice() {
+  if (!pqEnabled()) return { el: null, suite: () => suiteId() };
+  const input = h("input", { type: "checkbox", role: "switch", class: "pq-box", checked: pqDefault() });
+  const el = h("label", { class: "switch", title: PQ_TIP }, input, h("span", { class: "track" }), "Post-quantum", h("span", { class: "hint" }, "X-Wing"));
+  return { el, suite: () => (input.checked ? PQ : suiteId()) };
 }
 
 /** The small marker on suite-3 items in the list. */
@@ -974,26 +1070,37 @@ async function renderPQ() {
   if (!el) return;
   const l = pqListed();
   if (!l) {
+    $("#pq-upload-switch").hidden = true;
+    $("#pq-upload").checked = false;
+    renderPQ.synced = false; // when it's enabled, the switch starts at the default
     el.replaceChildren(
-      h("p", { class: "sub" }, "Seal chosen items with X-Wing (ML-KEM-768 + X25519), so a copy of them taken today stays closed even to a future quantum computer."),
+      h("p", { class: "sub" }, "Seal chosen items with X-Wing (ML-KEM-768 + X25519), so a copy taken today stays shut even to a future quantum computer."),
+      galactic(),
       h("p", { class: "muted" }, PQ_COST),
       h("button", { id: "btn-pq-enable", class: "small", onclick: (e) => guard(e.target, enablePQ) }, "Enable post-quantum boxes"));
     return;
   }
   const fp = await C.fingerprint(b64u.decode(l.pub));
-  const pref = h("input", { type: "checkbox", id: "pq-default", checked: pqDefault() });
+  const pref = h("input", { type: "checkbox", role: "switch", id: "pq-default", checked: pqDefault() });
   pref.disabled = !state.settings; // locked: the synced settings can't be read or sealed
   pref.addEventListener("change", () => guard(null, async () => {
     try { await saveSettings({ pqDefault: pref.checked }); } catch (e) { pref.checked = pqDefault(); throw e; }
     $("#pq-upload").checked = pref.checked;
   }));
   el.replaceChildren(
-    h("p", { class: "sub" }, h("span", { class: "pill pq" }, "on"), " New items can be sealed post-quantum: tick ", h("em", {}, "Post-quantum (X-Wing)"), " when you add one. Your default stays P-256."),
-    h("label", { class: "pq-choice" }, pref, " Default new items to post-quantum (synced, sealed to your account)"),
+    h("p", { class: "sub" }, h("span", { class: "pill pq" }, "on"), " New items are sealed post-quantum. Turn the ", h("em", {}, "Post-quantum"), " switch off on any item you'd rather keep small. Teams stay P-256 for now."),
+    galactic(),
+    h("div", { class: "switch-line" }, h("label", { class: "switch" }, pref, h("span", { class: "track" }), "Post-quantum by default"),
+      h("span", { class: "muted" }, "Off: new items start as P-256, and you switch post-quantum on per item. Synced to your other browsers.")),
     h("p", { class: "muted mt6" }, "Post-quantum key ", h("code", { id: "pq-fp" }, fp), ". From a trusted device: ", h("code", {}, "prfect upload --pq"),
       "; with a token add ", h("code", {}, `--pq-pin ${fp}`), "."));
+  // The upload switch appears with post-quantum boxes, set to the default.
+  $("#pq-upload-switch").hidden = false;
   if (!renderPQ.synced && state.settings) { $("#pq-upload").checked = pqDefault(); renderPQ.synced = true; }
 }
+
+/** The state of the art, Nov 2026. */
+const galactic = () => h("p", { class: "muted" }, "Late in 2026 Anthropic published a quantum attack on ML-KEM's lattices. Reviewers called its cost “galactic”, so your boxes are fine unless someone builds a galaxy-sized quantum computer. X-Wing keeps X25519 too, so a flaw in ML-KEM alone opens nothing on any computer that exists.");
 
 /** `prfect upload --pq` asks for the suite-3 key over the pairing channel (pq.go). */
 async function pairPQKey(pair) {
@@ -1007,8 +1114,628 @@ async function pairPQKey(pair) {
   trace(`Confirmed the post-quantum key ${await C.fingerprint(k.pub)} to “${pair.device.label}” for prfect upload --pq`, "key");
 }
 
-$("#pq-upload")?.parentElement?.append(h("span", { class: "muted" }, ` ${PQ_COST}`));
-pqChoice($("#pq-upload"));
+$("#pq-upload-switch").title = PQ_TIP;
+
+// ---- team vaults and shared items (teams.go, docs/SHARING.md) ----
+// A team has its own key pair. Its private half reaches each member as an
+// envelope sealed to their account key, so a member's tab opens the team's
+// items with a team ring, the way it opens its own with the account ring.
+// Sharing one item hands another account that box's HPKE secret, sealed to
+// them: the secret `prfect download` uses, which opens that box and no other.
+//
+// The server answers "what is Bob's key?" and "what is this team's key?", so
+// it could answer with a key of its own. The tab pins both in the synced
+// settings: another account's key on first use (after you compare
+// fingerprints), and a team's key when it first opens. A team key then only
+// changes through a rotation statement MAC'd with the old key's hand-off
+// secret, which the server never has.
+
+const TEAM_SUITE = 2; // team keys are P-256 for now
+const teamKeyCache = new Map(); // envelope -> opened team key (ring entry + hand-off secret)
+const shareCache = new Map();   // share envelope -> its secrets
+
+/** The ring that opens an item: its team's, or the account's. */
+const ringOf = (b) => (b?.team ? b.team.ring : state.ring);
+
+/** The key to seal a team's new items to: its active key, if the tab could verify it. */
+function teamWriteKey(team) {
+  if (team.problem) throw new Error(`Not sealing to team “${team.name}”: ${team.problem}`);
+  const k = team.ring && C.activeKey(team.ring, TEAM_SUITE);
+  if (!k) throw new Error(`Unlock to add to team “${team.name}”`);
+  return k;
+}
+
+/** The public key a new version or label of b is sealed to. */
+const pubFor = (b, suite) => (b?.team ? teamWriteKey(b.team).pub : writePub(suite));
+
+/** Open an item's box: with a share's secret, or its ring. */
+async function openBox(b, box) {
+  if (!b.share) return C.openAny(ringOf(b), box);
+  if (!b.share.item) throw new Error(`${b.owner} changed this item since sharing it: it opens once their vault re-shares it`);
+  return C.openWithSecret(b.share.item, box);
+}
+
+/** A just-made item's row, to open it. */
+async function findItem(id, team) {
+  const list = team ? await get(`/api/teams/${team.id}/blobs`) : await get("/api/blobs");
+  const b = (list || []).find((x) => x.id === id);
+  return b && (team ? { ...b, team } : b);
+}
+
+/**
+ * Another person's prfect name. Not a login field: password managers and
+ * passkey autofill (Safari offers your own passkeys on anything that looks
+ * like a username box) should leave it alone.
+ */
+const nameInput = (placeholder = "their prfect name") => h("input", {
+  type: "text", name: "prfect-recipient", placeholder, autocomplete: "off", spellcheck: "false", autocapitalize: "none",
+  "data-1p-ignore": true, "data-lpignore": "true", "data-bwignore": true, "data-form-type": "other",
+});
+
+/** Radio buttons drawn as one segmented control, with a line under it for the chosen option. value is the choice. */
+function segmented(name, options) {
+  const note = h("span", { class: "seg-note" }, options[0][2] || "");
+  const radios = options.map(([value, , hint], i) => {
+    const r = h("input", { type: "radio", name, value, checked: i === 0 });
+    r.addEventListener("change", () => { note.textContent = hint || ""; });
+    return r;
+  });
+  const el = h("div", { class: "seg-wrap" }, h("div", { class: "seg", role: "radiogroup" }, ...options.map(([, label], i) => h("label", {}, radios[i], h("span", {}, label)))), note);
+  Object.defineProperty(el, "value", { get: () => radios.find((r) => r.checked)?.value || "" });
+  el.focus = () => radios.find((r) => r.checked)?.focus();
+  return el;
+}
+
+/** A small form in a modal; resolves with read() of the fields, or null. */
+function askFor({ title, body, fields, ok, after }) {
+  return modal({
+    // a segmented choice holds several inputs, so it gets a div, not a label.
+    // after(first input): something to show under the first field (linkedPicker).
+    title, body: [...[].concat(body || []), ...fields.flatMap(([label, input], i) => [h(input.matches("input, select, textarea") ? "label" : "div", { class: "field" }, h("span", {}, label), input), i === 0 && after?.(input)])],
+    actions: [{ label: "Cancel", value: null }, { label: ok, kind: "", run: async () => fields.map(([, input]) => input.value.trim()) }],
+    onOpen: () => fields[0][1].focus(),
+    cancel: null,
+  });
+}
+
+// ---- pinning other accounts' keys ----
+
+/**
+ * The public key to seal to for another account, once you've compared its
+ * fingerprint. The first time, and whenever it differs from what you pinned,
+ * you're asked; after that it's silent. quiet: don't ask, return null (for
+ * background work like refreshing a share). The answer is pinned in the
+ * synced settings, so your other browsers know it too.
+ */
+async function pinnedKey(name, pubB64, { quiet = false } = {}) {
+  if (!state.settings) throw new Error("Unlock first: pinned keys live in your synced settings");
+  const pub = b64u.decode(pubB64);
+  const fp = await C.fingerprint(pub);
+  const pinned = state.settings.contacts?.[name];
+  if (pinned === fp) return pub;
+  if (quiet) return null;
+  const ok = await modal({
+    tone: pinned ? "danger" : "warn",
+    title: pinned ? `${name}'s key changed` : `Check ${name}'s key`,
+    body: [
+      pinned
+        ? h("p", {}, "The server now says ", h("strong", {}, name), "'s account key is a different one. That's expected if they rotated their key (", h("em", {}, "Rotate now"), ", or the yearly rotation), and it's also what a server substituting its own key would look like.")
+        : h("p", {}, "This is the first time you're sealing something to ", h("strong", {}, name), ". The server says this is their account key. Ask them to read theirs to you, by phone or in person: it's behind the QR button next to their name. Quicker next time: scan their QR code, and prfect checks it for you."),
+      pinned && h("div", { class: "fp" }, h("div", { class: "muted" }, "Pinned before"), h("code", {}, spaced(pinned))),
+      h("div", { class: "fp" }, h("div", { class: "muted" }, pinned ? "Now" : `${name}'s key`), h("code", {}, spaced(fp))),
+      h("p", { class: "muted" }, "If they match, only ", name, " can open what you seal to it. prfect remembers it and asks again only if it changes."),
+    ],
+    actions: [{ label: "Cancel", value: false, focus: true }, { label: pinned ? "Trust the new key" : "It matches", value: true, kind: pinned ? "danger" : "" }],
+  });
+  if (!ok) return null;
+  await saveSettings({ contacts: { ...(state.settings.contacts || {}), [name]: fp } });
+  trace(`Pinned ${name}'s account key ${fp} in your synced settings`, "key");
+  return pub;
+}
+
+/** Your own key, as a team member row lists it: it must be the one this tab holds. */
+function selfKey(m) {
+  if (!state.pub || b64u.encode(state.pub) !== m.publicKey) throw new Error("Your account key changed in another browser: reload this tab");
+  return state.pub;
+}
+
+// ---- linked accounts: a link (or its QR code) that vouches for your key ----
+// Your link names you and your key's fingerprint: …/#link=alice&fp=<20 hex>.
+// The fingerprint is in the fragment, so the server never sees it. Whoever
+// opens it gets your key from the server and checks it against the link:
+// it came from you directly (a QR scanned in person, or a message), so a
+// match pins your key in their synced settings (`contacts`), the same pin
+// the fingerprint check makes. After that, sharing with you or adding you to
+// a team asks them nothing.
+
+const linkURL = () => `${location.origin}/#link=${encodeURIComponent(state.me.user)}&fp=${state.me.fingerprint}`;
+
+/** A QR code as an SVG: dark modules on white, with the quiet zone scanners need. */
+function linkQR(text) {
+  const q = qrcode(0, "M");
+  q.addData(text);
+  q.make();
+  const n = q.getModuleCount(), pad = 4, NS = "http://www.w3.org/2000/svg";
+  let d = "";
+  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (q.isDark(r, c)) d += `M${c + pad} ${r + pad}h1v1h-1z`;
+  const svg = document.createElementNS(NS, "svg");
+  for (const [k, v] of Object.entries({ class: "qr", viewBox: `0 0 ${n + 2 * pad} ${n + 2 * pad}`, role: "img", "aria-label": "QR code of your link", "shape-rendering": "crispEdges" })) svg.setAttribute(k, v);
+  const bg = document.createElementNS(NS, "rect");
+  for (const [k, v] of Object.entries({ width: n + 2 * pad, height: n + 2 * pad, fill: "#fff" })) bg.setAttribute(k, v);
+  const path = document.createElementNS(NS, "path");
+  path.setAttribute("d", d);
+  path.setAttribute("fill", "#000");
+  svg.append(bg, path);
+  return svg;
+}
+
+/** Linked accounts: name -> pinned fingerprint, from the synced settings. */
+const linked = () => Object.entries(state.settings?.contacts || {}).sort(([a], [b]) => a.localeCompare(b));
+
+/** The QR button: your link, its QR code, and the accounts you've linked. A sheet on phones. */
+async function linkDialog() {
+  if (!state.me?.fingerprint) throw new Error("This account has no key yet");
+  const url = linkURL();
+  const list = h("ul", { class: "list linked" });
+  const renderLinked = () => list.replaceChildren(...(linked().length ? linked().map(([name, fp]) => item("", name, `🔑 ${spaced(fp)}`,
+    iconButton("x", `Unlink ${name} (click twice)`, { class: "del danger", onclick: (e) => confirmThen(e.currentTarget, async () => {
+      const contacts = { ...(state.settings.contacts || {}) };
+      delete contacts[name];
+      await saveSettings({ contacts });
+      trace(`Unlinked ${name}: the next share or invite checks their key again`);
+      renderLinked();
+    }) }))) : [h("li", { class: "empty" }, state.settings ? "No linked accounts yet. Scan someone's code, or open their link." : "Unlock to see the accounts you've linked.")]));
+  renderLinked();
+  await modal({
+    tone: "sheet",
+    title: "Link with someone",
+    body: [
+      h("div", { class: "qr-wrap" }, linkQR(url)),
+      h("p", { class: "muted center" }, "They scan this with their phone's camera, or open your link. prfect checks that the key the server gives them is the one in the link, and then they can share with you and add you to teams without another check."),
+      h("ol", { class: "cmds" }, h("li", {}, h("span", { class: "step" }, "Your link"), h("code", { id: "my-link" }, url), iconButton("copy", "Copy your link", { "data-copy": "my-link" }))),
+      h("p", { class: "muted" }, "Reading it out instead? Your key is ", h("code", { id: "me-fp" }, spaced(state.me.fingerprint)), "."),
+      h("h3", { class: "m-sub" }, "Linked accounts"),
+      list,
+    ],
+    actions: [{ label: "Done", value: null, kind: "" }],
+    cancel: null,
+  });
+}
+
+/** A link in the address bar: keep it until the vault is unlocked, then link. */
+function takeAccountLink() {
+  if (!location.hash.startsWith("#link=")) return;
+  const q = new URLSearchParams(location.hash.slice(1));
+  history.replaceState(null, "", location.pathname + location.search);
+  const name = (q.get("link") || "").trim(), fp = (q.get("fp") || "").toLowerCase();
+  if (!name || !/^[0-9a-f]{20}$/.test(fp)) return toast("That prfect link is incomplete: ask for it again", true);
+  sessionStorage.setItem("prfect.pendingLink", JSON.stringify({ name, fp }));
+}
+
+async function linkFromPending() {
+  const raw = sessionStorage.getItem("prfect.pendingLink");
+  if (!raw || !state.me) return;
+  if (!state.settings) return toast("Unlock to finish linking: linked accounts live in your synced settings");
+  sessionStorage.removeItem("prfect.pendingLink");
+  const { name, fp } = JSON.parse(raw);
+  await guard(null, () => linkAccount(name, fp));
+}
+
+/** Link with name, whose link says their key is fp. */
+async function linkAccount(name, fp) {
+  if (name.toLowerCase() === state.me.user.toLowerCase()) return toast("That's your own link: share it with someone else");
+  const u = await get(`/api/users/${encodeURIComponent(name)}`);
+  const now = await C.fingerprint(b64u.decode(u.publicKey));
+  const pinned = state.settings.contacts?.[u.name];
+  if (now !== fp) {
+    trace(`${u.name}'s link says key ${fp}, but the server gives ${now}: not linked`, "bad");
+    return modal({
+      tone: "danger", title: `This link doesn't match ${u.name}'s key`,
+      body: [
+        h("p", {}, "The link says one key; the server gives another. Maybe ", h("strong", {}, u.name), " rotated their key since sending it. Or the server is substituting a key of its own. Ask them for a fresh link."),
+        h("div", { class: "fp" }, h("div", { class: "muted" }, "The link"), h("code", {}, spaced(fp))),
+        h("div", { class: "fp" }, h("div", { class: "muted" }, "The server"), h("code", {}, spaced(now))),
+      ],
+      actions: [{ label: "Close", value: null, kind: "" }],
+    });
+  }
+  if (pinned === fp) return toast(`You're already linked with ${u.name}`);
+  const ok = await modal({
+    title: `Link with ${u.name}?`,
+    body: [
+      h("p", {}, "The key the server gives for ", h("strong", {}, u.name), " matches their link, so it's theirs."),
+      h("div", { class: "fp" }, h("div", { class: "muted" }, "Their key"), h("code", {}, spaced(fp))),
+      pinned && h("p", { class: "muted" }, `It replaces the key you had for them (${spaced(pinned)}), as when someone rotates their key.`),
+      h("p", { class: "muted" }, `Once linked, sharing with ${u.name} or adding them to a team won't ask you to check their key. Only open links you got from them.`),
+    ],
+    actions: [{ label: "Cancel", value: false }, { label: `Link with ${u.name}`, value: true, kind: "" }],
+  });
+  if (!ok) return;
+  await saveSettings({ contacts: { ...(state.settings.contacts || {}), [u.name]: fp } });
+  trace(`Linked with ${u.name}: their key ${fp} matches the link they gave you, pinned in your synced settings`, "key");
+  toast(`Linked with ${u.name}`);
+}
+
+/** Your linked accounts as one-click choices under a name field, minus those already there. */
+function linkedPicker(input, exclude = []) {
+  const skip = new Set(exclude.map((n) => n.toLowerCase()));
+  const names = linked().map(([n]) => n).filter((n) => !skip.has(n.toLowerCase()));
+  if (!names.length) return null;
+  return h("div", { class: "picker" }, ...names.map((n) => h("button", { type: "button", class: "small ghost chip-btn", onclick: () => { input.value = n; input.focus(); } }, n)));
+}
+
+// ---- teams ----
+
+/** List the teams and open this account's envelopes into a ring per team. */
+async function loadTeams() {
+  if (!state.me) return;
+  const list = (await get("/api/teams")) || [];
+  if (!state.ring) { state.teams = list.map((t) => ({ ...t, ring: null })); return; }
+  const teams = [];
+  for (const t of list) {
+    const team = { ...t, ring: [], problem: null };
+    for (const k of t.keys) {
+      if (!k.envelope) continue;
+      try {
+        let e = teamKeyCache.get(k.envelope);
+        if (!e) {
+          const o = await C.openTeamKey(state.ring, b64u.decode(k.envelope), { team: t.uid, kid: k.kid, pub: b64u.decode(k.pub) });
+          C.wipe(o.pkcs8);
+          const { pkcs8, ...rest } = o;
+          e = rest;
+          teamKeyCache.set(k.envelope, e);
+        }
+        team.ring.push({ ...e, retired: k.retired ?? null });
+      } catch (err) {
+        team.problem = `team key ${k.kid} didn't open (${err.message})`;
+      }
+    }
+    team.ring = C.keyOrder(team.ring);
+    if (!team.problem) await verifyTeamKey(team);
+    else trace(`Team “${team.name}”: ${team.problem}`, "bad");
+    teams.push(team);
+  }
+  state.teams = teams;
+  for (const t of teams) {
+    if (t.needsRotation && t.role === "admin" && !t.problem && state.settings && !rotatingTeams.has(t.id)) {
+      rotatingTeams.add(t.id);
+      rotateTeam(t).then(() => trace(`Someone left team “${t.name}”: rotated its key so they can't open what's added from now on`, "key"))
+        .catch((e) => trace(`Team “${t.name}” needs a new key (someone left): ${e.message}`, "bad"))
+        .finally(() => { rotatingTeams.delete(t.id); loadTeams().then(renderTeams).then(renderVault).catch(() => {}); });
+    }
+  }
+}
+const rotatingTeams = new Set();
+
+/**
+ * Check the team's current key against the one this account pinned for it:
+ * the same key, or reached from it through rotation statements, each MAC'd
+ * with the previous key's hand-off secret (which the server can't have).
+ * The first time, pin what's there. Sets team.problem if it doesn't check out.
+ */
+async function verifyTeamKey(team) {
+  const listed = team.keys.find((k) => k.suite === TEAM_SUITE && !k.retired);
+  const cur = listed && team.ring.find((k) => k.kid === listed.kid);
+  if (!cur) { team.problem = "this account has no envelope for the team's current key"; return; }
+  team.fingerprint = await C.fingerprint(cur.pub);
+  if (!state.settings) return;
+  const pins = state.settings.teamPins || {};
+  const pin = pins[team.uid];
+  const savePin = () => saveSettings({ teamPins: { ...(state.settings.teamPins || {}), [team.uid]: { kid: cur.kid, fp: team.fingerprint } } });
+  if (!pin) { await savePin(); trace(`Pinned team “${team.name}”'s key ${team.fingerprint}`, "key"); return; }
+  if (pin.kid === cur.kid) {
+    if (pin.fp !== team.fingerprint) team.problem = "its key isn't the one you pinned, and no rotation explains it";
+    return;
+  }
+  let prev = team.ring.find((k) => k.kid === pin.kid);
+  if (!prev || (await C.fingerprint(prev.pub)) !== pin.fp) { team.problem = "the key you pinned for it is gone"; return; }
+  for (const k of team.keys.filter((x) => x.suite === TEAM_SUITE && x.kid > pin.kid).sort((a, b) => a.kid - b.kid)) {
+    const next = team.ring.find((x) => x.kid === k.kid);
+    const st = next && k.rotation && C.teamRotationStatement(team.uid, k.kid, prev.suite, prev.pub, next.suite, next.pub, k.rotation.at);
+    if (!st || b64u.encode(await C.rotationMac(prev.handoff, st)) !== k.rotation.mac) {
+      team.problem = `its key ${k.kid} isn't vouched for by key ${prev.kid}`;
+      return;
+    }
+    prev = next;
+  }
+  await savePin();
+  trace(`Team “${team.name}” has a new key (${team.fingerprint}): its rotation statement checked out, so this tab follows it`, "key");
+}
+
+async function createTeam() {
+  if (!state.priv || !state.settings) throw new Error("Unlock first to make a team");
+  const [name] = (await askFor({ title: "New team", ok: "Create team",
+    body: h("p", { class: "muted" }, "A team vault has its own key. You add people by name, and each gets the key sealed to their account. The server sees the team's name and who's in it, never its items."),
+    fields: [["Name", h("input", { placeholder: "e.g. Infra", maxlength: 64 })]] })) || [];
+  if (!name) return;
+  const uid = b64u.encode(crypto.getRandomValues(new Uint8Array(16)));
+  const k = await C.newTeamKey();
+  try {
+    const envelope = await C.sealEnvelope(state.pub, defaultRingKey().suite, C.TEAM_KEY, C.teamKeyBody(uid, 1, k));
+    await send("POST", "/api/teams", { uid, name, suite: k.suite, pub: b64u.encode(k.pub), envelope: b64u.encode(envelope) });
+    trace(`Made team “${name}”: a new P-256 key ${await C.fingerprint(k.pub)}, its private half sealed to your account key`, "key");
+  } finally { C.wipe(k.pkcs8, k.handoff); }
+  await loadTeams();
+  renderTeams();
+  await renderVault();
+}
+
+/** Add someone: every team key (so older items open too), sealed to their account key. */
+async function addMember(team) {
+  const role = segmented("role", [["member", "Member", "Opens, adds and edits the team's items."], ["admin", "Admin", "Also adds and removes people."]]);
+  const got = await askFor({ title: `Add someone to “${team.name}”`, ok: "Add",
+    body: h("p", { class: "muted" }, "They get every key the team has had, so they can open everything already in it."),
+    fields: [["Their prfect name", nameInput()], ["Role", role]], after: (input) => linkedPicker(input, team.members.map((m) => m.name)) });
+  if (!got?.[0]) return;
+  const u = await get(`/api/users/${encodeURIComponent(got[0])}`);
+  if (team.members.some((m) => m.id === u.id)) throw new Error(`${u.name} is already in “${team.name}”`);
+  const pub = await pinnedKey(u.name, u.publicKey);
+  if (!pub) return;
+  const envelopes = {};
+  for (const k of team.keys) {
+    if (!k.envelope) throw new Error(`This account has no envelope for team key ${k.kid}, so it can't give it to anyone`);
+    const o = await C.openTeamKey(state.ring, b64u.decode(k.envelope), { team: team.uid, kid: k.kid, pub: b64u.decode(k.pub) });
+    try { envelopes[k.kid] = b64u.encode(await C.sealEnvelope(pub, u.suite, C.TEAM_KEY, C.teamKeyBody(team.uid, k.kid, o))); }
+    finally { C.wipe(o.pkcs8); }
+  }
+  await send("POST", `/api/teams/${team.id}/members`, { user: u.name, role: got[1], envelopes });
+  trace(`Added ${u.name} to “${team.name}”: sealed its ${team.keys.length} key${team.keys.length === 1 ? "" : "s"} to their account key`, "key");
+  await loadTeams();
+  renderTeams();
+}
+
+/**
+ * A new team key, sealed to everyone staying, vouched for by the current
+ * key's hand-off secret. remove: member ids leaving with it. Old keys stay,
+ * so old items still open for those who stay. Whoever leaves keeps whatever
+ * they could already open.
+ */
+async function rotateTeam(team, remove = []) {
+  const cur = C.activeKey(team.ring, TEAM_SUITE);
+  if (!cur?.handoff) throw new Error("This tab doesn't hold the team's current key");
+  const kid = Math.max(...team.keys.map((k) => k.kid)) + 1;
+  const at = Math.floor(Date.now() / 1000);
+  const k = await C.newTeamKey();
+  try {
+    const mac = await C.rotationMac(cur.handoff, C.teamRotationStatement(team.uid, kid, cur.suite, cur.pub, k.suite, k.pub, at));
+    const envelopes = {};
+    for (const m of team.members) {
+      if (remove.includes(m.id)) continue;
+      const pub = m.id === state.me.id ? selfKey(m) : await pinnedKey(m.name, m.publicKey);
+      if (!pub) throw new Error(`Not rotating: ${m.name}'s key wasn't confirmed`);
+      envelopes[m.id] = b64u.encode(await C.sealEnvelope(pub, m.suite, C.TEAM_KEY, C.teamKeyBody(team.uid, kid, k)));
+    }
+    await send("POST", `/api/teams/${team.id}/rotate`, { kid, suite: k.suite, pub: b64u.encode(k.pub), at, mac: b64u.encode(mac), envelopes, remove, oldPub: b64u.encode(cur.pub) });
+    trace(`New key ${kid} for “${team.name}” (${await C.fingerprint(k.pub)}), sealed to ${Object.keys(envelopes).length} member${Object.keys(envelopes).length === 1 ? "" : "s"} and vouched for by key ${cur.kid}`, "key");
+  } finally { C.wipe(k.pkcs8, k.handoff); }
+}
+
+async function removeMember(team, m) {
+  const ok = await modal({
+    tone: "warn", title: `Remove ${m.name} from “${team.name}”?`,
+    body: [
+      h("p", {}, "The team gets a new key, sealed to everyone else, so ", h("strong", {}, `${m.name} can't open anything added from now on`), "."),
+      h("p", {}, "They keep what they could already open: anything they downloaded, and the old keys if they kept them. The server stops giving them the team's items."),
+    ],
+    actions: [{ label: "Cancel", value: false }, { label: `Remove ${m.name}`, value: true, kind: "danger" }],
+  });
+  if (!ok) return;
+  await rotateTeam(team, [m.id]);
+  trace(`Removed ${m.name} from “${team.name}”`);
+  await loadTeams();
+  renderTeams();
+  await renderVault();
+}
+
+async function leaveTeam(team) {
+  const ok = await modal({
+    tone: "warn", title: `Leave “${team.name}”?`,
+    body: h("p", {}, "You lose access to its items. An admin's vault gives the team a new key the next time it's unlocked."),
+    actions: [{ label: "Cancel", value: false }, { label: "Leave", value: true, kind: "danger" }],
+  });
+  if (!ok) return;
+  await send("DELETE", `/api/teams/${team.id}/members/me`);
+  const { [team.uid]: _, ...pins } = state.settings?.teamPins || {};
+  if (state.settings) await saveSettings({ teamPins: pins });
+  trace(`Left team “${team.name}”`);
+  await loadTeams();
+  renderTeams();
+  await renderVault();
+}
+
+async function deleteTeam(team) {
+  const ok = await modal({
+    tone: "danger", title: `Delete “${team.name}” and its items?`,
+    body: h("p", {}, "Every item in the team vault is deleted, for everyone in it. Members who downloaded something keep their copy."),
+    actions: [{ label: "Cancel", value: false, focus: true }, { label: "Delete team", value: true, kind: "danger" }],
+  });
+  if (!ok) return;
+  const r = await send("DELETE", `/api/teams/${team.id}`);
+  trace(`Deleted team “${team.name}” and its ${r.deleted} item${r.deleted === 1 ? "" : "s"}`);
+  await loadTeams();
+  renderTeams();
+  await renderVault();
+}
+
+/** The Teams card: members, keys and management. */
+function renderTeams() {
+  const el = $("#teams");
+  if (!el) return;
+  el.replaceChildren(...[
+    ...state.teams.map((t) => {
+      const admin = t.role === "admin";
+      return h("div", { class: "team" },
+        h("div", { class: "row wrap" },
+          h("strong", {}, t.name), h("span", { class: "pill " + (admin ? "accent" : "") }, t.role),
+          t.problem ? chip(false, t.problem) : t.fingerprint && h("span", { class: "muted", title: "The team's key: compare it with another member's to be sure" }, "🔑 ", h("code", { class: "team-fp" }, t.fingerprint)),
+          t.needsRotation && h("span", { class: "pill warn", title: "Someone left: an admin's vault makes a new key when it's unlocked" }, "new key due"),
+          h("span", { class: "push" }),
+          admin && iconButton("userplus", `Add someone to “${t.name}”`, { class: "add-member", onclick: (e) => guard(e.currentTarget, () => addMember(t)) }),
+          admin ? iconButton("trash", `Delete team “${t.name}” and its items`, { class: "danger", onclick: (e) => guard(e.currentTarget, () => deleteTeam(t)) })
+            : iconButton("signout", `Leave “${t.name}”`, { onclick: (e) => guard(e.currentTarget, () => leaveTeam(t)) })),
+        h("ul", { class: "list" }, ...t.members.map((m) => item(m.role === "admin" ? "ok" : "", `${m.name}${m.id === state.me.id ? " (you)" : ""}`,
+          `${m.role} · added ${ago(m.addedAt)}`,
+          admin && m.id !== state.me.id && h("button", { class: "small ghost", onclick: (e) => guard(e.target, async () => {
+            await send("PATCH", `/api/teams/${t.id}/members/${m.id}`, { role: m.role === "admin" ? "member" : "admin" });
+            await loadTeams(); renderTeams();
+          }) }, m.role === "admin" ? "Make member" : "Make admin"),
+          admin && m.id !== state.me.id && iconButton("x", `Remove ${m.name} from “${t.name}”`, { class: "del danger", onclick: (e) => guard(e.currentTarget, () => removeMember(t, m)) })))));
+    }),
+    !state.teams.length && h("p", { class: "muted" }, "No teams yet. A team vault's items are sealed to a key every member holds."),
+  ].filter(Boolean)); // replaceChildren would print a literal "false"
+}
+
+/** Each team's items, in the vault card. */
+async function renderTeamVaults() {
+  const el = $("#team-vaults");
+  if (!el) return;
+  const sections = [];
+  for (const team of state.teams) {
+    const blobs = ((await get(`/api/teams/${team.id}/blobs`)) || []).map((b) => ({ ...b, team }));
+    for (const b of blobs) state.items.set(b.id, b);
+    const files = h("input", { type: "file", multiple: true, hidden: true, onchange: (e) => guard(null, () => upload([...e.target.files].map((file) => ({ kind: "file", file })), team)) });
+    const folder = h("input", { type: "file", webkitdirectory: true, hidden: true, onchange: (e) => guard(null, () => upload(itemsFromFolderInput(e.target.files), team)) });
+    const canAdd = !!state.priv && !team.problem;
+    // The same dashed drop zone as your own vault, sealing to the team's key.
+    const zone = canAdd && h("div", { class: "dropzone" },
+      h("span", { class: "drop-text" }, "Drop files or folders here to seal them to the team's key, or choose ", h("label", {}, "files", files), " or ", h("label", {}, "a folder", folder), "."));
+    const section = h("section", { class: "team-vault", "data-team": team.id },
+      h("div", { class: "team-vault-head" },
+        h("h3", {}, `${team.name}`, h("span", { class: "muted" }, `team vault, ${team.members.length} member${team.members.length === 1 ? "" : "s"}`)),
+        canAdd && h("div", { class: "toolbar push" },
+          h("button", { class: "small", onclick: (e) => guard(e.target, () => newCredential(team)) }, "+ Credential"),
+          h("button", { class: "small", onclick: (e) => guard(e.target, () => newCredentialSet(team)) }, "+ Credential set"),
+          h("button", { class: "small", onclick: (e) => guard(e.target, () => newDatabase(team)) }, "+ Database"))),
+      zone,
+      h("ul", { class: "list" }, ...(await Promise.all(blobs.map(vaultRow))),
+        !blobs.length && h("li", { class: "empty" }, canAdd ? "Nothing here yet." : "Nothing here yet. Unlock to add to it.")));
+    if (canAdd) { // dropping anywhere on the team's space seals to the team; the zone lights up
+      section.addEventListener("dragover", (e) => { e.preventDefault(); e.stopPropagation(); zone.classList.add("over"); });
+      section.addEventListener("dragleave", (e) => { if (!section.contains(e.relatedTarget)) zone.classList.remove("over"); });
+      section.addEventListener("drop", (e) => {
+        e.preventDefault(); e.stopPropagation(); zone.classList.remove("over");
+        const dt = e.dataTransfer;
+        guard(null, async () => upload(await itemsFromDrop(dt), team));
+      });
+    }
+    sections.push(section);
+  }
+  el.replaceChildren(...sections);
+}
+
+// ---- shared items ----
+
+/** Items other accounts shared with this one, each opened with the secrets in its envelope. */
+async function renderShared() {
+  const el = $("#shared");
+  if (!el) return;
+  const rows = (await get("/api/shares")) || [];
+  const items = [];
+  for (const r of rows) {
+    let secrets = null;
+    if (state.ring) {
+      if (!shareCache.has(r.sealed)) {
+        shareCache.set(r.sealed, await C.openEnvelope(state.ring, b64u.decode(r.sealed), C.SHARE).then((e) => {
+          if (e.blob !== r.id || e.owner !== r.owner) throw new Error("envelope is for another item");
+          return { item: b64u.decode(e.item.secret), label: e.label ? b64u.decode(e.label.secret) : null };
+        }).catch((e) => { trace(`A share from ${r.owner} (#${r.id}) didn't open: ${e.message}`, "bad"); return null; }));
+      }
+      secrets = shareCache.get(r.sealed);
+    }
+    // Stale: the item changed after this envelope was sealed, so its secrets open nothing.
+    const b = { ...r, share: r.stale || !secrets ? { item: null, label: null } : secrets };
+    state.items.set(b.id, b);
+    items.push(b);
+  }
+  el.hidden = !items.length;
+  el.replaceChildren(h("h3", {}, "Shared with you", h("span", { class: "muted" }, " · read only")),
+    h("ul", { class: "list" }, ...(await Promise.all(items.map(vaultRow)))));
+}
+
+/** The secrets that open an item of yours and its label (boxSecret: one box each). */
+async function itemSecrets(b) {
+  const r = await fetch(`/api/blobs/${b.id}`);
+  if (!r.ok) throw new Error(`#${b.id} is gone`);
+  const box = new Uint8Array(await r.arrayBuffer());
+  const { key } = await C.openAny(state.ring, box);
+  const item = await C.boxSecret(key.priv, key.pub, box);
+  let label = null;
+  if (b.label) {
+    const lb = b64u.decode(b.label);
+    const l = await C.openAny(state.ring, lb);
+    label = await C.boxSecret(l.key.priv, l.key.pub, lb);
+  }
+  return { item, label };
+}
+
+/** Seal b's current secrets to one account (u: { id, name, suite, publicKey }). False if its key wasn't confirmed. */
+async function sealShare(b, u, opts) {
+  const pub = await pinnedKey(u.name, u.publicKey, opts);
+  if (!pub) return false;
+  const { item, label } = await itemSecrets(b);
+  try {
+    const env = await C.sealEnvelope(pub, u.suite, C.SHARE, C.shareBody(b.id, state.me.user, item, label));
+    await send("PUT", `/api/blobs/${b.id}/shares/${u.userId ?? u.id}`, { sealed: b64u.encode(env) });
+  } finally { C.wipe(item.secret, label?.secret); }
+  return true;
+}
+
+async function shareDialog(b, title) {
+  const rows = await get(`/api/blobs/${b.id}/shares`);
+  const name = nameInput();
+  const who = await modal({
+    title: `Share “${title}”`,
+    body: [
+      h("p", { class: "muted" }, "They can open this item, and only this one: you give them the secret that opens its box, sealed to their account key. Nothing is re-encrypted. They can't change it or share it on."),
+      rows.length > 0 && h("ul", { class: "list" }, ...rows.map((r) => item(r.stale ? "warn" : "ok", r.name,
+        `${r.stale ? "changed since: updating" : "can open it"} · since ${ago(r.createdAt)}`,
+        iconButton("x", `Stop sharing with ${r.name} (click twice)`, { class: "del danger", onclick: (e) => confirmThen(e.currentTarget, async () => {
+          await send("DELETE", `/api/blobs/${b.id}/shares/${r.userId}`);
+          e.target.closest("li").remove();
+          trace(`Stopped sharing #${b.id} with ${r.name}: the server no longer gives it to them (a copy they made stays theirs)`);
+        }) })))),
+      h("label", { class: "field" }, h("span", {}, "Share with"), name),
+      linkedPicker(name, rows.map((r) => r.name)),
+    ],
+    actions: [{ label: "Done", value: null }, { label: "Share", kind: "", run: async () => name.value.trim() || null }],
+    onOpen: () => name.focus(),
+    cancel: null,
+  });
+  if (who) {
+    const u = await get(`/api/users/${encodeURIComponent(who)}`);
+    if (u.id === state.me.id) throw new Error("That's you");
+    if (!(await sealShare(b, u))) return;
+    trace(`Shared #${b.id} (${title}) with ${u.name}: sealed its box secret to their key. It opens that item and nothing else`, "key");
+    toast(`Shared with ${u.name}`);
+  }
+  await renderVault();
+}
+
+/**
+ * Items you changed since sharing them: seal fresh secrets to everyone whose
+ * key is pinned. An item that changes again while this runs gets another pass.
+ */
+const resharing = new Map(); // item id -> changed again meanwhile
+async function reshareStale(blobs) {
+  if (!state.priv || !state.settings) return;
+  for (const b of blobs.filter((x) => x.staleShares)) {
+    if (resharing.has(b.id)) { resharing.set(b.id, true); continue; }
+    resharing.set(b.id, false);
+    try {
+      let n = 0;
+      for (const r of (await get(`/api/blobs/${b.id}/shares`)).filter((x) => x.stale)) {
+        if (await sealShare(b, r, { quiet: true })) n++;
+        else trace(`#${b.id} changed, but ${r.name}'s key isn't the one you pinned: open Share to check it`, "bad");
+      }
+      if (n) trace(`#${b.id} changed: re-sealed its new secret for ${n} account${n === 1 ? "" : "s"} it's shared with`, "key");
+    } catch (e) { trace(`Updating shares of #${b.id}: ${e.message}`, "bad"); }
+    finally {
+      const again = resharing.get(b.id);
+      resharing.delete(b.id);
+      if (again) renderVault().catch(() => {});
+    }
+  }
+}
 
 // ---- modals: anything that grants access gets the whole screen ----
 
@@ -1122,6 +1849,9 @@ function renderDevices() {
   const devs = state.me?.devices || [];
   $("#devices").replaceChildren(...devs.flatMap((d) => [deviceRow(d), ...state.runs.filter((r) => r.device === d.id).map(runRow)]));
   if (!devs.length) $("#devices").append(h("li", { class: "muted" }, "No trusted devices yet."));
+  // The how-to is for the first device; after that it folds away (still one click to open).
+  if ((renderDevices.had ?? null) !== !!devs.length) $("#add-device").open = !devs.length;
+  renderDevices.had = !!devs.length;
   $("#install-cmd").textContent = `curl -fsSL ${location.origin}/install | sh`;
   $("#login-cmd").textContent = `prfect login${serverFlag()}`;
   renderConnections();
@@ -1134,12 +1864,12 @@ function deviceRow(d) {
     `${d.storage === "secure-enclave" ? "Secure Enclave" : "software key ⚠"} · ${d.info.os || "?"} · ${live ? "connected" : `seen ${d.lastSeen ? ago(d.lastSeen) : "never"}`} · added ${ago(d.createdAt)}`,
     until > Date.now() && h("button", { class: "small ghost", title: "Stop auto-approving", onclick: () => { localStorage.removeItem(trustKey(d.id)); renderDevices(); } },
       `auto-approving until ${new Date(until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} ✕`),
-    h("button", { class: "x", title: "Remove device (click twice)", onclick: (e) => confirmThen(e.target, async () => {
+    iconButton("trash", "Remove device (click twice)", { class: "del danger", onclick: (e) => confirmThen(e.currentTarget, async () => {
       await send("DELETE", `/api/devices/${d.id}`);
       localStorage.removeItem(trustKey(d.id));
       trace(`Removed trusted device “${d.label}”: its key no longer signs in`);
       refresh();
-    }) }, "×"));
+    }) }));
 }
 
 // ---- runs: `prfect run`s on trusted devices, which the tab can stop ----
@@ -1258,17 +1988,30 @@ async function openForRequest(id) {
   const r = await fetch(`/api/blobs/${id}`);
   if (!r.ok) return { error: "no such item" };
   const box = new Uint8Array(await r.arrayBuffer());
-  try { return { box, ...(await C.openAny(state.ring, box)) }; } // key: the ring entry that opened it
-  catch (e) { return { error: e.message }; }
+  const b = state.items.get(id); // a team or shared item, as last listed
+  try {
+    if (b?.share) {
+      if (!b.share.item) return { error: `${b.owner} changed it since sharing it: it opens once their vault re-shares it` };
+      return { box, ...(await C.openWithSecret(b.share.item, box)), secret: b.share.item, from: `shared by ${b.owner}`, vault: `share:${id}` };
+    }
+    // key: the ring entry that opened it: the account's, or a team's.
+    // vault: which vault it's in, so a set can't reach outside its own.
+    const teams = b?.team ? [b.team] : [null, ...state.teams.filter((t) => t.ring)];
+    let err;
+    for (const t of teams) {
+      try { return { box, ...(await C.openAny(t ? t.ring : state.ring, box)), from: t ? `team “${t.name}”` : "", vault: t ? `team:${t.id}` : "personal" }; } catch (e) { err = e; }
+    }
+    throw err;
+  } catch (e) { return { error: e.message }; }
 }
 
 async function pairOpen(pair, id, ttl) {
   const deny = (reason) => { trace(`Denied #${id} to “${pair.device.label}”: ${reason}`, "bad"); return pair.send({ type: "deny", id, reason }); };
   if (!state.priv) return deny("the tab is locked");
-  const { box, meta, content, key, error } = await openForRequest(id);
+  const { box, meta, content, key, secret: shared, from, vault, error } = await openForRequest(id);
   if (error) return deny(error);
   if (box[0] === 1) return deny("it's a legacy v1 item: open it in the browser and upload it again");
-  const req = { id, name: meta.kind === "folder" ? `📁 ${meta.name} (folder, ${meta.files} files)` : meta.kind === "credential" ? `🔑 ${meta.name}` : meta.kind === CRED_SET_KIND ? `🗝️ ${meta.name}` : meta.name, size: meta.size, status: "asking" };
+  const req = { id, name: meta.kind === "folder" ? `📁 ${meta.name} (folder, ${meta.files} files)` : meta.kind === "credential" ? `🔑 ${meta.name}` : meta.kind === CRED_SET_KIND ? `🗝️ ${meta.name}` : meta.name, size: meta.size, status: "asking", secret: shared, from };
   const isCred = meta.kind === "credential" || meta.kind === CRED_SET_KIND;
   if (meta.kind === "credential") {
     try { req.creds = [{ id, name: meta.name, ...JSON.parse(dec.decode(content)) }]; } catch { return deny("not a valid credential"); }
@@ -1281,6 +2024,10 @@ async function pairOpen(pair, id, ttl) {
     for (const m of ids) {
       const o = await openForRequest(m);
       if (o.error || o.meta.kind !== "credential") return deny(`#${m} in the set isn't a credential${o.error ? `: ${o.error}` : ""}`);
+      // Anyone who can seal to a team's key can write a team set, so a team
+      // set only reaches its own team's credentials, never your personal
+      // ones. Your own set may also use your teams' credentials.
+      if (o.vault !== vault && !(vault === "personal" && o.vault.startsWith("team:"))) return deny(`#${m} isn't in the same vault as the set`);
       req.creds.push({ id: m, name: o.meta.name, ...JSON.parse(dec.decode(o.content)) });
     }
   }
@@ -1305,9 +2052,11 @@ async function pairOpen(pair, id, ttl) {
     for (const c of req.creds) pair.approvedViaSet.add(c.id);
   }
   // The key that opened the box: decapsulating with any other gives a wrong secret, not an error.
-  const { suite, secret } = await C.boxSecret(key.priv, key.pub, box);
+  // A shared item came with its secret already.
+  const { suite, secret } = req.secret ? { suite: box[0], secret: req.secret } : await C.boxSecret(key.priv, key.pub, box);
   await pair.grant(id);
-  await pair.send({ type: "key", id, suite, secret: b64u.encode(secret) });
+  // from: where it lives. prfect run lets your own credentials replace a team's.
+  await pair.send({ type: "key", id, suite, secret: b64u.encode(secret), from: from || "" });
   trace(`Gave “${pair.device.label}” the secret for #${id} (${meta.name}) only${isCred ? `, ${usableFor(ttl)}` : "; it downloads and decrypts the box itself"}`, "key");
 }
 
@@ -1325,7 +2074,7 @@ function askToOpen(pair, req, ttl) {
     tone: "warn",
     title: !creds ? `${d.label} wants to decrypt a file` : creds.length > 1 || req.set ? `${d.label} wants to use ${creds.length} credential${creds.length === 1 ? "" : "s"}` : `${d.label} wants to use a credential`,
     body: [
-      h("div", { class: "req" }, h("strong", {}, `#${req.id}`), ` ${req.name} `, h("span", { class: "muted" }, req.set ? "credential set" : creds ? "credential" : fmtBytes(req.size))),
+      h("div", { class: "req" }, h("strong", {}, `#${req.id}`), ` ${req.name} `, h("span", { class: "muted" }, req.set ? "credential set" : creds ? "credential" : fmtBytes(req.size)), req.from && h("span", { class: "muted" }, ` · ${req.from}`)),
       facts([
         ["Command", h("code", {}, pair.info?.cmd || "prfect download")],
         creds && !req.set && ["Sent only to", h("strong", {}, creds[0].hosts.join(", "))],
@@ -1591,15 +2340,12 @@ async function deleteRetiredKey(kid) {
   await refresh();
 }
 
-/** The account key: fingerprint, age, retired keys, Rotate now and re-sealing. */
+/** The account key's upkeep: yearly rotation, retired keys, Rotate now and re-sealing. Its fingerprint is under your name in the header. */
 async function renderAccountKey() {
   const el = $("#account-key");
   const acct = state.me?.account;
   if (!el || !acct) return;
   const keys = acct.keys || [];
-  const def = keys.find((k) => k.pub === acct.publicKey) || keys[0];
-  const fp = state.me.fingerprint || "(no key yet)";
-  const age = def ? Math.floor((Date.now() / 1000 - def.created) / DAY) : 0;
   const retired = keys.filter((k) => k.retired);
   const job = state.reseal;
   const cands = state.priv && retired.length && !job?.running ? await resealCandidates().catch(() => []) : [];
@@ -1607,23 +2353,21 @@ async function renderAccountKey() {
     h("div", {}, h("strong", {}, `key ${k.kid}`), h("div", { class: "meta" }, `${await C.fingerprint(b64u.decode(k.pub))} · retired ${ago(k.retired)} · opens older items`)),
     h("div", { class: "acts" }, state.priv && !cands.length && !job?.running && h("button", { class: "small ghost", title: "Nothing needs this key any more",
       onclick: (e) => guard(e.target, () => deleteRetiredKey(k.kid)) }, "Delete…")))));
-  el.replaceChildren(
-    h("p", { class: "muted" }, "Account key ", h("code", { id: "fp" }, fp), def ? ` · key ${def.kid} · made ${age < 1 ? "today" : `${age} day${age === 1 ? "" : "s"} ago`}` : "",
-      ", pinned by every device."),
-    h("label", { class: "pq-choice" }, (() => {
-      const box = h("input", { type: "checkbox", id: "auto-rotate", checked: state.settings?.autoRotate !== false, disabled: !state.settings });
+  el.replaceChildren(...[
+    h("div", { class: "switch-line" }, h("label", { class: "switch" }, (() => {
+      const box = h("input", { type: "checkbox", role: "switch", id: "auto-rotate", checked: state.settings?.autoRotate !== false, disabled: !state.settings });
       box.addEventListener("change", () => guard(null, async () => {
         try { await setAutoRotate(box.checked); } catch (e) { box.checked = !box.checked; throw e; }
       }));
       return box;
-    })(), " Rotate it yearly ", h("span", { class: "muted" }, "(you get a notice with a 15 s countdown at the unlock it's due; synced)")),
+    })(), h("span", { class: "track" }), "Rotate it yearly"), h("span", { class: "muted" }, "When it's due, the next unlock shows a 15-second countdown first.")),
     retired.length ? h("ul", { class: "list" }, ...rows) : null,
     h("div", { class: "row mt6 wrap" },
       h("button", { class: "small ghost", id: "btn-rotate-key", disabled: !state.priv || state.rotating, onclick: (e) => guard(e.target, confirmRotate) }, "Rotate now…"),
       job?.running ? h("span", { class: "muted", id: "reseal-progress" }, `Re-sealing ${job.done}/${job.total}…`) :
         cands.length ? h("button", { class: "small", id: "btn-reseal", onclick: (e) => guard(e.target, reseal) }, `Re-seal ${cands.length} older item${cands.length === 1 ? "" : "s"}`) :
         retired.length && state.priv ? h("span", { class: "muted", id: "reseal-progress" }, job ? `Done: ${job.resealed} re-sealed. Nothing needs a retired key.` : "Nothing needs a retired key.") : null),
-  );
+  ].filter(Boolean)); // replaceChildren would print a literal "null"
 }
 
 /** A token's rotation hand-off key goes after a dot; the CLI never sends it. */
@@ -1673,7 +2417,7 @@ async function enrollPin(id, secret) {
 // Sealed to the default key like any item, opened with the ring, so the
 // server learns only that settings exist and their size.
 
-const SETTINGS_DEFAULTS = { v: 1, pqDefault: false, autoRotate: true };
+const SETTINGS_DEFAULTS = { v: 1, pqDefault: true, autoRotate: true }; // pqDefault matters only once post-quantum boxes are enabled
 const SETTINGS_NAME = "prfect-settings";
 
 async function loadSettings() {
@@ -1807,30 +2551,34 @@ async function refresh() {
     }
   }
   $("#who-name").textContent = me.user;
+  $("#who-name").dataset.fp = me.fingerprint || "";
   const pill = $("#lock-pill");
-  pill.textContent = state.priv ? (state.amk ? "unlocked" : "unlocked · device cache") : "locked";
+  pill.textContent = state.priv ? "unlocked" : "locked";
+  pill.dataset.via = state.priv ? (state.amk ? "passkey" : "cache") : "";
+  pill.title = !state.priv ? "Titles and contents stay sealed" : state.amk ? "Unlocked with your passkey" : "Unlocked from this device's cached key, without Touch ID";
   pill.className = "pill " + (state.priv ? "ok" : "warn");
   $("#btn-lock").hidden = !state.priv;
   $("#btn-unlock").hidden = !!state.priv;
-  $("#fp").textContent = me.fingerprint || "(no key yet)";
 
   $("#creds").replaceChildren(...me.credentials.map((c) => item(c.hasSlot ? "ok" : "warn", c.label,
     `${provider(c).name} · ${c.synced ? "synced" : "device-bound"} · ${c.hasSlot ? "holds a key slot" : "no key slot"} · ${ago(c.createdAt)}`,
-    h("button", { class: "x", title: "Remove passkey (click twice)", onclick: (e) => confirmThen(e.target, async () => {
+    iconButton("trash", "Remove passkey (click twice)", { class: "del danger", onclick: (e) => confirmThen(e.currentTarget, async () => {
       await send("DELETE", `/api/credentials/${c.id}`);
       W.signalGone(c.id);
       trace(`Removed “${c.label}” and its key slot`);
       refresh();
-    }) }, "×"))));
+    }) }))));
   $("#recovery-state").textContent = me.hasRecovery ? "Recovery code is set." : "No recovery code!";
   renderRecoveryCheck(me);
 
   $("#tokens").replaceChildren(...me.tokens.map((t) => item(tokenDot(t), t.label, tokenMeta(t),
-    h("button", { class: "x", title: "Revoke (click twice)", onclick: (e) => confirmThen(e.target, async () => { await send("DELETE", `/api/tokens/${t.id}`); refresh(); }) }, "×"))));
+    iconButton("trash", "Revoke (click twice)", { class: "del danger", onclick: (e) => confirmThen(e.currentTarget, async () => { await send("DELETE", `/api/tokens/${t.id}`); refresh(); }) }))));
 
   renderDevices();
   if (state.priv) await loadSettings().catch((e) => trace(`Synced settings: ${e.message}`, "bad")); // rotation section
   else state.settings = null;
+  await loadTeams().catch((e) => trace(`Teams: ${e.message}`, "bad")); // teams section
+  renderTeams();
   await renderPQ();
   renderAccountKey().catch((e) => trace(`Account key panel: ${e.message}`, "bad"));
   await refreshRuns().catch(() => {});
@@ -1838,6 +2586,7 @@ async function refresh() {
   if ($("#server-details").open) await renderServerView();
   if (state.priv) listen();
   reviewEnrollment();
+  linkFromPending();
 }
 
 /**
@@ -1903,6 +2652,9 @@ const FIELDS = {
   },
   ingest_tokens: { label: ["meta"], id: ["hash", "start of the token's hash"], createdAt: ["meta"], expiresAt: ["meta", "0: never"], lastUsed: ["meta"] },
   settings: { sealed: ["sealed", "your synced settings, sealed to your account key: the server sees only the size", 1], version: ["meta"] },
+  shares: { blob_id: ["meta", "your item"], recipient: ["meta", "who it's shared with"], sealed: ["sealed", "the secret that opens that one box, sealed to their account key", 1], stale: ["meta", "changed since: your tab re-seals it"] },
+  teams: { name: ["meta", "team names are plaintext"], role: ["meta"], members: ["meta"] },
+  team_envelopes: { team: ["meta"], kid: ["meta", "team key number"], sealed: ["sealed", "that team key's private half, sealed to your account key", 1] },
   blobs: {
     id: ["meta"], source: ["meta"], bytes: ["meta", "size"],
     object_key: ["random", "random object name: no owner or filename in it"],
@@ -1939,7 +2691,7 @@ async function renderServerView() {
       h("td", { class: "f" }, kindDot(kind), " ", f),
       h("td", {}, cell("user", f, rows.user[f])),
       h("td", { class: "note" }, note || "")))))));
-  for (const [table, title] of [["account_keys", "account_keys"], ["credentials", "credentials"], ["devices", "devices"], ["ingest_tokens", "ingest_tokens"], ["settings", "settings"], ["blobs", `blobs`]]) {
+  for (const [table, title] of [["account_keys", "account_keys"], ["credentials", "credentials"], ["devices", "devices"], ["ingest_tokens", "ingest_tokens"], ["settings", "settings"], ["shares", "shares (yours, newest 5)"], ["teams", "teams"], ["team_envelopes", "team_envelopes (yours)"], ["blobs", `blobs`]]) {
     const list = rows[table] || [];
     const cols = Object.entries(FIELDS[table]);
     const extra = table === "blobs"
@@ -2010,6 +2762,13 @@ $("#form-token").addEventListener("submit", (e) => { e.preventDefault(); guard(e
 $("#btn-server-view").addEventListener("click", (e) => guard(e.target, renderServerView));
 $("#server-details").addEventListener("toggle", (e) => { if (e.target.open) guard(null, renderServerView); });
 
+$("#btn-link").addEventListener("click", (e) => guard(e.currentTarget, linkDialog));
+window.addEventListener("hashchange", () => { takeAccountLink(); linkFromPending(); });
+takeAccountLink();
+
+// Icon buttons in the page itself (data-icon); their aria-label is the name.
+for (const b of document.querySelectorAll("[data-icon]")) { b.prepend(icon(b.dataset.icon)); b.title ||= b.getAttribute("aria-label") || ""; }
+
 const drop = $("#drop");
 $("#file").addEventListener("change", (e) => guard(null, () => upload([...e.target.files].map((file) => ({ kind: "file", file })))));
 $("#btn-newdb").addEventListener("click", (e) => guard(e.target, newDatabase));
@@ -2017,6 +2776,7 @@ $("#btn-newcred").addEventListener("click", (e) => guard(e.target, () => {
   if (!state.priv) throw new Error("Unlock first to add a credential");
   return newCredential();
 }));
+$("#btn-newteam").addEventListener("click", (e) => guard(e.target, createTeam));
 $("#btn-newset").addEventListener("click", (e) => guard(e.target, () => {
   if (!state.priv) throw new Error("Unlock first to make a credential set");
   return newCredentialSet();
@@ -2040,7 +2800,10 @@ window.addEventListener("hashchange", () => { takeEnrollLink(); reviewEnrollment
 window.addEventListener("pagehide", () => { for (const id of state.pairs.keys()) fetch(`/api/pair/${id}/tab`, { method: "DELETE", keepalive: true }); });
 // Items can arrive from other devices (prfect upload): refresh the list when the
 // tab comes back into view, and now and then while it's visible.
-const refreshVault = () => { if (state.me && !document.hidden && !$("#blobs input.rename")) renderVault().catch(() => {}); };
+const refreshVault = () => {
+  if (!state.me || document.hidden || $("#vault-lists input.rename")) return;
+  loadTeams().then(renderTeams).then(renderVault).catch(() => {}); // membership and keys change from other accounts too
+};
 // (a background refresh never touches an open database: renderVault only redraws the list)
 window.addEventListener("focus", refreshVault);
 document.addEventListener("visibilitychange", refreshVault);

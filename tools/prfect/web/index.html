@@ -13,11 +13,11 @@
   <div class="tag">the passkey is the key</div>
   <a class="howlink" href="/how.html">How it works</a>
   <div id="who" hidden>
-    <span id="lock-pill" class="pill warn">locked</span>
-    <strong id="who-name"></strong>
-    <button id="btn-unlock" class="small">Unlock</button>
-    <button id="btn-lock" class="small ghost">Lock</button>
-    <button id="btn-signout" class="small ghost">Sign out</button>
+    <div class="who-stack"><strong id="who-name"></strong><span id="lock-pill" class="pill warn">locked</span></div>
+    <button id="btn-link" class="icon" data-icon="qr" aria-label="Your link: let someone link with you by QR code"></button>
+    <button id="btn-unlock" class="icon" data-icon="unlock" aria-label="Unlock with your passkey"></button>
+    <button id="btn-lock" class="icon" data-icon="lock" aria-label="Lock: forget the keys in this tab"></button>
+    <button id="btn-signout" class="icon" data-icon="signout" aria-label="Sign out"></button>
   </div>
 </header>
 
@@ -33,7 +33,8 @@
         <h2>New here</h2>
         <p class="sub">Creates a passkey, a master key, and an account keypair. You'll get one recovery code to keep somewhere safe.</p>
         <form id="form-create">
-          <input id="username" placeholder="username" autocomplete="username webauthn" required>
+          <input id="username" placeholder="pick a username" autocomplete="username webauthn" spellcheck="false" autocapitalize="none" required
+            pattern="[A-Za-z0-9][A-Za-z0-9._@+\-]{1,63}" title="2 to 64 letters, digits, and . _ - @ +, starting with a letter or digit">
           <button>Create with passkey</button>
         </form>
       </div>
@@ -53,7 +54,7 @@
       </div>
       <div class="card wide">
         <h2>How it works</h2>
-        <p class="sub"><span id="caps">Checking this browser…</span> · <a href="/how.html">Read the full explanation, with diagrams →</a></p>
+        <p class="sub"><span id="caps">Checking this browser…</span> · <a href="/how.html">Read the full explanation, with diagrams</a></p>
 <div class="flow">passkey ──PRF(salt)──▶ 32 secret bytes ──HKDF──▶ KEK ─┐
 recovery code ─────────────────────────────HKDF──▶ KEK ─┼─AES-KW─▶ <b>master key</b> (random, never leaves the client)
 SE / device key (next)  ───────────────────ECDH──▶ KEK ─┘                 │
@@ -69,14 +70,29 @@ upload CLI / browser ──seal(account PUBLIC key)──▶ server ◀── ac
   <section id="signed-in" hidden>
     <div class="grid two">
       <div class="card wide pair" id="pair-card" hidden></div>
-      <div class="card wide">
-        <h2>Vault</h2>
-        <p class="sub" id="blob-hint"></p>
-        <div id="drop">Drop files or folders to seal them, or choose <label>files<input id="file" type="file" multiple hidden></label> or <label>a folder<input id="folder" type="file" webkitdirectory hidden></label>. Only your public key is used.</div>
-        <label class="pq-choice mt6"><input type="checkbox" id="pq-upload"> Post-quantum (X-Wing) for these uploads</label>
-        <div class="row mt-4 mb12 wrap"><button id="btn-newdb" class="small ghost">+ New database</button><button id="btn-newcred" class="small ghost">+ New credential</button><button id="btn-newset" class="small ghost">+ Credential set</button><span class="muted">SQLite edited in your browser; API keys that <code>prfect run</code> uses without showing them, alone or in sets.</span></div>
-        <ul class="list" id="blobs"></ul>
+      <div class="card wide vault-card">
+        <div class="vault-head"><h2>Vault</h2><p class="sub" id="blob-hint"></p></div>
+        <div id="drop">
+          <span class="drop-text">Drop files or folders here to seal them, or choose <label>files<input id="file" type="file" multiple hidden></label> or <label>a folder<input id="folder" type="file" webkitdirectory hidden></label>.</span>
+          <label class="switch" id="pq-upload-switch" hidden><input type="checkbox" id="pq-upload" role="switch"><span class="track"></span>Post-quantum</label>
+        </div>
+        <div class="toolbar mb12">
+          <button id="btn-newcred" class="small" title="An API key that prfect run hands to a command without showing it">+ Credential</button>
+          <button id="btn-newset" class="small" title="Several credentials, approved together in one dialog">+ Credential set</button>
+          <button id="btn-newdb" class="small" title="A SQLite database you edit in this tab">+ Database</button>
+        </div>
+        <div id="vault-lists">
+          <ul class="list" id="blobs"></ul>
+          <div id="team-vaults"></div>
+          <section id="shared" hidden></section>
+        </div>
         <div id="preview" hidden></div>
+      </div>
+
+      <div class="card wide">
+        <div class="row"><h2>Teams</h2><button id="btn-newteam" class="small ghost push">+ New team</button></div>
+        <p class="sub">Each team has its own key, sealed to every member's account key, so the server never holds it. To give someone a single item, use <em>Share</em> on it instead.</p>
+        <div id="teams"></div>
       </div>
 
       <div class="card">
@@ -96,13 +112,17 @@ upload CLI / browser ──seal(account PUBLIC key)──▶ server ◀── ac
 
       <div class="card">
         <h2>Trusted devices</h2>
-        <p class="sub">Devices sign in with their own key (in the Secure Enclave when there is one) and can ask this tab to open files. To add a computer, run in its terminal:</p>
-        <ol class="cmds">
-          <li><span class="step">Install</span><code id="install-cmd"></code><button type="button" class="small ghost" data-copy="install-cmd">Copy</button></li>
-          <li><span class="step">Enroll</span><code id="login-cmd"></code><button type="button" class="small ghost" data-copy="login-cmd">Copy</button></li>
-        </ol>
-        <p class="muted mt6">The installer checks the release's checksum, build provenance and, on macOS, its Apple signature. <a href="/install">Read it first</a>.</p>
-        <ul class="list mt12" id="devices"></ul>
+        <p class="sub">Devices sign in with their own key (in the Secure Enclave when there is one) and can ask this tab to open files.</p>
+        <ul class="list" id="devices"></ul>
+        <details id="add-device" open>
+          <summary>Add a computer</summary>
+          <p class="muted">Run these in its terminal:</p>
+          <ol class="cmds mt6">
+            <li><span class="step">Install</span><code id="install-cmd"></code><button type="button" class="icon" data-icon="copy" data-copy="install-cmd" aria-label="Copy the install command"></button></li>
+            <li><span class="step">Enroll</span><code id="login-cmd"></code><button type="button" class="icon" data-icon="copy" data-copy="login-cmd" aria-label="Copy the enroll command"></button></li>
+          </ol>
+          <p class="muted mt6">The installer checks the release's checksum, build provenance and, on macOS, its Apple signature. <a href="/install">Read it first</a>.</p>
+        </details>
         <details>
           <summary>Automation tokens (upload only)</summary>
           <p class="sub">For scripts that can't enroll. A token can upload sealed files but never read them.</p>
@@ -119,13 +139,13 @@ upload CLI / browser ──seal(account PUBLIC key)──▶ server ◀── ac
             <pre id="token-cmd"></pre>
           </div>
         </details>
-        <div id="account-key" class="mt12"><p class="muted">Account key <code id="fp"></code>, pinned by every device.</p></div>
+        <div id="account-key" class="mt12"></div>
       </div>
 
-      <div class="card">
+      <div class="card wide">
         <h2>Post-quantum boxes</h2>
         <div id="pq-account"></div>
-        <p class="muted mt6"><a href="/how.html#pq">Why, and what it costs →</a></p>
+        <p class="muted mt6"><a href="/how.html#pq">Why, and what it costs</a></p>
       </div>
 
       <div class="card wide">

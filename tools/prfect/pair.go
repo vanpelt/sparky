@@ -291,6 +291,7 @@ type pairMsg struct {
 	IDs    []int64 `json:"ids,omitempty"`
 	TTL    int64   `json:"ttl,omitempty"`    // open, for credentials: seconds the run asks for (0: until its command exits)
 	Follow string  `json:"follow,omitempty"` // pin: this device's rotation hand-off key (follow.go)
+	From   string  `json:"from,omitempty"`   // key: where the item lives, "" for your own vault, else e.g. team “infra” (run.go: your own credentials win)
 }
 
 // tabLink is an approved, end-to-end encrypted channel to the open tab.
@@ -495,30 +496,39 @@ func (s *tabLink) open(id int64) (SealMeta, []byte, error) {
 // openFor is open for credentials: ttl is how long the run asks to use them,
 // for the tab to show (0: until the command exits).
 func (s *tabLink) openFor(id int64, ttl time.Duration) (SealMeta, []byte, error) {
+	meta, content, _, err := s.openFrom(id, ttl)
+	return meta, content, err
+}
+
+// openFrom is openFor, plus where the tab says the item lives: "" for your
+// own vault, else a team or the account that shared it.
+func (s *tabLink) openFrom(id int64, ttl time.Duration) (SealMeta, []byte, string, error) {
+	fail := func(err error) (SealMeta, []byte, string, error) { return SealMeta{}, nil, "", err }
 	if err := s.send(pairMsg{Type: "open", ID: id, TTL: int64(ttl / time.Second)}); err != nil {
-		return SealMeta{}, nil, err
+		return fail(err)
 	}
 	w, err := s.c.next(time.Now().Add(10 * time.Minute))
 	if err != nil {
-		return SealMeta{}, nil, err
+		return fail(err)
 	}
 	var reply pairMsg
 	if err := s.in.open(w, &reply); err != nil {
-		return SealMeta{}, nil, err
+		return fail(err)
 	}
 	switch {
 	case reply.Type == "bye":
-		return SealMeta{}, nil, errors.New("the browser ended the pairing")
+		return fail(errors.New("the browser ended the pairing"))
 	case reply.Type == "deny" && reply.ID == id:
-		return SealMeta{}, nil, errDenied{reply.Reason}
+		return fail(errDenied{reply.Reason})
 	case reply.Type != "key" || reply.ID != id:
-		return SealMeta{}, nil, fmt.Errorf("unexpected reply %q for #%d", reply.Type, reply.ID)
+		return fail(fmt.Errorf("unexpected reply %q for #%d", reply.Type, reply.ID))
 	}
 	ss, err := unb64u(reply.Secret)
 	if err != nil {
-		return SealMeta{}, nil, err
+		return fail(err)
 	}
-	return s.c.fetchAndOpen(id, reply.Suite, ss)
+	meta, content, err := s.c.fetchAndOpen(id, reply.Suite, ss)
+	return meta, content, reply.From, err
 }
 
 func parseIDs(args []string) []int64 {

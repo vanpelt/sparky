@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -112,6 +113,7 @@ func (s *Server) Routes() http.Handler {
 	s.rotationRoutes(mux)
 	s.settingsRoutes(mux)
 	s.runRoutes(mux)
+	s.teamRoutes(mux) // teams.go: team vaults and shared items
 	mux.HandleFunc("GET /install", serveInstall)
 	mux.HandleFunc("GET /install.sh", serveInstall)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
@@ -256,8 +258,12 @@ func (s *Server) registerBegin(w http.ResponseWriter, r *http.Request) {
 		c.user = signedIn
 	} else {
 		name := strings.TrimSpace(req.Username)
-		if name == "" || len(name) > 64 {
+		if name == "" {
 			fail(w, 400, "pick a username")
+			return
+		}
+		if !validUsername.MatchString(name) {
+			fail(w, 400, "a username is 2 to 64 letters, digits, and . _ - @ +, starting with a letter or digit")
 			return
 		}
 		if _, err := s.store.UserByName(name); err == nil {
@@ -459,7 +465,7 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request, u *User) {
 	tokens, _ := s.store.Tokens(u.ID)
 	devices, _ := s.store.Devices(u.ID)
 	resp := map[string]any{
-		"user": u.Name, "credentials": cs, "hasRecovery": u.RecoverySlot != nil,
+		"user": u.Name, "id": u.ID, "credentials": cs, "hasRecovery": u.RecoverySlot != nil,
 		"tokens": tokens, "devices": devices, "account": account(u),
 	}
 	if u.AccountPub != nil {
@@ -667,22 +673,40 @@ func (s *Server) pubkey(w http.ResponseWriter, r *http.Request) {
 // writeSuite is the suite of a box (or label) that u may store: one the
 // account has an ACTIVE key for. Retired keys only open old boxes. This also
 // refuses a client too old to know the account moved to a new suite.
-func writeSuite(u *User, first byte) (*BoxSuite, error) {
+func writeSuite(u *User, first byte) (*BoxSuite, error) { return writeSuiteIn(userSuites(u), first) }
+
+// writeSuiteIn is writeSuite for any keyring: suites are those it has an
+// active key for (an account's, or a team's: teams.go).
+func writeSuiteIn(suites []byte, first byte) (*BoxSuite, error) {
 	suite, err := suiteByID(first)
-	if err != nil || u.ActiveKey(first) == nil {
-		return nil, fmt.Errorf("not a sealed box for this account (want suite %s)", activeSuites(u))
+	if err != nil || !slices.Contains(suites, first) {
+		var want []string
+		for _, s := range suites {
+			want = append(want, strconv.Itoa(int(s)))
+		}
+		return nil, fmt.Errorf("not a sealed box for this vault (want suite %s)", strings.Join(want, " or "))
 	}
 	return suite, nil
 }
 
-func activeSuites(u *User) string {
-	var out []string
+// userSuites are the suites an account has an active key for.
+func userSuites(u *User) []byte {
+	var out []byte
 	for _, k := range u.Keys {
 		if k.Retired == nil {
-			out = append(out, strconv.Itoa(int(k.Suite)))
+			out = append(out, k.Suite)
 		}
 	}
-	return strings.Join(out, " or ")
+	return out
+}
+
+// itemSuites are the suites an item may be (re)sealed with: its team's
+// active keys for a team item, else its owner's.
+func (s *Server) itemSuites(u *User, a Access) []byte {
+	if a.TeamID != 0 {
+		return s.store.TeamSuites(a.TeamID)
+	}
+	return userSuites(u)
 }
 
 const maxBlob = 64 << 20
@@ -695,7 +719,11 @@ func (s *Server) uploadBlob(w http.ResponseWriter, r *http.Request) {
 		fail(w, 401, err.Error())
 		return
 	}
-	key, size, label, ok := s.storeBox(w, r, u, 0)
+	if u.AccountPub == nil {
+		fail(w, 409, "account has no key yet")
+		return
+	}
+	key, size, label, ok := s.storeBox(w, r, userSuites(u), 0)
 	if !ok {
 		return
 	}
@@ -708,11 +736,12 @@ func (s *Server) uploadBlob(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"id": id, "version": 1})
 }
 
-// storeBox checks a request body is a sealed box for u's account and streams
-// it into the BlobStore under a fresh random key. It writes the error itself.
-// want, if not 0, is the suite the box must have: a new version of an item
-// keeps its suite (see itemSuite).
-func (s *Server) storeBox(w http.ResponseWriter, r *http.Request, u *User, want byte) (key string, size int64, label []byte, ok bool) {
+// storeBox checks a request body is a sealed box for a vault whose active
+// keys are for suites (an account's, or a team's) and streams it into the
+// BlobStore under a fresh random key. It writes the error itself. want, if not
+// 0, is the suite the box must have: a new version of an item keeps its suite
+// (see itemSuite).
+func (s *Server) storeBox(w http.ResponseWriter, r *http.Request, suites []byte, want byte) (key string, size int64, label []byte, ok bool) {
 	size = r.ContentLength
 	switch {
 	case size < 0:
@@ -722,8 +751,8 @@ func (s *Server) storeBox(w http.ResponseWriter, r *http.Request, u *User, want 
 		fail(w, 413, "too large")
 		return
 	}
-	if u.AccountPub == nil {
-		fail(w, 409, "account has no key yet")
+	if len(suites) == 0 {
+		fail(w, 409, "this vault has no key yet")
 		return
 	}
 	// A box must be sealed to a suite the account has an active key for, and
@@ -734,7 +763,7 @@ func (s *Server) storeBox(w http.ResponseWriter, r *http.Request, u *User, want 
 		fail(w, 400, "empty box")
 		return
 	}
-	suite, err := writeSuite(u, first[0])
+	suite, err := writeSuiteIn(suites, first[0])
 	if err != nil {
 		fail(w, 400, err.Error())
 		return
@@ -747,7 +776,7 @@ func (s *Server) storeBox(w http.ResponseWriter, r *http.Request, u *User, want 
 		fail(w, 400, fmt.Sprintf("this item is sealed with suite %d: a new version must keep it (got suite %d)", want, suite.ID))
 		return
 	}
-	if label, err = parseLabel(u, r.Header.Get("X-Prfect-Label")); err != nil {
+	if label, err = parseLabel(suites, r.Header.Get("X-Prfect-Label")); err != nil {
 		fail(w, 400, err.Error())
 		return
 	}
@@ -772,6 +801,10 @@ func (s *Server) storeBox(w http.ResponseWriter, r *http.Request, u *User, want 
 // step leaves the previous version intact.
 func (s *Server) replaceBlob(w http.ResponseWriter, r *http.Request, u *User) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	a, ok := s.writable(w, u, id) // its owner or its team (teams.go); anyone else learns nothing more
+	if !ok {
+		return
+	}
 	match := strings.Trim(r.Header.Get("If-Match"), `"`)
 	expect := int64(-1)
 	if match != "*" {
@@ -782,16 +815,16 @@ func (s *Server) replaceBlob(w http.ResponseWriter, r *http.Request, u *User) {
 		}
 		expect = v
 	}
-	want, err := s.itemSuite(r, u.ID, id)
+	want, err := s.itemSuite(r, id)
 	if err != nil {
 		fail(w, 404, "not found")
 		return
 	}
-	key, size, label, ok := s.storeBox(w, r, u, want)
+	key, size, label, ok := s.storeBox(w, r, s.itemSuites(u, a), want)
 	if !ok {
 		return
 	}
-	oldKey, version, err := s.store.ReplaceBlob(u.ID, id, expect, key, size, label)
+	oldKey, version, err := s.store.ReplaceItem(id, expect, key, size, label)
 	if err != nil {
 		s.blobs.Delete(r.Context(), key)
 		if errors.Is(err, ErrConflict) {
@@ -810,18 +843,18 @@ func (s *Server) replaceBlob(w http.ResponseWriter, r *http.Request, u *User) {
 const maxLabel = 4 << 10
 
 // parseLabel checks an item's sealed label: base64url, small, and a box for
-// a suite the account has an active key for (the same rule as the item). The
+// a suite its vault has an active key for (the same rule as the item). The
 // server can't read it, only check its shape.
-func parseLabel(u *User, v string) ([]byte, error) {
+func parseLabel(suites []byte, v string) ([]byte, error) {
 	if v == "" {
 		return nil, nil
 	}
 	b, err := unb64u(v)
-	bad := errors.New("label must be a small sealed box for this account")
+	bad := errors.New("label must be a small sealed box for this vault")
 	if err != nil || len(b) == 0 || len(b) > maxLabel {
 		return nil, bad
 	}
-	if suite, err := writeSuite(u, b[0]); err != nil || len(b) < suite.MinBox() {
+	if suite, err := writeSuiteIn(suites, b[0]); err != nil || len(b) < suite.MinBox() {
 		return nil, bad
 	}
 	return b, nil
@@ -837,19 +870,23 @@ func (s *Server) relabelBlob(w http.ResponseWriter, r *http.Request, u *User) {
 		fail(w, 400, "bad request")
 		return
 	}
-	label, err := parseLabel(u, req.Label)
-	if err != nil || label == nil {
-		fail(w, 400, "label must be a small sealed box for this account")
+	a, ok := s.writable(w, u, id)
+	if !ok {
 		return
 	}
-	if want, err := s.itemSuite(r, u.ID, id); err != nil {
+	label, err := parseLabel(s.itemSuites(u, a), req.Label)
+	if err != nil || label == nil {
+		fail(w, 400, "label must be a small sealed box for this vault")
+		return
+	}
+	if want, err := s.itemSuite(r, id); err != nil {
 		fail(w, 404, "not found")
 		return
 	} else if label[0] != want {
 		fail(w, 400, "the label must be sealed with the same suite as its item")
 		return
 	}
-	if err := s.store.SetBlobLabel(u.ID, id, label); err != nil {
+	if err := s.store.SetItemLabel(id, label); err != nil {
 		fail(w, 404, "not found")
 		return
 	}
@@ -861,8 +898,8 @@ func (s *Server) relabelBlob(w http.ResponseWriter, r *http.Request, u *User) {
 // labels keep it, so a buggy or old client can't quietly move a
 // post-quantum item back to P-256, or the other way. Re-sealing an item
 // with another suite on purpose would need its own request.
-func (s *Server) itemSuite(r *http.Request, userID, id int64) (byte, error) {
-	key, _, err := s.store.BlobKey(userID, id)
+func (s *Server) itemSuite(r *http.Request, id int64) (byte, error) {
+	key, _, err := s.store.ItemKey(id)
 	if err != nil {
 		return 0, err
 	}
@@ -890,13 +927,35 @@ func (s *Server) listBlobs(w http.ResponseWriter, r *http.Request, u *User) {
 	writeJSON(w, 200, blobs)
 }
 
+// getBlob serves an item to anyone who may read it: its owner, its team, or
+// someone it's shared with (teams.go).
 func (s *Server) getBlob(w http.ResponseWriter, r *http.Request, u *User) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	s.serveBlob(w, r, u.ID, id)
+	if _, err := s.store.BlobAccess(u.ID, id); err != nil {
+		fail(w, 404, "not found")
+		return
+	}
+	s.serveBlob(w, r, id)
 }
 
-func (s *Server) serveBlob(w http.ResponseWriter, r *http.Request, userID, id int64) {
-	key, size, err := s.store.BlobKey(userID, id)
+// writable is the caller's access to an item they may write (replace or
+// relabel): its owner, or a member of its team. It writes the error itself.
+func (s *Server) writable(w http.ResponseWriter, u *User, id int64) (Access, bool) {
+	a, err := s.store.BlobAccess(u.ID, id)
+	if err != nil {
+		fail(w, 404, "not found")
+		return a, false
+	}
+	if !a.canWrite() {
+		fail(w, 403, "shared with you read-only")
+		return a, false
+	}
+	return a, true
+}
+
+// serveBlob streams an item's box. Callers check access first.
+func (s *Server) serveBlob(w http.ResponseWriter, r *http.Request, id int64) {
+	key, size, err := s.store.ItemKey(id)
 	if err != nil {
 		fail(w, 404, "not found")
 		return
@@ -910,7 +969,7 @@ func (s *Server) serveBlob(w http.ResponseWriter, r *http.Request, userID, id in
 	defer obj.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-	if v, err := s.store.BlobVersion(userID, id); err == nil {
+	if v, err := s.store.ItemVersion(id); err == nil {
 		w.Header().Set("X-Prfect-Version", strconv.FormatInt(v, 10)) // what to send back as If-Match
 	}
 	io.Copy(w, obj)
@@ -921,7 +980,16 @@ func (s *Server) serveBlob(w http.ResponseWriter, r *http.Request, userID, id in
 // row pointing at nothing.
 func (s *Server) deleteBlob(w http.ResponseWriter, r *http.Request, u *User) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	key, err := s.store.DeleteBlob(u.ID, id)
+	a, err := s.store.BlobAccess(u.ID, id)
+	if err != nil {
+		writeJSON(w, 200, map[string]bool{"ok": true}) // as before: deleting what isn't there is a no-op
+		return
+	}
+	if !a.canDelete(u.ID) {
+		fail(w, 403, "only its owner, whoever added it, or a team admin can delete it")
+		return
+	}
+	key, err := s.store.DeleteItem(id)
 	if err == nil {
 		if err := s.blobs.Delete(r.Context(), key); err != nil {
 			log.Printf("blob delete %s (orphaned): %v", key, err)

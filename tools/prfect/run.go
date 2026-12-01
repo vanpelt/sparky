@@ -71,6 +71,52 @@ type credential struct {
 	id          int64
 	name        string
 	placeholder string
+	from        string // "" for your own vault, else e.g. team “infra” (preferOwn)
+}
+
+// preferOwn drops a team's (or a share's) credential that one of your own
+// replaces: the same env variable, or the same header on the same host. A
+// team keeps one set for everyone, and you override a key in it with yours.
+// It returns what it dropped, each with what replaced it.
+func preferOwn(creds []*credential) (kept []*credential, dropped [][2]*credential) {
+	headerOf := func(c *credential) string {
+		n, _, _ := strings.Cut(c.Header, ":")
+		return strings.ToLower(strings.TrimSpace(n))
+	}
+	overlap := func(a, b *credential) bool {
+		for _, h := range a.Hosts {
+			if !strings.HasPrefix(h, "*.") && b.matches(h) {
+				return true
+			}
+			for _, g := range b.Hosts {
+				if g == h {
+					return true
+				}
+			}
+		}
+		for _, h := range b.Hosts {
+			if !strings.HasPrefix(h, "*.") && a.matches(h) {
+				return true
+			}
+		}
+		return false
+	}
+	replaces := func(own, other *credential) bool {
+		return (own.Env != "" && own.Env == other.Env) || (own.Header != "" && headerOf(own) == headerOf(other) && overlap(own, other))
+	}
+next:
+	for _, c := range creds {
+		if c.from != "" {
+			for _, own := range creds {
+				if own.from == "" && replaces(own, c) {
+					dropped = append(dropped, [2]*credential{c, own})
+					continue next
+				}
+			}
+		}
+		kept = append(kept, c)
+	}
+	return kept, dropped
 }
 
 var (
@@ -941,11 +987,13 @@ eval "$(prfect run --cred 12 --for 6h)"              # no command: print exports
 		var creds []*credential
 		seen := map[int64]bool{}
 		// The tab shows how long the run asks for: limit, or 0 for "until it exits".
+		from := map[int64]string{} // where the tab says each item lives
 		open := func(id int64) (SealMeta, []byte) {
-			meta, content, err := link.openFor(id, limit)
+			meta, content, f, err := link.openFrom(id, limit)
 			if err != nil {
 				fatal("#%d: %v", id, err)
 			}
+			from[id] = f
 			return meta, content
 		}
 		addCred := func(id int64, meta SealMeta, content []byte) {
@@ -957,6 +1005,7 @@ eval "$(prfect run --cred 12 --for 6h)"              # no command: print exports
 			if err != nil {
 				fatal("%v", err)
 			}
+			cr.from = from[id]
 			creds = append(creds, cr)
 		}
 		for _, id := range credIDs {
@@ -979,6 +1028,10 @@ eval "$(prfect run --cred 12 --for 6h)"              # no command: print exports
 		}
 		token, dev := link.c.token, link.dev
 		link.close() // the secrets are in memory; the tab is done
+		creds, dropped := preferOwn(creds)
+		for _, d := range dropped {
+			notef("%s %s from %s: your own %s replaces it", dimStyle.Render("skipping"), boldStyle.Render(d[0].name), d[0].from, boldStyle.Render(d[1].name))
+		}
 		var expires time.Time
 		if limit > 0 {
 			expires = time.Now().Add(limit)

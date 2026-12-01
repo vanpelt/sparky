@@ -58,6 +58,10 @@ Runs also show up in the vault under **Trusted devices**, under the device runni
 - **Opening a set** shows its members, and **Edit** re-seals it in place.
 - **Missing members:** if a member was deleted, the request is denied and says which member is missing.
 - **`--cred` repeats,** so sets and single credentials mix.
+- **Team sets.** A team vault has its own **+ Credential set**, built from that team's credentials, and any member can use or edit it (see [SHARING.md](SHARING.md)).
+- **A team set stays in its team.** The tab denies a team set that names a credential from anywhere else. Anyone holding the team's public key (any member, or the server) can seal a team set, so without this rule a set that looks harmless could ask for your own GitHub token.
+- **Your own sets can use your teams' credentials.** Only you can open your own set, so it may mix your credentials with your teams'.
+- **Yours win.** When one run gets both a team's credential and one of your own for the same env variable, or the same header on an overlapping host, `prfect run` drops the team's and says so: `skipping Deploy key from team “infra”: your own My deploy key replaces it`. So a team keeps one set for everyone, and you run it with `--cred <team set> --cred <yours>`, or a set of your own that includes it, to swap in your key. The tab tells the CLI where each credential lives when it hands it over.
 
 ## Containers (`--docker`)
 
