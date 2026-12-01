@@ -85,3 +85,30 @@ Manual `pnpm run deploy` keeps working; the workflow's `concurrency` group only 
 - **Why not Litestream?** It ships WAL frames to S3 every second. That's also asynchronous, so the window for losing data is about the same. It would also need R2 S3 credentials and Internet access inside the container. The database is a few hundred KB of metadata, so a whole-file snapshot per change costs about the same, and it goes through the binding. If the database grows into the tens of MB, or point-in-time restore matters, switch to Litestream with a bucket-scoped R2 token.
 - **Rollouts.** A new Worker version reaches the Durable Object within a minute or two of a deploy, so requests in that window still go to the old version. When the object restarts, the old container keeps running. The first request afterwards notices the outdated image (it logs both image names) and sends `SIGTERM`, so the server uploads its final snapshot. Only after it exits does the new container start and restore that snapshot, so the two never overlap. That request waits a few seconds.
 - **Why not Workers WebAssembly?** The pure-Go SQLite driver doesn't build for Wasm. The rest of the server (webauthn, HPKE, net/http) builds to about 15 MB, 4 MB gzipped. A port would run the Go code inside the Durable Object, with its built-in SQLite storage and the R2 binding. It's feasible, but it needs a JS↔Go bridge, a second storage backend, and streaming large items through JS under the 128 MB memory cap.
+
+## Web build transparency
+
+The production workflow stamps the vault footer with the source commit before
+building the container and checks every static web asset after deployment. A
+separate job publishes the manifest and its GitHub Actions provenance bundle in
+the [web build release](https://github.com/vanpelt/sparky/releases/tag/prfect-web-builds).
+Each asset name includes the full commit SHA. The workflow verifies and uploads the bundle
+first, publishes the manifest last, and never overwrites an existing asset. The
+release has room for 500 builds under GitHub’s 1,000-asset limit.
+
+The separate `prfect web monitor` workflow runs daily at 12:17 UTC and can also
+be dispatched manually. It takes the latest manifest from GitHub, verifies its
+attestation against the deployment workflow on main and the manifest's source
+commit, then hashes the production responses. Failures appear in GitHub Actions.
+The monitor needs no Cloudflare credentials and trusts GitHub and the deployment
+workflow as its source of release records. Start using it after the first
+successful deployment publishes a record. Use a new revert commit on main for
+rollbacks so each production change gets a new record.
+
+The footer is a build lookup link. The monitor checks what its own requests
+receive. A different response sent only to another browser can escape that
+check. Verification before passkey unlock would require a trusted client
+outside the page. The manifest covers the embedded web bundle, while API
+responses, HTTP headers, and the edge-served installer are outside its scope.
+Use the GitHub workflow for production releases so the label, proofs, and
+monitored deployment stay aligned.

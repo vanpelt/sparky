@@ -17,15 +17,22 @@ on:
       - "tools/prfect/**"
       - "!tools/prfect/**/*.md"
       - ".github/workflows/prfect-deploy.yml"
+      - ".github/workflows/actions.lock"
   pull_request:
     paths:
       - "tools/prfect/**"
       - "!tools/prfect/**/*.md"
       - ".github/workflows/prfect-deploy.yml"
+      - ".github/workflows/actions.lock"
   workflow_dispatch:
 
 permissions:
   contents: read
+
+# Keep deployment and release publication in order on main.
+concurrency:
+  group: prfect-deploy-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CF_SEND_TELEMETRY: "false"
@@ -95,9 +102,6 @@ jobs:
     environment:
       name: cloudflare
       url: https://prfect.cvp.sh
-    concurrency:
-      group: prfect-deploy
-      cancel-in-progress: false # never interrupt a deploy halfway
     defaults:
       run:
         working-directory: tools/prfect/cloud
@@ -124,21 +128,70 @@ jobs:
           node-version: 24
       - name: Install the Cloudflare tooling
         run: npx -y pnpm@10 install --frozen-lockfile
+      - name: Prepare the web build
+        run: python3 ../release/web-build.py prepare "$GITHUB_SHA" "$RUNNER_TEMP/prfect-web.json"
       - name: Deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: npx -y pnpm@10 run deploy
-      # A new version reaches the Durable Object within a minute or two; it
-      # then swaps in the new container (worker.ts). Wait until the site
-      # serves this commit's web files.
-      - name: Wait for the new build to serve
+      - name: Wait for the new web build to serve
+        timeout-minutes: 12
         run: |
-          want=$(sha256sum ../web/index.html | cut -d' ' -f1)
           for i in $(seq 1 36); do
-            got=$(curl -fsS "https://prfect.cvp.sh/?deploy=$GITHUB_SHA-$i" | sha256sum | cut -d' ' -f1) || got=
-            if [ "$got" = "$want" ]; then echo "live after ~$((i * 10))s"; exit 0; fi
+            if python3 ../release/web-build.py check "$GITHUB_SHA" "$RUNNER_TEMP/prfect-web.json"; then
+              exit 0
+            fi
             sleep 10
           done
-          echo "::error::prfect.cvp.sh still serves an older index.html after 6 minutes"
+          echo "::error::prfect.cvp.sh did not serve the expected web build"
           exit 1
+
+  publish-web:
+    needs: deploy
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Prepare the public web manifest
+        run: python3 tools/prfect/release/web-build.py prepare "$GITHUB_SHA" "$RUNNER_TEMP/prfect-web.json"
+      - id: attest
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: ${{ runner.temp }}/prfect-web.json
+      - name: Publish the release record
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          tag=prfect-web-builds
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --target "$GITHUB_SHA" --latest=false \
+              --title "prfect web builds" \
+              --notes "Web asset manifests and Sigstore provenance for prfect.cvp.sh deployments."
+          fi
+
+          name="prfect-web-$GITHUB_SHA"
+          manifest="$RUNNER_TEMP/$name.json"
+          bundle="$RUNNER_TEMP/$name.sigstore.json"
+          mv "$RUNNER_TEMP/prfect-web.json" "$manifest"
+          # Publish the manifest last so monitors only select complete records.
+          upload_bundle=false
+          if ! gh release download "$tag" --pattern "$name.sigstore.json" --output "$bundle"; then
+            cp "$BUNDLE" "$bundle"
+            upload_bundle=true
+          fi
+          gh attestation verify "$manifest" --bundle "$bundle" \
+            --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/prfect-deploy.yml" \
+            --source-ref refs/heads/main --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          if "$upload_bundle"; then gh release upload "$tag" "$bundle"; fi
+          if gh release download "$tag" --pattern "$name.json" --output "$RUNNER_TEMP/published.json"; then
+            cmp "$manifest" "$RUNNER_TEMP/published.json"
+          else
+            gh release upload "$tag" "$manifest"
+          fi
