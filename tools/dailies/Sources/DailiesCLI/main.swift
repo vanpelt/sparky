@@ -18,6 +18,7 @@ dailies-cli: catalogue camera footage on the Google Drive mount, make proxies, h
                                                from the proxies) and write selects.json for
                                                `resolve.py selects`; default length 15% of footage
   dailies-cli evict YYYY-MM-DD                 drop the day's originals from Drive's local cache
+  dailies-cli still YYYY-MM-DD NAME SEC OUT.jpg  a frame of a clip's proxy with the app's preview grade
 
 Drive mount: ~/Library/CloudStorage/GoogleDrive-*/My Drive (override with DAILIES_DRIVE).
 """
@@ -49,10 +50,6 @@ func dayArg() -> String {
     return d
 }
 
-func duration(_ s: Double) -> String {
-    s >= 60 ? String(format: "%.1f min", s / 60) : String(format: "%.0f s", s)
-}
-
 /// Scan just enough to know the day's clips, then group them.
 func loadShoot(_ day: String, gap: Double) async throws -> (Catalog, Shoot) {
     var catalog = Catalog.load()
@@ -64,11 +61,6 @@ func loadShoot(_ day: String, gap: Double) async throws -> (Catalog, Shoot) {
     return (catalog, Shoot(day: day, clips: clips, gap: gap * 60))
 }
 
-func pad(_ s: String, _ n: Int, right: Bool = false) -> String {
-    let fill = String(repeating: " ", count: max(0, n - s.count))
-    return right ? fill + s : s + fill
-}
-
 func printShoot(_ shoot: Shoot) {
     let all = shoot.clips
     let total = all.reduce(0.0) { $0 + $1.duration }
@@ -76,20 +68,20 @@ func printShoot(_ shoot: Shoot) {
     let proxies = all.filter(Shoot.hasProxy)
     let proxyBytes = proxies.reduce(Int64(0)) { $0 + DriveFile.size(Shoot.proxyPath($1)) }
     let cached = all.reduce(Int64(0)) { $0 + DriveFile.cached($1.path) }
-    print("\(shoot.day) · \(all.count) clips · \(duration(total)) · originals \(originals.human) · "
+    print("\(shoot.day) · \(all.count) clips · \(formatDuration(total)) · originals \(originals.human) · "
           + "proxies \(proxies.count)/\(all.count) (\(proxyBytes.human)) · originals cached locally \(cached.human)")
     print()
     for cam in Camera.allCases {
         let c = all.filter { $0.camera == cam }
         guard !c.isEmpty else { continue }
         let fmt = Set(c.map { "\($0.codec) \(String(format: "%.2f", $0.frameRate))p \($0.log ?? "no log")" }).sorted().joined(separator: ", ")
-        print("  " + pad(cam.label, 7) + pad("\(c.count) clips", 10) + pad(duration(c.reduce(0) { $0 + $1.duration }), 10)
+        print("  " + pad(cam.label, 7) + pad("\(c.count) clips", 10) + pad(formatDuration(c.reduce(0) { $0 + $1.duration }), 10)
               + pad(c.reduce(Int64(0)) { $0 + $1.size }.human, 10, right: true) + "   " + fmt)
     }
     for s in shoot.scenes {
         let off = Double(s.clips[0].utcOffset)
         let end = Clip.timeFormatter.string(from: s.end.addingTimeInterval(off))
-        print("\nScene \(s.index)  \(s.clips[0].localTime)–\(end)  (\(duration(s.end.timeIntervalSince(s.start))), \(s.clips.count) clips)")
+        print("\nScene \(s.index)  \(s.clips[0].localTime)–\(end)  (\(formatDuration(s.end.timeIntervalSince(s.start))), \(s.clips.count) clips)")
         for c in s.clips {
             let proxy = Shoot.hasProxy(c) ? "proxy ✓" : (c.cameraProxyPath != nil ? "proxy – (LRF)" : "proxy –")
             let cache = DriveFile.cached(c.path)
@@ -101,93 +93,25 @@ func printShoot(_ shoot: Shoot) {
     }
 }
 
-/// Make each missing proxy. iPhone: download the original, transcode, evict it. DJI: download the
-/// LRF, re-time it to the original's frame rate with the original's timecode, evict it. The next
-/// clip's download is requested while the current one is transcoded.
-func makeProxies(_ shoot: Shoot, only: Camera?, force: Bool) async throws {
-    func source(_ c: Clip) -> String? { c.camera == .iphone ? c.path : c.cameraProxyPath }
-    let todo = shoot.clips.filter { (only == nil || $0.camera == only) && (force || !Shoot.hasProxy($0)) }
-    if todo.isEmpty { print("all proxies already made"); return }
-    var downloaded: Int64 = 0, failures = 0
-    let t0 = Date()
-    for (k, c) in todo.enumerated() {
-        guard let src = source(c) else { print("  \(c.name): no camera proxy to work from, skipped"); continue }
-        let dst = URL(fileURLWithPath: Shoot.proxyPath(c))
-        let wasCached = DriveFile.isFullyCached(src)
-        let tDown = Date()
-        let before = DriveFile.cached(src)
-        try DriveFile.download(src)
-        let got = max(0, DriveFile.size(src) - before)
-        downloaded += got
-        let down = Date().timeIntervalSince(tDown)
-        if k + 1 < todo.count, let next = source(todo[k + 1]) { try? DriveFile.requestDownload(next) }
-        let tMake = Date()
-        do {
-            switch c.camera {
-            case .iphone:
-                try await Proxy.transcodeAppleLog(source: URL(fileURLWithPath: src), to: dst)
-            case .dji, .sony:
-                let tc = try await Timecode.read(AVURLAsset(url: URL(fileURLWithPath: c.path))) ?? Timecode.readMP4(c.path)
-                if tc == nil { print("    no timecode in \(c.name); Resolve may refuse the proxy") }
-                try await Proxy.retime(source: URL(fileURLWithPath: src), to: dst, frameRate: c.frameRate,
-                                       frames: c.frames, timecode: tc)
-            }
-            let p = try await Probe.media(dst)
-            let ok = p.frames == c.frames && abs(p.frameRate - c.frameRate) < 0.01
-            if !ok { failures += 1 }
-            print("  \(pad(c.name, 31)) \(pad(got > 0 ? "\(got.human) in \(String(format: "%.0f", down)) s" : "cached", 18))"
-                  + " proxy \(DriveFile.size(dst.path).human) in \(String(format: "%.1f", Date().timeIntervalSince(tMake))) s"
-                  + (ok ? "" : "  ✗ frames \(p.frames)/\(c.frames) at \(String(format: "%.2f", p.frameRate))"))
-        } catch {
-            failures += 1
-            print("  \(c.name): \(error)")
-        }
-        if !wasCached {
-            do { try DriveFile.evict(src) } catch { print("    \(error)") }
-        }
-    }
-    let secs = Date().timeIntervalSince(t0)
-    print("\(todo.count) proxies in \(String(format: "%.0f", secs)) s, downloaded \(downloaded.human)"
-          + (failures > 0 ? ", \(failures) failed" : ""))
-}
+let stdout = Reporter(log: { print($0) })
 
 func makeSelects(_ shoot: Shoot, preset: InterestWeights.Preset, query: String?, length: Double?,
                  reanalyze: Bool, verbose: Bool) async throws {
-    var encoder: CLIPEncoder?
-    do { encoder = try CLIPEncoder.shared() } catch { print("MobileCLIP not available, picking without it: \(error)") }
-    if query != nil && encoder == nil { fail("--query needs the MobileCLIP models") }
-    var analyses: [String: ClipAnalysis] = [:]
-    let t0 = Date()
-    for c in shoot.clips {
-        guard Shoot.hasProxy(c) else { print("  \(c.name): no proxy, skipped (run `dailies-cli proxy \(shoot.day)`)"); continue }
-        let proxy = URL(fileURLWithPath: Shoot.proxyPath(c))
-        let fresh = reanalyze || Analyzer.cached(proxy: proxy) == nil || (encoder != nil && !(Analyzer.cached(proxy: proxy)?.hasEmbeddings ?? false))
-        let a = try await Analyzer.analyze(c, proxy: proxy, encoder: encoder, useCache: !reanalyze)
-        if fresh { print("  analysed \(pad(c.name, 30)) \(pad(duration(c.duration), 8, right: true)) in \(String(format: "%.1f", a.timings.values.reduce(0, +))) s") }
-        analyses[c.id] = a
-    }
-    let footage = shoot.clips.filter { analyses[$0.id] != nil }.map(\.duration).reduce(0, +)
-    let target = length ?? min(300, max(30, (footage * 0.15).rounded()))
-    var selector = Selector(target: target, preset: preset, query: query)
+    let sel = try await Workflow.makeSelects(shoot, preset: preset, query: query, length: length,
+                                             reanalyze: reanalyze, reporter: stdout)
     if verbose {
         // Every clip's own suggestions, before the shoot-wide pick.
+        let weights = InterestWeights.preset(preset)
         for c in shoot.clips {
-            guard let a = analyses[c.id] else { continue }
-            let g = a.signals()
+            guard Shoot.hasProxy(c), let a = Analyzer.cached(proxy: URL(fileURLWithPath: Shoot.proxyPath(c))) else { continue }
             print("\(c.name):")
-            for s in selector.suggester.suggest(g, weights: selector.weights, duration: c.duration) {
+            for s in ShotSuggester().suggest(a.signals(), weights: weights, duration: c.duration) {
                 print(String(format: "    %6.1f–%6.1f s  %.3f  ", s.inTime, s.outTime, s.score) + s.summary
                       + "  " + s.contributions.sorted { abs($0.value) > abs($1.value) }.prefix(5)
                         .map { "\($0.key.rawValue) \(String(format: "%+.2f", $0.value))" }.joined(separator: " "))
             }
         }
     }
-    selector.suggester = ShotSuggester()
-    let sel = try selector.pick(shoot, analyses: analyses, encoder: encoder)
-    let url = Selects.url(shoot.day)
-    try sel.write(to: url)
-    print("\(sel.picks.count) picks, \(duration(sel.total)) of \(duration(sel.footage)) (asked for \(duration(target)))"
-          + (query.map { ", searching \"\($0)\"" } ?? "") + ", preset \(preset.rawValue), in \(String(format: "%.0f", Date().timeIntervalSince(t0))) s")
     var scene = 0
     for p in sel.picks {
         if p.scene != scene { scene = p.scene; print("Scene \(scene)") }
@@ -195,7 +119,7 @@ func makeSelects(_ shoot: Shoot, preset: InterestWeights.Preset, query: String?,
         print("  \(p.localTime)  \(pad(cam, 6)) \(pad(p.name, 30)) \(pad(String(format: "%.1f–%.1f s", p.inTime, p.outTime), 14)) "
               + "\(String(format: "%.2f", p.score))  \(p.summary)" + (p.alternates.isEmpty ? "" : "  (also: \(p.alternates.joined(separator: ", ")))"))
     }
-    print(url.path)
+    print(Selects.url(shoot.day).path)
 }
 
 let command = args.isEmpty ? "help" : args.removeFirst()
@@ -218,7 +142,7 @@ do {
         if cam != nil && only == nil { fail("--camera dji|iphone") }
         let gap = Double(option("--gap") ?? "5") ?? 5
         let (_, shoot) = try await loadShoot(dayArg(), gap: gap)
-        try await makeProxies(shoot, only: only, force: force)
+        _ = try await Workflow.makeProxies(shoot, only: only, force: force, reporter: stdout)
     case "manifest":
         let gap = Double(option("--gap") ?? "5") ?? 5
         let fps = option("--fps")
@@ -240,14 +164,14 @@ do {
         try await makeSelects(shoot, preset: preset, query: query, length: length, reanalyze: reanalyze, verbose: verbose)
     case "evict":
         let (_, shoot) = try await loadShoot(dayArg(), gap: 5)
-        var freed: Int64 = 0
-        for c in shoot.clips {
-            for path in [c.path, c.cameraProxyPath].compactMap({ $0 }) {
-                let before = DriveFile.cached(path)
-                do { try DriveFile.evict(path); freed += before - DriveFile.cached(path) } catch { print("  \(error)") }
-            }
-        }
-        print("freed \(freed.human)")
+        _ = Workflow.evict(shoot, reporter: stdout)
+    case "still":
+        let (_, shoot) = try await loadShoot(dayArg(), gap: 5)
+        guard args.count == 4, let t = Double(args[2]) else { fail("still YYYY-MM-DD NAME SEC OUT.jpg") }
+        guard let c = shoot.clips.first(where: { $0.name.hasPrefix(args[1]) }), Shoot.hasProxy(c) else { fail("no clip \(args[1]) with a proxy") }
+        let img = try await FrameGrab.graded(URL(fileURLWithPath: Shoot.proxyPath(c)), at: t, log: c.log, rotation: c.rotation, width: 960)
+        try FrameGrab.writeJPEG(img, to: URL(fileURLWithPath: args[3]))
+        print("\(c.name) at \(t) s (\(c.log ?? "not log")) → \(args[3])")
     default:
         print(usage)
     }

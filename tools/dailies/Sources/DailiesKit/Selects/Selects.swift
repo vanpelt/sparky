@@ -1,7 +1,7 @@
 import Foundation
 
 /// A shoot cut down to its best moments: what `resolve.py selects` builds a timeline from.
-public struct Selects: Codable {
+public struct Selects: Codable, Sendable {
     public var version = 1
     public var shoot: String
     public var project: String
@@ -15,7 +15,7 @@ public struct Selects: Codable {
     /// In shooting order.
     public var picks: [Pick]
 
-    public struct Pick: Codable {
+    public struct Pick: Codable, Sendable, Identifiable {
         public var id: String
         public var camera: String
         public var name: String
@@ -35,6 +35,29 @@ public struct Selects: Codable {
         public var summary: String
         /// Other cameras' candidates covering the same moment that lost to this one.
         public var alternates: [String]
+        /// Set in the app: kept in the file, left off the Resolve timeline.
+        public var dropped: Bool?
+
+        /// Unique within a shoot (a clip can give several picks).
+        public var key: String { "\(id)@\(inFrame)" }
+        public var duration: Double { outTime - inTime }
+        public var isDropped: Bool { dropped ?? false }
+
+        /// Move the in and out points (seconds into the clip), keeping the frames in step.
+        public mutating func trim(in t0: Double, out t1: Double, frames: Int) {
+            inTime = max(0, min(t0, t1 - 0.5))
+            outTime = min(Double(frames) / frameRate, max(t1, inTime + 0.5))
+            inFrame = Int((inTime * frameRate).rounded(.down))
+            outFrame = min(Int((outTime * frameRate).rounded(.up)), frames)
+        }
+    }
+
+    /// Seconds of the picks not dropped.
+    public var keptTotal: Double { picks.filter { !$0.isDropped }.map(\.duration).reduce(0, +) }
+
+    public static func load(_ day: String) -> Selects? {
+        guard let data = try? Data(contentsOf: url(day)) else { return nil }
+        return try? JSONDecoder().decode(Selects.self, from: data)
     }
 
     public func write(to url: URL) throws {
@@ -60,6 +83,8 @@ public struct Selector {
     public var duplicate: Float = 0.88
     /// Each earlier pick from the same clip multiplies a candidate's score by this.
     public var sameClip = 0.8
+    /// While searching, candidates scoring below this fraction of the best match are left out.
+    static let searchCutoff = 0.4
 
     /// Zero-shot prompts for "worth keeping" vs. "junk" in everyday flat footage.
     static let positive = [
@@ -128,6 +153,11 @@ public struct Selector {
                 if query != nil, (s.contributions[.query] ?? 0) < 0.05 { continue }
                 candidates.append(Candidate(clip: c, s: s, embedding: vectors[c.id].flatMap { a.meanEmbedding(s.inTime, s.outTime, $0) }))
             }
+        }
+
+        // A search keeps only real matches: within reach of the best one, however much time is left.
+        if query != nil, let best = candidates.map(\.s.score).max() {
+            candidates = candidates.filter { $0.s.score >= Self.searchCutoff * best }
         }
 
         // Best first, re-scoring the rest against what's been taken.

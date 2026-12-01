@@ -90,10 +90,12 @@ already exists.
 ```
 tools/dailies/
   Package.swift
-  Sources/DailiesKit/     catalog, probing, scenes, proxies, manifest
+  bundle.sh               builds Dailies.app
+  Sources/DailiesKit/     catalog, probing, scenes, proxies, manifest, preview grade,
+                          Workflow (the steps the app and CLI share)
   Sources/DailiesKit/Selects/  best-moment analysis, ported from tools/reframe
-  Sources/Dailies/        SwiftUI app (M2)
-  Sources/DailiesCLI/     dailies-cli: scan | shoot | proxy | manifest | selects | evict
+  Sources/DailiesApp/     the SwiftUI app (M2)
+  Sources/DailiesCLI/     dailies-cli: scan | shoot | proxy | manifest | selects | still | evict
 tools/resolve/resolve.py  + `import-shoot <manifest.json>`, `selects <selects.json>`
 ```
 
@@ -329,7 +331,8 @@ and cut it without the originals downloading.
 
 **Selects. Done 2026-11-30**, see Selects: `dailies-cli selects` and `resolve.py selects`.
 
-**M2 — the app.** Sidebar, camera lanes, proxy queue, *Send to Resolve*.
+**M2 — the app. Done 2026-11-30**, see App: sidebar, camera lanes, graded proxy playback,
+selects review, *Send to Resolve*.
 
 **M3 — Sony.** Add the a7 V adapter, using one of the existing `a7v/` shoots as the test case.
 
@@ -338,6 +341,45 @@ and align overlaps; Resolve multicam (`CreateMulticamClip` with audio sync) for 
 Needs a shoot where two cameras actually rolled together.
 
 **M5 — Drive API + Cloudflare.** Change feed, cloud iPhone proxies.
+
+## App (2026-11-30)
+
+`Dailies.app` (built by `bundle.sh`) is SwiftUI on DailiesKit. The steps that used to live in
+the CLI (`makeProxies`, `analyse`, `makeSelects`, `evict`) moved into `Workflow`, so the app
+and the CLI run the same code. `Workflow` reports through a `Reporter` (log lines and
+progress). The app talks to Resolve by running `uv run resolve.py`. That code stays in Python
+because Resolve's scripting is Python.
+
+- **Playback:** AVPlayer runs the local proxy (time and sound). Frames come out raw through
+  `AVPlayerItemVideoOutput` (BGRA, no colour conversion) into an MTKView. There, Core Image
+  applies a 33³ cube with colour management off. `Grade` builds the cube from the published
+  curves: Apple Log (β·log2(R+γ)+δ) in Rec.2020, and DJI D-Log in D-Gamut. It converts the
+  gamut to Rec.709, applies a filmic shoulder (Narkowicz's ACES fit, per channel) and encodes
+  for an sRGB display. Compared with Resolve's exported frames under the new tone-mapped
+  project settings, it matches closely and is a touch punchier. `FrameGrab` uses the same
+  grade for thumbnails and `dailies-cli still`.
+- **Scenes:** each scene's clips by wall-clock time, one lane per camera. Runs of clips
+  separated by more than 6 s are laid out linearly; the pauses between them are squeezed to a
+  fixed width and labelled with their length.
+- **Selects:** picks gain an optional `dropped` flag and can be trimmed (`Pick.trim` keeps
+  the frames in step); `resolve.py selects` skips dropped picks.
+- **Search fix, found while testing the app:** a search used to pad out to the target length
+  with weak matches (18 picks for "smokestacks", several with no stacks in them). Now a
+  search keeps only candidates scoring at least 40% of the best match, up to 5 min unless a
+  length is given. That gave 12 picks on 2026-11-29, and the stacks were in shot in every one
+  checked except one IMG_1050 moment.
+- **Checked by driving the app:**
+  - scan on launch;
+  - the sidebar's 10 days;
+  - the lanes for both scenes;
+  - click-to-play;
+  - a pick looping;
+  - drop and trim landing in `selects.json`;
+  - Find Selects (cached: 4 s);
+  - search;
+  - the "Resolve isn't open" prompt.
+- **Not checked:** *Send* against a running Resolve (it was closed), or *Make Proxies* from
+  the app. Both run the same code as the CLI.
 
 ## Colour output (2026-11-30)
 

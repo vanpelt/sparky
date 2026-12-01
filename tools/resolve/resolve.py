@@ -703,6 +703,8 @@ def cmd_selects(a) -> None:
     Dailies timeline in the shoot's project. Adds a timeline, never changes or removes one."""
     import DaVinciResolveScript as dvr  # noqa: E402
     sel = json.load(open(a.selects))
+    # Picks the Dailies app marked as dropped stay in the file but not on the timeline.
+    sel["picks"] = [p for p in sel["picks"] if not p.get("dropped")]
     resolve = dvr.scriptapp("Resolve")
     if not resolve:
         die("Resolve isn't answering (Studio, External scripting: Local).")

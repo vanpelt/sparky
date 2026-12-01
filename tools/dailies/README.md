@@ -10,8 +10,38 @@ measurements behind it.
 
 ## Use
 
-Needs macOS 27, Xcode, Google Drive for desktop (streaming) and DaVinci Resolve Studio with
+Needs macOS 27, Xcode, Google Drive for desktop (streaming), uv, and DaVinci Resolve Studio with
 external scripting set to Local.
+
+### The app
+
+```bash
+cd tools/dailies
+./bundle.sh          # builds .build/Dailies.app (and dailies-cli) and opens it
+```
+
+- **Sidebar:** every shoot day in the catalogue. Dailies scans Drive on launch (headers only;
+  ⌘R scans again).
+- **Player:** plays a clip's local proxy, never the original. It shows a preview grade: log →
+  Rec.709 with tone mapping, close to the Resolve project's look. ⌘G toggles it, Space plays
+  and pauses, ←/→ step a frame and ⇧←/→ a second.
+- **Scenes:** each scene's clips laid out in time, one lane per camera, with graded
+  filmstrips. Long pauses are squeezed and labelled. Green bars are picks. Click a clip to
+  play it from there.
+- **Selects:** finds the best moments, or searches for something ("smokestacks"), with a
+  preset and a length. Click a pick to watch it loop, trim its ends by ½ s, or drop it.
+  Edits are saved to `selects.json` straight away.
+- **Send Shoot to Resolve** writes the manifest and runs `resolve.py import-shoot`.
+- **Send Selects** also runs `resolve.py selects --show`. That adds a new `Selects <day>`
+  timeline of the kept picks and shows it in Resolve.
+- **Make Proxies** and **Free Local Copies** run the same steps as the CLI.
+
+Only one step runs at a time. Its progress and log are in the bar at the bottom. If Resolve
+has another project open, the bar asks before saving it and switching.
+`bundle.sh` records the `tools/` folder and the path to `uv` in the app's Info.plist so the
+app can run `resolve.py`.
+
+### The CLI
 
 ```bash
 cd tools/dailies
@@ -20,6 +50,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift build
 .build/debug/dailies-cli proxy 2026-11-29        # DJI: re-timed LRFs; iPhone: download, transcode, evict
 .build/debug/dailies-cli manifest 2026-11-29     # ~/Movies/Dailies/2026-11-29/manifest.json
 .build/debug/dailies-cli selects 2026-11-29      # best moments -> ~/Movies/Dailies/2026-11-29/selects.json
+.build/debug/dailies-cli still 2026-11-29 IMG_1048 21 out.jpg   # a proxy frame with the app's preview grade
 cd ../resolve
 uv run resolve.py import-shoot ~/Movies/Dailies/2026-11-29/manifest.json --switch
 uv run resolve.py selects ~/Movies/Dailies/2026-11-29/selects.json
@@ -36,7 +67,9 @@ MobileCLIP's sense of what's worth keeping), suggests 2.5–10 s moments per cli
 best across the shoot until the target length, skipping near-duplicates and keeping a moment
 two cameras caught only once. `resolve.py selects` adds them as a new timeline `Selects <day>`
 (numbered if one exists) with a marker per pick saying why, and leaves Resolve showing the
-timeline it had. MobileCLIP comes from Reframe's models (`reframe-cli models install`).
+timeline it had (`--show` switches to the new one). Picks dropped in the app are left out.
+A search (`--query`) keeps every moment that scores at least 40% of the best match, up to
+5 min, instead of padding out to a length. MobileCLIP comes from Reframe's models (`reframe-cli models install`).
 
 | Command | Does |
 |---|---|
@@ -45,6 +78,7 @@ timeline it had. MobileCLIP comes from Reframe's models (`reframe-cli models ins
 | `dailies-cli proxy D [--camera dji\|iphone] [--force]` | Make missing proxies into `~/Movies/Dailies/D/<camera>/`. |
 | `dailies-cli manifest D [--fps R]` | Write the manifest `import-shoot` reads. The timeline rate defaults to the main camera's (59.94 halves to 29.97). |
 | `dailies-cli selects D [--length SEC] [--preset blend\|people\|action\|scenery] [--query TEXT]` | Pick the shoot's best moments into `selects.json` (default length 15% of the footage). `--query` searches ("sunset over the river"); `--verbose` lists every clip's candidates; `--reanalyze` ignores the cache. |
+| `dailies-cli still D NAME SEC OUT.jpg` | A frame of a clip's proxy with the app's preview grade. |
 | `dailies-cli evict D` | Remove the day's originals and LRFs from Drive's local cache. Fails for files Resolve has open. |
 
 Camera folders (relative to My Drive) are `DJI Device/OsmoPocket4JP` and `IPhone ProRes`; the
