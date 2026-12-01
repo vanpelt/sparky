@@ -1,0 +1,47 @@
+name: prfect web monitor
+
+on:
+  schedule:
+    - cron: "17 12 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  attestations: read
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Match production against the latest signed web release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Re-read the independent release record on retry in case a deployment just switched over.
+          for attempt in 1 2 3; do
+            (
+              set -euo pipefail
+              tag=prfect-web-builds
+              release_id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq .id) || exit 1
+              record=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100" \
+                --jq '.[] | select(.state == "uploaded" and (.name | test("^prfect-web-[0-9a-f]{40}\\.json$"))) | [.created_at, .name] | @tsv' |
+                sort -r | sed -n '1p') || exit 1
+              manifest=${record#*$'\t'}
+              [[ "$manifest" =~ ^prfect-web-[0-9a-f]{40}\.json$ ]] || { echo "No published web build" >&2; exit 1; }
+              build=${manifest%.json}
+              commit=${build#prfect-web-}
+              directory=$(mktemp -d) || exit 1
+              gh release download "$tag" --pattern "$manifest" --pattern "$build.sigstore.json" --dir "$directory" || exit 1
+              gh attestation verify "$directory/$manifest" --bundle "$directory/$build.sigstore.json" \
+                --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/prfect-deploy.yml" \
+                --source-ref refs/heads/main --source-digest "$commit" --deny-self-hosted-runners || exit 1
+              python3 tools/prfect/release/web-build.py check "$commit" "$directory/$manifest"
+            ) && exit 0
+            if [[ "$attempt" != 3 ]]; then sleep 60; fi
+          done
+          echo "::error::prfect.cvp.sh did not match the published web build"
+          exit 1
