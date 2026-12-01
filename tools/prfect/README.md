@@ -77,6 +77,8 @@ go run . download 42 43        # writes the files to --dir (default .)
 - **Approval.** For each file, the tab decrypts the box locally and asks in a modal: **Deny**, **Allow once**, or **Allow & auto-approve for 15 min**. Auto-approving means later `prfect download` runs, including new ones, go through without a prompt until the window ends.
 - **What the CLI gets.** On Allow, the tab hands the CLI only that box's HPKE shared secret, and the server lets the pairing download that box once. The CLI runs the rest of the HPKE key schedule itself (`hpkeKeyNonce` in `pair.go`). The secret opens no other box, the private key never leaves the tab, and the plaintext never crosses the server.
 
+**Share an item, or keep a team vault.** **Share** on an item gives another prfect account that one item, read-only: your tab seals the item's HPKE secret to their account key. That's the secret `prfect download` already uses, so nothing is re-encrypted, and it opens that box and no other. A **team** has its own key pair, sealed to each member's account key by an admin's tab. Its items, credentials and credential sets included, are sealed to the team key, so every member's tab can open them. Removing someone rotates the team key, with a statement MAC'd by the old key's hand-off secret, which the server never sees. Whose key is whose is pinned in your synced settings: you compare fingerprints the first time you seal to someone, and a team key only changes through a rotation that checks out. See [SHARING.md](docs/SHARING.md).
+
 **Use an API key without handing it over (prototype).** `prfect run` gives a command a credential from the vault as a placeholder. A proxy on 127.0.0.1 swaps in the real secret, but only on HTTPS requests to the hosts the credential names. Make one with **+ New credential**. See [RUN.md](docs/RUN.md).
 
 ```sh
@@ -97,6 +99,7 @@ Design notes and runbooks live in [`docs/`](docs/):
 - [RUN.md](docs/RUN.md): `prfect run`, the credential proxy
 - [DATABASES.md](docs/DATABASES.md): the in-browser SQLite editor, and the sync design
 - [POST-QUANTUM.md](docs/POST-QUANTUM.md): the quantum risk, opt-in post-quantum items (X-Wing), and what's still planned
+- [SHARING.md](docs/SHARING.md): sharing one item with another account, team vaults, how team keys rotate, and pinning other people's keys
 - [ROTATION.md](docs/ROTATION.md): what rotates and when (PRF salt, account key, re-sealing, tokens, synced settings), how pinned devices follow a new key, the enrollment pin, and why the master key isn't rotated (with every place it could leak)
 - [DEVICE-KEYS.md](docs/DEVICE-KEYS.md): protecting device keys off the Secure Enclave (not built)
 - [SSH.md](docs/SSH.md): Secure Enclave SSH keys (not built)
@@ -111,6 +114,8 @@ Design notes and runbooks live in [`docs/`](docs/):
 | **Recovery auth** | `sha256(HKDF(code, "…/recovery-auth"))` lets the server check the code without learning the KEK | `users.recovery_auth` |
 | **Account keypair** | P-256 ECDH. P-256 rather than X25519 because it's the Secure Enclave's curve. | `account_keys`, the keyring: public key, and private key AES-GCM under the AMK. `users.account_pub` mirrors the default one. |
 | **Sealed box** | `suite (0x02) ‖ HPKE.Seal(accountPub, info="prfect/v2/box", meta ‖ content)`, RFC 9180 base mode, DHKEM(P-256, HKDF-SHA256) / HKDF-SHA256 / AES-256-GCM; filename and type are inside the ciphertext | `BlobStore` object at a random key; `blobs` row holds key + size |
+| **Share envelope** | an item's (and its label's) HPKE shared secret, sealed to the recipient's account key: opens that one box | `shares`, one row per item and recipient |
+| **Team keyring** | P-256 key pairs like an account's; each private key, with a hand-off secret, reaches each member in an envelope sealed to their account key | `team_keys` (public keys, rotation MACs), `team_envelopes` |
 | **Post-quantum box** (opt-in per item) | `suite (0x03) ‖ HPKE.Seal(x-wingPub, info="prfect/v3/box", …)`, X-Wing (ML-KEM-768 + X25519, KEM 0x647a) / HKDF-SHA256 / AES-256-GCM; about 1.05 KB bigger. Its private key is the 32-byte X-Wing seed, AES-GCM under the AMK | the same; the key is a second `account_keys` row |
 
 - **Signing in and unlocking are one ceremony.** The same `navigator.credentials.get()` authenticates to the server and evaluates the PRF. The PRF *results* are stripped before the response is posted (`webauthn.js`).
@@ -134,6 +139,7 @@ Design notes and runbooks live in [`docs/`](docs/):
 
 ## Files
 
+- `teams.go`: team vaults, shared items, and `BlobAccess`, the one check of who may read or write an item ([docs/SHARING.md](docs/SHARING.md)).
 - `server.go`: HTTP API and WebAuthn ceremonies (go-webauthn). `store.go`: SQLite metadata (modernc, pure Go). `blobstore.go`: directory and S3 (minio-go) blob stores. `seal.go`: the sealed-box format.
 - `web/crypto.js`: all key handling (WebCrypto, plus hpke-js for the box format). `web/webauthn.js`: ceremonies plus PRF. `web/app.js`: UI. `web/how.html`: the How it works page.
 - `cli.go`: the commands and their help (cobra, styled by fang); `ui.go`: terminal colors, dropped when output isn't a terminal or `NO_COLOR` is set. `main.go`: `serve`, `upload`, `selftest`. `update.go` + `install.sh`: the release check, `prfect upgrade`, and the installer served at `/install`. `folder.go` + `web/tar.js`: folders as .tar.gz, and item labels. `web/db.js`: the database editor's SQLite layer (`web/vendor/sqlite`, rebuilt with `sqlite-build/`).
@@ -160,6 +166,8 @@ go test ./...   # RFC 9180 vector (Go + hpke-js), Go ⇄ web/crypto.js interop, 
                 # both blob stores (S3 against an in-process gofakes3), HTTP upload/download/delete on S3,
                 # the keyring (migration, adding keys, upload rules, opening with a retired key in Go and crypto.js),
                 # post-quantum suite 3 (X-Wing vector + frozen box in Go and hpke-js, interop, key format, upload --pq)
+                # teams and shares: the API's access rules, share and team-key envelopes in crypto.js,
+                # opening a box by its secret (Go ⇄ browser), team rotation statements
 go build -o /tmp/prfect . && node e2e.mjs /tmp/prfect   # E2E_SHOTS=dir also saves the pairing prompt;
                                                         # E2E_PORT / E2E_CHROME_PORT move it off :8799 / :9333
 PRFECT_TOOLS_TEST=1 go test -run 'RealTools|InDocker' -v   # curl, python, node, gh and a container through prfect run's proxy (network)
@@ -187,6 +195,7 @@ PRFECT_TOOLS_TEST=1 go test -run 'RealTools|InDocker' -v   # curl, python, node,
   - a credential set approved in one dialog, the length picked there, and `--docker`'s env file
 - post-quantum items: enabling them, a PQ upload, database and download, and `upload --pq` as a device and with a token
 - remembering who to unlock as after signing out
+- a second account: sharing an item after comparing fingerprints, a rename re-sharing by itself, a team vault with a team credential set used by `prfect run` (and a forged set reaching a personal credential denied), removing and re-adding a member (a forged rotation refused, the real one followed), unsharing
 
 ## Known gaps (it's a prototype)
 
@@ -201,4 +210,4 @@ PRFECT_TOOLS_TEST=1 go test -run 'RealTools|InDocker' -v   # curl, python, node,
 - **Server state is minimal.** Sessions persist in SQLite, but ceremonies, pending enrollments, device tokens and pairings live in memory, so a restart only interrupts what's in flight. There's no rate limiting beyond a delay on failed recovery, no CSRF tokens beyond `SameSite=Strict`, and a stolen ingest token can still fill the vault with junk.
 - **Next steps:**
   - a Swift ingest agent whose Secure Enclave key (`SecureEnclave.P256.KeyAgreement`) gets its own slot
-  - per-object data keys, so items can be shared by wrapping a key to another account's public key
+  - `prfect upload --team`, and re-sealing a team's older items after someone leaves (see [SHARING.md](docs/SHARING.md))

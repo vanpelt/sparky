@@ -119,7 +119,7 @@ ok(!sv.includes("secret browser note") && !sv.includes("note.txt"), "server view
 console.log("3. decrypt both");
 await js(`location.reload()`);
 await waitFor(`document.querySelectorAll('#blobs li button.linkish').length===2`, "2 blobs");
-ok(await js(`document.querySelector('#lock-pill').textContent`) === "unlocked · device cache", "after reload: unlocked from non-extractable IndexedDB key");
+ok(await js(`document.querySelector('#lock-pill').textContent === "unlocked" && document.querySelector('#lock-pill').dataset.via === "cache"`), "after reload: unlocked from non-extractable IndexedDB key");
 ok((await js(`document.querySelector('#blobs').textContent`)).includes("note.txt") && (await js(`document.querySelector('#blobs').textContent`)).includes("e2e.mjs"), "vault lists decrypted titles, not just ids");
 await openItem("note.txt");
 await waitFor(`document.querySelector('#preview pre')?.textContent.includes('secret browser note')`, "decrypt browser note");
@@ -127,7 +127,7 @@ ok(true, "decrypted browser-sealed note");
 await openItem("e2e.mjs");
 await waitFor(`document.querySelector('#preview pre')?.textContent.includes('PRF-capable virtual authenticator')`, "decrypt ingested file");
 ok(true, "decrypted CLI-sealed file in the browser");
-await js(`document.querySelector('#blobs li button.x:not(.edit)').click()`);
+await js(`document.querySelector('#blobs li button.del').click()`);
 await sleep(400);
 ok(await js(`document.querySelectorAll('#blobs li button.linkish').length`) === 2, "a single click on × does not delete");
 
@@ -388,7 +388,7 @@ console.log("3c. folders: one sealed .tar.gz item with an editable title");
   await waitFor(`[...document.querySelectorAll('#blobs li')].some(l => l.textContent.includes('📁Project') && l.textContent.includes('3 files'))`, "browser folder upload", 10000);
   ok(true, "a folder chosen in the browser is sealed as one item");
   for (const t of ["Q4 plans", "Project"]) { // back to the two items the later steps expect
-    const del = `[...document.querySelectorAll('#blobs li')].find(l => l.querySelector('button.linkish')?.textContent === ${JSON.stringify(t)}).querySelector('button.x:not(.edit)')`;
+    const del = `[...document.querySelectorAll('#blobs li')].find(l => l.querySelector('button.linkish')?.textContent === ${JSON.stringify(t)}).querySelector('button.del')`;
     await js(`${del}.click()`); await js(`${del}.click()`);
     await waitFor(`![...document.querySelectorAll('#blobs li button.linkish')].some(b => b.textContent === ${JSON.stringify(t)})`, `delete ${t}`);
   }
@@ -471,7 +471,7 @@ console.log("3e. post-quantum boxes (suite 3, X-Wing): opt-in per item");
   const early = runCLI(["upload", "--server", ORIGIN, "--pq", pqf]);
   ok(early.code !== 0 && early.out.includes("enable post-quantum boxes in your vault first"), "upload --pq refuses before the account has a suite-3 key");
 
-  ok(await js(`!!document.querySelector('#btn-pq-enable')`), "account settings offer “Enable post-quantum boxes”");
+  ok(await js(`!!document.querySelector('#btn-pq-enable') && document.querySelector('#pq-upload-switch').hidden`), "account settings offer “Enable post-quantum boxes”, and no post-quantum switches show until then");
   await js(`document.querySelector('#btn-pq-enable').click()`);
   await waitFor(`!!document.querySelector('#pq-fp')`, "post-quantum enabled", 15000);
   const pqFp = await js(`document.querySelector('#pq-fp').textContent`);
@@ -494,7 +494,7 @@ console.log("3e. post-quantum boxes (suite 3, X-Wing): opt-in per item");
   ok((await js(`document.querySelector('#preview .pv-head').textContent`)).includes("post-quantum · X-Wing"), "opening it works, and its details name the suite");
   await js(`location.reload()`);
   await waitFor(`!!${rowOf("pq-note.txt")}`, "PQ item after reload");
-  ok(await js(`document.querySelector('#lock-pill').textContent`) === "unlocked · device cache", "after reload: unlocked from the device cache (X-Wing seed wrapped in IndexedDB)");
+  ok(await js(`document.querySelector('#lock-pill').dataset.via === "cache"`), "after reload: unlocked from the device cache (X-Wing seed wrapped in IndexedDB)");
   await openItem("pq-note.txt");
   await waitFor(`document.querySelector('#preview pre')?.textContent === 'a post-quantum note'`, "decrypt PQ note from the cache");
   ok(true, "the cached X-Wing key opens it after a reload");
@@ -502,8 +502,8 @@ console.log("3e. post-quantum boxes (suite 3, X-Wing): opt-in per item");
   // A post-quantum database stays suite 3 when saved.
   await js(`document.querySelector('#btn-newdb').click()`);
   await waitFor(`document.querySelector('#modal').open && !!document.querySelector('#modal input.pq-box')`, "new database modal with a PQ choice");
-  ok(await js(`!document.querySelector('#modal input.pq-box').checked`), "the post-quantum choice defaults to off");
-  await js(`document.querySelector('#modal input').value = 'PQ ledger'; document.querySelector('#modal input.pq-box').checked = true`);
+  ok(await js(`document.querySelector('#modal input.pq-box').checked`), "once enabled, the post-quantum switch defaults to on");
+  await js(`document.querySelector('#modal input').value = 'PQ ledger'`);
   await js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent === 'Create').click()`);
   await waitFor(`!!document.querySelector('#preview .dbwrap')`, "PQ database editor", 15000);
   await js(`(() => { const t = document.querySelector('textarea.sql'); t.value = "CREATE TABLE t (x TEXT); INSERT INTO t VALUES ('quantum-safe');"; t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true })); })()`);
@@ -549,7 +549,7 @@ console.log("3e. post-quantum boxes (suite 3, X-Wing): opt-in per item");
   // Back to the items the later steps expect.
   await js(`[...document.querySelectorAll('#preview .pv-head button')].find(b => b.textContent === 'Close')?.click()`);
   for (const t of ["pq-note.txt", "PQ ledger", "will.txt", "will (again)", "will (token)"]) {
-    const del = `${rowOf(t)}.querySelector('button.x:not(.edit)')`;
+    const del = `${rowOf(t)}.querySelector('button.del')`;
     await js(`${del}.click()`); await js(`${del}.click()`);
     await waitFor(`!${rowOf(t)}`, `delete ${t}`);
   }
@@ -675,7 +675,7 @@ console.log("9. rotation: PRF salt, account key, re-sealing, and devices and tok
   await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('every item you already have still opens')`, "rotate confirmation");
   await shot("rotate-confirm");
   await js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent === 'Rotate now').click()`);
-  await waitFor(`document.querySelector('#fp')?.textContent && document.querySelector('#fp').textContent !== ${JSON.stringify(fp0)}`, "new fingerprint", 10000);
+  await waitFor(`document.querySelector('#who-name')?.dataset.fp && document.querySelector('#who-name').dataset.fp !== ${JSON.stringify(fp0)}`, "new fingerprint", 10000);
   const m1 = await me();
   ok(m1.account.keys.length >= 2 && m1.account.keys.filter((k) => k.retired).length >= 1 && m1.rotations.at(-1).followers >= 2,
     `rotated: ${fp0} retired, ${m1.fingerprint} is the default, with a hand-off for ${m1.rotations.at(-1).followers} devices/tokens`);
@@ -741,7 +741,7 @@ console.log("9. rotation: PRF salt, account key, re-sealing, and devices and tok
   await js(`document.querySelector('#btn-rotate-key').click()`);
   await waitFor(`document.querySelector('#modal').open`, "second rotate confirmation");
   await js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent === 'Rotate now').click()`);
-  await waitFor(`document.querySelector('#fp')?.textContent !== ${JSON.stringify(fp1)}`, "second rotation", 10000);
+  await waitFor(`document.querySelector('#who-name')?.dataset.fp && document.querySelector('#who-name').dataset.fp !== ${JSON.stringify(fp1)}`, "second rotation", 10000);
   const upDev = run9(["upload", "--server", ORIGIN, "/etc/hosts"]);
   const upCode = await upDev.exited;
   ok(upCode === 0 && /re-pinned the new account key/.test(upDev.out) && /sealed hosts/.test(upDev.out),
@@ -793,7 +793,7 @@ console.log("9. rotation: PRF salt, account key, re-sealing, and devices and tok
   await waitFor(`document.querySelector('#auto-rotate').checked`, "rotation on");
   await relock();
   await waitFor(`document.querySelector('#rotate-notice')`, "notice");
-  await waitFor(`!document.querySelector('#rotate-notice') && document.querySelector('#fp')?.textContent !== ${JSON.stringify(fpA)}`, "rotation after the countdown", 30000);
+  await waitFor(`!document.querySelector('#rotate-notice') && document.querySelector('#who-name')?.dataset.fp && document.querySelector('#who-name').dataset.fp !== ${JSON.stringify(fpA)}`, "rotation after the countdown", 30000);
   ok(true, "left alone, the notice rotates the key when its countdown ends");
   await waitFor(`[...document.querySelectorAll('#trace li')].some(l => l.textContent.includes('Re-sealed your synced settings'))`, "settings re-sealed", 10000);
   ok(true, "the settings box was re-sealed to the new key");
@@ -810,7 +810,7 @@ console.log("9. rotation: PRF salt, account key, re-sealing, and devices and tok
   // Leaving the page drops the master key, and the back/forward cache brings the tab back without it.
   const signIns = async () => (await trace()).split("\n").filter((l) => l.includes("Signed in as")).length;
   await js(`window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })); window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))`);
-  await waitFor(`document.querySelector('#lock-pill').textContent === 'unlocked · device cache'`, "device-cache unlock after pagehide");
+  await waitFor(`document.querySelector('#lock-pill').dataset.via === 'cache'`, "device-cache unlock after pagehide");
   ok((await trace()).includes("dropped the master key from memory"), "pagehide drops the master key; the tab comes back as “unlocked · device cache”");
   await openItem("note.txt");
   await waitFor(`document.querySelector('#preview pre')?.textContent.includes('secret browser note')`, "item opens from the cache");
@@ -819,9 +819,278 @@ console.log("9. rotation: PRF salt, account key, re-sealing, and devices and tok
   await js(`document.querySelector('#btn-rotate-key').click()`);
   await waitFor(`document.querySelector('#modal').open`, "rotate confirmation");
   await js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent === 'Rotate now').click()`);
-  await waitFor(`document.querySelector('#fp')?.textContent !== ${JSON.stringify(fpB)}`, "rotation after pagehide", 15000);
+  await waitFor(`document.querySelector('#who-name')?.dataset.fp && document.querySelector('#who-name').dataset.fp !== ${JSON.stringify(fpB)}`, "rotation after pagehide", 15000);
   ok((await signIns()) === n0 + 1, "rotating then asked for the passkey first (the master key was gone), instead of failing");
   await cdp("WebAuthn.removeVirtualAuthenticator", { authenticatorId: third.authenticatorId });
+}
+
+console.log("10. a second account: sharing one item, and a team vault");
+{
+  // Bob gets his own browser context (separate cookies, IndexedDB and localStorage) and his own passkey.
+  const connect = async (url) => {
+    const sock = new WebSocket(url);
+    await new Promise((r) => (sock.onopen = r));
+    let n = 0;
+    const waiting = new Map();
+    sock.onmessage = (m) => {
+      const msg = JSON.parse(m.data);
+      if (msg.id && waiting.has(msg.id)) { waiting.get(msg.id)(msg); waiting.delete(msg.id); }
+      if (msg.method === "Runtime.exceptionThrown") console.log("BOB PAGE EXCEPTION", JSON.stringify(msg.params.exceptionDetails).slice(0, 400));
+    };
+    const call = (method, params = {}) => new Promise((res, rej) => {
+      const i = ++n; waiting.set(i, (m) => (m.error ? rej(new Error(method + ": " + m.error.message)) : res(m.result)));
+      sock.send(JSON.stringify({ id: i, method, params }));
+    });
+    return { call, close: () => sock.close() };
+  };
+  const browser = await connect((await (await fetch(`http://localhost:${CDP}/json/version`)).json()).webSocketDebuggerUrl);
+  const { browserContextId } = await browser.call("Target.createBrowserContext");
+  const { targetId } = await browser.call("Target.createTarget", { url: "about:blank", browserContextId });
+  const bob = await connect(`ws://localhost:${CDP}/devtools/page/${targetId}`);
+  const bjs = async (expr) => {
+    const r = await bob.call("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
+    if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails).slice(0, 300));
+    return r.result.value;
+  };
+  const bwait = async (expr, what, ms = 8000) => {
+    for (let t = 0; t < ms; t += 100) { if (await bjs(expr).catch(() => false)) return; await sleep(100); }
+    const tail = await bjs(`[...document.querySelectorAll('#trace li')].slice(0, 6).map(l=>l.textContent).join(' | ')`).catch(() => "?");
+    throw new Error(`bob: timeout waiting for ${what}; toast=${await bjs(`document.querySelector('#toast').textContent`).catch(() => "?")}; recent trace: ${tail}`);
+  };
+  await bob.call("Runtime.enable");
+  await bob.call("WebAuthn.enable");
+  await bob.call("WebAuthn.addVirtualAuthenticator", { options: {
+    protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true,
+    hasUserVerification: true, isUserVerified: true, hasPrf: true, automaticPresenceSimulation: true,
+  } });
+  await bob.call("Page.enable");
+  await bob.call("Page.navigate", { url: ORIGIN });
+  await bwait(`!document.querySelector('#signed-out').hidden`, "bob's signed-out view");
+  await bjs(`document.querySelector('#username').value='bob'; document.querySelector('#form-create button').click()`);
+  await bwait(`document.querySelector('#recovery-dialog').open`, "bob's recovery dialog");
+  await bjs(`document.querySelector('#rc-ack').click(); document.querySelector('#rc-done').click()`);
+  await bwait(`document.querySelector('#lock-pill').textContent==='unlocked'`, "bob unlocked");
+  const bobFp = await bjs(`fetch('/api/me').then(r => r.json()).then(m => m.fingerprint)`);
+  ok(/^[0-9a-f]{20}$/.test(bobFp), `bob has an account (key ${bobFp})`);
+  const bobReload = async (what, expr) => { await bjs(`location.reload()`); await bwait(expr, what, 12000); };
+  const modalClick = (label) => js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent === ${JSON.stringify(label)}).click()`);
+  const alicePage = async () => { await js(`location.reload()`); await waitFor(`document.querySelector('#lock-pill').textContent.startsWith('unlocked') && document.querySelectorAll('#blobs li button.linkish').length > 0`, "alice's vault", 12000); };
+  await alicePage();
+
+  // Share note.txt: the first time, Alice checks Bob's fingerprint.
+  await js(`[...document.querySelectorAll('#blobs li')].find(li => li.textContent.includes('note.txt')).querySelector('button.share').click()`);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('Share “note.txt”')`, "share dialog");
+  await shot("share-dialog", "#modal");
+  await js(`document.querySelector('#modal input').value = 'bob'`);
+  await modalClick("Share");
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes("Check bob's key")`, "first-use key check");
+  const shown = (await js(`document.querySelector('#modal .fp code').textContent`)).replace(/ /g, "");
+  ok(shown === bobFp, "sharing with someone new shows their key's fingerprint to compare, and it is the one Bob's vault shows");
+  await shot("share-pin", "#modal");
+  await modalClick("It matches");
+  await waitFor(`[...document.querySelectorAll('#blobs li')].find(li => li.textContent.includes('note.txt'))?.textContent.includes('shared with 1')`, "shared with 1");
+  ok((await trace()).includes("Pinned bob's account key"), "Alice pinned Bob's key in her synced settings");
+
+  await bobReload("shared item", `document.querySelector('#shared li button.linkish')?.textContent === 'note.txt'`);
+  ok(true, "Bob's vault lists the shared item with its title, opened with the label's secret");
+  await bjs(`document.querySelector('#shared li button.linkish').click()`);
+  await bwait(`document.querySelector('#preview pre')?.textContent.includes('secret browser note')`, "bob opens the shared note");
+  ok((await bjs(`document.querySelector('#shared').textContent`)).includes("shared by alice") && !(await bjs(`!!document.querySelector('#shared button.edit, #shared button.share')`)),
+    "Bob decrypts it in his tab, read only (no rename, no re-share)");
+  const bobPut = await bjs(`fetch('/api/blobs/' + document.querySelector('#shared .id').textContent.slice(1), { method: 'PUT', headers: { 'If-Match': '*' }, body: new Uint8Array(200) }).then(r => r.status)`);
+  ok(bobPut === 403, "the server refuses Bob a new version of it");
+  const bobOwn = await bjs(`fetch('/api/blobs').then(r => r.json()).then(l => l.length)`);
+  ok(bobOwn === 0, "and it isn't in Bob's own item list");
+
+  // A rename changes the label's secret: Alice's tab re-seals the share by itself.
+  await js(`[...document.querySelectorAll('#blobs li')].find(li => li.textContent.includes('note.txt')).querySelector('button.edit').click()`);
+  await js(`(() => { const i = document.querySelector('#blobs input.rename'); i.value = 'meeting notes.txt'; i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); })()`);
+  await waitFor(`[...document.querySelectorAll('#trace li')].some(l => l.textContent.includes('re-sealed its new secret for 1 account'))`, "re-share after rename", 10000);
+  ok(true, "renaming a shared item makes its share stale, and Alice's tab re-seals it without asking (Bob's key is pinned)");
+  await bobReload("renamed share", `document.querySelector('#shared li button.linkish')?.textContent === 'meeting notes.txt'`);
+  ok(true, "Bob sees the new title");
+
+  // Unsharing: the server stops serving it to Bob.
+  const noteId = await js(`[...document.querySelectorAll('#blobs li')].find(li => li.textContent.includes('meeting notes')).querySelector('.id').textContent.slice(1)`);
+
+  // A team vault.
+  await js(`document.querySelector('#btn-newteam').click()`);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('New team')`, "new team form");
+  await js(`document.querySelector('#modal input').value = 'infra'`);
+  await modalClick("Create team");
+  await waitFor(`document.querySelector('#teams').textContent.includes('infra') && document.querySelector('#team-vaults').textContent.includes('infra')`, "team made");
+  ok((await trace()).includes("Pinned team “infra”'s key"), "Alice made team “infra”: its key sealed to her, and pinned");
+  await js(`[...document.querySelectorAll('#teams .team button')].find(b => b.classList.contains('add-member')).click()`);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('Add someone')`, "add member form");
+  await js(`document.querySelector('#modal input').value = 'bob'`);
+  await modalClick("Add");
+  await waitFor(`document.querySelector('#teams').textContent.includes('bob')`, "bob in the team");
+  ok(!(await js(`document.querySelector('#modal').open`)), "adding Bob asked nothing more: his key was already pinned");
+  await shot("teams", "#teams");
+
+  await bobReload("bob sees the team", `document.querySelector('#team-vaults')?.textContent.includes('infra')`);
+  const bobTeamTrace = await bjs(`[...document.querySelectorAll('#trace li')].map(l => l.textContent).join('\\n')`);
+  ok(bobTeamTrace.includes("Pinned team “infra”'s key"), "Bob's tab opened his envelope for the team key and pinned it");
+  await bjs(`(() => { const i = document.querySelector('#team-vaults input[type=file]'); const dt = new DataTransfer();
+    dt.items.add(new File(['for the whole team'], 'runbook.md', { type: 'text/plain' })); i.files = dt.files; i.dispatchEvent(new Event('change')); })()`);
+  await bwait(`document.querySelector('#team-vaults li button.linkish')?.textContent === 'runbook.md'`, "bob's team upload");
+  ok(true, "Bob added runbook.md to the team vault, sealed to the team key");
+
+  await alicePage();
+  await waitFor(`document.querySelector('#team-vaults li button.linkish')?.textContent === 'runbook.md'`, "alice sees runbook");
+  ok((await js(`document.querySelector('#team-vaults').textContent`)).includes("added by bob"), "Alice sees it, added by bob");
+  await js(`document.querySelector('#team-vaults li button.linkish').click()`);
+  await waitFor(`document.querySelector('#preview pre')?.textContent.includes('for the whole team')`, "alice opens the team item");
+  ok((await trace()).includes("with team “infra”'s key"), "and opens it with the team key");
+  ok(!(await js(`document.querySelector('#blobs').textContent`)).includes("runbook"), "team items stay out of Alice's own list");
+  await shot("team-vault", "#team-vaults");
+
+  // A team credential set: only the team's credentials, and prfect run uses it through Alice's tab.
+  const teamBtn = (label) => js(`[...document.querySelectorAll('#team-vaults button')].find(b => b.textContent === ${JSON.stringify(label)}).click()`);
+  await teamBtn("+ Credential");
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('New credential for “infra”')`, "team credential form");
+  await js(`(() => { const ins = [...document.querySelectorAll('#modal input')]; ["Deploy key", "dk_TEAMSECRET_123", "deploy.example.com", "DEPLOY_KEY", ""].forEach((v, i) => { ins[i].value = v; }); })()`);
+  await modalClick("Seal credential");
+  await waitFor(`[...document.querySelectorAll('#team-vaults button.linkish')].some(b => b.textContent === 'Deploy key')`, "team credential");
+  await teamBtn("+ Credential set");
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('New credential set for “infra”')`, "team set form");
+  ok((await js(`[...document.querySelectorAll('#modal ul.checks li')].map(l => l.textContent).join('|')`)).match(/Deploy key/) && await js(`document.querySelectorAll('#modal ul.checks input').length`) === 1,
+    "a team set's form offers only the team's credentials, not Alice's own");
+  await js(`(() => { document.querySelector('#modal input').value = 'Team deploy'; document.querySelectorAll('#modal ul.checks input').forEach(b => { b.checked = true; }); })()`);
+  await modalClick("Seal set");
+  await waitFor(`[...document.querySelectorAll('#team-vaults li')].some(l => l.textContent.includes('Team deploy') && l.textContent.includes('1 credential'))`, "team set");
+  const teamSetId = await js(`[...document.querySelectorAll('#team-vaults li')].find(l => l.textContent.includes('Team deploy')).querySelector('.id').textContent.slice(1)`);
+  ok(true, `credential set #${teamSetId} in team “infra”`);
+  const cliEnv = { ...process.env, HOME: join(tmp, "home"), PRFECT_KEYSTORE: "file" }; // the device paired with Alice in step 2
+  const runCli = async (args, allow) => {
+    const p = spawn(BIN, args, { env: cliEnv });
+    let out = "", err = "";
+    p.stdout.on("data", (d) => (out += d));
+    p.stderr.on("data", (d) => (err += d));
+    const done = new Promise((r) => p.on("exit", r));
+    let dialog = "";
+    for (let i = 0; i < 150 && p.exitCode === null; i++) {
+      if (allow && await js(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes(${JSON.stringify(allow)})`)) {
+        dialog += await js(`document.querySelector('#modal').textContent`);
+        await js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent.startsWith('Allow once')).click()`);
+      }
+      await sleep(100);
+    }
+    if (p.exitCode === null) p.kill();
+    return { code: await done, out, err, dialog };
+  };
+  await js(`Object.keys(localStorage).filter(k => k.startsWith('prfect.trust.')).forEach(k => localStorage.removeItem(k))`);
+  const tr = await runCli(["run", "--server", ORIGIN, "--browser=false", "--cred", teamSetId, "--", "sh", "-c", 'printf "%s\\n" "$DEPLOY_KEY"'], "deploy.example.com");
+  ok(tr.code === 0 && tr.out.includes("placeholder") && !tr.out.includes("TEAMSECRET"), `prfect run --cred <team set> works: one approval, the placeholder arrives (${tr.err.trim().split("\n").pop()})`);
+  ok(tr.dialog.includes("Deploy key") && !tr.out.includes("TEAMSECRET"), "the dialog lists the team credential; the command never sees the secret");
+  // Alice overrides the team's deploy key with her own: same env variable, so prfect run uses hers.
+  await js(`document.querySelector('#btn-newcred').click()`);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('New credential')`, "own credential form");
+  await js(`(() => { const ins = [...document.querySelectorAll('#modal input')]; ["My deploy key", "dk_ALICESECRET_9", "deploy.example.com", "DEPLOY_KEY", ""].forEach((v, i) => { ins[i].value = v; }); })()`);
+  await modalClick("Seal credential");
+  await waitFor(`[...document.querySelectorAll('#blobs button.linkish')].some(b => b.textContent === 'My deploy key')`, "own deploy key");
+  const myDeploy = await js(`[...document.querySelectorAll('#blobs li')].find(l => l.textContent.includes('My deploy key')).querySelector('.id').textContent.slice(1)`);
+  await js(`document.querySelector('#btn-newset').click()`);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal ul.checks')`, "own set form");
+  ok((await js(`document.querySelector('#modal ul.checks').textContent`)).includes("Deploy key #" ) && (await js(`document.querySelector('#modal ul.checks').textContent`)).includes("team infra"),
+    "Alice's own set form also offers her teams' credentials, marked with the team");
+  await js(`document.querySelector('#modal').dismiss()`);
+  await js(`Object.keys(localStorage).filter(k => k.startsWith('prfect.trust.')).forEach(k => localStorage.removeItem(k))`);
+  const ov = await runCli(["run", "--server", ORIGIN, "--browser=false", "--cred", teamSetId, "--cred", myDeploy, "--", "sh", "-c", 'printf "%s\\n" "$DEPLOY_KEY"'], "deploy.example.com");
+  ok(ov.code === 0 && /skipping\s+Deploy key from team “infra”: your own\s+My deploy key replaces it/.test(ov.err.replace(/\x1b\[[0-9;]*m/g, "")),
+    `with the team set and her own key, prfect run uses hers and says so (${ov.err.replace(/\x1b\[[0-9;]*m/g, "").split("\n").find((l) => l.includes("skipping"))?.trim()})`);
+  // Anyone holding the team's public key (any member, or the server) can seal a team set. One that
+  // names Alice's own credential is refused: a set only reaches its own vault.
+  const ownCred = await js(`[...document.querySelectorAll('#blobs li')].find(l => l.querySelector('.icon')?.textContent === '🔑')?.querySelector('.id').textContent.slice(1)`);
+  if (ownCred) {
+    const forged = await js(`(async () => {
+      const C = await import('/crypto.js');
+      const t = (await (await fetch('/api/teams')).json()).find(t => t.name === 'infra');
+      const pub = C.b64u.decode(t.keys.find(k => !k.retired).pub);
+      const content = new TextEncoder().encode(JSON.stringify({ v: 1, members: [${ownCred}] }));
+      const box = await C.seal(pub, { name: 'Looks harmless', type: 'application/vnd.prfect.credential-set+json', size: content.length, kind: 'credential-set' }, content, 2);
+      const label = await C.sealLabel(pub, { title: 'Looks harmless', kind: 'credential-set', files: 1 }, 2);
+      const r = await fetch('/api/teams/' + t.id + '/blobs', { method: 'POST', body: box, headers: { 'Content-Type': 'application/octet-stream', 'X-Prfect-Label': C.b64u.encode(label) } });
+      return (await r.json()).id;
+    })()`);
+    await js(`Object.keys(localStorage).filter(k => k.startsWith('prfect.trust.')).forEach(k => localStorage.removeItem(k))`);
+    const fr = await runCli(["run", "--server", ORIGIN, "--browser=false", "--cred", String(forged), "--", "true"], null);
+    ok(fr.code !== 0 && /same vault/.test(fr.err + (await trace())), "a team set naming Alice's own credential is denied: a set only reaches credentials in its own vault");
+    await js(`fetch('/api/blobs/${forged}', { method: 'DELETE' })`);
+  }
+
+  // Removing Bob rotates the team key; adding him back gives him both keys, and he follows the rotation.
+  await js(`[...document.querySelectorAll('#teams .team li')].find(li => li.textContent.includes('bob')).querySelector('button.del').click()`);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('Remove bob')`, "remove confirm");
+  await modalClick("Remove bob");
+  await waitFor(`!document.querySelector('#teams').textContent.includes('bob')`, "bob removed");
+  ok((await trace()).includes("New key 2 for “infra”"), "removing Bob gave the team key 2, sealed to Alice only, vouched for by key 1");
+  const teamItem = await js(`document.querySelector('#team-vaults .id').textContent.slice(1)`);
+  ok(await bjs(`fetch('/api/blobs/${teamItem}').then(r => r.status)`) === 404, "the server stops serving Bob the team's items");
+  await js(`[...document.querySelectorAll('#teams .team button')].find(b => b.classList.contains('add-member')).click()`);
+  await waitFor(`document.querySelector('#modal').open`, "add form");
+  await js(`document.querySelector('#modal input').value = 'bob'`);
+  await modalClick("Add");
+  await waitFor(`document.querySelector('#teams').textContent.includes('bob')`, "bob back");
+  // A server that swaps in a team key of its own can't vouch for it: forge the statement's MAC and Bob's tab refuses the key.
+  const sql = (q) => execFileSync("sqlite3", [join(tmp, "e2e.db"), q], { encoding: "utf8" }).trim();
+  if (spawnSync("sqlite3", ["-version"]).status === 0) {
+    const realMac = sql("SELECT hex(rotation_mac) FROM team_keys WHERE kid = 2");
+    sql("UPDATE team_keys SET rotation_mac = zeroblob(32) WHERE kid = 2");
+    await bobReload("bob refuses a forged rotation", `document.querySelector('#teams')?.textContent.includes("isn't vouched for by key 1")`);
+    ok(!(await bjs(`!!document.querySelector('#team-vaults .dropzone')`)), "a team key whose rotation MAC doesn't check out is refused: Bob's tab won't seal anything to it");
+    sql(`UPDATE team_keys SET rotation_mac = X'${realMac}' WHERE kid = 2`);
+  } else console.log("  - skipped the forged-rotation check: no sqlite3");
+  await bobReload("bob follows the rotation", `[...document.querySelectorAll('#trace li')].some(l => l.textContent.includes('rotation statement checked out'))`);
+  ok(true, "back in, Bob's tab follows key 1 → 2 only because the statement's MAC (key 1's hand-off secret) checks out");
+  await bwait(`[...document.querySelectorAll('#team-vaults li button.linkish')].some(b => b.textContent === 'runbook.md')`, "runbook again");
+  await bjs(`[...document.querySelectorAll('#team-vaults li button.linkish')].find(b => b.textContent === 'runbook.md').click()`);
+  await bwait(`document.querySelector('#preview pre')?.textContent.includes('for the whole team')`, "old item opens with key 1");
+  ok(true, "and the item sealed to key 1 still opens for him");
+
+  // Stop sharing the note.
+  await js(`fetch('/api/blobs/${noteId}/shares').then(r => r.json()).then(s => fetch('/api/blobs/${noteId}/shares/' + s[0].userId, { method: 'DELETE' }))`);
+  await bobReload("unshared", `document.querySelector('#shared')?.hidden === true`);
+  ok(await bjs(`fetch('/api/blobs/${noteId}').then(r => r.status)`) === 404, "after Alice stops sharing, the server no longer gives Bob the note");
+
+  // Linking: Alice's link (or its QR code) vouches for her key, so Bob shares with her without the check.
+  await js(`document.querySelector('#btn-link').click()`);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal svg.qr') && document.querySelector('#my-link')`, "alice's link dialog");
+  const aliceLink = await js(`document.querySelector('#my-link').textContent`);
+  const aliceFp = await js(`fetch('/api/me').then(r => r.json()).then(m => m.fingerprint)`);
+  ok(aliceLink === `${ORIGIN}/#link=alice&fp=${aliceFp}` && await js(`document.querySelector('#modal').classList.contains('sheet')`),
+    "the QR button shows a QR code of Alice's link, her name and key fingerprint in the fragment, as a sheet");
+  ok((await js(`document.querySelector('#modal ul.linked').textContent`)).includes("bob"), "Bob, whose key she checked earlier, is among her linked accounts");
+  await shot("link-dialog");
+  await modalClick("Done");
+  const bmodalClick = (label) => bjs(`[...document.querySelectorAll('#modal button')].find(b => b.textContent === ${JSON.stringify(label)}).click()`);
+  // A link whose fingerprint isn't the key the server gives is refused.
+  await bjs(`location.href = ${JSON.stringify(`${ORIGIN}/#link=alice&fp=00000000000000000000`)}`);
+  await bwait(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes("This link doesn't match alice's key")`, "mismatched link refused");
+  ok(true, "a link whose fingerprint doesn't match the server's key for alice is refused, and links nothing");
+  await bmodalClick("Close");
+  await bjs(`location.href = ${JSON.stringify(aliceLink)}`);
+  await bwait(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('Link with alice?')`, "link prompt");
+  ok(!(await bjs(`location.hash`)), "opening Alice's link asks Bob to link, and clears the fingerprint from the address bar");
+  await bmodalClick("Link with alice");
+  await bwait(`[...document.querySelectorAll('#trace li')].some(l => l.textContent.includes('Linked with alice'))`, "linked");
+  await bjs(`(async()=>{const dt=new DataTransfer(); dt.items.add(new File(['from bob'],'bob-note.txt',{type:'text/plain'}));
+    document.querySelector('#drop').dispatchEvent(new DragEvent('drop',{dataTransfer:dt,bubbles:true}));})()`);
+  await bwait(`[...document.querySelectorAll('#blobs button.linkish')].some(b => b.textContent === 'bob-note.txt')`, "bob's note");
+  await bjs(`[...document.querySelectorAll('#blobs li')].find(l => l.textContent.includes('bob-note.txt')).querySelector('button.share').click()`);
+  await bwait(`document.querySelector('#modal').open && [...document.querySelectorAll('#modal .picker button')].some(b => b.textContent === 'alice')`, "picker");
+  ok(true, "Bob's share dialog offers alice, a linked account, in one click");
+  await bjs(`[...document.querySelectorAll('#modal .picker button')].find(b => b.textContent === 'alice').click()`);
+  await bmodalClick("Share");
+  await bwait(`[...document.querySelectorAll('#trace li')].some(l => l.textContent.includes('with alice: sealed its box secret'))`, "shared with alice");
+  ok(!(await bjs(`[...document.querySelectorAll('#trace li')].some(l => l.textContent.includes("Pinned alice's account key"))`)), "and sharing with her needed no fingerprint check: the link already pinned her key");
+  await js(`location.reload()`);
+  await waitFor(`[...document.querySelectorAll('#shared button.linkish')].some(b => b.textContent === 'bob-note.txt')`, "alice sees bob's note", 12000);
+  ok(true, "Alice opens what Bob shared");
+
+  bob.close();
+  await browser.call("Target.disposeBrowserContext", { browserContextId });
+  browser.close();
 }
 
 console.log("8. lockdown: security headers, and nothing the CSP blocked");

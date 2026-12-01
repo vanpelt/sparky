@@ -442,7 +442,7 @@
 <h2 id="limits">Limits worth knowing</h2>
 <ul>
   <li><strong>The server serves the code.</strong> Every web app has this problem: the page that receives the PRF output comes from the server, so a compromised server could serve code that leaks it. The CSP stops injected script, not a malicious server. A signed native app, or code-transparency efforts like WEBCAT, close that gap. The CLI is safer here: releases are signed and attested, and it never holds the private key. Every place the master key could leak is listed under <a href="#amk">Why the master key isn't rotated</a>.</li>
-  <li><strong>Metadata isn't hidden.</strong> The server sees sizes, times, which device or token uploaded what, when you sign in, and when a device asks to download something.</li>
+  <li><strong>Metadata isn't hidden.</strong> The server sees sizes, times, which device or token uploaded what, when you sign in, and when a device asks to download something. With sharing and teams, it also sees who shared what with whom, team names, and who is in each team.</li>
   <li><strong>Losing every way to unlock means losing the data.</strong> That's the point of end-to-end encryption: nobody can reset it for you. That's why sign-up insists on a recovery code, and why more than one passkey is a good idea.</li>
   <li><strong>Device keys off the Secure Enclave are files.</strong> On Linux, or a Mac without one, malware that can read your files can copy the device key. That key still can't decrypt anything without an approval in your tab, but a passphrase or a TPM would stop the copy: see <a href="https://github.com/vanpelt/sparky/blob/main/tools/prfect/docs/DEVICE-KEYS.md"><code>DEVICE-KEYS.md</code></a>.</li>
   <li><strong>Not independently audited.</strong> This is an experimental prototype, as the banner says.</li>
@@ -522,8 +522,8 @@
 <h3 id="rotation">How a pinned device follows a new key</h3>
 <p>Devices and upload tokens <em>pin</em> the account key, so a dishonest server can't slip in its own. When you rotate, the tab writes a statement, "old key → new key", and MACs it once for each device and token. It uses a hand-off key derived from your master key, so the server can't make one. A device got its hand-off key over the encrypted pairing channel, and a token carries it after a dot. Either way it never reaches the server. The CLI checks the chain of statements from its pin to the server's key and re-pins. A forged statement fails the check. It's an HMAC, not a signature, so a future quantum computer can't forge one either. A device that has no hand-off key yet confirms the new key once through your unlocked tab, which answers with the old key it pinned. Re-sealing replaces the stored copies, but it can't recall copies someone already took. The details are in <a href="https://github.com/vanpelt/sparky/blob/main/tools/prfect/docs/ROTATION.md"><code>ROTATION.md</code></a>.</p>
 
-<h3>Sharing with another prfect user</h3>
-<p>Every account already has a public key, so sharing comes down to encrypting each file under its own random key and sealing that small key once per reader:</p>
+<h3 id="sharing">Sharing with another prfect user <span class="pill ok">built</span></h3>
+<p>Every account already has a public key, and every item is already encrypted under a key of its own: its HPKE box's shared secret, which opens that box and nothing else. That's the secret <code>prfect download</code> hands the CLI. So <strong>Share</strong> seals that small secret to the other account's public key, and nothing is re-encrypted:</p>
 <figure>
   <svg viewBox="0 0 960 240" role="img" aria-label="A file is encrypted once under a random file key; the file key is sealed with HPKE separately to each reader's public key.">
     <rect class="bx" x="20" y="36" width="150" height="56" rx="9"/>
@@ -531,7 +531,7 @@
     <text class="sub" x="95" y="78" text-anchor="middle">any size</text>
     <rect class="bx" x="230" y="36" width="200" height="56" rx="9"/>
     <text class="t" x="330" y="60" text-anchor="middle">AES-256-GCM</text>
-    <text class="sub" x="330" y="78" text-anchor="middle">under a random file key</text>
+    <text class="sub" x="330" y="78" text-anchor="middle">key from the box secret</text>
     <rect class="bx s" x="490" y="36" width="200" height="56" rx="9"/>
     <text class="t" x="590" y="60" text-anchor="middle">Ciphertext</text>
     <text class="sub" x="590" y="78" text-anchor="middle">stored once</text>
@@ -539,8 +539,8 @@
     <line class="ln s" x1="430" y1="64" x2="486" y2="64" marker-end="url(#ar-s)"/>
 
     <rect class="bx k" x="230" y="150" width="200" height="56" rx="9"/>
-    <text class="t" x="330" y="174" text-anchor="middle">File key (DEK)</text>
-    <text class="sub" x="330" y="192" text-anchor="middle">32 random bytes</text>
+    <text class="t" x="330" y="174" text-anchor="middle">Box secret</text>
+    <text class="sub" x="330" y="192" text-anchor="middle">HPKE shared secret, 32 bytes</text>
     <line class="ln k" x1="330" y1="150" x2="330" y2="96" marker-end="url(#ar-k)"/>
 
     <rect class="bx s" x="560" y="126" width="190" height="46" rx="9"/>
@@ -559,8 +559,12 @@
     <line class="ln p" x1="800" y1="149" x2="754" y2="149" marker-end="url(#ar-p)"/>
     <line class="ln p" x1="800" y1="207" x2="754" y2="207" marker-end="url(#ar-p)"/>
   </svg>
-  <figcaption>Adding a reader costs one ~115-byte envelope, however large the file. Unsharing deletes Bob's envelope, but can't make him forget a file he already opened. The hard part is making sure "Bob's public key" really is Bob's: a dishonest server could substitute its own. The fixes are the same as for upload pinning: compare fingerprints, pin keys on first use, or publish keys in a key-transparency log.</figcaption>
+  <figcaption>Adding a reader costs one ~200-byte envelope, however large the file. Bob can read it and nothing more: the server refuses him a new version, and only you can share it on. When you change the item, it gets a new secret, and your tab re-seals it for him by itself. Unsharing deletes Bob's envelope and the server stops serving him the box, but it can't make him forget a file he already opened. The hard part is making sure "Bob's public key" really is Bob's: a dishonest server could substitute its own. So the first time you seal something to Bob, you compare fingerprints with him; prfect pins his key in your synced settings and warns you if it ever changes.</figcaption>
 </figure>
+
+<h3 id="teams">Team vaults <span class="pill ok">built</span></h3>
+<p>A team has its own key pair, like an account. Its private key reaches each member <em>in an envelope</em>: sealed by an admin's tab to that member's account key. So the server never holds it. Team items are sealed to the team's key, and every member's tab opens its envelope and then the items. Adding someone seals every key the team has had to them, so they can read what's already there.</p>
+<p><strong>Removing someone rotates the team key.</strong> The admin's tab makes a new key, seals it to everyone who stays, and writes "old key → new key", MAC'd with a hand-off secret that came inside the old key's envelopes. Members' tabs follow a new team key only when that MAC checks out. The server never has a hand-off secret, so it can't slip in a team key of its own. The person removed keeps what they already had, but nothing added from then on opens for them. The details, and what this doesn't cover, are in <a href="https://github.com/vanpelt/sparky/blob/main/tools/prfect/docs/SHARING.md"><code>SHARING.md</code></a>.</p>
 
 <h3 id="pq">Post-quantum</h3>
 <p><strong>The short version: nothing in prfect can be broken by a quantum computer today, because no such computer exists.</strong> Most expert estimates put one large enough to break today's public-key cryptography a decade or more away, and none of them are confident. If one does arrive, the exposure is narrow, and progress toward it is public. If you don't want to wait and see, you can already seal chosen items post-quantum (below).</p>
@@ -596,7 +600,7 @@
     <tr><td>Passkey signatures</td><td>ECDSA P-256</td><td><span class="pill k">sign-in only</span> forgeable someday, but that can't decrypt data recorded earlier</td></tr>
     <tr><td>Transport</td><td>TLS</td><td><span class="pill ok">browser's job</span> current browsers already negotiate hybrid ML-KEM key exchange</td></tr>
     <tr><td><strong>Sealed boxes, suite 2 (the default)</strong></td><td><strong>HPKE DHKEM(P-256)</strong></td><td><span class="pill warn">exposed if copied</span> boxes someone kept could be opened later</td></tr>
-    <tr><td><strong>Sealed boxes, suite 3 (opt-in)</strong></td><td><strong>HPKE X-Wing: ML-KEM-768 + X25519</strong></td><td><span class="pill ok">safe</span> opening one takes breaking ML-KEM <em>and</em> X25519, so harvest-now-decrypt-later gets nothing</td></tr>
+    <tr><td><strong>Sealed boxes, suite 3 (opt-in)</strong></td><td><strong>HPKE X-Wing: ML-KEM-768 + X25519</strong></td><td><span class="pill ok">safe</span> opening one takes breaking ML-KEM <em>and</em> X25519, so harvest-now-decrypt-later gets nothing. Anthropic's November 2026 quantum attack on ML-KEM's lattices has a cost reviewers called “galactic”: fine, unless your adversary owns a galaxy's worth of quantum computer (which would make short work of X25519 too). And since X-Wing keeps X25519, a flaw in ML-KEM alone opens nothing on any computer that exists.</td></tr>
   </tbody>
 </table>
 <p><strong>Post-quantum items, opt-in.</strong> Under <em>Post-quantum boxes</em> in the vault, <strong>Enable post-quantum boxes</strong> adds a second account key, once: an X-Wing key (HPKE KEM <code>0x647a</code>), wrapped under your master key like the P-256 one. After that, every place you make an item offers <strong>Post-quantum (X-Wing)</strong>, off by default: uploads, new databases, credentials and credential sets. The item's first byte is then suite 3. Saving a database, editing a set or renaming keeps the item's suite, and the server checks that, so nothing slips back to P-256. <code>prfect download</code> works the same way, and <code>prfect upload --pq</code> seals post-quantum from the command line. Your default stays P-256, so older CLIs keep working.</p>

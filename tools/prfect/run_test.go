@@ -362,3 +362,38 @@ func TestDetachedDocker(t *testing.T) {
 		}
 	}
 }
+
+func TestPreferOwnReplacesTeamCredentials(t *testing.T) {
+	cred := func(name, from, env, header string, hosts ...string) *credential {
+		return &credential{name: name, from: from, Env: env, Header: header, Hosts: hosts}
+	}
+	teamGH := cred("GitHub (team)", "team “infra”", "GH_TOKEN", "", "api.github.com")
+	teamAPI := cred("Anthropic (team)", "team “infra”", "", "x-api-key: {secret}", "api.anthropic.com")
+	teamOther := cred("Deploy (team)", "team “infra”", "DEPLOY_KEY", "", "deploy.example.com")
+	sharedHdr := cred("Wild (shared)", "shared by bob", "", "Authorization: Bearer {secret}", "*.example.com")
+	myGH := cred("GitHub (mine)", "", "GH_TOKEN", "", "api.github.com")
+	myAPI := cred("Anthropic (mine)", "", "", "X-Api-Key: {secret}", "api.anthropic.com")
+	myAuth := cred("Example (mine)", "", "", "authorization: token {secret}", "api.example.com")
+
+	kept, dropped := preferOwn([]*credential{teamGH, teamAPI, teamOther, sharedHdr, myGH, myAPI, myAuth})
+	names := func(cs []*credential) (out []string) {
+		for _, c := range cs {
+			out = append(out, c.name)
+		}
+		return
+	}
+	want := []string{"Deploy (team)", "GitHub (mine)", "Anthropic (mine)", "Example (mine)"}
+	if got := names(kept); strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("kept %v, want %v", got, want)
+	}
+	if len(dropped) != 3 || dropped[0][1] != myGH || dropped[1][1] != myAPI || dropped[2][1] != myAuth {
+		t.Fatalf("dropped %v", dropped)
+	}
+	// Two team credentials, or two of your own, are both kept: only yours outrank a team's.
+	if kept, _ := preferOwn([]*credential{teamGH, cred("GitHub 2 (team)", "team “ops”", "GH_TOKEN", "", "api.github.com")}); len(kept) != 2 {
+		t.Fatalf("team vs team: kept %d", len(kept))
+	}
+	if kept, _ := preferOwn([]*credential{myGH, cred("GitHub 2 (mine)", "", "GH_TOKEN", "", "api.github.com")}); len(kept) != 2 {
+		t.Fatalf("mine vs mine: kept %d", len(kept))
+	}
+}
