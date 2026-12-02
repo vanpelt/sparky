@@ -5,8 +5,10 @@
 
 const REPO = "https://github.com/vanpelt/sparky";
 const RELEASES = `${REPO}/releases/download/prfect-web-builds/`;
-// What the attestation must say: the same as the monitor's `gh attestation verify`.
-const ATTESTATIONS = "https://api.github.com/repos/vanpelt/sparky/attestations/sha256:";
+// The deploy workflow's Sigstore bundle for a build, fetched from the GitHub
+// release by this site's Worker (cloud/worker.ts), so the CSP stays 'self'.
+// What it must say: the same as the monitor's `gh attestation verify`.
+const ATTESTATION = (commit) => `/build/attestation/${commit}.json`;
 const WORKFLOW = { repository: REPO, path: ".github/workflows/prfect-deploy.yml", ref: "refs/heads/main" };
 // publish-web runs after the deploy, so a new build has no attestation for a few minutes.
 const PUBLISH_GRACE_MS = 30 * 60 * 1000;
@@ -175,40 +177,40 @@ async function verify() {
   $("#again").disabled = false;
 }
 
-// Ask GitHub whether the deploy workflow attested exactly this manifest. This
-// trusts GitHub's API over TLS rather than checking the Sigstore chain here.
+// Check GitHub's signed statement about this build: that the deploy workflow
+// attested exactly this manifest. It reads the statement inside the Sigstore
+// bundle; it doesn't check the bundle's signature and certificate chain here.
 async function provenance(digest, commit, committed) {
   let res;
   try {
-    res = await fetch(ATTESTATIONS + digest, { cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer" });
+    res = await fetch(ATTESTATION(commit), { cache: "no-store" });
   } catch {
-    return { state: "warn", text: "GitHub couldn't be reached" };
+    return { state: "warn", text: "the signature couldn't be fetched" };
   }
   const young = committed && Date.now() - new Date(committed) < PUBLISH_GRACE_MS;
   const missing = young
     ? { state: "warn", text: "GitHub has no signature for it yet: one is published a few minutes after each deploy" }
     : { state: "bad", text: "GitHub has no signature for it from the deploy workflow" };
   if (res.status === 404) return missing;
-  if (res.status === 403 || res.status === 429) return { state: "warn", text: "GitHub's API limit was reached (60 an hour without signing in)" };
-  if (!res.ok) return { state: "warn", text: `GitHub answered HTTP ${res.status}` };
-  let other = null;
-  for (const a of (await res.json()).attestations || []) {
-    try {
-      const env = a.bundle.dsseEnvelope;
-      if (env.payloadType !== "application/vnd.in-toto+json") continue;
-      const st = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(env.payload), (c) => c.charCodeAt(0))));
-      if (st.predicateType !== "https://slsa.dev/provenance/v1" || !st.subject.some((x) => x.digest?.sha256 === digest)) continue;
-      const def = st.predicate.buildDefinition;
-      const wf = def.externalParameters.workflow;
-      const sha = def.resolvedDependencies?.[0]?.digest?.gitCommit;
-      const hosted = def.internalParameters?.github?.runner_environment === "github-hosted";
-      if (wf.repository === WORKFLOW.repository && wf.path === WORKFLOW.path && wf.ref === WORKFLOW.ref && sha === commit && hosted) {
-        return { state: "ok", run: st.predicate.runDetails?.metadata?.invocationId };
-      }
-      other = `${wf.path}@${wf.ref}, commit ${String(sha).slice(0, 12)}${hosted ? "" : ", self-hosted runner"}`;
-    } catch {}
+  if (!res.ok) return { state: "warn", text: `fetching the signature from GitHub failed (HTTP ${res.status})` };
+  try {
+    const env = (await res.json()).dsseEnvelope;
+    if (env.payloadType !== "application/vnd.in-toto+json") throw new Error("payload type");
+    const st = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(env.payload), (c) => c.charCodeAt(0))));
+    if (st.predicateType !== "https://slsa.dev/provenance/v1") throw new Error("predicate type");
+    const def = st.predicate.buildDefinition;
+    const wf = def.externalParameters.workflow;
+    const sha = def.resolvedDependencies?.[0]?.digest?.gitCommit;
+    const hosted = def.internalParameters?.github?.runner_environment === "github-hosted";
+    const covers = st.subject.some((x) => x.digest?.sha256 === digest);
+    if (covers && wf.repository === WORKFLOW.repository && wf.path === WORKFLOW.path && wf.ref === WORKFLOW.ref && sha === commit && hosted) {
+      return { state: "ok", run: st.predicate.runDetails?.metadata?.invocationId };
+    }
+    if (!covers) return { state: "bad", text: `GitHub's signature for build ${commit.slice(0, 12)} is for a different manifest` };
+    return { state: "bad", text: `GitHub's signature is from ${wf.path}@${wf.ref}, commit ${String(sha).slice(0, 12)}${hosted ? "" : ", self-hosted runner"}` };
+  } catch {
+    return { state: "warn", text: "the signature from GitHub couldn't be read" };
   }
-  return other ? { state: "bad", text: `the only signature GitHub has for it is from ${other}` } : missing;
 }
 
 function showProvenance(p) {

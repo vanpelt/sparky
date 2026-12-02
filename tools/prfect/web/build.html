@@ -66,7 +66,7 @@
   </ol>
   <p>To check it yourself, from anywhere but this page:</p>
   <pre class="cmd" id="cmd"><code>Loading…</code></pre>
-  <p class="muted">This page does ask GitHub's API whether the deploy workflow signed the manifest it used (that's the "Signed by GitHub" line above, and the one place this page may connect to besides this server: <code>connect-src</code> lists <code>api.github.com</code> here, and only here). But that check also runs code this server sent. It believes GitHub's answer without checking the Sigstore certificate chain; the commands above check everything.</p>
+  <p class="muted">The "Signed by GitHub" line above reads the same signed statement: this site's Worker fetches the Sigstore bundle from that release (<code>/build/attestation/&lt;commit&gt;.json</code>), so this page never talks to anyone but this server (<code>connect-src 'self'</code>). The page checks that the statement names this manifest's hash, the deploy workflow on main, this commit and a GitHub-hosted runner. It doesn't check the bundle's signature, though, and both the Worker and this page come from the deployment being checked, so only the commands above prove anything against a deployment that's lying.</p>
 </section>
 </main>
 <footer class="disclaimer" role="note"><strong>Experimental prototype.</strong> This code has not been reviewed or audited by an independent third party. Use is entirely at your own risk. <a href="https://github.com/vanpelt/sparky/tree/main/tools/prfect">Read the source</a>.</footer>

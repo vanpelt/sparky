@@ -205,3 +205,29 @@ jobs:
           else
             gh release upload "$tag" "$manifest"
           fi
+      - name: Keep the newest 50 builds in the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # The release is a convenience copy, capped at 1,000 assets. The
+        # attestations stay in GitHub's attestation store, so a pruned build can
+        # still be checked with `gh attestation verify --repo` (docs/DEPLOY.md).
+        # Publishes run one at a time (the concurrency group above), so nothing
+        # here races an upload.
+        run: |
+          set -euo pipefail
+          tag=prfect-web-builds
+          keep=50
+          release_id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq .id)
+          assets=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100" \
+            --jq '.[] | select(.name | test("^prfect-web-[0-9a-f]{40}\\.(sigstore\\.)?json$")) | [.created_at, .name] | @tsv')
+          kept=$(grep -E $'\tprfect-web-[0-9a-f]{40}\\.json$' <<<"$assets" | sort -r | head -n "$keep" | cut -f2 | sed 's/\.json$//')
+          grep -qx "prfect-web-$GITHUB_SHA" <<<"$kept" || { echo "::error::this build isn't among the newest $keep: not pruning"; exit 1; }
+          # Manifests first: the monitor picks builds by their manifest.
+          for ext in json sigstore.json; do
+            cut -f2 <<<"$assets" | grep -E "\.$ext\$" | grep -E "^prfect-web-[0-9a-f]{40}\.$ext\$" | while read -r asset; do
+              build=${asset%."$ext"}
+              grep -qx "$build" <<<"$kept" && continue
+              echo "Deleting $asset"
+              gh release delete-asset "$tag" "$asset" --yes
+            done
+          done
