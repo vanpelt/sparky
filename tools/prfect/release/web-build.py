@@ -16,6 +16,9 @@ RELEASES = "https://github.com/vanpelt/sparky/releases/download/prfect-web-build
 BUILD_MARKER = "<!-- release build -->"
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
+# Cloudflare in front of prfect.cvp.sh refuses Python's default "Python-urllib"
+# user agent with a 403, so the check names itself.
+USER_AGENT = "prfect-web-build-check (+https://github.com/vanpelt/sparky)"
 WEB_PATH = re.compile(r"(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)+")
 
 
@@ -59,7 +62,7 @@ def check(manifest_path, commit):
         if not WEB_PATH.fullmatch(name) or not DIGEST.fullmatch(expected):
             raise ValueError(f"invalid web manifest entry: {name}")
         path = "/" if name == "index.html" else "/" + quote(name)
-        request = Request(ORIGIN + path, headers={"Cache-Control": "no-cache", "Accept-Encoding": "identity"})
+        request = Request(ORIGIN + path, headers={"Cache-Control": "no-cache", "Accept-Encoding": "identity", "User-Agent": USER_AGENT})
         try:
             with opener.open(request, timeout=10) as response:
                 digest = hashlib.sha256()

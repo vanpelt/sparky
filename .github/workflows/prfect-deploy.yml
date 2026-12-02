@@ -29,10 +29,10 @@ on:
 permissions:
   contents: read
 
-# Keep deployment and release publication in order on main.
-concurrency:
-  group: prfect-deploy-${{ github.ref }}
-  cancel-in-progress: false
+# Deploys are kept in order by job-level concurrency on `deploy` and
+# `publish-web`, not by a workflow-level group. A workflow-level group would
+# hold a whole newer run, `supersede` included, behind an older run waiting for
+# approval, so nothing could cancel the older run.
 
 env:
   CF_SEND_TELEMETRY: "false"
@@ -66,12 +66,13 @@ jobs:
         working-directory: tools/prfect/cloud
         run: npx -y pnpm@10 exec cf deploy --dry-run
 
-  # A deploy job waiting for approval already holds the prfect-deploy
-  # concurrency slot, so a newer run couldn't ask for approval until the older
-  # one was approved or rejected: merging three PRs meant three approvals,
-  # oldest first. This job cancels older runs still waiting for approval, so
-  # only the newest commit asks. A run whose deploy was approved and is
-  # running is "in_progress", not "waiting", and is never touched.
+  # A deploy job waiting for approval holds the deploy concurrency slot, so a
+  # newer deploy couldn't ask for approval until the older one was approved or
+  # rejected: merging three PRs meant three approvals, oldest first. This job
+  # has no concurrency group, so it starts at once and cancels older runs still
+  # waiting for approval; only the newest commit asks. A run whose deploy was
+  # approved and is running is "in_progress", not "waiting", and is never
+  # touched.
   supersede:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -96,6 +97,11 @@ jobs:
   deploy:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    # One deploy at a time. A newer deploy queued here replaces any older one
+    # that is still queued; `supersede` cancels an older one waiting for approval.
+    concurrency:
+      group: prfect-deploy-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: read
       actions: read # to read the check job's result
@@ -150,6 +156,10 @@ jobs:
   publish-web:
     needs: deploy
     runs-on: ubuntu-latest
+    # Publish release records one at a time, in the order they deployed.
+    concurrency:
+      group: prfect-publish-web-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
       id-token: write
