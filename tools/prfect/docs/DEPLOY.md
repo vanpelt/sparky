@@ -75,9 +75,9 @@ One-time setup:
 - **Every deploy waits for your approval,** which also covers a mistaken merge.
 - **First-time contributors' PR workflows wait for approval** (the repository's current fork setting). The `check` job runs with no secrets either way. "Require approval for all outside collaborators" would gate every outside PR, not just first-timers.
 
-- **Only the newest commit asks for approval.** A run waiting for approval holds the deploy's concurrency slot, so the workflow's `supersede` job cancels older runs that are still waiting. Merge several PRs, approve the last one, and the commits in between are never deployed on their own. A deploy you already approved and that is running is left to finish.
+- **Only the newest commit asks for approval.** A run waiting for approval holds the deploy job's concurrency slot, so the workflow's `supersede` job, which isn't in that group and starts at once, cancels older runs that are still waiting. Merge several PRs, approve the last one, and the commits in between are never deployed on their own. A deploy you already approved and that is running is left to finish.
 
-Manual `pnpm run deploy` keeps working; the workflow's `concurrency` group only serializes CI deploys.
+Manual `pnpm run deploy` keeps working; the `deploy` job's `concurrency` group only serializes CI deploys.
 
 ## Trade-offs
 

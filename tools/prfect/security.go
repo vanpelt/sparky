@@ -46,12 +46,16 @@ func (s *Server) securityHeaders(h http.Handler) http.Handler {
 		if s.secure {
 			hd.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
 		}
+		// no-transform: nothing between here and the browser may rewrite a
+		// response. Cloudflare honours it and skips injecting its Web Analytics
+		// beacon, which otherwise changes the HTML so it no longer matches the
+		// attested web build (release/web-build.py check).
 		if strings.HasPrefix(r.URL.Path, "/api/") {
-			hd.Set("Cache-Control", "no-store")
+			hd.Set("Cache-Control", "no-store, no-transform")
 		} else {
 			// Pages and scripts: always revalidate, so a deploy is never mixed with
 			// a stale cached module (the code here is the security boundary).
-			hd.Set("Cache-Control", "no-cache")
+			hd.Set("Cache-Control", "no-cache, no-transform")
 		}
 		h.ServeHTTP(w, r)
 	})
