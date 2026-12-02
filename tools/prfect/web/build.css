@@ -12,7 +12,7 @@
 .seal-hero { --seal: var(--accent); }
 .seal-hero[data-state="ok"] { --seal: var(--ok); }
 .seal-hero[data-state="bad"] { --seal: var(--bad); }
-.seal-hero[data-state="dev"] { --seal: var(--warn); }
+.seal-hero[data-state="dev"], .seal-hero[data-state="warn"] { --seal: var(--warn); }
 
 .seal { width: 168px; height: 168px; overflow: visible; }
 .seal circle { fill: none; stroke-width: 7; }
@@ -22,6 +22,8 @@
 .seal .count { fill: var(--muted); font: 600 15px ui-monospace, "SF Mono", Menlo, monospace; transition: opacity .3s; }
 .seal .tick, .seal .cross { fill: none; stroke: var(--seal); stroke-width: 8; stroke-linecap: round; stroke-linejoin: round;
   stroke-dasharray: 70; stroke-dashoffset: 70; opacity: 0; }
+.seal-hero[data-state="warn"] .tick { opacity: .45; animation: draw .5s .15s ease-out forwards; }
+.seal-hero[data-state="warn"] .count { opacity: 0; }
 .seal-hero[data-state="ok"] .tick, .seal-hero[data-state="bad"] .cross { opacity: 1; animation: draw .5s .15s ease-out forwards; }
 .seal-hero[data-state="ok"] .count, .seal-hero[data-state="bad"] .count { opacity: 0; }
 .seal-hero[data-state="ok"] .seal { animation: pop .6s cubic-bezier(.2, 1.6, .4, 1); filter: drop-shadow(0 6px 22px color-mix(in srgb, var(--ok) 35%, transparent)); }
@@ -36,6 +38,14 @@
 .facts dt { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
 .facts dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
 .facts a { text-decoration: none; font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+
+.prov { display: inline-flex; align-items: center; gap: 6px; }
+.prov::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--line-strong); }
+.prov[data-state="loading"]::before { animation: breathe 1s ease-in-out infinite; background: var(--accent); }
+.prov[data-state="ok"] { color: var(--ok); } .prov[data-state="ok"]::before { background: var(--ok); }
+.prov[data-state="warn"] { color: var(--warn); cursor: help; } .prov[data-state="warn"]::before { background: var(--warn); }
+.prov[data-state="bad"] { color: var(--bad); cursor: help; } .prov[data-state="bad"]::before { background: var(--bad); }
+.prov a { color: inherit; font-family: inherit; }
 
 .actions { display: flex; flex-wrap: wrap; gap: 10px; margin: 22px 0 0; }
 .btn { font: inherit; font-size: 14px; font-weight: 600; padding: 8px 14px; border-radius: 9px; cursor: pointer;

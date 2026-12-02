@@ -32,6 +32,7 @@
       <div><dt>Committed</dt><dd><time id="when"></time></dd></div>
       <div><dt>Files</dt><dd id="nfiles"></dd></div>
       <div><dt>Manifest SHA-256</dt><dd><code id="msha" class="copy" title="Copy"></code></dd></div>
+      <div><dt>Signed by GitHub</dt><dd><span class="prov" id="prov" data-state="loading">Asking GitHub…</span></dd></div>
     </dl>
     <p class="actions" id="actions" hidden>
       <a class="btn" id="signed" href="#">Signed manifest on GitHub</a>
@@ -65,7 +66,7 @@
   </ol>
   <p>To check it yourself, from anywhere but this page:</p>
   <pre class="cmd" id="cmd"><code>Loading…</code></pre>
-  <p class="muted">This page can't fetch the GitHub copy itself: the policy above lets it talk to this server only (<code>connect-src 'self'</code>), and that's worth more than the convenience.</p>
+  <p class="muted">This page does ask GitHub's API whether the deploy workflow signed the manifest it used (that's the "Signed by GitHub" line above, and the one place this page may connect to besides this server: <code>connect-src</code> lists <code>api.github.com</code> here, and only here). But that check also runs code this server sent. It believes GitHub's answer without checking the Sigstore certificate chain; the commands above check everything.</p>
 </section>
 </main>
 <footer class="disclaimer" role="note"><strong>Experimental prototype.</strong> This code has not been reviewed or audited by an independent third party. Use is entirely at your own risk. <a href="https://github.com/vanpelt/sparky/tree/main/tools/prfect">Read the source</a>.</footer>

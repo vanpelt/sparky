@@ -5,6 +5,11 @@
 
 const REPO = "https://github.com/vanpelt/sparky";
 const RELEASES = `${REPO}/releases/download/prfect-web-builds/`;
+// What the attestation must say: the same as the monitor's `gh attestation verify`.
+const ATTESTATIONS = "https://api.github.com/repos/vanpelt/sparky/attestations/sha256:";
+const WORKFLOW = { repository: REPO, path: ".github/workflows/prfect-deploy.yml", ref: "refs/heads/main" };
+// publish-web runs after the deploy, so a new build has no attestation for a few minutes.
+const PUBLISH_GRACE_MS = 30 * 60 * 1000;
 const $ = (s) => document.querySelector(s);
 
 const h = (tag, attrs = {}, ...kids) => {
@@ -56,6 +61,8 @@ async function verify() {
   running = true;
   $("#again").disabled = true;
   progress(0, 0);
+  $("#prov").dataset.state = "loading";
+  $("#prov").textContent = "Asking GitHub…";
   verdict("loading", "Checking this build", "Hashing every file this server sends you…",
     "Your browser is downloading each file again and computing its SHA-256 here, then comparing it with the build's manifest.");
 
@@ -88,6 +95,7 @@ async function verify() {
   const c = $("#commit");
   c.textContent = commit.slice(0, 12);
   c.href = `${REPO}/tree/${commit}/tools/prfect/web`;
+  $("#when").parentElement.parentElement.hidden = !manifest.committed;
   if (manifest.committed) {
     const when = $("#when");
     when.dateTime = manifest.committed;
@@ -100,6 +108,7 @@ async function verify() {
   $("#signed").href = `${RELEASES}prfect-web-${commit}.json`;
   $("#bundle").href = `${RELEASES}prfect-web-${commit}.sigstore.json`;
   command(commit, msha);
+  const signed = provenance(msha, commit, manifest.committed);
 
   const rows = new Map();
   const table = $("#files");
@@ -146,15 +155,73 @@ async function verify() {
     progress(++done, names.length);
   }));
 
+  const p = await signed;
+  showProvenance(p);
+  const short = commit.slice(0, 12);
   if (bad) {
-    verdict("bad", "Doesn't match", `${bad} of ${names.length} files differ from build ${commit.slice(0, 12)}.`,
+    verdict("bad", "Doesn't match", `${bad} of ${names.length} files differ from build ${short}.`,
       "A cache or proxy may still be serving an older deploy: reload in a minute. If it persists, don't unlock your vault on this page, and please open an issue.");
+  } else if (p.state === "bad") {
+    verdict("bad", "Not GitHub's build", `GitHub didn't sign this manifest as build ${short}.`,
+      `The files match the manifest this server sent, but ${p.text}. Don't unlock your vault on this page, and please open an issue.`);
+  } else if (p.state === "ok") {
+    verdict("ok", "Signed by GitHub Actions · verified here", `All ${names.length} files match build ${short}.`,
+      "Every file this server sends is byte for byte what the deploy workflow on main hashed, and GitHub confirms that workflow signed this manifest. Section 03 shows how to check it without trusting this page.");
   } else {
-    verdict("ok", "Signed build · verified here", `All ${names.length} files match build ${commit.slice(0, 12)}.`,
-      "Every file this server sends is byte for byte what the release workflow hashed and signed. Section 03 shows how to check that without trusting this page.");
+    verdict("warn", "Files match · signature unconfirmed", `All ${names.length} files match build ${short}.`,
+      `They match the manifest this server sent, but ${p.text}. Section 03 shows how to check the signature yourself.`);
   }
   running = false;
   $("#again").disabled = false;
+}
+
+// Ask GitHub whether the deploy workflow attested exactly this manifest. This
+// trusts GitHub's API over TLS rather than checking the Sigstore chain here.
+async function provenance(digest, commit, committed) {
+  let res;
+  try {
+    res = await fetch(ATTESTATIONS + digest, { cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer" });
+  } catch {
+    return { state: "warn", text: "GitHub couldn't be reached" };
+  }
+  const young = committed && Date.now() - new Date(committed) < PUBLISH_GRACE_MS;
+  const missing = young
+    ? { state: "warn", text: "GitHub has no signature for it yet: one is published a few minutes after each deploy" }
+    : { state: "bad", text: "GitHub has no signature for it from the deploy workflow" };
+  if (res.status === 404) return missing;
+  if (res.status === 403 || res.status === 429) return { state: "warn", text: "GitHub's API limit was reached (60 an hour without signing in)" };
+  if (!res.ok) return { state: "warn", text: `GitHub answered HTTP ${res.status}` };
+  let other = null;
+  for (const a of (await res.json()).attestations || []) {
+    try {
+      const env = a.bundle.dsseEnvelope;
+      if (env.payloadType !== "application/vnd.in-toto+json") continue;
+      const st = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(env.payload), (c) => c.charCodeAt(0))));
+      if (st.predicateType !== "https://slsa.dev/provenance/v1" || !st.subject.some((x) => x.digest?.sha256 === digest)) continue;
+      const def = st.predicate.buildDefinition;
+      const wf = def.externalParameters.workflow;
+      const sha = def.resolvedDependencies?.[0]?.digest?.gitCommit;
+      const hosted = def.internalParameters?.github?.runner_environment === "github-hosted";
+      if (wf.repository === WORKFLOW.repository && wf.path === WORKFLOW.path && wf.ref === WORKFLOW.ref && sha === commit && hosted) {
+        return { state: "ok", run: st.predicate.runDetails?.metadata?.invocationId };
+      }
+      other = `${wf.path}@${wf.ref}, commit ${String(sha).slice(0, 12)}${hosted ? "" : ", self-hosted runner"}`;
+    } catch {}
+  }
+  return other ? { state: "bad", text: `the only signature GitHub has for it is from ${other}` } : missing;
+}
+
+function showProvenance(p) {
+  const el = $("#prov");
+  el.dataset.state = p.state;
+  el.title = "";
+  if (p.state === "ok") {
+    const ok = /^https:\/\/github\.com\/vanpelt\/sparky\/actions\/runs\/\d+/.test(p.run || "");
+    el.replaceChildren(ok ? h("a", { href: p.run }, "prfect-deploy.yml on main") : "prfect-deploy.yml on main");
+  } else {
+    el.textContent = p.state === "bad" ? "No" : "Unconfirmed";
+    el.title = p.text;
+  }
 }
 
 function command(commit, msha) {
