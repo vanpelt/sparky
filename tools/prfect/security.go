@@ -27,14 +27,25 @@ const contentSecurityPolicy = "default-src 'none'; " +
 	"require-trusted-types-for 'script'; " +
 	"trusted-types 'none'"
 
+// buildPageConnect is the one exception: /build.html asks GitHub's API whether
+// the deploy workflow attested the manifest it checked (web/build.js). Only that
+// page gets it; the vault keeps connect-src 'self'. The API answers with
+// Access-Control-Allow-Origin: *, and needs no token for a public repo.
+const buildPageConnect = "connect-src 'self' https://api.github.com"
+
 func (s *Server) securityHeaders(h http.Handler) http.Handler {
 	csp := contentSecurityPolicy
 	if s.secure {
 		csp += "; upgrade-insecure-requests"
 	}
+	buildCSP := strings.Replace(csp, "connect-src 'self'", buildPageConnect, 1)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hd := w.Header()
-		hd.Set("Content-Security-Policy", csp)
+		if r.URL.Path == "/build.html" {
+			hd.Set("Content-Security-Policy", buildCSP)
+		} else {
+			hd.Set("Content-Security-Policy", csp)
+		}
 		hd.Set("X-Content-Type-Options", "nosniff")
 		hd.Set("X-Frame-Options", "DENY")
 		hd.Set("Referrer-Policy", "no-referrer")

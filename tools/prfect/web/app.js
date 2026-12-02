@@ -22,6 +22,13 @@ const h = (tag, attrs = {}, ...kids) => {
   return el;
 };
 
+// The footer's build link carries the commit time in UTC (release/web-build.py);
+// show it in the reader's own time zone.
+for (const t of document.querySelectorAll(".disclaimer time[datetime]")) {
+  const d = new Date(t.dateTime);
+  if (!isNaN(d)) t.textContent = d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
 // ---- icons: drawn here, so the CSP needs nothing new. Icon-only buttons carry
 // aria-label and a matching title.
 const ICONS = {

@@ -388,3 +388,8 @@ body > main { flex: 1 0 auto; width: 100%; }
 }
 
 @keyframes sheet-up { from { transform: translateY(40px); opacity: .4; } to { transform: none; opacity: 1; } }
+
+/* The footer's build link (release/web-build.py): opens /build.html. */
+.disclaimer a.build { white-space: nowrap; color: var(--ok); }
+.disclaimer a.build::before { content: "✓"; display: inline-block; width: 1.35em; height: 1.35em; line-height: 1.35em; margin-right: .35em;
+  border-radius: 50%; background: var(--ok); color: var(--card); font-size: .8em; text-align: center; vertical-align: .1em; }

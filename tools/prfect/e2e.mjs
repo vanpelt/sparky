@@ -78,6 +78,8 @@ await waitFor(`!document.querySelector('#signed-out').hidden`, "signed-out view"
 await shot("signed-out");
 const how = await fetch(ORIGIN + "/how.html");
 ok(how.ok && (await how.text()).includes("Your passkey is the key."), "How it works page is served");
+const build = await fetch(ORIGIN + "/build.html");
+ok(build.ok && (await build.text()).includes("Don't take this page's word for it"), "build page is served");
 console.log("1. create account");
 await js(`document.querySelector('#username').value='alice'; document.querySelector('#form-create button').click()`);
 await waitFor(`document.querySelector('#recovery-dialog').open`, "recovery dialog");

@@ -25,7 +25,7 @@ The script finds the latest `prfect-v*` release, checks the archive against `SHA
 go run . serve                      # http://localhost:8787
 ```
 
-Sealed boxes go in `prfect.blobs/` next to the database. SQLite holds only metadata and object keys. To use an object store instead:
+Data lives outside the repo, in one folder per relying-party ID: `~/.prfect/localhost/prfect.db`, with sealed boxes in `prfect.blobs/` next to it. A server run with `--rp-id prfect.example.ts.net` gets `~/.prfect/prfect.example.ts.net/`, so experiments on different hosts don't mix. `--db` picks a path instead. SQLite holds only metadata and object keys. To use an object store instead:
 
 ```sh
 # Cloudflare R2 (any S3-compatible store works: AWS S3, MinIO, ...)
@@ -100,6 +100,7 @@ Design notes and runbooks live in [`docs/`](docs/):
 - [DATABASES.md](docs/DATABASES.md): the in-browser SQLite editor, and the sync design
 - [POST-QUANTUM.md](docs/POST-QUANTUM.md): the quantum risk, opt-in post-quantum items (X-Wing), and what's still planned
 - [SHARING.md](docs/SHARING.md): sharing one item with another account, team vaults, how team keys rotate, and pinning other people's keys
+- [TAILSCALE.md](docs/TAILSCALE.md): a design note: tailnet identity for sign-in and uploads, approval windows, a custodian agent, and the line Tailscale mustn't cross
 - [ROTATION.md](docs/ROTATION.md): what rotates and when (PRF salt, account key, re-sealing, tokens, synced settings), how pinned devices follow a new key, the enrollment pin, and why the master key isn't rotated (with every place it could leak)
 - [DEVICE-KEYS.md](docs/DEVICE-KEYS.md): protecting device keys off the Secure Enclave (not built)
 - [SSH.md](docs/SSH.md): Secure Enclave SSH keys (not built)
