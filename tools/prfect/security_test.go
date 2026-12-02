@@ -12,7 +12,7 @@ import (
 func TestCacheControlForbidsTransforms(t *testing.T) {
 	s := &Server{}
 	h := s.securityHeaders(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	for path, want := range map[string]string{"/": "no-cache", "/how.html": "no-cache", "/app.js": "no-cache", "/api/me": "no-store"} {
+	for path, want := range map[string]string{"/": "no-cache", "/how.html": "no-cache", "/build.html": "no-cache", "/build.json": "no-cache", "/app.js": "no-cache", "/api/me": "no-store"} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
 		cc := rec.Header().Get("Cache-Control")

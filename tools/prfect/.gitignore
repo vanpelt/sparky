@@ -10,3 +10,4 @@ sqlite-build/node_modules/
 cloud/node_modules/
 cloud/.cloudflare/
 dist/
+web/build.json

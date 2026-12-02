@@ -88,8 +88,16 @@ Manual `pnpm run deploy` keeps working; the `deploy` job's `concurrency` group o
 
 ## Web build transparency
 
-The production workflow stamps the vault footer with the source commit before
-building the container and checks every static web asset after deployment. A
+The production workflow stamps the vault footer with the source commit's time
+(a "Signed build" link to `/build.html`), writes the manifest to `web/build.json`,
+then builds the container and checks every static web asset after deployment.
+`/build.html` re-downloads every file listed in `/build.json`, hashes it in the
+browser, and shows the live CSP and security headers. That check runs code the
+server sent, so it catches stale caches and half-finished deploys, not a hostile
+server; the page says so and gives the commands for an independent check. The
+manifest can't list its own hash, so `web-build.py check` compares `/build.json`
+byte for byte with the signed copy. Both jobs run `prepare`, and it uses the commit
+time rather than the clock, so their manifests are identical. A
 separate job publishes the manifest and its GitHub Actions provenance bundle in
 the [web build release](https://github.com/vanpelt/sparky/releases/tag/prfect-web-builds).
 Each asset name includes the full commit SHA. The workflow verifies and uploads the bundle
