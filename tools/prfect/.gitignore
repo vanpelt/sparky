@@ -1,5 +1,9 @@
-prfect.db*
-prfect.blobs/
+# local data lives in ~/.prfect/<rp-id>/ now; these catch an explicit --db in the tree
+*.db
+*.db-shm
+*.db-wal
+*.db.*.bak
+*.blobs/
 /prfect
 hpke-build/node_modules/
 sqlite-build/node_modules/

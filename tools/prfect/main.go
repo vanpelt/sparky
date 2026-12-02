@@ -45,7 +45,7 @@ prfect serve --rp-id vault.example.com --origin https://vault.example.com --blob
 	}
 	f := c.Flags()
 	addr := f.String("addr", ":8787", "listen address")
-	dbPath := f.String("db", "prfect.db", "SQLite database (metadata only)")
+	dbPath := f.String("db", "", "SQLite database (metadata only) (default ~/.prfect/<rp-id>/prfect.db)")
 	blobSpec := f.String("blobs", "", "sealed-box storage: a directory, s3://bucket/prefix or http://host/prefix (default <db>.blobs)")
 	rpID := f.String("rp-id", "localhost", "WebAuthn relying party ID: the site's domain")
 	origin := f.String("origin", "", "allowed origins, comma separated (default http://localhost<addr>)")
@@ -62,6 +62,13 @@ prfect serve --rp-id vault.example.com --origin https://vault.example.com --blob
 		}
 		trustedIPHeader = *ipHeader
 
+		if *dbPath == "" {
+			p, err := defaultDBPath(*rpID)
+			if err != nil {
+				log.Fatal(err)
+			}
+			*dbPath = p
+		}
 		if *blobSpec == "" {
 			*blobSpec = strings.TrimSuffix(*dbPath, filepath.Ext(*dbPath)) + ".blobs"
 		}
@@ -119,6 +126,26 @@ prfect serve --rp-id vault.example.com --origin https://vault.example.com --blob
 		}
 	}
 	return c
+}
+
+// defaultDBPath keeps each server's data out of the working tree, in one folder
+// per relying party: ~/.prfect/localhost, ~/.prfect/prfect.<tailnet>.ts.net.
+// Passkeys are bound to the rp-id, so data from different hosts can't be mixed
+// anyway.
+func defaultDBPath(rpID string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("no home directory for the default --db (pass --db): %w", err)
+	}
+	host := filepath.Base(filepath.Clean(rpID)) // an rp-id is a bare domain; keep it one path element
+	if host == "." || host == string(filepath.Separator) {
+		host = "localhost"
+	}
+	dir := filepath.Join(home, ".prfect", host)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "prfect.db"), nil
 }
 
 // ---- upload ----
