@@ -5,5 +5,8 @@
       "Bash(deploy/kubernetes/deploy.sh:*)",
       "Bash(./deploy/kubernetes/deploy.sh:*)"
     ]
+  },
+  "enabledPlugins": {
+    "frontend-design@anthropic-plugin-directory": true
   }
 }
