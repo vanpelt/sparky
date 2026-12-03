@@ -116,7 +116,7 @@ Design notes and runbooks live in [`docs/`](docs/):
 | **Account keypair** | P-256 ECDH. P-256 rather than X25519 because it's the Secure Enclave's curve. | `account_keys`, the keyring: public key, and private key AES-GCM under the AMK. `users.account_pub` mirrors the default one. |
 | **Sealed box** | `suite (0x02) ‖ HPKE.Seal(accountPub, info="prfect/v2/box", meta ‖ content)`, RFC 9180 base mode, DHKEM(P-256, HKDF-SHA256) / HKDF-SHA256 / AES-256-GCM; filename and type are inside the ciphertext | `BlobStore` object at a random key; `blobs` row holds key + size |
 | **Share envelope** | an item's (and its label's) HPKE shared secret, sealed to the recipient's account key: opens that one box | `shares`, one row per item and recipient |
-| **Team keyring** | P-256 key pairs like an account's; each private key, with a hand-off secret, reaches each member in an envelope sealed to their account key | `team_keys` (public keys, rotation MACs), `team_envelopes` |
+| **Team keyring** | X-Wing key pairs (P-256 before Dec 2026, moved over automatically); each private key, with a hand-off secret, reaches each member in an envelope sealed to their account key | `team_keys` (public keys, rotation MACs), `team_envelopes` |
 | **Post-quantum box** (every new item) | `suite (0x03) ‖ HPKE.Seal(x-wingPub, info="prfect/v3/box", …)`, X-Wing (ML-KEM-768 + X25519, KEM 0x647a) / HKDF-SHA256 / AES-256-GCM; about 1.05 KB bigger. Its private key is the 32-byte X-Wing seed, AES-GCM under the AMK | the same; the key is a second `account_keys` row |
 
 - **Signing in and unlocking are one ceremony.** The same `navigator.credentials.get()` authenticates to the server and evaluates the PRF. The PRF *results* are stripped before the response is posted (`webauthn.js`).

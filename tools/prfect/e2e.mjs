@@ -901,7 +901,7 @@ console.log("10. a second account: sharing one item, and a team vault");
   await bwait(`document.querySelector('#recovery-dialog').open`, "bob's recovery dialog");
   await bjs(`document.querySelector('#rc-ack').click(); document.querySelector('#rc-done').click()`);
   await bwait(`document.querySelector('#lock-pill').textContent==='unlocked'`, "bob unlocked");
-  const bobFp = await bjs(`fetch('/api/me').then(r => r.json()).then(m => m.fingerprint)`);
+  const bobFp = await bjs(`fetch('/api/me').then(r => r.json()).then(m => m.sealKey.fingerprint)`); // his post-quantum key: what others seal to
   ok(/^[0-9a-f]{20}$/.test(bobFp), `bob has an account (key ${bobFp})`);
   const bobReload = async (what, expr) => { await bjs(`location.reload()`); await bwait(expr, what, 12000); };
   const modalClick = (label) => js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent === ${JSON.stringify(label)}).click()`);
@@ -921,6 +921,8 @@ console.log("10. a second account: sharing one item, and a team vault");
   await modalClick("It matches");
   await waitFor(`[...document.querySelectorAll('#blobs li')].find(li => li.textContent.includes('note.txt'))?.textContent.includes('shared with 1')`, "shared with 1");
   ok((await trace()).includes("Pinned bob's account key"), "Alice pinned Bob's key in her synced settings");
+  const envSuite = await bjs(`fetch('/api/shares').then(r => r.json()).then(l => atob(l[0].sealed.replace(/-/g, '+').replace(/_/g, '/')).charCodeAt(0))`);
+  ok(envSuite === 3, "the share's envelope is sealed to Bob's post-quantum key (suite 3), so its secrets stay post-quantum too");
 
   await bobReload("shared item", `document.querySelector('#shared li button.linkish')?.textContent === 'note.txt'`);
   ok(true, "Bob's vault lists the shared item with its title, opened with the label's secret");
@@ -951,6 +953,8 @@ console.log("10. a second account: sharing one item, and a team vault");
   await modalClick("Create team");
   await waitFor(`document.querySelector('#teams').textContent.includes('infra') && document.querySelector('#team-vaults').textContent.includes('infra')`, "team made");
   ok((await trace()).includes("Pinned team “infra”'s key"), "Alice made team “infra”: its key sealed to her, and pinned");
+  ok(await js(`fetch('/api/teams').then(r => r.json()).then(l => l.find(t => t.name === 'infra').keys.every(k => k.suite === 3))`),
+    "the team's key is post-quantum (X-Wing), so its items are too");
   await js(`[...document.querySelectorAll('#teams .team button')].find(b => b.classList.contains('add-member')).click()`);
   await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('Add someone')`, "add member form");
   await js(`document.querySelector('#modal input').value = 'bob'`);
@@ -1037,10 +1041,10 @@ console.log("10. a second account: sharing one item, and a team vault");
     const forged = await js(`(async () => {
       const C = await import('/crypto.js');
       const t = (await (await fetch('/api/teams')).json()).find(t => t.name === 'infra');
-      const pub = C.b64u.decode(t.keys.find(k => !k.retired).pub);
+      const tk = t.keys.find(k => !k.retired), pub = C.b64u.decode(tk.pub);
       const content = new TextEncoder().encode(JSON.stringify({ v: 1, members: [${ownCred}] }));
-      const box = await C.seal(pub, { name: 'Looks harmless', type: 'application/vnd.prfect.credential-set+json', size: content.length, kind: 'credential-set' }, content, 2);
-      const label = await C.sealLabel(pub, { title: 'Looks harmless', kind: 'credential-set', files: 1 }, 2);
+      const box = await C.seal(pub, { name: 'Looks harmless', type: 'application/vnd.prfect.credential-set+json', size: content.length, kind: 'credential-set' }, content, tk.suite);
+      const label = await C.sealLabel(pub, { title: 'Looks harmless', kind: 'credential-set', files: 1 }, tk.suite);
       const r = await fetch('/api/teams/' + t.id + '/blobs', { method: 'POST', body: box, headers: { 'Content-Type': 'application/octet-stream', 'X-Prfect-Label': C.b64u.encode(label) } });
       return (await r.json()).id;
     })()`);
@@ -1049,6 +1053,34 @@ console.log("10. a second account: sharing one item, and a team vault");
     ok(fr.code !== 0 && /same vault/.test(fr.err + (await trace())), "a team set naming Alice's own credential is denied: a set only reaches credentials in its own vault");
     await js(`fetch('/api/blobs/${forged}', { method: 'DELETE' })`);
   }
+
+  // A team made before teams went post-quantum (P-256 key, P-256 item) moves by itself: its admin's
+  // tab rotates it to an X-Wing key vouched for by the old one, then re-seals its items to that key.
+  const legacy = await js(`(async () => {
+    const C = await import('/crypto.js');
+    const sk = (await (await fetch('/api/me')).json()).sealKey;
+    const k = await C.newTeamKey(2);
+    const uid = C.b64u.encode(crypto.getRandomValues(new Uint8Array(16)));
+    const env = await C.sealEnvelope(C.b64u.decode(sk.publicKey), sk.suite, C.TEAM_KEY, C.teamKeyBody(uid, 1, k));
+    const t = await (await fetch('/api/teams', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uid, name: 'legacy', suite: 2, pub: C.b64u.encode(k.pub), envelope: C.b64u.encode(env) }) })).json();
+    const content = new TextEncoder().encode('an old team note');
+    const box = await C.seal(k.pub, { name: 'old.txt', type: 'text/plain', size: content.length }, content, 2);
+    const label = await C.sealLabel(k.pub, { title: 'old.txt', kind: 'file' }, 2);
+    const r = await (await fetch('/api/teams/' + t.id + '/blobs', { method: 'POST', body: box, headers: { 'Content-Type': 'application/octet-stream', 'X-Prfect-Label': C.b64u.encode(label) } })).json();
+    return { team: t.id, item: r.id };
+  })()`);
+  await alicePage();
+  await waitFor(`[...document.querySelectorAll('#trace li')].some(l => l.textContent.includes('Re-sealed 1 item of team “legacy” to its post-quantum key'))`, "legacy team moved", 20000);
+  const moved = await js(`(async () => {
+    const t = (await (await fetch('/api/teams')).json()).find(t => t.name === 'legacy');
+    const first = new Uint8Array(await (await fetch('/api/blobs/${legacy.item}')).arrayBuffer())[0];
+    return { active: t.keys.filter(k => !k.retired).map(k => k.suite), retired: t.keys.filter(k => k.retired).map(k => k.suite), vouched: !!t.keys.find(k => !k.retired).rotation, first };
+  })()`);
+  ok(JSON.stringify(moved.active) === "[3]" && JSON.stringify(moved.retired) === "[2]" && moved.vouched && moved.first === 3,
+    "an older P-256 team moved to post-quantum by itself: X-Wing key vouched for by the P-256 one, and its item re-sealed to it (suite 3)");
+  ok((await trace()).includes("has a new key"), "and the tab followed the new team key through its rotation statement");
+  await js(`fetch('/api/teams/${legacy.team}', { method: 'DELETE' })`);
 
   // Removing Bob rotates the team key; adding him back gives him both keys, and he follows the rotation.
   await js(`[...document.querySelectorAll('#teams .team li')].find(li => li.textContent.includes('bob')).querySelector('button.del').click()`);
@@ -1088,7 +1120,7 @@ console.log("10. a second account: sharing one item, and a team vault");
   await js(`document.querySelector('#btn-link').click()`);
   await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal svg.qr') && document.querySelector('#my-link')`, "alice's link dialog");
   const aliceLink = await js(`document.querySelector('#my-link').textContent`);
-  const aliceFp = await js(`fetch('/api/me').then(r => r.json()).then(m => m.fingerprint)`);
+  const aliceFp = await js(`fetch('/api/me').then(r => r.json()).then(m => m.sealKey.fingerprint)`);
   ok(aliceLink === `${ORIGIN}/#link=alice&fp=${aliceFp}` && await js(`document.querySelector('#modal').classList.contains('sheet')`),
     "the QR button shows a QR code of Alice's link, her name and key fingerprint in the fragment, as a sheet");
   ok((await js(`document.querySelector('#modal ul.linked').textContent`)).includes("bob"), "Bob, whose key she checked earlier, is among her linked accounts");

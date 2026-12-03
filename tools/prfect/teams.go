@@ -231,7 +231,7 @@ type TeamMember struct {
 	ID        int64  `json:"id"`
 	Name      string `json:"name"`
 	Role      Role   `json:"role"`
-	Suite     byte   `json:"suite"`     // their account's default suite
+	Suite     byte   `json:"suite"`     // their account's SealKey: post-quantum if they have one
 	PublicKey b64    `json:"publicKey"` // and its key: what an admin seals envelopes to (after checking the pin)
 	AddedAt   int64  `json:"addedAt"`
 }
@@ -319,7 +319,7 @@ func (s *Store) TeamSuites(teamID int64) []byte {
 }
 
 func (s *Store) teamMembers(teamID int64) ([]TeamMember, error) {
-	rows, err := s.db.Query(`SELECT u.id, u.name, m.role, u.account_suite, u.account_pub, m.created_at
+	rows, err := s.db.Query(`SELECT u.id, u.name, m.role, `+sealKeySQL+`, m.created_at
 		FROM team_members m JOIN users u ON u.id = m.user_id WHERE m.team_id = ? ORDER BY m.created_at, u.id`, teamID)
 	if err != nil {
 		return nil, err
@@ -524,7 +524,8 @@ type TeamRotation struct {
 	MAC       b64           `json:"mac"`
 	Envelopes map[int64]b64 `json:"envelopes"` // by user id: exactly the members after Remove
 	Remove    []int64       `json:"remove"`    // members leaving with this rotation
-	OldPub    b64           `json:"oldPub"`    // the key it replaces: must still be the suite's active key
+	OldPub    b64           `json:"oldPub"`    // the key it replaces: must still be the active key of OldSuite
+	OldSuite  byte          `json:"oldSuite"`  // its suite, if not Suite: moving the team to post-quantum
 }
 
 // RotateTeamKey removes members, adds the new key as the next kid, retires
@@ -564,15 +565,22 @@ func (s *Store) RotateTeamKey(teamID int64, rot TeamRotation) (int64, error) {
 			return 0, fmt.Errorf("user %d isn't a member", uid)
 		}
 	}
+	oldSuite := rot.OldSuite
+	if oldSuite == 0 {
+		oldSuite = rot.Suite
+	}
+	if oldSuite != rot.Suite && !(oldSuite == defaultSuite && rot.Suite == pqSuite) {
+		return 0, errors.New("a team key only moves from P-256 to post-quantum, never back")
+	}
 	var active []byte
-	if err := tx.QueryRow(`SELECT pub FROM team_keys WHERE team_id = ? AND suite = ? AND retired_at IS NULL`, teamID, rot.Suite).Scan(&active); err != nil {
-		return 0, fmt.Errorf("the team has no active suite %d key", rot.Suite)
+	if err := tx.QueryRow(`SELECT pub FROM team_keys WHERE team_id = ? AND suite = ? AND retired_at IS NULL`, teamID, oldSuite).Scan(&active); err != nil {
+		return 0, fmt.Errorf("the team has no active suite %d key", oldSuite)
 	}
 	if string(active) != string(rot.OldPub) {
 		return 0, errors.New("the team key changed meanwhile: reload and try again")
 	}
 	now := time.Now().Unix()
-	if _, err := tx.Exec(`UPDATE team_keys SET retired_at = ? WHERE team_id = ? AND suite = ? AND retired_at IS NULL`, now, teamID, rot.Suite); err != nil {
+	if _, err := tx.Exec(`UPDATE team_keys SET retired_at = ? WHERE team_id = ? AND suite IN (?, ?) AND retired_at IS NULL`, now, teamID, oldSuite, rot.Suite); err != nil {
 		return 0, err
 	}
 	var kid int64
@@ -690,14 +698,14 @@ func (s *Store) SharedWith(userID int64) ([]Share, error) {
 type ShareRow struct {
 	UserID    int64  `json:"userId"`
 	Name      string `json:"name"`
-	Suite     byte   `json:"suite"`     // the recipient's default suite and key, to re-seal a stale envelope to
+	Suite     byte   `json:"suite"`     // the recipient's SealKey, to re-seal a stale envelope to
 	PublicKey b64    `json:"publicKey"` // (after checking the owner's pin for them)
 	Stale     bool   `json:"stale"`
 	CreatedAt int64  `json:"createdAt"`
 }
 
 func (s *Store) ItemShares(blobID int64) ([]ShareRow, error) {
-	rows, err := s.db.Query(`SELECT u.id, u.name, u.account_suite, u.account_pub, sh.stale, sh.created_at
+	rows, err := s.db.Query(`SELECT u.id, u.name, `+sealKeySQL+`, sh.stale, sh.created_at
 		FROM shares sh JOIN users u ON u.id = sh.user_id WHERE sh.blob_id = ? ORDER BY sh.created_at`, blobID)
 	if err != nil {
 		return nil, err
@@ -783,8 +791,9 @@ func (s *Server) userKey(w http.ResponseWriter, r *http.Request, _ *User) {
 		fail(w, 404, "no prfect account by that name")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"id": u.ID, "name": u.Name, "suite": u.AccountSuite,
-		"publicKey": b64(u.AccountPub), "fingerprint": fingerprint(u.AccountPub)})
+	suite, pub := u.SealKey() // the key to seal envelopes to: post-quantum when they have one
+	writeJSON(w, 200, map[string]any{"id": u.ID, "name": u.Name, "suite": suite,
+		"publicKey": b64(pub), "fingerprint": fingerprint(pub)})
 }
 
 type teamHandler func(http.ResponseWriter, *http.Request, *User, int64, Role)

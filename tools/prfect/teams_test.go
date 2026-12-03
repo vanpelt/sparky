@@ -315,7 +315,8 @@ import * as C from "./web/crypto.js";
 const e = C.b64u.encode, te = new TextEncoder(), td = new TextDecoder();
 const alice = await C.newAccount(), bob = await C.newAccount();
 const aRing = [{ kid: 1, suite: 2, pub: alice.pub, priv: alice.privateKey, retired: null }];
-const bRing = [{ kid: 1, suite: 2, pub: bob.pub, priv: bob.privateKey, retired: null }];
+const bpq = await C.newAccountKey(bob.amk, 3);
+const bRing = [{ kid: 1, suite: 2, pub: bob.pub, priv: bob.privateKey, retired: null }, { kid: 2, suite: 3, pub: bpq.pub, priv: bpq.privateKey, retired: null }];
 const throws = async (f) => { try { await f(); return false; } catch { return true; } };
 
 // A share: the item's and label's secrets, sealed to Bob.
@@ -323,7 +324,9 @@ const box = await C.seal(alice.pub, { name: "plan.txt" }, te.encode("the plan"))
 const label = await C.sealLabel(alice.pub, { title: "The plan" });
 const is = await C.boxSecret(alice.privateKey, alice.pub, box);
 const ls = await C.boxSecret(alice.privateKey, alice.pub, label);
-const env = await C.sealEnvelope(bob.pub, 2, C.SHARE, C.shareBody(42, "alice", is, ls));
+// To Bob's post-quantum key: the server's SealKey for him (teams.go).
+const env = await C.sealEnvelope(bpq.pub, 3, C.SHARE, C.shareBody(42, "alice", is, ls));
+const envSuite = env[0];
 const got = await C.openEnvelope(bRing, env, C.SHARE);
 const opened = await C.openWithSecret(C.b64u.decode(got.item.secret), box);
 const title = JSON.parse(td.decode((await C.openWithSecret(C.b64u.decode(got.label.secret), label)).content)).title;
@@ -337,12 +340,17 @@ const pqBox = await C.seal(pq.pub, { name: "pq.txt" }, te.encode("quantum"), 3);
 const pqs = await C.boxSecret(pq.privateKey, pq.pub, pqBox);
 const pqText = td.decode((await C.openWithSecret(pqs.secret, pqBox)).content);
 
-// A team key, sealed to Bob, opened and checked against what the server lists.
+// A team key (X-Wing, as new teams get), sealed to Bob, opened and checked
+// against what the server lists; and an older P-256 one.
 const tk = await C.newTeamKey();
-const tenv = await C.sealEnvelope(bob.pub, 2, C.TEAM_KEY, C.teamKeyBody("t7", 1, tk));
+const tenv = await C.sealEnvelope(bpq.pub, 3, C.TEAM_KEY, C.teamKeyBody("t7", 1, tk));
 const entry = await C.openTeamKey(bRing, tenv, { team: "t7", kid: 1, pub: tk.pub });
-const teamBox = await C.seal(tk.pub, { name: "team.txt" }, te.encode("for the team"));
-const teamText = td.decode((await C.openAny([entry], teamBox)).content);
+C.wipe(entry.pkcs8); // as loadTeams does: the opened key must not depend on those bytes
+const teamBox = await C.seal(tk.pub, { name: "team.txt" }, te.encode("for the team"), tk.suite);
+const teamText = td.decode((await C.openAny([entry], teamBox)).content) + (tk.suite === 3 && teamBox[0] === 3 ? "" : " (not post-quantum)");
+const tk2 = await C.newTeamKey(2);
+const t2entry = await C.openTeamKey(bRing, await C.sealEnvelope(bob.pub, 2, C.TEAM_KEY, C.teamKeyBody("t7", 1, tk2)), { team: "t7", kid: 1, pub: tk2.pub });
+const classicTeamText = td.decode((await C.openAny([t2entry], await C.seal(tk2.pub, { name: "t" }, te.encode("p-256 team"), 2))).content);
 const wrongKid = await throws(() => C.openTeamKey(bRing, tenv, { team: "t7", kid: 2, pub: tk.pub }));
 const wrongTeam = await throws(() => C.openTeamKey(bRing, tenv, { team: "t8", kid: 1, pub: tk.pub }));
 const other = await C.newTeamKey();
@@ -351,13 +359,14 @@ const mixed = await C.sealEnvelope(bob.pub, 2, C.TEAM_KEY, { ...C.teamKeyBody("t
 const mismatched = await throws(() => C.openTeamKey(bRing, mixed, { team: "t7", kid: 1, pub: other.pub }));
 const shareAsTeam = await throws(() => C.openTeamKey(bRing, env, { team: "t7", kid: 1, pub: tk.pub }));
 
-const st = C.teamRotationStatement("t7", 2, 2, tk.pub, 2, other.pub, 1700000000);
-const mac = await C.rotationMac(entry.handoff, st);
+// The move to post-quantum: P-256 key 1 vouches for X-Wing key 2.
+const st = C.teamRotationStatement("t7", 2, 2, tk2.pub, 3, other.pub, 1700000000);
+const mac = await C.rotationMac(t2entry.handoff, st);
 console.log(JSON.stringify({
   text: td.decode(opened.content), name: opened.meta.name, title, owner: got.owner, blob: got.blob, aliceCant, secretOpensOther,
-  pqText, teamText, wrongKid, wrongTeam, swapped, mismatched, shareAsTeam,
+  pqText, teamText, classicTeamText, envSuite, wrongKid, wrongTeam, swapped, mismatched, shareAsTeam,
   box: e(box), secret: e(is.secret), pqBox: e(pqBox), pqSecret: e(pqs.secret),
-  oldPub: e(tk.pub), newPub: e(other.pub), statement: Buffer.from(st).toString("hex"), handoff: e(entry.handoff), mac: e(mac),
+  oldPub: e(tk2.pub), newPub: e(other.pub), statement: Buffer.from(st).toString("hex"), handoff: e(t2entry.handoff), mac: e(mac),
 }));
 `
 
@@ -373,7 +382,8 @@ func TestBrowserSharing(t *testing.T) {
 		Text, Name, Title, Owner                              string
 		Blob                                                  int64
 		AliceCant, SecretOpensOther                           bool
-		PqText, TeamText                                      string
+		PqText, TeamText, ClassicTeamText                     string
+		EnvSuite                                              int
 		WrongKid, WrongTeam, Swapped, Mismatched, ShareAsTeam bool
 		Box, Secret, PqBox, PqSecret                          string
 		OldPub, NewPub, Statement, Handoff, MAC               string
@@ -387,8 +397,8 @@ func TestBrowserSharing(t *testing.T) {
 	if !r.AliceCant || r.SecretOpensOther {
 		t.Fatalf("share envelope reach: aliceCant=%v secretOpensOther=%v", r.AliceCant, r.SecretOpensOther)
 	}
-	if r.PqText != "quantum" || r.TeamText != "for the team" {
-		t.Fatalf("pq/team: %q %q", r.PqText, r.TeamText)
+	if r.PqText != "quantum" || r.TeamText != "for the team" || r.ClassicTeamText != "p-256 team" || r.EnvSuite != 3 {
+		t.Fatalf("pq/team: %q %q %q, envelope suite %d", r.PqText, r.TeamText, r.ClassicTeamText, r.EnvSuite)
 	}
 	if !r.WrongKid || !r.WrongTeam || !r.Swapped || !r.Mismatched || !r.ShareAsTeam {
 		t.Fatalf("a team envelope check didn't refuse: %+v", r)
@@ -403,7 +413,7 @@ func TestBrowserSharing(t *testing.T) {
 		}
 	}
 
-	st := teamRotationMessage("t7", 2, 2, dec(r.OldPub), 2, dec(r.NewPub), 1700000000)
+	st := teamRotationMessage("t7", 2, 2, dec(r.OldPub), 3, dec(r.NewPub), 1700000000)
 	if hex.EncodeToString(st) != r.Statement {
 		t.Fatalf("team rotation statement differs:\n go %x\n js %s", st, r.Statement)
 	}
@@ -445,5 +455,84 @@ func TestUsernames(t *testing.T) {
 	// The database refuses a second "Bob" even past the handler.
 	if err := st.CreateUser(&User{Handle: []byte("h2"), Name: "Bob"}); err == nil {
 		t.Fatal("a name differing only in case was stored")
+	}
+}
+
+// Teams go post-quantum: a P-256 team key rotates to an X-Wing one (never
+// back), older team items may then be re-sealed to it (the one change of
+// suite the server allows, and only for team items), and other accounts seal
+// envelopes to a user's X-Wing key once they have one.
+func TestTeamsGoPostQuantum(t *testing.T) {
+	r := newTeamRig(t, "alice", "bob")
+	_, teamPub := p256()
+	var made struct{ ID int64 }
+	if code := r.do("POST", "/api/teams", "alice", map[string]any{"uid": "BBBBBBBBBBBBBBBBBBBBBB", "name": "infra", "suite": 2, "pub": b64u(teamPub), "envelope": envelope(t, r.pubs["alice"])}, &made); code != 200 {
+		t.Fatalf("create team: %d", code)
+	}
+	tp := fmt.Sprintf("/api/teams/%d", made.ID)
+	item := r.upload("alice", tp+"/blobs", teamPub)
+	ip := fmt.Sprintf("/api/blobs/%d", item)
+	mine := r.upload("alice", "/api/blobs", r.pubs["alice"])
+
+	xk, _ := boxSuites[pqSuite].KEM.GenerateKey()
+	q := xk.PublicKey().Bytes()
+	pq, _ := seal(boxSuites[pqSuite], q, SealMeta{Name: "x"}, []byte("v2"))
+	if code := r.put("alice", ip, pq, "1"); code != 400 {
+		t.Fatalf("a team item moved to a suite its team has no key for: %d", code)
+	}
+	envs := map[string]string{fmt.Sprint(r.ids["alice"]): envelope(t, r.pubs["alice"])}
+	rot := func(suite, oldSuite byte, pub, oldPub []byte, kid int) int {
+		return r.do("POST", tp+"/rotate", "alice", map[string]any{"kid": kid, "suite": suite, "oldSuite": oldSuite, "pub": b64u(pub), "at": 1700000000,
+			"mac": b64u(bytes.Repeat([]byte{7}, 32)), "envelopes": envs, "oldPub": b64u(oldPub)}, nil)
+	}
+	if code := rot(pqSuite, defaultSuite, q, teamPub, 2); code != 200 {
+		t.Fatalf("move the team to post-quantum: %d", code)
+	}
+	var teams []Team
+	r.do("GET", "/api/teams", "alice", nil, &teams)
+	if ks := teams[0].Keys; len(ks) != 2 || ks[0].Suite != pqSuite || ks[0].Retired != nil || ks[1].Retired == nil {
+		t.Fatalf("keyring after the move: %+v", ks)
+	}
+	_, back := p256()
+	if code := rot(defaultSuite, pqSuite, back, q, 3); code != 409 {
+		t.Fatalf("a team key moved back to P-256: %d", code)
+	}
+
+	// The P-256 item now re-seals to the X-Wing key; a personal item keeps its suite.
+	p2, _ := seal(boxSuites[2], teamPub, SealMeta{Name: "x"}, []byte("v2"))
+	if code := r.put("alice", ip, p2, "1"); code != 400 {
+		t.Fatalf("a team item saved to the retired P-256 key: %d", code)
+	}
+	if code := r.put("alice", ip, pq, "1"); code != 200 {
+		t.Fatalf("a team item moved to the team's post-quantum key: %d", code)
+	}
+	if code := r.put("alice", fmt.Sprintf("/api/blobs/%d", mine), pq, "1"); code != 400 {
+		t.Fatalf("a personal item changed suite: %d", code)
+	}
+
+	// Bob's SealKey: his default until he has an X-Wing key, then that.
+	var u struct {
+		Suite     byte
+		PublicKey string
+	}
+	r.do("GET", "/api/users/bob", "alice", nil, &u)
+	if u.Suite != 2 || u.PublicKey != b64u(r.pubs["bob"]) {
+		t.Fatalf("bob without a post-quantum key: %+v", u)
+	}
+	bk, _ := boxSuites[pqSuite].KEM.GenerateKey()
+	_, err := r.store.AddAccountKey(r.ids["bob"], pqSuite, bk.PublicKey().Bytes(), wrapped(), false)
+	must(t, err)
+	r.do("GET", "/api/users/bob", "alice", nil, &u)
+	if u.Suite != pqSuite || u.PublicKey != b64u(bk.PublicKey().Bytes()) {
+		t.Fatalf("bob's seal key once he has an X-Wing key: %+v", u)
+	}
+	if code := r.do("POST", tp+"/members", "alice", map[string]any{"user": "bob", "envelopes": map[string]string{"1": envelope(t, r.pubs["bob"]), "2": envelope(t, r.pubs["bob"])}}, nil); code != 200 {
+		t.Fatalf("add bob: %d", code)
+	}
+	r.do("GET", "/api/teams", "alice", nil, &teams)
+	for _, m := range teams[0].Members {
+		if m.Name == "bob" && (m.Suite != pqSuite || !bytes.Equal(m.PublicKey, bk.PublicKey().Bytes())) {
+			t.Fatalf("team member row gives bob's P-256 key, not his post-quantum one: %+v", m)
+		}
 	}
 }

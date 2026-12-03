@@ -415,8 +415,9 @@ async function upload(items, team = null) {
     const it = await sealItem(item);
     if (it.content.length > MAX_ITEM) throw new Error(`${it.title} is ${fmtBytes(it.content.length)}${item.kind === "folder" ? " compressed" : ""}: over the ${MAX_ITEM >> 20} MB per-item limit`);
     // A team item goes to the team's key; anything else is sealed post-quantum (sealSuite).
-    const suite = team ? TEAM_SUITE : item.suite ?? sealSuite();
-    const pub = team ? teamWriteKey(team).pub : writePub(suite);
+    const tk = team && teamWriteKey(team);
+    const suite = tk ? tk.suite : item.suite ?? sealSuite();
+    const pub = tk ? tk.pub : writePub(suite);
     const box = await C.seal(pub, it.meta, it.content, suite);
     const label = await C.sealLabel(pub, it.label, suite);
     const r = await fetch(team ? `/api/teams/${team.id}/blobs` : "/api/blobs", { method: "POST", body: box, headers: { "Content-Type": "application/octet-stream", "X-Prfect-Label": b64u.encode(label) } });
@@ -447,6 +448,10 @@ async function openLabelOf(b) {
 
 /** suite: the item's own (a label is sealed with its item's suite; the server checks). */
 async function relabel(b, label, suite = suiteId()) {
+  if (b.team && suite !== teamWriteKey(b.team).suite) { // the label must match its item's suite: move the item too
+    if (!(await moveTeamItem(b, label))) throw new Error("It changed meanwhile: reload and rename it again");
+    return;
+  }
   const sealed = await C.sealLabel(pubFor(b, suite), label, suite);
   await send("PATCH", `/api/blobs/${b.id}`, { label: b64u.encode(sealed) });
 }
@@ -705,7 +710,7 @@ async function openCredentialSet(b, content, title, version) {
     const set = await credentialSetForm({ b, title, members, version }, b.team || null);
     if (!set) return;
     const it = await sealItem({ kind: "credset", ...set });
-    const suite = b.team ? TEAM_SUITE : b.suite ?? suiteId(); // a new version keeps the item's suite
+    const suite = itemSuite(b); // a new version keeps the item's suite (a team's: its key's)
     const box = await C.seal(pubFor(b, suite), it.meta, it.content, suite);
     const r = await fetch(`/api/blobs/${b.id}`, { method: "PUT", body: box, headers: { "Content-Type": "application/octet-stream", "If-Match": String(version) } });
     const j = await r.json().catch(() => ({}));
@@ -859,7 +864,7 @@ async function saveDatabase(force = false) {
   const bytes = d.db.export();
   if (bytes.length > MAX_ITEM) throw new Error(`The database is ${fmtBytes(bytes.length)}: over the ${MAX_ITEM >> 20} MB per-item limit`);
   const mark = d.db.mark();
-  const suite = d.b.suite ?? suiteId(); // a new version keeps the item's suite
+  const suite = itemSuite(d.b); // a new version keeps the item's suite (a team's: its key's)
   const box = await C.seal(pubFor(d.b, suite), { name: d.name, type: SQLITE_TYPE, size: bytes.length, kind: "database", source: "browser", modified: Math.floor(Date.now() / 1000) }, bytes, suite);
   const r = await fetch(`/api/blobs/${d.b.id}`, { method: "PUT", body: box, headers: { "Content-Type": "application/octet-stream", "If-Match": force ? "*" : String(d.version) } });
   const j = await r.json().catch(() => ({}));
@@ -1112,7 +1117,11 @@ async function pairPQKey(pair) {
 // changes through a rotation statement MAC'd with the old key's hand-off
 // secret, which the server never has.
 
-const TEAM_SUITE = 2; // team keys are P-256 for now
+// A team has one active key: X-Wing (suite 3) since teams went post-quantum,
+// P-256 (suite 2) for a team an admin's tab hasn't moved yet (loadTeams).
+const TEAM_SUITE = 3;
+/** The team's active key, as the server lists it. */
+const teamListed = (team) => team.keys.filter((k) => !k.retired).sort((a, b) => b.kid - a.kid)[0];
 const teamKeyCache = new Map(); // envelope -> opened team key (ring entry + hand-off secret)
 const shareCache = new Map();   // share envelope -> its secrets
 
@@ -1122,9 +1131,47 @@ const ringOf = (b) => (b?.team ? b.team.ring : state.ring);
 /** The key to seal a team's new items to: its active key, if the tab could verify it. */
 function teamWriteKey(team) {
   if (team.problem) throw new Error(`Not sealing to team “${team.name}”: ${team.problem}`);
-  const k = team.ring && C.activeKey(team.ring, TEAM_SUITE);
+  const listed = teamListed(team);
+  const k = team.ring && listed && team.ring.find((x) => x.kid === listed.kid);
   if (!k) throw new Error(`Unlock to add to team “${team.name}”`);
   return k;
+}
+
+/** The suite a new version of b is sealed with: its own, or its team key's (which may have moved to post-quantum). */
+const itemSuite = (b) => (b.team ? teamWriteKey(b.team).suite : b.suite ?? suiteId());
+
+/**
+ * Re-seal a team item, and its title (label, if given, else its current one),
+ * to the team's active key: for items sealed before the team moved to
+ * post-quantum. The server accepts that one change of suite for team items.
+ */
+async function moveTeamItem(b, label = null) {
+  const tk = teamWriteKey(b.team);
+  const resp = await fetch(`/api/blobs/${b.id}`);
+  if (!resp.ok) throw new Error(`#${b.id}: ${resp.status}`);
+  const version = Number(resp.headers.get("X-Prfect-Version") || 1);
+  const box = new Uint8Array(await resp.arrayBuffer());
+  if (!label && C.boxSuite(box) === tk.suite) return false; // already on the team's key
+  const opened = await C.openAny(b.team.ring, box);
+  label = label ?? await labelOf(b);
+  const headers = { "Content-Type": "application/octet-stream", "If-Match": String(version) };
+  if (label) headers["X-Prfect-Label"] = b64u.encode(await C.sealLabel(tk.pub, label, tk.suite));
+  const r = await fetch(`/api/blobs/${b.id}`, { method: "PUT", body: await C.seal(tk.pub, opened.meta, opened.content, tk.suite), headers });
+  if (r.status === 409) return false; // changed meanwhile: its next save seals it to the new key anyway
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `re-seal #${b.id}: ${r.status}`);
+  b.suite = tk.suite;
+  return true;
+}
+
+/** Move a post-quantum team's older items to its key, in the background. */
+async function moveTeamItems(team) {
+  const tk = teamWriteKey(team);
+  let n = 0;
+  for (const b of ((await get(`/api/teams/${team.id}/blobs`)) || []).map((x) => ({ ...x, team }))) {
+    if ((b.label && C.boxSuite(b64u.decode(b.label)) === tk.suite) || !state.priv) continue; // unlabeled: moveTeamItem looks at the box
+    try { if (await moveTeamItem(b)) n++; } catch (e) { trace(`Team “${team.name}” #${b.id} stays on its old key: ${e.message}`, "bad"); }
+  }
+  if (n) trace(`Re-sealed ${n} item${n === 1 ? "" : "s"} of team “${team.name}” to its post-quantum key`, "key");
 }
 
 /** The public key a new version or label of b is sealed to. */
@@ -1201,7 +1248,7 @@ async function pinnedKey(name, pubB64, { quiet = false } = {}) {
     title: pinned ? `${name}'s key changed` : `Check ${name}'s key`,
     body: [
       pinned
-        ? h("p", {}, "The server now says ", h("strong", {}, name), "'s account key is a different one. That's expected if they rotated their key (", h("em", {}, "Rotate now"), ", or the yearly rotation), and it's also what a server substituting its own key would look like.")
+        ? h("p", {}, "The server now says ", h("strong", {}, name), "'s account key is a different one. That's expected if they rotated their key (", h("em", {}, "Rotate now"), ", or the yearly rotation), or got their post-quantum key, which prfect now seals to. It's also what a server substituting its own key would look like.")
         : h("p", {}, "This is the first time you're sealing something to ", h("strong", {}, name), ". The server says this is their account key. Ask them to read theirs to you, by phone or in person: it's behind the QR button next to their name. Quicker next time: scan their QR code, and prfect checks it for you."),
       pinned && h("div", { class: "fp" }, h("div", { class: "muted" }, "Pinned before"), h("code", {}, spaced(pinned))),
       h("div", { class: "fp" }, h("div", { class: "muted" }, pinned ? "Now" : `${name}'s key`), h("code", {}, spaced(fp))),
@@ -1215,10 +1262,14 @@ async function pinnedKey(name, pubB64, { quiet = false } = {}) {
   return pub;
 }
 
+/** The key others seal envelopes to for you (the server's SealKey): your post-quantum key once you have one. */
+const ownSealKey = () => C.activeKey(state.ring, PQ) ?? defaultRingKey();
+
 /** Your own key, as a team member row lists it: it must be the one this tab holds. */
 function selfKey(m) {
-  if (!state.pub || b64u.encode(state.pub) !== m.publicKey) throw new Error("Your account key changed in another browser: reload this tab");
-  return state.pub;
+  const mine = state.ring && ownSealKey();
+  if (!mine || b64u.encode(mine.pub) !== m.publicKey) throw new Error("Your account key changed in another browser: reload this tab");
+  return mine.pub;
 }
 
 // ---- linked accounts: a link (or its QR code) that vouches for your key ----
@@ -1230,7 +1281,9 @@ function selfKey(m) {
 // the fingerprint check makes. After that, sharing with you or adding you to
 // a team asks them nothing.
 
-const linkURL = () => `${location.origin}/#link=${encodeURIComponent(state.me.user)}&fp=${state.me.fingerprint}`;
+/** What others pin for you: your post-quantum key's fingerprint, once you have one (sealKey in /api/me). */
+const myFp = () => state.me.sealKey?.fingerprint ?? state.me.fingerprint;
+const linkURL = () => `${location.origin}/#link=${encodeURIComponent(state.me.user)}&fp=${myFp()}`;
 
 /** A QR code as an SVG: dark modules on white, with the quiet zone scanners need. */
 function linkQR(text) {
@@ -1275,7 +1328,7 @@ async function linkDialog() {
       h("div", { class: "qr-wrap" }, linkQR(url)),
       h("p", { class: "muted center" }, "They scan this with their phone's camera, or open your link. prfect checks that the key the server gives them is the one in the link, and then they can share with you and add you to teams without another check."),
       h("ol", { class: "cmds" }, h("li", {}, h("span", { class: "step" }, "Your link"), h("code", { id: "my-link" }, url), iconButton("copy", "Copy your link", { "data-copy": "my-link" }))),
-      h("p", { class: "muted" }, "Reading it out instead? Your key is ", h("code", { id: "me-fp" }, spaced(state.me.fingerprint)), "."),
+      h("p", { class: "muted" }, "Reading it out instead? Your key is ", h("code", { id: "me-fp" }, spaced(myFp())), "."),
       h("h3", { class: "m-sub" }, "Linked accounts"),
       list,
     ],
@@ -1379,15 +1432,27 @@ async function loadTeams() {
   }
   state.teams = teams;
   for (const t of teams) {
-    if (t.needsRotation && t.role === "admin" && !t.problem && state.settings && !rotatingTeams.has(t.id)) {
+    if (!t.problem && teamListed(t)?.suite === TEAM_SUITE && t.keys.some((k) => k.suite !== TEAM_SUITE) && state.priv && !movedTeams.has(t.id)) {
+      movedTeams.add(t.id);
+      moveTeamItems(t).catch((e) => trace(`Team “${t.name}”: moving older items to its post-quantum key failed: ${e.message}`, "bad"));
+    }
+    // Moving to post-quantum is tried once per tab, and never asks: a member whose
+    // key isn't pinned (or changed) leaves it for a rotation the admin starts.
+    const upgrade = teamListed(t)?.suite !== TEAM_SUITE && !upgradeTried.has(t.id);
+    if ((t.needsRotation || upgrade) && t.role === "admin" && !t.problem && state.settings && !rotatingTeams.has(t.id)) {
       rotatingTeams.add(t.id);
-      rotateTeam(t).then(() => trace(`Someone left team “${t.name}”: rotated its key so they can't open what's added from now on`, "key"))
-        .catch((e) => trace(`Team “${t.name}” needs a new key (someone left): ${e.message}`, "bad"))
+      if (!t.needsRotation) upgradeTried.add(t.id);
+      rotateTeam(t, [], { quiet: !t.needsRotation }).then(() => trace(t.needsRotation ? `Someone left team “${t.name}”: rotated its key so they can't open what's added from now on`
+        : `Moved team “${t.name}” to a post-quantum (X-Wing) key, vouched for by its P-256 key`, "key"))
+        .catch((e) => trace(t.needsRotation ? `Team “${t.name}” needs a new key (someone left): ${e.message}`
+          : `Team “${t.name}” stays on its P-256 key for now: ${e.message}`, "bad"))
         .finally(() => { rotatingTeams.delete(t.id); loadTeams().then(renderTeams).then(renderVault).catch(() => {}); });
     }
   }
 }
 const rotatingTeams = new Set();
+const upgradeTried = new Set(); // teams this tab tried moving to post-quantum
+const movedTeams = new Set(); // teams whose older items this tab already moved to their post-quantum key
 
 /**
  * Check the team's current key against the one this account pinned for it:
@@ -1396,7 +1461,7 @@ const rotatingTeams = new Set();
  * The first time, pin what's there. Sets team.problem if it doesn't check out.
  */
 async function verifyTeamKey(team) {
-  const listed = team.keys.find((k) => k.suite === TEAM_SUITE && !k.retired);
+  const listed = teamListed(team);
   const cur = listed && team.ring.find((k) => k.kid === listed.kid);
   if (!cur) { team.problem = "this account has no envelope for the team's current key"; return; }
   team.fingerprint = await C.fingerprint(cur.pub);
@@ -1411,7 +1476,7 @@ async function verifyTeamKey(team) {
   }
   let prev = team.ring.find((k) => k.kid === pin.kid);
   if (!prev || (await C.fingerprint(prev.pub)) !== pin.fp) { team.problem = "the key you pinned for it is gone"; return; }
-  for (const k of team.keys.filter((x) => x.suite === TEAM_SUITE && x.kid > pin.kid).sort((a, b) => a.kid - b.kid)) {
+  for (const k of team.keys.filter((x) => x.kid > pin.kid && x.kid <= listed.kid).sort((a, b) => a.kid - b.kid)) {
     const next = team.ring.find((x) => x.kid === k.kid);
     const st = next && k.rotation && C.teamRotationStatement(team.uid, k.kid, prev.suite, prev.pub, next.suite, next.pub, k.rotation.at);
     if (!st || b64u.encode(await C.rotationMac(prev.handoff, st)) !== k.rotation.mac) {
@@ -1431,11 +1496,12 @@ async function createTeam() {
     fields: [["Name", h("input", { placeholder: "e.g. Infra", maxlength: 64 })]] })) || [];
   if (!name) return;
   const uid = b64u.encode(crypto.getRandomValues(new Uint8Array(16)));
-  const k = await C.newTeamKey();
+  const k = await C.newTeamKey(TEAM_SUITE);
+  const mine = ownSealKey();
   try {
-    const envelope = await C.sealEnvelope(state.pub, defaultRingKey().suite, C.TEAM_KEY, C.teamKeyBody(uid, 1, k));
+    const envelope = await C.sealEnvelope(mine.pub, mine.suite, C.TEAM_KEY, C.teamKeyBody(uid, 1, k));
     await send("POST", "/api/teams", { uid, name, suite: k.suite, pub: b64u.encode(k.pub), envelope: b64u.encode(envelope) });
-    trace(`Made team “${name}”: a new P-256 key ${await C.fingerprint(k.pub)}, its private half sealed to your account key`, "key");
+    trace(`Made team “${name}”: a new post-quantum (X-Wing) key ${await C.fingerprint(k.pub)}, its private half sealed to your account key`, "key");
   } finally { C.wipe(k.pkcs8, k.handoff); }
   await loadTeams();
   renderTeams();
@@ -1472,22 +1538,22 @@ async function addMember(team) {
  * so old items still open for those who stay. Whoever leaves keeps whatever
  * they could already open.
  */
-async function rotateTeam(team, remove = []) {
-  const cur = C.activeKey(team.ring, TEAM_SUITE);
+async function rotateTeam(team, remove = [], { quiet = false } = {}) {
+  const cur = teamWriteKey(team);
   if (!cur?.handoff) throw new Error("This tab doesn't hold the team's current key");
   const kid = Math.max(...team.keys.map((k) => k.kid)) + 1;
   const at = Math.floor(Date.now() / 1000);
-  const k = await C.newTeamKey();
+  const k = await C.newTeamKey(TEAM_SUITE); // a P-256 team moves to post-quantum here
   try {
     const mac = await C.rotationMac(cur.handoff, C.teamRotationStatement(team.uid, kid, cur.suite, cur.pub, k.suite, k.pub, at));
     const envelopes = {};
     for (const m of team.members) {
       if (remove.includes(m.id)) continue;
-      const pub = m.id === state.me.id ? selfKey(m) : await pinnedKey(m.name, m.publicKey);
-      if (!pub) throw new Error(`Not rotating: ${m.name}'s key wasn't confirmed`);
+      const pub = m.id === state.me.id ? selfKey(m) : await pinnedKey(m.name, m.publicKey, { quiet });
+      if (!pub) throw new Error(`Not rotating: ${m.name}'s key wasn't confirmed${quiet ? " (remove and re-add them, or share with them once, to confirm it)" : ""}`);
       envelopes[m.id] = b64u.encode(await C.sealEnvelope(pub, m.suite, C.TEAM_KEY, C.teamKeyBody(team.uid, kid, k)));
     }
-    await send("POST", `/api/teams/${team.id}/rotate`, { kid, suite: k.suite, pub: b64u.encode(k.pub), at, mac: b64u.encode(mac), envelopes, remove, oldPub: b64u.encode(cur.pub) });
+    await send("POST", `/api/teams/${team.id}/rotate`, { kid, suite: k.suite, pub: b64u.encode(k.pub), at, mac: b64u.encode(mac), envelopes, remove, oldPub: b64u.encode(cur.pub), oldSuite: cur.suite });
     trace(`New key ${kid} for “${team.name}” (${await C.fingerprint(k.pub)}), sealed to ${Object.keys(envelopes).length} member${Object.keys(envelopes).length === 1 ? "" : "s"} and vouched for by key ${cur.kid}`, "key");
   } finally { C.wipe(k.pkcs8, k.handoff); }
 }

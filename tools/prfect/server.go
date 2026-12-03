@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -470,6 +471,8 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request, u *User) {
 	}
 	if u.AccountPub != nil {
 		resp["fingerprint"] = fingerprint(u.AccountPub)
+		suite, pub := u.SealKey() // what others pin for you: your link and QR code show it (teams.go)
+		resp["sealKey"] = map[string]any{"suite": suite, "publicKey": b64(pub), "fingerprint": fingerprint(pub)}
 	}
 	resp["prfSaltVersion"] = prfSaltVersion
 	resp["rotations"], _ = s.store.Rotations(u.ID, "") // rotation.go
@@ -816,7 +819,13 @@ func (s *Server) replaceBlob(w http.ResponseWriter, r *http.Request, u *User) {
 		fail(w, 404, "not found")
 		return
 	}
-	key, size, label, ok := s.storeBox(w, r, s.itemSuites(u, a), want)
+	suites := s.itemSuites(u, a)
+	if a.TeamID != 0 && want == defaultSuite && !bytes.Contains(suites, []byte{want}) {
+		// The team moved to post-quantum and its P-256 key retired: a new
+		// version goes to the team's X-Wing key (writeSuiteIn checks it has one).
+		want = 0
+	}
+	key, size, label, ok := s.storeBox(w, r, suites, want)
 	if !ok {
 		return
 	}

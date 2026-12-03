@@ -233,6 +233,19 @@ type AccountKey struct {
 	Retired     *int64 `json:"retired"` // nil: active
 }
 
+// SealKey is the key other accounts seal envelopes (shares, team keys) to:
+// the active post-quantum key if the account has one, else the default.
+func (u *User) SealKey() (byte, []byte) {
+	if k := u.ActiveKey(pqSuite); k != nil {
+		return k.Suite, k.Pub
+	}
+	return u.AccountSuite, u.AccountPub
+}
+
+// sealKeySQL selects a user's SealKey (suite, then pub) for the users row u.
+const sealKeySQL = `coalesce((SELECT k.suite FROM account_keys k WHERE k.user_id = u.id AND k.suite = 3 AND k.retired_at IS NULL), u.account_suite),
+	coalesce((SELECT k.pub FROM account_keys k WHERE k.user_id = u.id AND k.suite = 3 AND k.retired_at IS NULL), u.account_pub)`
+
 // ActiveKey is the account's active key for a suite, or nil.
 func (u *User) ActiveKey(suite byte) *AccountKey {
 	for i, k := range u.Keys {
