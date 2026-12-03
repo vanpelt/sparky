@@ -229,10 +229,13 @@ func (st *Store) addRotation(tx *sql.Tx, userID, kid int64, oldSuite byte, oldPu
 	return nil
 }
 
-// RotateAccountKey is AddAccountKey for a key that becomes the default, plus
-// its rotation statement, in one transaction: a follower never sees the new
-// key without the statement that lets it follow.
-func (st *Store) RotateAccountKey(userID int64, suite byte, pub, wrappedPriv []byte, rot *rotationReq) (int64, error) {
+// RotateAccountKey is AddAccountKey plus its rotation statement, in one
+// transaction: a follower never sees the new key without the statement that
+// lets it follow. The statement is from the key the new one replaces: the
+// default, when the new key becomes (or is in the suite of) the default, and
+// otherwise the active key of its own suite (the post-quantum key, while the
+// identity is P-256).
+func (st *Store) RotateAccountKey(userID int64, suite byte, pub, wrappedPriv []byte, makeDefault bool, rot *rotationReq) (int64, error) {
 	tx, err := st.db.Begin()
 	if err != nil {
 		return 0, err
@@ -246,10 +249,25 @@ func (st *Store) RotateAccountKey(userID int64, suite byte, pub, wrappedPriv []b
 	if oldPub == nil {
 		return 0, errors.New("account has no key yet")
 	}
+	if makeDefault && suite != oldSuite {
+		// The statement would be from the default key: an active key of this
+		// suite, which followers may have pinned, would retire without one.
+		var n int
+		tx.QueryRow(`SELECT count(*) FROM account_keys WHERE user_id = ? AND suite = ? AND retired_at IS NULL`, userID, suite).Scan(&n)
+		if n > 0 {
+			return 0, fmt.Errorf("rotate the active suite-%d key first (a rotation statement covers one key)", suite)
+		}
+	}
+	if !makeDefault && suite != oldSuite {
+		oldSuite, oldPub = suite, nil
+		if err := tx.QueryRow(`SELECT pub FROM account_keys WHERE user_id = ? AND suite = ? AND retired_at IS NULL`, userID, suite).Scan(&oldPub); err != nil {
+			return 0, fmt.Errorf("the account has no suite-%d key to rotate", suite)
+		}
+	}
 	if !hmac.Equal(oldPub, rot.OldPub) {
 		return 0, errors.New("the account key changed since this tab loaded it: reload and try again")
 	}
-	kid, err := addAccountKeyTx(tx, userID, suite, pub, wrappedPriv, true)
+	kid, err := addAccountKeyTx(tx, userID, suite, pub, wrappedPriv, makeDefault)
 	if err != nil {
 		return 0, err
 	}

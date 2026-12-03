@@ -693,6 +693,7 @@ console.log("9. rotation: PRF salt, account key, re-sealing, and devices and tok
 
   // Rotate the account key.
   const fp0 = (await me()).fingerprint;
+  const pinsBefore = JSON.parse(readFileSync(cliConfig("pins.json"), "utf8"));
   await waitFor(`document.querySelector('#btn-rotate-key') && !document.querySelector('#btn-rotate-key').disabled`, "Rotate now button");
   await js(`document.querySelector('#btn-rotate-key').click()`);
   await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('every item you already have still opens')`, "rotate confirmation");
@@ -702,6 +703,9 @@ console.log("9. rotation: PRF salt, account key, re-sealing, and devices and tok
   const m1 = await me();
   ok(m1.account.keys.length >= 2 && m1.account.keys.filter((k) => k.retired).length >= 1 && m1.rotations.at(-1).followers >= 2,
     `rotated: ${fp0} retired, ${m1.fingerprint} is the default, with a hand-off for ${m1.rotations.at(-1).followers} devices/tokens`);
+  const pq1 = m1.account.keys.find((k) => k.suite === 3 && !k.retired);
+  ok(m1.account.keys.some((k) => k.suite === 3 && k.retired) && m1.rotations.some((r) => r.newSuite === 3 && r.followers >= 2),
+    "the post-quantum key rotated too, with its own hand-off statements");
   await openItem("classic-p256.txt");
   await waitFor(`document.querySelector('#preview pre')?.textContent === 'an older P-256 note'`, "old item after rotation");
   ok(true, "an item sealed to the old key still opens");
@@ -712,6 +716,9 @@ console.log("9. rotation: PRF salt, account key, re-sealing, and devices and tok
   ok(/sealed hosts/.test(up), "ingest with the old token and old --pin still works after the rotation");
   const pins = JSON.parse(readFileSync(cliConfig("pins.json"), "utf8"));
   ok(Object.values(pins).includes(m1.fingerprint), "and it re-pinned the new key");
+  const pqPinOf = (p) => Object.entries(p).find(([k]) => k.endsWith("#3"))?.[1];
+  ok(pqPinOf(pins) && pqPinOf(pins) !== pqPinOf(pinsBefore) && (pins[Object.keys(pins).find((k) => k.endsWith("#3")) + "#followed"] || "").includes(pqPinOf(pinsBefore)),
+    "the token followed the post-quantum rotation too, verifying its statement: no new --pq-pin");
 
   // The trusted device follows too, and still downloads.
   const dest = join(tmp, "after-rotation");
@@ -729,6 +736,8 @@ console.log("9. rotation: PRF salt, account key, re-sealing, and devices and tok
   }
   ok((await dlDone) === 0 && readFileSync(join(dest, "note.txt"), "utf8") === "secret browser note", "the trusted device still downloads after the rotation");
   ok(/followed a key rotation|re-pinned the new account key/.test(dlErr), "it followed the rotation without a re-login: " + (dlErr.match(/(followed|re-pinned)[^\n]*/) || [""])[0]);
+  ok(/new post-quantum key/.test(dlErr) && Object.values(JSON.parse(readFileSync(cliConfig("devices.json"), "utf8")))[0].pqPub === pq1.pub,
+    "and the post-quantum one: " + (dlErr.match(/followed[^\n]*post-quantum[^\n]*/) || [dlErr.slice(-300)])[0]);
 
   // Re-seal older items to the new key.
   await js(`location.reload()`);

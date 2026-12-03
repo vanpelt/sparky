@@ -2162,43 +2162,67 @@ async function maybeAutoRotate() {
     if (choice === "later") return trace("Key rotation put off until your next passkey unlock");
     if (!state.amk) return;
     await rotateAccountKey();
-    toast("New account key in place. Old items still open; your devices follow it.");
+    toast("New account keys in place. Old items still open; your devices follow them.");
   } catch (e) { trace(`Automatic key rotation didn't happen (it will ask again next unlock): ${e.message}`, "bad"); }
 }
 
 /**
- * Make a new key pair for the default suite and make it the default. The old
- * key stays in the ring, retired, so every old box still opens. Each trusted
- * device and token gets a statement "old → new" MAC'd under its hand-off key,
- * so it follows without a re-login, and the server can't fake one.
+ * Rotate every active account key: the default (the P-256 identity) and the
+ * post-quantum key new items are sealed with. Each gets a new key pair in its
+ * own suite; the old ones stay in the ring, retired, so every old box still
+ * opens. Each trusted device and token gets a statement "old → new" per key,
+ * MAC'd under its hand-off key, so it follows without a re-login, and the
+ * server can't fake one.
  */
 async function rotateAccountKey() {
   state.rotating = true;
   try {
-    if (!state.amk) await unlockWithPasskey({ username: state.me.user }); // the new private key is wrapped under the master key
-    const old = defaultRingKey();
-    const k = await C.newAccountKey(state.amk, old.suite);
-    const at = Math.floor(Date.now() / 1000);
-    const macs = {};
-    // Vouch for "old → new" only if the old public key really is this private key's.
-    if (state.macKey && (old.suite !== 2 || await C.keyMatches(old.priv, old.pub))) {
-      const st = C.rotationStatement(old.suite, old.pub, k.suite, k.pub, at);
-      const followers = [...(state.me.devices || []).map((d) => `device:${d.id}`), ...(state.me.tokens || []).map((t) => `token:${t.id}`)];
-      for (const f of followers) macs[f] = b64u.encode(await C.rotationMac(await C.followKey(state.macKey, f), st));
+    if (!state.amk) await unlockWithPasskey({ username: state.me.user }); // the new private keys are wrapped under the master key
+    const def = defaultRingKey();
+    const pq = C.activeKey(state.ring, PQ);
+    let ring = state.ring;
+    const done = [];
+    // The post-quantum key first: it's what new items are sealed with.
+    try {
+      for (const old of [pq, def].filter((k, i, a) => k && a.indexOf(k) === i)) {
+        const r = await rotateOne(old, old === def);
+        ring = C.keyOrder([{ kid: r.kid, suite: old.suite, pub: r.pub, priv: r.priv, retired: null },
+          ...ring.map((x) => (x.kid === old.kid ? { ...x, retired: r.at } : x))]);
+        done.push({ ...r, old, isDefault: old === def });
+        await adoptRing(ring, done.find((d) => d.isDefault)?.pub ?? state.pub);
+      }
+    } finally {
+      // Even if a later key failed, the ones already rotated are live: show them, and move the settings along.
+      for (const d of done) {
+        trace(`Rotated the ${d.old.suite === PQ ? "post-quantum" : "P-256"} account key: kid ${d.kid} (${d.fingerprint}) is active now. Kid ${d.old.kid} is retired and still opens older items. ` +
+          `${d.followers} device${d.followers === 1 ? "" : "s"}/tokens got a hand-off statement only this vault could make`, "key");
+      }
+      if (done.length) {
+        await refresh();
+        await resealSettings().catch((e) => trace(`Re-sealing your settings failed: ${e.message}`, "bad"));
+      }
     }
-    const r = await send("POST", "/api/account/keys", {
-      suite: k.suite, pub: b64u.encode(k.pub), wrappedPriv: b64u.encode(k.wrappedPriv), makeDefault: true,
-      rotation: { oldPub: b64u.encode(old.pub), at, macs },
-    });
-    const ring = C.keyOrder([{ kid: r.kid, suite: k.suite, pub: k.pub, priv: k.privateKey, retired: null },
-      ...state.ring.map((x) => (x.kid === old.kid ? { ...x, retired: at } : x))]);
-    await adoptRing(ring, k.pub);
-    trace(`Rotated the account key: kid ${r.kid} (${r.fingerprint}) is the default now. Kid ${old.kid} is retired and still opens older items. ` +
-      `${Object.keys(macs).length} device${Object.keys(macs).length === 1 ? "" : "s"}/tokens got a hand-off statement only this vault could make`, "key");
-    await refresh();
-    await resealSettings();
-    return r;
+    return done;
   } finally { state.rotating = false; }
+}
+
+/** One key: a new pair in old's suite, with a hand-off statement per follower, posted in one request. */
+async function rotateOne(old, makeDefault) {
+  const k = await C.newAccountKey(state.amk, old.suite);
+  const at = Math.floor(Date.now() / 1000);
+  const macs = {};
+  // Vouch for "old → new" only if the old public key really is this private
+  // key's (an X-Wing seed was checked against its public key when the ring opened).
+  if (state.macKey && (old.suite !== 2 || await C.keyMatches(old.priv, old.pub))) {
+    const st = C.rotationStatement(old.suite, old.pub, k.suite, k.pub, at);
+    const followers = [...(state.me.devices || []).map((d) => `device:${d.id}`), ...(state.me.tokens || []).map((t) => `token:${t.id}`)];
+    for (const f of followers) macs[f] = b64u.encode(await C.rotationMac(await C.followKey(state.macKey, f), st));
+  }
+  const r = await send("POST", "/api/account/keys", {
+    suite: k.suite, pub: b64u.encode(k.pub), wrappedPriv: b64u.encode(k.wrappedPriv), makeDefault,
+    rotation: { oldPub: b64u.encode(old.pub), at, macs },
+  });
+  return { kid: r.kid, fingerprint: r.fingerprint, pub: k.pub, priv: k.privateKey, at, followers: Object.keys(macs).length };
 }
 
 /** Swap in a changed ring (rotation, a deleted key) and re-cache it. */
@@ -2211,19 +2235,19 @@ async function adoptRing(ring, pub) {
 async function confirmRotate() {
   const n = (state.me.devices?.length || 0) + (state.me.tokens?.length || 0);
   const ok = await modal({
-    tone: "warn", title: "Rotate your account key?",
+    tone: "warn", title: "Rotate your account keys?",
     body: [
-      h("p", {}, "prfect makes a new key pair, and everything new is sealed to it. Your old key is kept, retired, so ",
+      h("p", {}, "prfect makes new key pairs, post-quantum and P-256, and everything new is sealed to them. Your old keys are kept, retired, so ",
         h("strong", {}, "every item you already have still opens"), "."),
-      h("p", {}, n ? `Your ${n} trusted device${n === 1 ? "" : "s"} and upload token${n === 1 ? "" : "s"} get a signed hand-off, so they follow the new key without logging in again. ` +
-        "A device that never connected to a tab since it was added confirms the new key once, through an unlocked tab." : "No devices or tokens need telling."),
-      h("p", {}, "Afterwards you can re-seal older items to the new key. Rotating limits what a key that leaked ", h("em", {}, "later"),
+      h("p", {}, n ? `Your ${n} trusted device${n === 1 ? "" : "s"} and upload token${n === 1 ? "" : "s"} get a signed hand-off, so they follow the new keys without logging in again. ` +
+        "A device that never connected to a tab since it was added confirms the new keys once, through an unlocked tab." : "No devices or tokens need telling."),
+      h("p", {}, "Afterwards you can re-seal older items to the new keys. Rotating limits what a key that leaked ", h("em", {}, "later"),
         " could open; it can't take back copies someone already took."),
       h("p", { class: "muted" }, "Needs your passkey, if this tab hasn't asked for it since it loaded."),
     ],
     actions: [{ label: "Cancel", value: false }, { label: "Rotate now", value: true, kind: "" }],
   });
-  if (ok) { await rotateAccountKey(); toast("New account key in place. Old items still open."); }
+  if (ok) { await rotateAccountKey(); toast("New account keys in place. Old items still open."); }
 }
 
 // Re-sealing: open an item with the retired key that sealed it, seal it to

@@ -155,9 +155,9 @@ There is no one-click account deletion yet. Rotating the account key or the reco
 Rotating then does this, in `rotateAccountKey` in `app.js`:
 
 1. Needs the master key, so a Touch ID if this tab loaded from the device cache.
-2. Makes a key pair for the **default key's own suite** and wraps it under the AMK.
+2. Makes a key pair for each **active key's own suite**, the post-quantum key first, then the default (P-256 identity) key, and wraps each under the AMK. Each key below goes through steps 3–5 in its own request (`rotateOne`).
 3. Builds a rotation statement for "old key → new key". That is a fixed label, then each key's suite, length and public key, then the time (`rotationMessage` / `rotationStatement`). The tab MACs it once per follower: every trusted device and every upload token.
-4. Posts `POST /api/account/keys {suite, pub, wrappedPriv, makeDefault: true, rotation: {oldPub, at, macs}}`. The new key, the retired old key and the statement land in one transaction (`RotateAccountKey`), so no follower ever sees the new key without its statement. The server refuses a statement whose `oldPub` isn't the current default.
+4. Posts `POST /api/account/keys {suite, pub, wrappedPriv, makeDefault, rotation: {oldPub, at, macs}}`, with `makeDefault` true for the default key. The new key, the retired old key and the statement land in one transaction (`RotateAccountKey`), so no follower ever sees the new key without its statement. The server refuses a statement whose `oldPub` isn't the key being replaced: the current default, or, for a key in another suite that doesn't become the default, that suite's active key.
 5. The ring and the device cache are updated in place, and the old key is kept, retired. The synced settings are re-sealed to the new key.
 
 ### The hand-off: how pinned devices and tokens follow
@@ -180,6 +180,7 @@ The device-MAC key comes from the AMK (it is what already stops the server from 
 **Following** (`follow.go`):
 - **A device.** When `/api/devices/auth` returns a different key from the pinned one, the CLI fetches `/api/account/rotations`. The server returns only the statements MAC'd for *this* follower, which it knows from the bearer token. The CLI walks the chain from its pin to the server's key, checks every MAC with F, re-pins in `devices.json`, and says so in one line.
 - **A token.** The same, against `pins.json`. An old `--pin` from a cron line keeps working: pins remember the fingerprints they followed from (`server#user#followed`).
+- **The post-quantum key** rotates alongside, with statements of its own ("old Q → new Q", suite 3 both sides). `/api/devices/auth` also returns the active suite-3 key, so a device follows it at sign-in, by the same chain walk (`followDevicePQ`); if none verifies it keeps the old pin, which still pairs, since the tab keeps retired keys. A token follows at upload (`pqKeyForToken`, pins `server#user#3`), and an old `--pq-pin` keeps working.
 
 **Why a malicious server can't use this:**
 - **Forging a statement** needs F, so it would need the device-MAC key, so the master key.
@@ -279,5 +280,4 @@ A few choices should follow you between browsers: today, yearly rotation. They l
 
 - **Convert to post-quantum.** A per-item (or "all items") button that re-seals suite-2 items to the suite-3 key. Re-sealing deliberately keeps each item's suite today.
 - **Per-file keys** (sharing, in How it works) would cut re-sealing from re-encrypting each item to re-wrapping a small key.
-- **Rotating non-default suites from the UI.** An account's active suite-3 key rotates by posting a new suite-3 key the same way (no `rotation` needed: devices confirm suite-3 keys over the pairing channel, `pq.go`). There's no button yet.
 - **Clearing the master key sooner,** for example after some idle time, at the cost of a Touch ID more often. (It is already dropped when the page goes away.)

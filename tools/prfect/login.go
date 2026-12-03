@@ -465,6 +465,7 @@ func deviceSession(srv string) (*deviceConfig, deviceKey, string, error) {
 	var auth struct {
 		Token      string
 		AccountPub string `json:"accountPub"`
+		PQPub      string `json:"pqPub"`
 	}
 	if err := jsonDo("POST", srv+"/api/devices/auth", "", map[string]any{"device": d.ID, "nonce": ch.Nonce, "sig": b64u(sig)}, &auth); err != nil {
 		return nil, nil, "", err
@@ -476,6 +477,12 @@ func deviceSession(srv string) (*deviceConfig, deviceKey, string, error) {
 		if err := followDevice(srv, d, auth.Token, auth.AccountPub); err != nil {
 			return d, key, auth.Token, err
 		}
+	}
+	if d.PQPub != "" && auth.PQPub != "" && auth.PQPub != d.PQPub {
+		// The post-quantum key was rotated. Follow it the same way; if no
+		// statement verifies, keep the old pin: pairing still works with it
+		// (the tab keeps retired keys), and upload asks the tab (pq.go).
+		followDevicePQ(srv, d, auth.Token, auth.PQPub)
 	}
 	return d, key, auth.Token, nil
 }

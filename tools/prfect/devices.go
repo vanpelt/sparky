@@ -329,8 +329,14 @@ func (s *Server) deviceSignIn(w http.ResponseWriter, r *http.Request) {
 	s.devs.mu.Lock()
 	s.devs.tokens[tok] = &devToken{userID: u.ID, deviceID: dev.ID, label: dev.Label, expires: time.Now().Add(devTokenTTL)}
 	s.devs.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"token": tok, "expiresIn": int(devTokenTTL / time.Second),
-		"user": u.Name, "label": dev.Label, "suite": u.AccountSuite, "accountPub": b64(u.AccountPub)})
+	resp := map[string]any{"token": tok, "expiresIn": int(devTokenTTL / time.Second),
+		"user": u.Name, "label": dev.Label, "suite": u.AccountSuite, "accountPub": b64(u.AccountPub)}
+	for _, k := range u.Keys {
+		if k.Suite == pqSuite && k.Retired == nil {
+			resp["pqPub"] = b64(k.Pub) // so the device follows a rotation of it too (follow.go)
+		}
+	}
+	writeJSON(w, 200, resp)
 }
 
 // deviceToken resolves a dev_ bearer token.

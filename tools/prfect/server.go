@@ -551,11 +551,7 @@ func (s *Server) addAccountKey(w http.ResponseWriter, r *http.Request, u *User) 
 	}
 	var kid int64
 	if req.Rotation != nil {
-		if !req.MakeDefault && suite.ID != u.AccountSuite {
-			fail(w, 400, "a rotation statement is for a key that becomes the default")
-			return
-		}
-		kid, err = s.store.RotateAccountKey(u.ID, suite.ID, req.Pub, req.WrappedPriv, req.Rotation)
+		kid, err = s.store.RotateAccountKey(u.ID, suite.ID, req.Pub, req.WrappedPriv, req.MakeDefault, req.Rotation)
 	} else {
 		kid, err = s.store.AddAccountKey(u.ID, suite.ID, req.Pub, req.WrappedPriv, req.MakeDefault)
 	}

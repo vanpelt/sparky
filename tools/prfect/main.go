@@ -316,7 +316,20 @@ prfect upload --token prf_… --pin 3f2a… --pq-pin 9c1d… backup.tar`,
 					err = saveDevices(devs)
 				}
 			} else {
-				pub, changed, err = pqKeyForToken(pins, key+"#3", *pqPin, listed)
+				var n int
+				pub, changed, n, err = pqKeyForToken(pins, key+"#3", *pqPin, listed, followKey, func() ([]Rotation, error) {
+					l, err := fetchRotations(*server, *token)
+					if err != nil {
+						return nil, err
+					}
+					return l.Rotations, nil
+				})
+				if n > 0 {
+					okf("followed %s to the new post-quantum key %s %s", plural(n, "key rotation"), boldStyle.Render(fingerprint(pub)), dimStyle.Render("(statement verified with this token's hand-off key)"))
+					changed = false // said already
+					b, _ := json.MarshalIndent(pins, "", "  ")
+					err = os.WriteFile(pinPath(), b, 0o600)
+				}
 				if err == nil && changed {
 					b, _ := json.MarshalIndent(pins, "", "  ")
 					err = os.WriteFile(pinPath(), b, 0o600)

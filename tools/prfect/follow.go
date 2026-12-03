@@ -127,6 +127,34 @@ func followDevice(srv string, d *deviceConfig, token, serverPub string) error {
 	return nil
 }
 
+// followDevicePQ re-pins the device's post-quantum key after a rotation it
+// can verify by itself, and reports whether it did.
+func followDevicePQ(srv string, d *deviceConfig, token, serverPQ string) bool {
+	fk, _ := unb64u(d.Follow)
+	target, err := unb64u(serverPQ)
+	if len(fk) == 0 || err != nil {
+		return false
+	}
+	pinned, _ := unb64u(d.PQPub)
+	l, err := fetchRotations(srv, token)
+	if err != nil {
+		return false
+	}
+	suite, n, err := followChain(l.Rotations, fk, fingerprint(pinned), target)
+	if err != nil || suite != pqSuite {
+		return false
+	}
+	d.PQPub = b64u(target)
+	devs := loadDevices()
+	devs[srv] = d
+	if saveDevices(devs) != nil {
+		return false
+	}
+	okf("followed %s to the new post-quantum key %s %s", plural(n, "key rotation"), boldStyle.Render(fingerprint(target)),
+		dimStyle.Render("(statement verified with this device's hand-off key)"))
+	return true
+}
+
 func plural(n int, what string) string {
 	if n == 1 {
 		return "a " + what
@@ -179,13 +207,25 @@ func (p tokenPins) follow(key, to string) {
 // use. It follows a rotation when the token's hand-off key verifies one, and
 // reports whether pins changed.
 func checkTokenPin(pins tokenPins, key, pin, fp string, raw []byte, fk []byte, rotations func() ([]Rotation, error)) (changed bool, followedN int, err error) {
+	return checkPin(identityPin, pins, key, pin, fp, raw, fk, rotations)
+}
+
+// pinKind names the key a pin is for, and its flag, in checkPin's messages.
+type pinKind struct{ key, flag string }
+
+var (
+	identityPin = pinKind{"account key", "--pin"}
+	pqPin       = pinKind{"post-quantum key", "--pq-pin"}
+)
+
+func checkPin(k pinKind, pins tokenPins, key, pin, fp string, raw []byte, fk []byte, rotations func() ([]Rotation, error)) (changed bool, followedN int, err error) {
 	anchor := pins[key]
 	if pin != "" && pin == fp && anchor != fp { // told to trust exactly this key: the user's call, as before
 		pins.follow(key, fp)
 		return true, 0, nil
 	}
 	if pin != "" && anchor != "" && pin != anchor && !pins.followed(key, pin) {
-		return false, 0, fmt.Errorf("REFUSING: --pin %s isn't the account key this machine pinned (%s), or one it followed a rotation from", pin, anchor)
+		return false, 0, fmt.Errorf("REFUSING: %s %s isn't the %s this machine pinned (%s), or one it followed a rotation from", k.flag, pin, k.key, anchor)
 	}
 	if anchor == "" {
 		anchor = pin
@@ -202,17 +242,17 @@ func checkTokenPin(pins tokenPins, key, pin, fp string, raw []byte, fk []byte, r
 		return false, 0, nil
 	}
 	if len(fk) == 0 {
-		return false, 0, fmt.Errorf("REFUSING: account key changed! pinned %s, server now says %s.\n"+
+		return false, 0, fmt.Errorf("REFUSING: %s changed! pinned %s, server now says %s.\n"+
 			"This token can't verify a rotation: it was made before rotation hand-offs, or copied without the part after the dot.\n"+
-			"If you rotated the key in the vault, check its fingerprint there, then make a new token (or pass the new --pin and delete the old pin from %s)",
-			anchor, fp, pinPath())
+			"If you rotated the key in the vault, check its fingerprint there, then make a new token (or pass the new %s and delete the old pin from %s)",
+			k.key, anchor, fp, k.flag, pinPath())
 	}
 	rots, err := rotations()
 	if err != nil {
-		return false, 0, fmt.Errorf("REFUSING: account key changed (pinned %s, server says %s), and the rotation list didn't load: %v", anchor, fp, err)
+		return false, 0, fmt.Errorf("REFUSING: %s changed (pinned %s, server says %s), and the rotation list didn't load: %v", k.key, anchor, fp, err)
 	}
 	if _, n, err := followChain(rots, fk, anchor, raw); err != nil {
-		return false, 0, fmt.Errorf("REFUSING: account key changed! pinned %s, server now says %s, and %v. Don't trust this server, or check the fingerprint in the vault", anchor, fp, err)
+		return false, 0, fmt.Errorf("REFUSING: %s changed! pinned %s, server now says %s, and %v. Don't trust this server, or check the fingerprint in the vault", k.key, anchor, fp, err)
 	} else {
 		followedN = n
 	}
