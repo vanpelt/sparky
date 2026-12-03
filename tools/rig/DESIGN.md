@@ -119,12 +119,46 @@ Pocket's timecode was never set to anything.
 
 ### When an ESP32 would help
 
-Not for v1. It helps if the relay has to work with **no phone at all**: an ESP32 on the cage,
-acting as BLE central to both cameras, runs `FF02 → 1D/03` the same way. Check which chip the
-CN105 board has: ESP32, -C3, -S3 and -C6 have BLE, the -S2 does not. DJI's demo targets the
-ESP32-C6, and furble runs on ESP32 boards. Power from a small USB-C pack, or from the iPhone's
-USB-C port (15 and later supply about 4.5 W to accessories). The phone app would then only
-configure it.
+Not for v1. It helps if the relay has to work with **no phone at all**, or if Spike S6 fails: an
+ESP32 on the cage, acting as BLE central to both cameras, runs `FF02 → 1D/03` the same way. The
+phone app would then only configure it.
+
+**Board: M5StickC Plus2** (about $20). It has a classic ESP32 (BLE 4.2; NimBLE holds several
+central connections), a 135×240 screen to use as a tally ("● BOTH", "⚠ POCKET"), two buttons, a
+buzzer, a 200 mAh battery and USB-C. There is already code for both halves on this board:
+
+- [M5StickCPlus2_Remote_For_DJI_Osmo][m5-dji]: DJI's R SDK protocol ported to it with ESP-IDF.
+  Record, mode, sleep and wake on an Action 5 Pro. The author's own code has no stated licence.
+- [furble][furble]: Sony BLE remote pairing on the M5StickC family (MIT).
+
+The 200 mAh battery won't last a shoot with BLE and the screen on, so run it from the rig's USB-C
+power bank. If you want something smaller with no screen, get the **Seeed XIAO ESP32-C6** (about
+$6, LiPo charging built in). It has the same chip as DJI's demo (ESP32-C6-WROOM-1).
+
+The CN105 board in the drawer is fine for bench tests if its chip has BLE: ESP32, -C3, -S3 and
+-C6 do. Many CN105 adapters use an ESP8266, and neither it nor the ESP32-S2 has BLE.
+
+### The UniFi Travel Router as the relay
+
+Possible, but riskier than an ESP32. What's known (from [chgeuer/utr][utr], an MIT Rust tool for
+the UTR, model `ea06`):
+
+- **SSH:** login `ui`/`ui` at `192.168.29.1`, can be switched on through the UniFi app or API.
+  Forum reports say SSH was refused on firmware 6.6.115.
+- **Bluetooth:** it has a BLE radio, which Ubiquiti's own management daemon uses: a GATT service
+  `69b6a9f0-…` with a NaCl-encrypted shell. A BLE controller can be central and peripheral at
+  once, so our relay could share it, if BlueZ or `/dev/hci*` is reachable from the shell.
+- **Screen:** 135×240 LCD, the same size as the M5StickC's. `utr` already draws PNGs on it, so it
+  could show the tally.
+- **Unknown:** SoC and architecture (for cross-compiling), free flash and RAM, whether anything
+  outside the config survives a reboot or a firmware update, and whether the shell is root.
+
+Cons: firmware updates will probably wipe it; Ubiquiti's daemon might hold the radio; it's a
+bigger box to power on the cage. Pro: one box is both the network (Monitor & Control's router
+mode, and PTP/IP for the Match step) and the relay. Worth a 15-minute probe: SSH in and run
+`uname -a; cat /proc/cpuinfo; free; df -h; mount; ls /sys/class/bluetooth /dev/hci* 2>&1; ps w | grep -i -e bt -e blue; which bluetoothctl btmgmt hciconfig hcitool python3`.
+If `hci0` is there and the root filesystem has a writable overlay that survives reboot, it's
+viable. Otherwise use the ESP32.
 
 ## 2a. Running beside Sony's Monitor & Control
 
@@ -214,3 +248,5 @@ benefit without mapping focal planes.
 [remotecam]: https://github.com/RemingtonWilcox/RemoteCam
 [sony-remote]: https://github.com/bgrigsby8/sony-remote/pull/3
 [mc]: https://helpguide.sony.net/promobile/mc/v1/en/contents/connecting_bluetooth.html
+[m5-dji]: https://github.com/theserialhobbyist/M5StickCPlus2_Remote_For_DJI_Osmo
+[utr]: https://github.com/chgeuer/utr
