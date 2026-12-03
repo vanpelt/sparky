@@ -1,6 +1,6 @@
 # Rig — design
 
-*Working name. Status: feasibility research, nothing built. 2026-12-03.*
+*Working name. Status: prototype written, not yet built or run on hardware (see README.md). 2026-12-03.*
 
 An iPhone app that runs a two-camera rig: a **Sony a7 V** with the **E PZ 18-160** (close-ups,
 zoom) and a **DJI Osmo Pocket 4** in the same cage (the wide shot). It keeps the cameras'
@@ -123,20 +123,39 @@ Not for v1. It helps if the relay has to work with **no phone at all**, or if Sp
 ESP32 on the cage, acting as BLE central to both cameras, runs `FF02 → 1D/03` the same way. The
 phone app would then only configure it.
 
-**Board: M5StickC Plus2** (about $20). It has a classic ESP32 (BLE 4.2; NimBLE holds several
-central connections), a 135×240 screen to use as a tally ("● BOTH", "⚠ POCKET"), two buttons, a
-buzzer, a 200 mAh battery and USB-C. There is already code for both halves on this board:
+**Board: M5StickS3** (K150, about $21). It has an ESP32-S3 (BLE 5; NimBLE holds several central
+connections), 8 MB flash and 8 MB PSRAM, a 1.14" 135×240 screen to use as a tally ("● BOTH",
+"⚠ POCKET"), two buttons, a speaker, an IMU, a 250 mAh battery and USB-C. It also has a Grove port
+(5 V, G9, G10) and a Hat2 header. Neither existing project targets it, but both port easily:
 
-- [M5StickCPlus2_Remote_For_DJI_Osmo][m5-dji]: DJI's R SDK protocol ported to it with ESP-IDF.
-  Record, mode, sleep and wake on an Action 5 Pro. The author's own code has no stated licence.
+- [M5StickCPlus2_Remote_For_DJI_Osmo][m5-dji]: DJI's camera protocol on the older M5StickC Plus2
+  with ESP-IDF. Record, mode, sleep and wake on an Action 5 Pro. The author's own code has no
+  stated licence, so use it as a reference and write our own; RigKit's `Osmo*` types are the
+  spec.
 - [furble][furble]: Sony BLE remote pairing on the M5StickC family (MIT).
 
-The 200 mAh battery won't last a shoot with BLE and the screen on, so run it from the rig's USB-C
-power bank. If you want something smaller with no screen, get the **Seeed XIAO ESP32-C6** (about
-$6, LiPo charging built in). It has the same chip as DJI's demo (ESP32-C6-WROOM-1).
+The 250 mAh battery won't last a shoot with BLE and the screen on, so run it from the rig's
+USB-C power bank. Old StickC Hats (Mini JoyC, EncoderC, 18650C) don't fit the S3.
 
 The CN105 board in the drawer is fine for bench tests if its chip has BLE: ESP32, -C3, -S3 and
 -C6 do. Many CN105 adapters use an ESP8266, and neither it nor the ESP32-S2 has BLE.
+
+### A physical zoom rocker
+
+Yes, it's a thing. Sony's own **GP-VPT2BT** grip has a zoom lever that drives power-zoom lenses
+over the same BLE remote protocol. But the camera may only take one BLE remote at a time, so a
+grip and our relay could fight over it.
+
+Making our own gives variable speed. The BLE zoom commands take a speed byte, `0x10`–`0x8F`, and
+`ZoomRocker` in RigKit maps a −1…+1 position onto it (dead zone, curve, 8 steps, and a write only
+when the step changes). Two places to put the rocker:
+
+- **On the phone:** done in the prototype, a spring-return slider on the main screen.
+- **On the M5StickS3:** a spring-return thumb joystick or zoom rocker on the Grove
+  port. G9 and G10 are ADC1 pins on the S3, so one axis is one `analogRead`. The same `ZoomRocker`
+  logic, ported to C++, feeds the Sony BLE link the stick already holds for the relay. Use a
+  self-centring part: a broadcast-style zoom rocker feels right, and a cheap 2-axis thumbstick
+  module works for a first try. The IMU could even do tilt-to-zoom.
 
 ### The UniFi Travel Router as the relay
 
@@ -212,18 +231,33 @@ all alongside Monitor & Control.
 
 ## 4. Building it
 
-- New SwiftUI iOS app; a CoreBluetooth layer with one actor per camera (`SonyBLE`, `PocketBLE`)
-  and `SonyPTPIP` over `Network.framework` plus an SSH client (e.g. SwiftNIO SSH).
-- Borrow, with attribution: Moblin's `DjiMessage` and `DjiDevice` (MIT) for DUML framing and
-  Pocket 4 detection; DJI's demo (MIT code) for R SDK frames; freemote (Apache-2.0) and furble
-  (MIT) for the Sony BLE codes. Don't copy DJI's protocol PDFs, which are under DJI's EULA; write
-  our own notes. Check RemoteCam's licence before reusing any of it.
-- Screens: **Rig** (both cameras, connected/recording/battery/space, the big relay switch),
-  **Match** (profile vs actual, per field, with *Apply* for what we can set and a checklist for
-  what we can't), **Zoom** (presets, slider), **Live** (Sony live view, foreground only).
-- After each take, log `{take, sony start, pocket start, settings}` to a small JSON in iCloud
-  Drive. Dailies can use it to pair the a7 V and Pocket clips into coverage groups without
-  guessing.
+The prototype is in this folder (README.md has the steps):
+
+- **`RigKit/`**: plain Swift, tested with `swift test`.
+  - `OsmoFrame`/`Osmo`: DJI's camera protocol. Both CRCs are checked against a captured frame from
+    DJI's demo; the CRC-16 is ARC seeded `0x3AA3` and the CRC-32 is IEEE seeded `0x3AA3`, neither
+    with a final XOR.
+  - `DUMLFrame`: the older framing, for reading captures.
+  - `SonyRemote`: the BLE remote.
+  - `SonyPTP`: PTP/IP, ported from RemoteCam (MIT) behind a `PTPIPChannels` protocol.
+  - `RecordRelay`, `ZoomRocker`, `RigCheck`: the rig logic, as pure state with no I/O, so an
+    ESP32 port can copy it line for line.
+- **`App/`**: SwiftUI, XcodeGen and iOS 17.
+  - `BLEHub` holds one restorable `CBCentralManager` for both cameras.
+  - `SonyRemoteLink` and `PocketLink` are the two BLE links.
+  - `SonyWiFi` runs RemoteCam's libssh2 transport (`CamSSH.c`) with `SonyPTP` on top.
+  - One screen covers the spikes, a log can be shared, and a local notification fires when the
+    cameras disagree.
+- **Not yet:** the Live Activity (needs a widget extension target), rig profiles with *Apply*,
+  per-take JSON for Dailies, Sony live view, and decoding Sony's PTP events instead of polling
+  every 0.5 s.
+- **Untested:** none of it has been compiled. This session had no Swift toolchain and was denied
+  installing one. Expect a round of compiler fixes on the first Xcode build.
+- **Licences:** RemoteCam's code is MIT (see NOTICES.md). DJI's protocol docs are under DJI's
+  EULA, so RigKit is written from them, not copied; one captured frame is used as a test vector.
+- **For Dailies:** after each take, log `{take, sony start, pocket start, settings}` to a small
+  JSON in iCloud Drive. Dailies can use it to pair the a7 V and Pocket clips into coverage groups
+  without guessing.
 
 ## 5. Why focus sync is last
 

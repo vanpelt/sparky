@@ -1,0 +1,4 @@
+deps/
+build/
+Rig.xcodeproj/
+Sources/Info.plist

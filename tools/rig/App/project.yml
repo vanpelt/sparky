@@ -1,0 +1,44 @@
+# XcodeGen spec: `xcodegen generate` makes Rig.xcodeproj. Layout and SSH build settings follow
+# RemoteCam's iPhone app (RemingtonWilcox/RemoteCam, MIT).
+name: Rig
+options:
+  deploymentTarget:
+    iOS: "17.0"
+packages:
+  RigKit:
+    path: ../RigKit
+targets:
+  Rig:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+    dependencies:
+      - package: RigKit
+    info:
+      path: Sources/Info.plist
+      properties:
+        CFBundleDisplayName: Rig
+        UILaunchScreen: {}
+        # Keeps Bluetooth notifications coming while Rig is in the background or the phone is locked.
+        UIBackgroundModes:
+          - bluetooth-central
+        NSBluetoothAlwaysUsageDescription: Rig talks to your Sony and your DJI Pocket over Bluetooth to keep them recording together.
+        NSLocalNetworkUsageDescription: Rig connects to your Sony over your hotspot or Wi-Fi to read and set its settings.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ${BUNDLE_ID}
+        DEVELOPMENT_TEAM: ${DEVELOPMENT_TEAM}
+        CODE_SIGN_STYLE: Automatic
+        MARKETING_VERSION: "0.1"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/WiFi/Bridging.h
+        HEADER_SEARCH_PATHS: $(PROJECT_DIR)/deps/ios/include
+        LIBRARY_SEARCH_PATHS: $(PROJECT_DIR)/deps/ios/lib
+        OTHER_LDFLAGS: -lssh2 -lmbedtls -lmbedx509 -lmbedcrypto -leverest -lp256m

@@ -1,0 +1,111 @@
+import XCTest
+@testable import RigKit
+
+final class OsmoTests: XCTestCase {
+    /// A GPS push frame from dji-sdk/Osmo-GPS-Controller-Demo (test/test_gps.c), captured from a camera
+    /// session. Both of its CRCs must come out right, which pins down DJI's CRC parameters.
+    let djiFrame: [UInt8] = [
+        0xAA, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0xD2, 0xDD, 0x00, 0x17, 0x4F, 0x00,
+        0x35, 0x01, 0x8A, 0xA5, 0x02, 0x00, 0xBC, 0xB2, 0xE9, 0x43, 0xA3, 0x4F, 0x75, 0x0D, 0xB9, 0x6D,
+        0x00, 0x00, 0xDE, 0x58, 0x24, 0x41, 0x8D, 0x9A, 0xC5, 0x41, 0x00, 0x00, 0x00, 0x00, 0xE8, 0x03,
+        0x00, 0x00, 0xE8, 0x03, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x0E, 0x00, 0x00, 0x00, 0x63, 0xB5,
+        0xD1, 0x31,
+    ]
+
+    func testCRCsMatchDJI() {
+        XCTAssertEqual(CRC.osmo16(Array(djiFrame[0..<10])), 0xDDD2)
+        XCTAssertEqual(CRC.osmo32(Array(djiFrame[0..<62])), 0x31D1_B563)
+    }
+
+    func testDecodesDJIFrame() throws {
+        let frame = try OsmoFrame(decoding: djiFrame)
+        XCTAssertEqual(frame.seq, 3)
+        XCTAssertEqual(frame.cmdSet, 0x00)
+        XCTAssertEqual(frame.cmdID, 0x17) // GPS push
+        XCTAssertEqual(frame.payload.count, 66 - 18)
+        XCTAssertEqual(frame.encode(), djiFrame)
+    }
+
+    func testRecordStartFrame() {
+        // Worked out independently in Python from the same CRC parameters.
+        let bytes = Osmo.record(start: true, seq: 1).encode()
+        XCTAssertEqual(Bytes.hex(bytes), "aa 1b 00 01 00 00 00 00 01 00 55 2e 1d 03 00 00 ff 33 00 00 00 00 00 27 3e c9 a3")
+    }
+
+    func testConnectionRequestLayout() {
+        let frame = Osmo.connectionRequest(deviceID: 0x1234_5678, mac: [1, 2, 3, 4, 5, 6], firstPairing: true,
+                                           code: 4321, seq: 7)
+        XCTAssertEqual(frame.payload.count, 33)
+        XCTAssertEqual(Bytes.u32(frame.payload, 0), 0x1234_5678)
+        XCTAssertEqual(frame.payload[4], 6)
+        XCTAssertEqual(frame.payload[26], 1)
+        XCTAssertEqual(Bytes.u16(frame.payload, 27), 4321)
+        XCTAssertEqual(frame.cmdType, 2)
+    }
+
+    func testCameraAllowsConnection() throws {
+        var payload: [UInt8] = Bytes.u32(0xFF44)
+        payload.append(6)
+        payload += [UInt8](repeating: 0, count: 16)
+        payload += Bytes.u32(0)
+        payload += [0, 2] // conidx, verify mode 2: the camera's verdict
+        payload += Bytes.u16(0) // 0: allowed
+        payload += [0, 0, 0, 0]
+        let request = OsmoFrame(cmdType: 2, seq: 9, cmdSet: 0x00, cmdID: 0x19, payload: payload)
+        let connection = try XCTUnwrap(OsmoCameraConnection(request))
+        XCTAssertTrue(connection.allowed)
+        let reply = Osmo.acceptConnection(request, deviceID: 0x1234_5678)
+        XCTAssertTrue(reply.isResponse)
+        XCTAssertEqual(reply.seq, 9)
+    }
+
+    func testStatusPush() throws {
+        var payload = [UInt8](repeating: 0, count: 38)
+        payload[0] = 0x01 // video
+        payload[1] = 0x03 // recording
+        payload[2] = 16 // 4K 16:9
+        payload[3] = 6 // 60 fps
+        payload[5] = 12 // 12 s in
+        payload[37] = 81
+        let frame = OsmoFrame(cmdType: 0, seq: 1, cmdSet: 0x1D, cmdID: 0x02, payload: payload)
+        let status = try XCTUnwrap(OsmoStatus(frame))
+        XCTAssertTrue(status.isRecording)
+        XCTAssertEqual(status.framesPerSecond, 60)
+        XCTAssertEqual(status.recordSeconds, 12)
+        XCTAssertEqual(status.battery, 81)
+        XCTAssertEqual(status.resolutionName, "4K 16:9")
+    }
+
+    func testAssemblerHandlesSplitsAndNoise() {
+        let one = Osmo.record(start: true, seq: 1).encode(), two = Osmo.subscribeToStatus(seq: 2).encode()
+        var assembler = OsmoFrameAssembler()
+        var stream: [UInt8] = [0x00, 0xAA, 0x01] // junk, including a stray start byte
+        stream += one
+        stream += two
+        XCTAssertEqual(assembler.feed(Array(stream[0..<10])), [])
+        let frames = assembler.feed(Array(stream[10...]))
+        XCTAssertEqual(frames.map(\.seq), [1, 2])
+    }
+
+    func testModels() {
+        XCTAssertEqual(OsmoModel(manufacturerData: [0xAA, 0x08, 0x21, 0x00, 0xFA]), .pocket4)
+        XCTAssertEqual(OsmoModel(manufacturerData: [0xAA, 0x08, 0x18, 0x00, 0xFA, 0x0C, 0x9A, 0xE6, 0xA0, 0x97, 0x56, 0x00]),
+                       .action6)
+        // Moblin's Pocket 4 Pro advertisement.
+        XCTAssertEqual(OsmoModel(manufacturerData: [0xAA, 0x08, 0x00, 0x00, 0x00, 0xCF, 0x00, 0x04,
+                                                    0x76, 0xEA, 0x8B, 0x20, 0xDA, 0x00, 0x00, 0x10]), .pocket4Pro)
+        XCTAssertFalse(OsmoModel.isDJI(manufacturerData: [0x2D, 0x01, 0x03, 0x00]))
+    }
+
+    func testDUMLRoundTrip() throws {
+        let frame = DUMLFrame(target: 0x0702, id: 0x8092, type: 0x45_0740, payload: Array("mbln".utf8))
+        let bytes = frame.encode()
+        XCTAssertEqual(bytes.count, 17)
+        XCTAssertEqual(try DUMLFrame(decoding: bytes), frame)
+        XCTAssertEqual(frame.cmdSet, 0x07)
+        XCTAssertEqual(frame.cmdID, 0x45)
+        var broken = bytes
+        broken[12] ^= 1
+        XCTAssertThrowsError(try DUMLFrame(decoding: broken))
+    }
+}
