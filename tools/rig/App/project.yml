@@ -27,6 +27,9 @@ targets:
         NSLocalNetworkUsageDescription: Rig connects to your Sony over your hotspot or Wi-Fi to read and set its settings.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        # Documents/rig.log shows in the Files app, and devicectl can copy it off the phone.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
     settings:

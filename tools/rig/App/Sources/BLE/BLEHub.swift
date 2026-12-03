@@ -28,6 +28,7 @@ final class BLEHub: NSObject, CBCentralManagerDelegate {
 
     private var central: CBCentralManager!
     private var discovered: [UUID: CBPeripheral] = [:]
+    private var logged: Set<UUID> = []
 
     override init() {
         super.init()
@@ -117,11 +118,12 @@ final class BLEHub: NSObject, CBCentralManagerDelegate {
         let found: Found
         if let sony = SonyAdvertisement(manufacturerData: bytes) {
             let detail = sony.pairingOpen ? "Open for pairing" : sony.remoteEnabled ? "Remote on" : "Bluetooth remote off"
+            if logged.insert(peripheral.identifier).inserted { log("Sony advert \(name): \(Bytes.hex(bytes))") }
             found = Found(id: peripheral.identifier, name: name, kind: .sony, detail: detail, rssi: rssi.intValue)
         } else if OsmoModel.isDJI(manufacturerData: bytes) {
             let model = OsmoModel(manufacturerData: bytes).rawValue
             found = Found(id: peripheral.identifier, name: name, kind: .pocket, detail: model, rssi: rssi.intValue)
-            log("DJI advert \(name): \(Bytes.hex(bytes))")
+            if logged.insert(peripheral.identifier).inserted { log("DJI advert \(name): \(Bytes.hex(bytes))") }
         } else {
             return
         }

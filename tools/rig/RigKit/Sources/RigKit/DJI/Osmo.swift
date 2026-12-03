@@ -100,6 +100,23 @@ public struct OsmoStatus: Equatable {
     public let temperature: UInt8?
     public let battery: Int?
 
+    /// For a status pieced together some other way (the DUML fallback).
+    public init(mode: UInt8, status: UInt8, resolution: UInt8, fpsIndex: UInt8, recordSeconds: Int = 0,
+                remainingMB: Int? = nil, remainingSeconds: Int? = nil, battery: Int? = nil) {
+        self.mode = mode
+        self.status = status
+        self.resolution = resolution
+        self.fpsIndex = fpsIndex
+        stabilization = 0
+        self.recordSeconds = recordSeconds
+        self.remainingMB = remainingMB
+        self.remainingSeconds = remainingSeconds
+        userMode = nil
+        powerMode = nil
+        temperature = nil
+        self.battery = battery
+    }
+
     public init?(_ frame: OsmoFrame) {
         guard frame.cmdSet == Osmo.Command.statusPush.0, frame.cmdID == Osmo.Command.statusPush.1 else { return nil }
         let p = frame.payload
@@ -134,7 +151,7 @@ public struct OsmoStatus: Equatable {
     }
 
     public var modeName: String {
-        [0x00: "Slow motion", 0x01: "Video", 0x02: "Timelapse", 0x05: "Photo", 0x0A: "Hyperlapse",
+        [0x00: "Slow motion", 0x01: "Video", 0x02: "Timelapse", 0x05: "Photo", 0x0A: "Hyperlapse", 0x0F: "Playback",
          0x1A: "Live", 0x23: "UVC", 0x28: "Low light", 0x34: "Tracking"][mode] ?? String(format: "mode %02X", mode)
     }
 }

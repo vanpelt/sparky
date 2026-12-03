@@ -2,3 +2,4 @@ deps/
 build/
 Rig.xcodeproj/
 Sources/Info.plist
+rig.log

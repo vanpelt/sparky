@@ -40,6 +40,7 @@ final class SonyRemoteLink: NSObject, CBPeripheralDelegate {
 
     /// Record is a toggle: this starts a stopped camera and stops a recording one.
     func pressRecord() {
+        log("Sony ← record press")
         SonyRemote.recordToggle.forEach(send)
     }
 
@@ -56,6 +57,7 @@ final class SonyRemoteLink: NSObject, CBPeripheralDelegate {
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         for characteristic in service.characteristics ?? [] {
+            log("Sony characteristic \(characteristic.uuid.uuidString) props \(characteristic.properties.rawValue)")
             if characteristic.uuid == CBUUID(string: SonyRemote.commandCharacteristic) { command = characteristic }
             if characteristic.uuid == CBUUID(string: SonyRemote.notifyCharacteristic) {
                 peripheral.setNotifyValue(true, for: characteristic)
@@ -65,7 +67,11 @@ final class SonyRemoteLink: NSObject, CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
-        if let error { log("Sony FF02 notify: \(error.localizedDescription)") }
+        if let error {
+            log("Sony FF02 notify: \(error.localizedDescription). If iOS didn't ask to pair, put the camera in Pairing and tap Press Record.")
+        } else {
+            log("Sony FF02 notifications \(characteristic.isNotifying ? "on" : "off")")
+        }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {

@@ -10,6 +10,7 @@ final class Rig: ObservableObject {
     @Published private(set) var sonyRecording: Bool?
     @Published private(set) var pocketStage = PocketLink.Stage.idle
     @Published private(set) var pocket: OsmoStatus?
+    @Published private(set) var pocketBattery: Int?
     @Published private(set) var found: [BLEHub.Found] = []
     @Published private(set) var alert: String?
     @Published private(set) var lines: [String] = []
@@ -41,9 +42,11 @@ final class Rig: ObservableObject {
             if case let .recording(on) = event { self.sony(recording: on) }
         }
         hub.pocket.onStage = { [weak self] in self?.pocketStage = $0 }
+        hub.pocket.onBattery = { [weak self] in self?.pocketBattery = $0 }
         hub.pocket.onStatus = { [weak self] status in
             guard let self else { return }
             self.pocket = status
+            if let battery = status.battery { self.pocketBattery = battery }
             self.perform(self.relay.pocket(recording: status.isRecording, at: Date()))
         }
         // While the Wi-Fi link is up its record state counts too: the fallback if Spike S2 fails.
@@ -55,6 +58,8 @@ final class Rig: ObservableObject {
         }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
+
+    var pocketConnected: Bool { pocketStage == .connected || pocketStage == .connectedDUML }
 
     var issues: [RigCheck.Issue] {
         RigCheck.issues(sony: wifi.properties.mapValues(\.value), pocket: pocket)
@@ -123,10 +128,27 @@ final class Rig: ObservableObject {
     }
 
     func log(_ text: String) {
-        let stamp = Self.clock.string(from: Date())
-        lines.append("\(stamp) \(text)")
+        let line = "\(Self.clock.string(from: Date())) \(text)"
+        lines.append(line)
         if lines.count > 1000 { lines.removeFirst(lines.count - 1000) }
+        Self.logFile?.write(Data((line + "\n").utf8))
     }
+
+    /// Documents/rig.log keeps every session's log, including ones iOS ran in the background.
+    /// It shows in the Files app under Rig, and `xcrun devicectl device copy from` can pull it.
+    static let logURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("rig.log")
+
+    private static let logFile: FileHandle? = {
+        let url = logURL
+        if let size = try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int, size > 5_000_000 {
+            try? FileManager.default.removeItem(at: url)
+        }
+        if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: nil) }
+        let handle = try? FileHandle(forWritingTo: url)
+        _ = try? handle?.seekToEnd()
+        handle?.write(Data("\n=== Rig started \(Date()) ===\n".utf8))
+        return handle
+    }()
 
     private static let clock: DateFormatter = {
         let formatter = DateFormatter()

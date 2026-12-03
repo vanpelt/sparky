@@ -108,4 +108,67 @@ final class OsmoTests: XCTestCase {
         broken[12] ^= 1
         XCTAssertThrowsError(try DUMLFrame(decoding: broken))
     }
+
+    /// A recenter command that a DJI RS gimbal accepted over BLE (the dji-bte Ronin library), so
+    /// both DUML CRCs are checked against real hardware.
+    func testDUMLMatchesRoninGimbal() throws {
+        let bytes: [UInt8] = [0x55, 0x0F, 0x04, 0xA2, 0x02, 0x04, 0x00, 0x00, 0x40, 0x04, 0x4C, 0xFE, 0x01, 0x97, 0x6E]
+        let frame = try DUMLFrame(decoding: bytes)
+        XCTAssertEqual(frame.target, 0x0402)
+        XCTAssertEqual(frame.cmdSet, 0x04)
+        XCTAssertEqual(frame.cmdID, 0x4C)
+        XCTAssertEqual(frame.payload, [0xFE, 0x01])
+        XCTAssertEqual(frame.encode(), bytes)
+    }
+
+    func testDUMLPairAndAssembler() throws {
+        let pair = DUML.pair(pin: "mbln")
+        XCTAssertEqual(pair.payload.count, 33 + 1 + 4)
+        let bytes = pair.encode()
+        var assembler = DUMLFrameAssembler()
+        XCTAssertEqual(assembler.feed([0x00, 0x55] + Array(bytes[0..<5])), [])
+        XCTAssertEqual(assembler.feed(Array(bytes[5...])), [pair])
+        let answer = DUMLFrame(target: 0x0207, id: DUML.pairID, type: 0x45_07C0, payload: [0, 1])
+        XCTAssertEqual(DUML.pairAnswer(answer), .paired)
+        XCTAssertEqual(assembler.feed(answer.encode() + answer.encode()), [answer, answer])
+    }
+}
+
+final class DUMLCameraStateTests: XCTestCase {
+    func testFoldsPocketPushes() {
+        var state = DUMLCameraState()
+        XCTAssertNil(state.status)
+        var info = [UInt8](repeating: 0, count: 0x16)
+        info[0] = 0x40 // recording bit
+        info[4] = 1 // video
+        info[0x11] = 0x2C; info[0x12] = 0x01 // 300 s left
+        XCTAssertTrue(state.apply(DUMLFrame(target: 0x0201, id: 1, type: 0x80_0200, payload: info)))
+        var shot = [UInt8](repeating: 0, count: 0x20)
+        shot[0x0D] = 16; shot[0x0E] = 1
+        XCTAssertTrue(state.apply(DUMLFrame(target: 0x0201, id: 2, type: 0x81_0200, payload: shot)))
+        var battery = [UInt8](repeating: 0, count: 21)
+        battery[20] = 77
+        XCTAssertTrue(state.apply(DUMLFrame(target: 0x020D, id: 3, type: 0x02_0D00, payload: battery)))
+        XCTAssertFalse(state.apply(DUMLFrame(target: 0x020D, id: 4, type: 0x02_0D00, payload: battery)))
+        // A reply to our own record command must not count as a state push.
+        XCTAssertFalse(state.apply(DUMLFrame(target: 0x0201, id: 5, type: 0x80_0280, payload: [UInt8](repeating: 0, count: 0x16))))
+
+        let status = state.status
+        XCTAssertEqual(status?.isRecording, true)
+        XCTAssertEqual(status?.modeName, "Video")
+        XCTAssertEqual(status?.framesPerSecond, 24)
+        XCTAssertEqual(status?.resolutionName, "4K 16:9")
+        XCTAssertEqual(status?.battery, 77)
+        XCTAssertEqual(status?.remainingSeconds, 300)
+    }
+
+    func testRecordCommandMatchesNod() {
+        // Nod sends Do Record from the app (0x02) to the camera (0x01): camera set 0x02, id 0x02.
+        let frame = DUML.record(start: true, id: 7)
+        XCTAssertEqual(Array(frame.encode()[4...5]), [0x02, 0x01])
+        XCTAssertEqual(frame.cmdSet, 0x02)
+        XCTAssertEqual(frame.cmdID, 0x02)
+        XCTAssertEqual(frame.payload, [1])
+        XCTAssertTrue(DUML.isRecordReply(DUMLFrame(target: 0x0201, id: 7, type: 0x02_02C0, payload: [0])))
+    }
 }

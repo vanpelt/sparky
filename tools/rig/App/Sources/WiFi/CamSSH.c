@@ -1,5 +1,6 @@
 // From RemoteCam (RemingtonWilcox/RemoteCam, app/CamRemote.iOS/Sources/CamSSH.c), MIT License,
-// Copyright (c) 2026 Remington Wilcox. Unchanged apart from this note.
+// Copyright (c) 2026 Remington Wilcox. Changed for Rig: login falls back to SSH password auth when
+// the camera doesn't offer keyboard-interactive (sony-alpha-python logs in either way).
 
 #include "Bridging.h"
 
@@ -108,9 +109,16 @@ int cam_ssh_hello(const char *host, char *found, int found_cap)
 
 int cam_ssh_login(const char *user, const char *password)
 {
-    g_password = password;
-    int login = libssh2_userauth_keyboard_interactive(g_session, user, answer_prompts);
-    g_password = NULL;
+    const char *methods = libssh2_userauth_list(g_session, user, (unsigned int)strlen(user));
+    int login = -1;
+    if (!methods || strstr(methods, "keyboard-interactive")) {
+        g_password = password;
+        login = libssh2_userauth_keyboard_interactive(g_session, user, answer_prompts);
+        g_password = NULL;
+    }
+    if (login != 0 && methods && strstr(methods, "password")) {
+        login = libssh2_userauth_password(g_session, user, password);
+    }
     if (login != 0) return give_up(CAM_BAD_LOGIN);
 
     for (int i = 0; i < 2; i++) {

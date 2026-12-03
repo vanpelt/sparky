@@ -24,14 +24,22 @@ Run the library's tests:
 cd tools/rig/RigKit && swift test
 ```
 
-Build the app. The first run also builds libssh2 and Mbed TLS for iPhone into `App/deps/`:
+Build the app, sign it, and install it on the plugged-in iPhone (unlock it so it launches). The
+first run also builds libssh2 and Mbed TLS for iPhone into `App/deps/`:
 
 ```bash
-cd tools/rig/App && DEVELOPMENT_TEAM=<team id> BUNDLE_ID=<your.bundle.id> ./build-iphone.sh
+cd tools/rig/App && DEVELOPMENT_TEAM=QCUUU7QVF7 BUNDLE_ID=com.vanpelt.rig ./build-iphone.sh
 ```
 
 Or run `xcodegen generate` in `App/` and open `Rig.xcodeproj` to run it on the phone from Xcode.
 It needs a real iPhone: the simulator has no Bluetooth.
+
+Every session's log is saved to `Documents/rig.log` on the phone (Files › On My iPhone › Rig).
+Pull it to the Mac with:
+
+```bash
+cd tools/rig/App && BUNDLE_ID=com.vanpelt.rig ./pull-log.sh
+```
 
 ## Running the spikes
 
@@ -40,8 +48,12 @@ It needs a real iPhone: the simulator has no Bluetooth.
      Pairing. Pick it as the Sony and tap **Press Record**; iOS asks to pair.
    - **Pocket:** pick it as the Pocket and accept the code on its screen.
 2. **S1 (Pocket):** the Pocket row should reach *Connected* and show its mode and frame rate. Then
-   try **Start**/**Stop**. If it never connects, the log shows what the Pocket sent back. A `DUML`
-   line means it wants the older protocol.
+   try **Start**/**Stop**. If the Pocket sends nothing back in DJI's camera protocol within 4 s,
+   Rig pairs over DUML the way Moblin and Nod (`tools/nod`) do (accept on the Pocket's screen) and
+   the row says *Connected over DUML*. There, Start/Stop send DJI's "Do Record", which Nod proved on
+   this Pocket over Wi-Fi, and status comes from the camera-state pushes Nod decoded. Over
+   Bluetooth both are new: the log shows every DUML push and the record reply. **Pair again**
+   starts over with DJI's camera protocol. Quit Mimo and Nod first: the Pocket talks to one app.
 3. **S2 (Sony):** press the a7 V's own record button. The log should show `Sony FF02 02 d5 20` and
    then `Relay: start the Pocket`.
 4. **S3 (Sony Wi-Fi):** *Sony settings over Wi-Fi*. The camera joins the iPhone's Personal Hotspot

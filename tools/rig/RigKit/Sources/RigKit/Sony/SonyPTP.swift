@@ -212,7 +212,7 @@ public final class SonyPTPSession {
     public func open(clientName: String = "Rig", takeOverDial: Bool = false) throws {
         transaction = 0
         events = []
-        let name = clientName.utf16.flatMap { Bytes.u16($0) } + [0, 0]
+        let name: [UInt8] = clientName.utf16.flatMap { (unit: UInt16) -> [UInt8] in Bytes.u16(unit) } + [0, 0]
         let guid = (0..<16).map { _ in UInt8.random(in: 0...255) }
         var hello: [UInt8] = guid
         hello += name

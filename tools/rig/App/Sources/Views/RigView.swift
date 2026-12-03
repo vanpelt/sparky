@@ -27,15 +27,15 @@ struct RigView: View {
                     if let pocket = rig.pocket {
                         row("Mode", "\(pocket.modeName), \(pocket.resolutionName), \(pocket.framesPerSecond.map { "\($0)p" } ?? "?")")
                         row("Recording", pocket.isRecording ? "Yes, \(pocket.recordSeconds) s" : "No")
-                        row("Battery", pocket.battery.map { "\($0)%" } ?? "?")
                     }
+                    if let battery = rig.pocketBattery { row("Battery", "\(battery)%") }
                     HStack {
                         Button("Start") { rig.pocketRecord(true) }
                         Spacer()
                         Button("Stop") { rig.pocketRecord(false) }
                     }
                     .buttonStyle(.borderless)
-                    .disabled(rig.pocketStage != .connected)
+                    .disabled(!rig.pocketConnected)
                     Button("Pair again") { rig.hub.pocket.repair() }
                 }
 

@@ -251,8 +251,12 @@ The prototype is in this folder (README.md has the steps):
 - **Not yet:** the Live Activity (needs a widget extension target), rig profiles with *Apply*,
   per-take JSON for Dailies, Sony live view, and decoding Sony's PTP events instead of polling
   every 0.5 s.
-- **Untested:** none of it has been compiled. This session had no Swift toolchain and was denied
-  installing one. Expect a round of compiler fixes on the first Xcode build.
+- **Built, not yet run on the cameras:** RigKit's tests pass (`swift test`), and the app builds,
+  signs and installs on an iPhone 17 Pro (2026-12-03). DUML's CRCs are also checked against a
+  frame a DJI RS gimbal accepted (from the dji-bte Ronin library). If the Pocket ignores DJI's
+  camera protocol, the app falls back to DUML: the pairing Moblin and Nod (`tools/nod`) use on
+  this Pocket 4, then Nod's "Do Record" (`0x02/0x02`) and camera-state decoding (`0x02/0x80`,
+  `0x81`), all proven over Wi-Fi and untried over Bluetooth.
 - **Licences:** RemoteCam's code is MIT (see NOTICES.md). DJI's protocol docs are under DJI's
   EULA, so RigKit is written from them, not copied; one captured frame is used as a test vector.
 - **For Dailies:** after each take, log `{take, sony start, pocket start, settings}` to a small
