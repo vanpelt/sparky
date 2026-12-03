@@ -3,7 +3,7 @@
 name: Rig
 options:
   deploymentTarget:
-    iOS: "17.0"
+    iOS: "26.0"
 packages:
   RigKit:
     path: ../RigKit
@@ -44,4 +44,7 @@ targets:
         SWIFT_OBJC_BRIDGING_HEADER: Sources/WiFi/Bridging.h
         HEADER_SEARCH_PATHS: $(PROJECT_DIR)/deps/ios/include
         LIBRARY_SEARCH_PATHS: $(PROJECT_DIR)/deps/ios/lib
+        # For the simulator (screenshots of the UI): `SIMULATOR=1 ./build-deps.sh`.
+        "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": $(PROJECT_DIR)/deps/sim/lib
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         OTHER_LDFLAGS: -lssh2 -lmbedtls -lmbedx509 -lmbedcrypto -leverest -lp256m

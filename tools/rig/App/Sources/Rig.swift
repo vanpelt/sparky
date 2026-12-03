@@ -19,6 +19,10 @@ final class Rig: ObservableObject {
     @Published private(set) var found: [BLEHub.Found] = []
     @Published private(set) var alert: String?
     @Published private(set) var lines: [String] = []
+    /// When the take started: the first camera to roll, until both have stopped.
+    @Published private(set) var rollStarted: Date?
+    /// Settings that should match but don't (`RigSync.drift`), by id; drives the haptic and banner.
+    @Published private(set) var driftIDs: [String] = []
     @Published var relayOn = true {
         didSet { relay.enabled = relayOn }
     }
@@ -33,6 +37,10 @@ final class Rig: ObservableObject {
     private var pocketTest = false
     private var pocketProbeOnLaunch = false
     private var pocketScanOnLaunch = false
+    private var lastPocketWiFiTry = Date()
+    /// Sending the Pocket to the network was asked for (see `connectPocketWiFi`).
+    private var joinWanted = false
+    private var lastSonyWiFiTry = Date()
 
     init() {
         hub.log = { [weak self] in self?.log($0) }
@@ -46,7 +54,11 @@ final class Rig: ObservableObject {
             self.found.removeAll { $0.id == found.id }
             self.found.append(found)
         }
-        hub.sony.onReady = { [weak self] in self?.sonyReady = $0 }
+        hub.sony.onReady = { [weak self] in
+            guard let self else { return }
+            self.sonyReady = $0
+            if $0 { self.reconnectSonyWiFi() }
+        }
         hub.sony.onEvent = { [weak self] event in
             guard let self else { return }
             if case let .recording(on) = event { self.sony(recording: on) }
@@ -66,12 +78,14 @@ final class Rig: ObservableObject {
             if let battery = status.battery { self.pocketBattery = battery }
             if self.pocketRecording != status.isRecording { self.log("Pocket (Wi-Fi) \(status.isRecording ? "is recording" : "stopped recording")") }
             self.pocketRecording = status.isRecording
+            self.updateRoll()
             self.perform(self.relay.pocket(recording: status.isRecording, at: Date()))
         }
         hub.pocket.onBattery = { [weak self] in self?.pocketBattery = $0 }
         hub.pocket.onRecordAnswer = { [weak self] recording in
             guard let self else { return }
             self.pocketRecording = recording
+            self.updateRoll()
             self.perform(self.relay.pocket(recording: recording, at: Date()))
         }
         hub.pocket.onStatus = { [weak self] status in
@@ -79,6 +93,7 @@ final class Rig: ObservableObject {
             self.pocket = status
             if let battery = status.battery { self.pocketBattery = battery }
             self.pocketRecording = status.isRecording
+            self.updateRoll()
             self.perform(self.relay.pocket(recording: status.isRecording, at: Date()))
         }
         // While the Wi-Fi link is up its record state counts too: the fallback if Spike S2 fails.
@@ -86,7 +101,11 @@ final class Rig: ObservableObject {
 
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
-            self.perform(self.relay.tick(at: Date()))
+            let now = Date()
+            self.perform(self.relay.tick(at: now))
+            self.hub.pocket.tick(at: now)
+            self.keepWiFiUp(at: now)
+            self.watchDrift()
             if self.pocketProbeOnLaunch, self.pocketConnected {
                 self.pocketProbeOnLaunch = false
                 self.runPocketProbe()
@@ -103,10 +122,16 @@ final class Rig: ObservableObject {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.hub.pocket.record(start: false) }
             }
         }
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        if !Self.isDemo {
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        }
         // The Pocket stays on the network between launches: look for it without waiting for Bluetooth.
         if !pocketWiFi.ssid.isEmpty {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.connectPocketWiFi() }
+        }
+        // Back on the Sony's Wi-Fi if it was on it last time (the settings, for the sync check).
+        if wifi.wantsConnection {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.reconnectSonyWiFi() }
         }
         // For testing from the Mac: `devicectl device process launch … --find-sony` runs the Wi-Fi
         // search without anyone tapping Connect; the result lands in the log.
@@ -117,6 +142,9 @@ final class Rig: ObservableObject {
         pocketProbeOnLaunch = ProcessInfo.processInfo.arguments.contains("--pocket-probe")
         // `--pocket-scan`: once the Pocket connects, read all its 0x8E keys into the log.
         pocketScanOnLaunch = ProcessInfo.processInfo.arguments.contains("--pocket-scan")
+        #if DEBUG
+        if Self.isDemo { demo() }
+        #endif
         let arguments = ProcessInfo.processInfo.arguments.dropFirst().filter { $0.hasPrefix("--") }
         if !arguments.isEmpty { log("Launched with \(arguments.joined(separator: " "))") }
     }
@@ -151,8 +179,36 @@ final class Rig: ObservableObject {
     var pocketConnected: Bool { pocketStage == .connected || pocketStage == .connectedDUML }
 
     var issues: [RigCheck.Issue] {
-        RigCheck.issues(sony: wifi.properties.mapValues(\.value), pocket: pocket)
+        RigCheck.issues(pocket: pocket)
     }
+
+    /// The two cameras' settings side by side.
+    var sync: [RigSync.Row] {
+        RigSync.rows(sony: wifi.properties, pocket: pocket)
+    }
+
+    /// Either camera rolling.
+    var rolling: Bool { sonyRecording == true || pocketRecording == true }
+
+    /// Applies a sync fix: moves the Sony to the Pocket's setting.
+    func apply(_ fix: RigSync.Fix) {
+        log("Sync: set the Sony's \(SonyCode.names[fix.code] ?? String(format: "%04X", fix.code)) to \(fix.label)")
+        wifi.set(fix.code, fix.value)
+    }
+
+    /// The one record button: through the Sony when it's there, so the relay brings the Pocket
+    /// along; the Pocket on its own otherwise.
+    func roll() {
+        if sonyReady {
+            pressSonyRecord()
+        } else if wifi.connected {
+            wifi.toggleRecord()
+        } else if pocketWiFi.isConnected || pocketConnected {
+            pocketRecord(!(pocketRecording ?? false))
+        }
+    }
+
+    var canRoll: Bool { sonyReady || wifi.connected || pocketWiFi.isConnected }
 
     // MARK: Actions
 
@@ -186,14 +242,20 @@ final class Rig: ObservableObject {
 
     /// Finds the Pocket on the phone's network; if it isn't there, asks it over Bluetooth to join
     /// the network set in Pocket Wi-Fi settings, then looks again for up to a minute.
-    func connectPocketWiFi() {
+    ///
+    /// `join: false` only looks (the quiet retries). A join asked for while a look is under way
+    /// still happens when that look comes up empty.
+    func connectPocketWiFi(join: Bool = true) {
+        if join { joinWanted = true }
         guard pocketWiFiNote == nil, !pocketWiFi.isConnected else { return }
+        lastPocketWiFiTry = Date()
         let sony = UserDefaults.standard.string(forKey: "rig.sony.lastHost")
         pocketWiFiNote = "Looking for the Pocket on the network…"
         pocketWiFi.find(exclude: sony) { [weak self] found in
             guard let self else { return }
             guard !found else {
                 self.pocketWiFiNote = nil
+                self.joinWanted = false
                 return
             }
             self.pocketWiFiNote = nil
@@ -202,6 +264,8 @@ final class Rig: ObservableObject {
                 self.log("Pocket Wi-Fi: not on the network, and no network set to send it to")
                 return
             }
+            guard self.joinWanted else { return }
+            self.joinWanted = false
             guard self.pocketStage == .connectedDUML else {
                 self.log("Pocket Wi-Fi: not on the network; connect it over Bluetooth so Rig can send it there")
                 return
@@ -224,6 +288,50 @@ final class Rig: ObservableObject {
         }
     }
 
+    // MARK: Keeping the links up
+
+    /// Wi-Fi sessions drop when a camera sleeps or powers off. Look again quietly, so they come
+    /// back without a tap: the Pocket every 10 s while it's on Bluetooth (30 s if not), the
+    /// Sony every 30 s while it was wanted and isn't held by another remote.
+    private func keepWiFiUp(at now: Date) {
+        if !pocketWiFi.isConnected, pocketWiFiNote == nil, !pocketWiFi.ssid.isEmpty,
+           pocketWiFi.stage != .finding, pocketWiFi.stage != .connecting,
+           now.timeIntervalSince(lastPocketWiFiTry) > (pocketConnected ? 10 : 30) {
+            connectPocketWiFi(join: false)
+        }
+        if wifi.wantsConnection, !wifi.connected, !wifi.busy, now.timeIntervalSince(lastSonyWiFiTry) > 30 {
+            reconnectSonyWiFi()
+        }
+    }
+
+    private func reconnectSonyWiFi() {
+        guard wifi.wantsConnection, !wifi.connected, !wifi.busy else { return }
+        lastSonyWiFiTry = Date()
+        wifi.connect(host: UserDefaults.standard.string(forKey: "rig.sony.host") ?? "")
+    }
+
+    // MARK: Sync
+
+    private func watchDrift() {
+        let ids = RigSync.drift(sync).map(\.id)
+        guard ids != driftIDs else { return }
+        let fresh = ids.filter { !driftIDs.contains($0) }
+        driftIDs = ids
+        if !fresh.isEmpty, let row = sync.first(where: { $0.id == fresh[0] }) {
+            let text = "\(row.title) differs: a7 V \(row.sony ?? "?"), Pocket \(row.pocket ?? "?")"
+            log("Sync: \(text)")
+            notify(text)
+        }
+    }
+
+    private func updateRoll() {
+        if rolling {
+            if rollStarted == nil { rollStarted = Date() }
+        } else {
+            rollStarted = nil
+        }
+    }
+
     func zoom(_ position: Double) {
         rocker.move(to: position).forEach(hub.sony.send)
     }
@@ -236,6 +344,7 @@ final class Rig: ObservableObject {
 
     private func sony(recording: Bool) {
         sonyRecording = recording
+        updateRoll()
         perform(relay.sony(recording: recording, at: Date()))
     }
 
@@ -258,8 +367,42 @@ final class Rig: ObservableObject {
         }
     }
 
+    func dismissAlert() {
+        alert = nil
+    }
+
+    /// Launched with `--demo…` for screenshots: no hardware, no notifications.
+    private static let isDemo = ProcessInfo.processInfo.arguments.contains { $0.hasPrefix("--demo") }
+
+    #if DEBUG
+    /// Fills in a rig for screenshots: `--demo` rolling with the Pocket at 30p and the a7 V at 24p,
+    /// `--demo-calm` standing by and matched, `--demo-waking` the Pocket just powered on.
+    private func demo() {
+        let arguments = ProcessInfo.processInfo.arguments
+        let calm = arguments.contains("--demo-calm")
+        let waking = arguments.contains("--demo-waking")
+        bluetooth = "Bluetooth on"
+        sonyReady = true
+        wifi.demo()
+        pocketBattery = 64
+        if waking {
+            pocketStage = .waking
+            sonyRecording = false
+            return
+        }
+        pocketStage = .connectedDUML
+        pocketWiFi.demo()
+        pocket = OsmoStatus(mode: 0x01, status: calm ? 0x01 : 0x03, resolution: 16, fpsIndex: calm ? 1 : 3,
+                            recordSeconds: calm ? 0 : 754, remainingSeconds: 3_480, battery: 64)
+        sonyRecording = !calm
+        pocketRecording = !calm
+        rollStarted = calm ? nil : Date().addingTimeInterval(-754)
+    }
+    #endif
+
     /// Shows as a banner while you're in Monitor & Control.
     private func notify(_ text: String) {
+        guard !Self.isDemo else { return }
         let content = UNMutableNotificationContent()
         content.title = "Rig"
         content.body = text

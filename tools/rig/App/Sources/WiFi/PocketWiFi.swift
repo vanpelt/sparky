@@ -29,6 +29,13 @@ final class PocketWiFi: ObservableObject {
 
     var isConnected: Bool { stage == .connected }
 
+    #if DEBUG
+    func demo() {
+        stage = .connected
+        host = "10.0.0.82"
+    }
+    #endif
+
     // MARK: Network to join (station mode)
 
     static let ssidKey = "rig.pocket.ssid"

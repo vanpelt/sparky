@@ -25,6 +25,13 @@ public struct SonyProperty: Equatable {
     public let kind: UInt16
     public let value: Int64
     public let choices: [Int64]
+
+    public init(code: UInt16, kind: UInt16 = 4, value: Int64, choices: [Int64] = []) {
+        self.code = code
+        self.kind = kind
+        self.value = value
+        self.choices = choices
+    }
 }
 
 /// Property codes. The first group is RemoteCam's; the a7 V may add or renumber some (Spike S3).

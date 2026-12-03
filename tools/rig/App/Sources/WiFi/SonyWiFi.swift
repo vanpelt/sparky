@@ -22,6 +22,19 @@ final class SonyWiFi: ObservableObject {
     /// on connects without another tap.
     private static let keepLooking: TimeInterval = 120
 
+    /// Connected last time and not disconnected by hand since: Rig reconnects on its own.
+    var wantsConnection: Bool {
+        get { UserDefaults.standard.bool(forKey: "rig.sony.autoConnect") }
+        set { UserDefaults.standard.set(newValue, forKey: "rig.sony.autoConnect") }
+    }
+
+    /// Connecting, connected or searching.
+    var busy: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running
+    }
+
     var log: (String) -> Void = { _ in }
     var onRecording: ((Bool) -> Void)?
 
@@ -43,6 +56,7 @@ final class SonyWiFi: ObservableObject {
     }
 
     func disconnect() {
+        wantsConnection = false
         lock.lock()
         stopping = true
         lock.unlock()
@@ -130,6 +144,7 @@ final class SonyWiFi: ObservableObject {
                 self.model = session.model
                 self.connected = true
                 self.needsLogin = false
+                self.wantsConnection = true
             }
             show("Connected to \(session.model)")
             publish(session)
@@ -174,6 +189,21 @@ final class SonyWiFi: ObservableObject {
         let snapshot = session.properties
         DispatchQueue.main.async { self.properties = snapshot }
     }
+
+    #if DEBUG
+    /// For screenshots (`--demo`): an a7 V at 24p in XAVC HS 4K.
+    func demo() {
+        model = "ILCE-7M5"
+        connected = true
+        state = "Connected to ILCE-7M5"
+        properties = [
+            SonyCode.frameRate: SonyProperty(code: SonyCode.frameRate, value: 7, choices: [3, 4, 5, 6, 7]),
+            SonyCode.movieFormat: SonyProperty(code: SonyCode.movieFormat, value: 0xB),
+            SonyCode.batteryPercent: SonyProperty(code: SonyCode.batteryPercent, value: 82),
+            SonyCode.cardTime: SonyProperty(code: SonyCode.cardTime, value: 5_400),
+        ]
+    }
+    #endif
 
     private static let lastHostKey = "rig.sony.lastHost"
 

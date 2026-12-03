@@ -32,6 +32,11 @@ final class BLEHub: NSObject, CBCentralManagerDelegate {
 
     override init() {
         super.init()
+        pocket.onStale = { [weak self] in
+            guard let self, let peripheral = self.pocket.peripheral else { return }
+            // didDisconnect follows, and with it a fresh pending connect.
+            self.central.cancelPeripheralConnection(peripheral)
+        }
         central = CBCentralManager(delegate: self, queue: .main,
                                    options: [CBCentralManagerOptionRestoreIdentifierKey: "rig.central"])
     }
@@ -59,6 +64,9 @@ final class BLEHub: NSObject, CBCentralManagerDelegate {
         let peripheral = kind == .sony ? sony.peripheral : pocket.peripheral
         if let peripheral { central.cancelPeripheralConnection(peripheral) }
     }
+
+    /// A camera of this kind has been picked, so Rig reconnects to it whenever it's on.
+    func hasSaved(_ kind: Kind) -> Bool { savedID(kind) != nil }
 
     private func key(_ kind: Kind) -> String { "rig.peripheral.\(kind.rawValue)" }
 

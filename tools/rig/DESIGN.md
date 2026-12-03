@@ -236,8 +236,10 @@ configures the ESP32 and shows its status.
   to `0x01`: `00`, and camera state (`02/80` byte 0) goes `01` idle → `41` starting → `81`
   recording → `C1` stopping → `01`. The Pocket was recording about 1.3 s after the command
   (including up to 1 s of the Mac's command-file polling). `07/39` and `02/E1` got no answer over
-  Bluetooth. Untested: whether station mode survives a power cycle, a WPA3 network, the
-  Personal Hotspot, and whether the session survives the phone sleeping (Rig reconnects before a
+  Bluetooth. **Station mode doesn't survive a power cycle**: after one the Pocket answers the
+  pair request `00 03` ("waiting") for ~20 s with no prompt on screen, then `00 01` to a repeat;
+  Rig repeats it every 3 s, then sends the Pocket back to the network (~25 s more). Untested: a
+  WPA3 network, the Personal Hotspot, and whether the session survives the phone sleeping (Rig reconnects before a
   record command if it went quiet).
 - **No recording state over Bluetooth**, but over Wi-Fi there is. Over Bluetooth the Pocket pushes
   `00/F1`, `21/06`, `21/08`, `04/38`, `0D/02` (battery) and some requests (`00/74`, `00/81`,

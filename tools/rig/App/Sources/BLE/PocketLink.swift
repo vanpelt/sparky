@@ -16,6 +16,9 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
         case discovering = "Connecting"
         case requesting = "Asking the Pocket"
         case waitingForApproval = "Accept on the Pocket's screen"
+        /// Already paired, but the Pocket isn't ready for us yet: just after it powers on it
+        /// answers "waiting" (00 03) and takes ~20 s before a repeat request gets "paired".
+        case waking = "Waking up"
         case connected = "Connected"
         case connectedDUML = "Connected over DUML"
         case rejected = "The Pocket said no"
@@ -33,6 +36,8 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
     var isConnected: Bool { stage == .connected || stage == .connectedDUML }
 
     var onStage: ((Stage) -> Void)?
+    /// The link has gone quiet: drop the connection so iOS connects again from scratch.
+    var onStale: (() -> Void)?
     var onStatus: ((OsmoStatus) -> Void)?
     var onBattery: ((Int) -> Void)?
     /// Over DUML the Pocket doesn't push its recording state over Bluetooth, so its answer to each
@@ -61,6 +66,19 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
     private var pendingRecord: Bool?
     private var busyRetries = 0
     private var attempt = 0
+    /// When anything last came from the Pocket, for the heartbeat.
+    private var lastHeard = Date.distantPast
+    private var lastPairRequest = Date.distantPast
+    private var pingSent: Date?
+
+    /// How often to repeat the pair request while a paired Pocket wakes up, and for how long.
+    private static let wakeRetry: TimeInterval = 3
+    private static let wakeGiveUp: TimeInterval = 120
+    /// The Pocket pushes state several times a second; this long without a word, ask if it's there.
+    private static let quiet: TimeInterval = 8
+    /// And this long without an answer to that, start the connection over.
+    private static let pingTimeout: TimeInterval = 4
+    private var wakingSince: Date?
 
     /// Our identity to the camera. It remembers it after the first approval, so keep it stable.
     private let deviceID: UInt32 = PocketLink.stableBytes("rig.pocket.deviceID", 4).reduce(0) { $0 << 8 | UInt32($1) }
@@ -93,6 +111,9 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
         duml = DUMLFrameAssembler()
         lastDUML = [:]
         cameraState = DUMLCameraState()
+        wakingSince = nil
+        pingSent = nil
+        lastHeard = Date()
         peripheral?.discoverServices(nil) // Moblin discovers everything too; FFF0 on the Action cameras
     }
 
@@ -101,7 +122,42 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
         notifying = false
         requested = false
         attempt += 1
+        wakingSince = nil
+        pingSent = nil
         stage = .idle
+    }
+
+    /// Once a second from the rig. Two jobs, both so nobody has to tap "Pair again":
+    ///
+    /// - A Pocket that's paired before but has just powered on answers the pair request with
+    ///   "waiting" for ~20 s. There's no prompt to accept, so keep asking until it says "paired".
+    /// - Once paired, a heartbeat: if the Pocket has gone quiet, send the pair request as a ping
+    ///   (a paired Pocket answers it at once); no answer, drop the link and let iOS reconnect.
+    func tick(at now: Date) {
+        guard write != nil else { return }
+        if stage == .waking, let since = wakingSince {
+            if now.timeIntervalSince(since) > Self.wakeGiveUp {
+                log("Pocket: still not ready after \(Int(Self.wakeGiveUp)) s; starting over")
+                wakingSince = nil
+                onStale?()
+            } else if now.timeIntervalSince(lastPairRequest) >= Self.wakeRetry {
+                requestDUML(quietly: true)
+            }
+            return
+        }
+        guard stage == .connectedDUML else { return }
+        if let sent = pingSent {
+            if now.timeIntervalSince(sent) > Self.pingTimeout, lastHeard < sent {
+                log("Pocket: no answer to the heartbeat for \(Int(Self.pingTimeout)) s; reconnecting")
+                pingSent = nil
+                onStale?()
+            } else if lastHeard >= sent {
+                pingSent = nil
+            }
+        } else if now.timeIntervalSince(lastHeard) > Self.quiet {
+            pingSent = now
+            send(DUML.pair(), quiet: true)
+        }
     }
 
     /// Asks for the on-screen approval again, as if pairing for the first time, starting over
@@ -260,10 +316,11 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
         }
     }
 
-    private func requestDUML() {
-        stage = .requesting
-        log("Pocket: DUML pair request")
-        send(DUML.pair())
+    private func requestDUML(quietly: Bool = false) {
+        if stage != .waking { stage = .requesting }
+        lastPairRequest = Date()
+        if !quietly { log("Pocket: DUML pair request") }
+        send(DUML.pair(), quiet: quietly)
     }
 
     private func send(_ frame: OsmoFrame) {
@@ -331,9 +388,16 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
 
     private func handle(_ frame: DUMLFrame) {
         if let answer = DUML.pairAnswer(frame) {
-            log("Pocket DUML pair answer: \(Bytes.hex(frame.payload))")
+            if stage != .waking, stage != .connectedDUML { log("Pocket DUML pair answer: \(Bytes.hex(frame.payload))") }
             switch answer {
             case .paired: connectedOverDUML()
+            case .waitingForApproval where proto == .duml:
+                // Paired before: it's still booting, not showing a prompt. `tick` asks again.
+                if stage != .waking {
+                    log("Pocket is waking up; asking again every \(Int(Self.wakeRetry)) s")
+                    wakingSince = Date()
+                    stage = .waking
+                }
             case .waitingForApproval: stage = .waitingForApproval
             case .busy:
                 busyRetries += 1
@@ -401,6 +465,8 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
 
     private func connectedOverDUML() {
         guard stage != .connectedDUML else { return }
+        if let since = wakingSince { log("Pocket woke up after \(Int(Date().timeIntervalSince(since))) s") }
+        wakingSince = nil
         proto = .duml
         busyRetries = 0
         stage = .connectedDUML
@@ -446,6 +512,7 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard let value = characteristic.value else { return }
         let bytes = [UInt8](value)
+        lastHeard = Date()
         if !isConnected { log("Pocket → raw \(Bytes.hex(bytes))") }
         for frame in osmo.feed(bytes) { handle(frame) }
         for frame in duml.feed(bytes) { handle(frame) }

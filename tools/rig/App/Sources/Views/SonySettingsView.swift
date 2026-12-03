@@ -35,7 +35,7 @@ struct SonySettingsView: View {
                     }
                 }
             } footer: {
-                Text(wifi.state + ". Close Monitor & Control first: the camera takes one Wi-Fi remote at a time.")
+                Text(wifi.state + ". Rig reconnects on its own until you tap Disconnect. The camera takes one Wi-Fi remote at a time, so disconnect here before opening Monitor & Control.")
             }
 
             if wifi.notFound, !wifi.connected {
@@ -75,7 +75,7 @@ struct SonySettingsView: View {
                 }
             }
         }
-        .navigationTitle("Sony over Wi-Fi")
+        .navigationTitle("a7 V")
     }
 
     @ViewBuilder

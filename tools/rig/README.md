@@ -34,7 +34,23 @@ cd tools/rig/App && DEVELOPMENT_TEAM=QCUUU7QVF7 BUNDLE_ID=com.vanpelt.rig ./buil
 ```
 
 Or run `xcodegen generate` in `App/` and open `Rig.xcodeproj` to run it on the phone from Xcode.
-It needs a real iPhone: the simulator has no Bluetooth.
+The cameras need a real iPhone: the simulator has no Bluetooth.
+
+To look at the UI in the simulator, build the libraries for it once (`SIMULATOR=1 ./build-deps.sh`),
+then launch with a made-up rig: `--demo` (both rolling, frame rates differ), `--demo-calm` (standing
+by, matched) or `--demo-waking` (the Pocket just powered on); add `--demo-bottom` to start scrolled
+down:
+
+```bash
+xcrun simctl launch booted com.vanpelt.rig --demo
+```
+
+The app icon is drawn by `App/Icon/make-icon.swift` (light, dark and tinted); the in-app mark
+(`RigMark`) uses the same proportions. Rerun it after changing either:
+
+```bash
+cd tools/rig/App && swift Icon/make-icon.swift Sources/Assets.xcassets/AppIcon.appiconset
+```
 
 Every session's log is saved to `Documents/rig.log` on the phone (Files › On My iPhone › Rig).
 Pull it to the Mac with:
@@ -43,11 +59,31 @@ Pull it to the Mac with:
 cd tools/rig/App && BUNDLE_ID=com.vanpelt.rig ./pull-log.sh
 ```
 
+## The screen
+
+- **The mark is the record button.** Two lenses, the a7 V's and the Pocket's. A camera that's
+  rolling lights its rim; the overlap lights red only when both are, so a one-sided take shows at a
+  glance. Tap it to roll: through the a7 V when it's there (the Pocket follows), else the Pocket.
+  Under it, the take clock.
+- **Camera cards** show each camera's state in words (*Rolling*, *Standing by*, *Waking up*,
+  *Joining Wi-Fi*…), frame rate and size, the two links and battery. Tap one for its settings;
+  touch and hold for one-camera record and **Pair again**.
+- **Match** puts the settings side by side. Frame rate counts as out of sync: the card turns
+  amber, the phone taps, and a notification goes out if Rig's in the background. When the a7 V
+  offers the Pocket's rate, **Set the a7 V to …** fixes it over Wi-Fi (not while rolling).
+  Resolution and framing are shown but never count against you: a vertical or 1080p B-cam can be
+  on purpose.
+- **Reconnecting needs no taps.** A Pocket that has just powered on answers "waiting" for ~20 s;
+  Rig keeps asking every 3 s until it says "paired", then sends it back to Wi-Fi (station mode
+  doesn't survive a power cycle). While paired, if the Pocket goes quiet for 8 s Rig pings it and
+  reconnects if there's no answer. Both Wi-Fi links are looked for again every 10–30 s, and the
+  a7 V reconnects over Wi-Fi at launch if it was connected last time.
+
 ## Running the spikes
 
-1. **Pair.** Tap **Cameras**.
+1. **Pair.** Tap **+**.
    - **Sony:** *Menu › Network › Bluetooth*: Bluetooth Function on, Bluetooth Rmt Ctrl on, then
-     Pairing. Pick it as the Sony and tap **Press Record**; iOS asks to pair.
+     Pairing. Pick it as the Sony and tap the mark; iOS asks to pair.
    - **Pocket:** pick it as the Pocket and accept the code on its screen.
 2. **S1 (Pocket):** the Pocket pairs over Bluetooth (DUML, the way Moblin and Nod do; accept on
    its screen the first time) and the Bluetooth row says *Connected over DUML*. Bluetooth can't

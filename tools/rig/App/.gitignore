@@ -3,3 +3,4 @@ build/
 Rig.xcodeproj/
 Sources/Info.plist
 rig.log
+build-sim/
