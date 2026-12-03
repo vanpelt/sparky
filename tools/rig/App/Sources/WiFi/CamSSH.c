@@ -208,6 +208,32 @@ int cam_is_sony(const char *host)
     return sweep(&one, 1, RemotePort, 1000, &open, 1) == 1 || sony_banner(one, banner, sizeof banner);
 }
 
+// Every host on the phone's networks with `port` open, comma-separated (the Pocket's DUML port
+// 7001 once it has joined the network in station mode).
+int cam_find_port(int port, char *out, int cap)
+{
+    static uint32_t hosts[1024];
+    uint32_t open[16];
+    char text[INET_ADDRSTRLEN];
+    out[0] = 0;
+    int count = neighbours(hosts, 1024);
+    int found = count == 0 ? 0 : sweep(hosts, count, port, 700, open, 16);
+    for (int k = 0; k < found; k++) {
+        struct in_addr address = {htonl(open[k])};
+        inet_ntop(AF_INET, &address, text, sizeof text);
+        if ((int)(strlen(out) + strlen(text) + 2) > cap) break;
+        if (k > 0) strcat(out, ",");
+        strcat(out, text);
+    }
+    return found;
+}
+
+// A plain TCP connection, or -1.
+int cam_tcp_open(const char *host, int port, int timeout_ms)
+{
+    return connect_to(host, port, timeout_ms);
+}
+
 const char *cam_swept(void)
 {
     return g_swept;

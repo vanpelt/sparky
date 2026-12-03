@@ -139,7 +139,7 @@ final class DUMLCameraStateTests: XCTestCase {
         var state = DUMLCameraState()
         XCTAssertNil(state.status)
         var info = [UInt8](repeating: 0, count: 0x16)
-        info[0] = 0x40 // recording bit
+        info[0] = 0x81 // recording (0x41 is "starting")
         info[4] = 1 // video
         info[0x11] = 0x2C; info[0x12] = 0x01 // 300 s left
         XCTAssertTrue(state.apply(DUMLFrame(target: 0x0201, id: 1, type: 0x80_0200, payload: info)))
@@ -170,5 +170,52 @@ final class DUMLCameraStateTests: XCTestCase {
         XCTAssertEqual(frame.cmdID, 0x02)
         XCTAssertEqual(frame.payload, [1])
         XCTAssertTrue(DUML.isRecordReply(DUMLFrame(target: 0x0201, id: 7, type: 0x02_02C0, payload: [0])))
+    }
+}
+
+final class DUMLLongFrameTests: XCTestCase {
+    func testLongFramesUseTenBitLength() throws {
+        let frame = DUMLFrame(target: 0x0201, id: 9, type: 0x80_0200, payload: [UInt8](repeating: 7, count: 300))
+        let bytes = frame.encode()
+        XCTAssertEqual(bytes.count, 313)
+        XCTAssertEqual(bytes[1], UInt8(313 & 0xFF))
+        XCTAssertEqual(bytes[2], 0x04 | 0x01)
+        XCTAssertEqual(try DUMLFrame(decoding: bytes), frame)
+        var assembler = DUMLFrameAssembler()
+        XCTAssertEqual(assembler.feed(bytes), [frame])
+    }
+}
+
+final class DJIDatalinkTests: XCTestCase {
+    func testHeaderAndChecksum() {
+        let frame = DJIDatalink.frame(kind: DJIDatalink.Kind.handshake, session: 0x1234, seq: 0,
+                                      body: DJIDatalink.handshake(seed: 0xABC8))
+        XCTAssertEqual(frame.count, 8 + 40)
+        XCTAssertEqual(Bytes.u16(frame, 0), 0x8000 | 48)
+        XCTAssertEqual(frame[7], frame[0..<7].reduce(0, ^))
+        XCTAssertEqual(Array(frame[8...9]), [0xC8, 0xAB])
+    }
+
+    func testFindsDUMLInsideACommandDatagram() {
+        let record = DUML.record(start: true, id: 0x40, target: DUML.wifiCameraTarget)
+        let body = DJIDatalink.command(seq: 0x40, message: 3, duml: record.encode())
+        XCTAssertEqual(body.count, 12 + 14)
+        XCTAssertEqual(DJIDatalink.frames(in: body[...]), [record])
+    }
+
+    func testStationModeMessages() {
+        let join = DUML.joinWiFi(ssid: "Home", password: "secret", id: 5)
+        XCTAssertEqual(join.payload, [4] + Array("Home".utf8) + [6] + Array("secret".utf8))
+        XCTAssertEqual(join.cmdSet, 0x07)
+        XCTAssertEqual(join.cmdID, 0x47)
+        XCTAssertEqual(DUML.stationMode(true, id: 1).payload, [1])
+        XCTAssertEqual(DUML.stationMode(true, id: 1).cmdID, 0x48)
+    }
+}
+
+final class DUMLPairBusyTests: XCTestCase {
+    func testBusyAnswer() {
+        let busy = DUMLFrame(target: 0x0207, id: DUML.pairID, type: 0x45_07C0, payload: [0, 6])
+        XCTAssertEqual(DUML.pairAnswer(busy), .busy)
     }
 }

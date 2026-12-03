@@ -13,6 +13,8 @@ const char *cam_swept(void);
 int cam_is_sony(const char *host);
 // Whether `host` takes connections on the SSH port Rig logs in through.
 int cam_ssh_open(const char *host, int timeout_ms);
+int cam_find_port(int port, char *out, int cap);
+int cam_tcp_open(const char *host, int port, int timeout_ms);
 
 #define CAM_UNREACHABLE (-1)
 #define CAM_BAD_LOGIN (-3)

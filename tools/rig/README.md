@@ -8,7 +8,9 @@ rocker. It's a prototype for the spikes in [DESIGN.md](DESIGN.md).
   DJI's camera protocol and DUML framing, Sony's Bluetooth remote, Sony PTP/IP (ported from
   RemoteCam), the record relay and the zoom rocker.
 - `App/`: the iOS app. CoreBluetooth links to both cameras, the Sony Wi-Fi link (SSH + PTP/IP via
-  libssh2, from RemoteCam), and one screen for the spikes.
+  libssh2, from RemoteCam), the Pocket Wi-Fi link (DJI's UDP datalink, from Nod), and one screen
+  for the spikes.
+- `research/`: why the Pocket 4 records over Wi-Fi and not Bluetooth (report and notes).
 
 ## Build (on a Mac)
 
@@ -47,13 +49,15 @@ cd tools/rig/App && BUNDLE_ID=com.vanpelt.rig ./pull-log.sh
    - **Sony:** *Menu › Network › Bluetooth*: Bluetooth Function on, Bluetooth Rmt Ctrl on, then
      Pairing. Pick it as the Sony and tap **Press Record**; iOS asks to pair.
    - **Pocket:** pick it as the Pocket and accept the code on its screen.
-2. **S1 (Pocket):** the Pocket row should reach *Connected* and show its mode and frame rate. Then
-   try **Start**/**Stop**. If the Pocket sends nothing back in DJI's camera protocol within 4 s,
-   Rig pairs over DUML the way Moblin and Nod (`tools/nod`) do (accept on the Pocket's screen) and
-   the row says *Connected over DUML*. That's what the Pocket 4 does: Start/Stop send DJI's "Do
-   Record" and the Pocket answers OK. It doesn't report its recording state over Bluetooth, so the
-   Recording row is its last answer. **Pair again**
-   starts over with DJI's camera protocol. Quit Mimo and Nod first: the Pocket talks to one app.
+2. **S1 (Pocket):** the Pocket pairs over Bluetooth (DUML, the way Moblin and Nod do; accept on
+   its screen the first time) and the Bluetooth row says *Connected over DUML*. Bluetooth can't
+   make a Pocket 4 record (see [research/](research/pocket4-bluetooth-record.md)), so the first
+   time tap **Set up Pocket Wi-Fi** and enter the network the phone and the Sony are on (WPA2).
+   Rig sends the Pocket there over Bluetooth ("station mode"), finds it on the network (port 7001)
+   and opens DJI's Wi-Fi datalink to it. The Wi-Fi row then shows its address, and the Mode and
+   Recording rows show what the Pocket itself reports. **Start**/**Stop** and the relay go over
+   Wi-Fi. The Pocket stays on the network: later launches find it without Bluetooth. Quit Mimo and
+   Nod first: the Pocket talks to one app.
 3. **S2 (Sony):** press the a7 V's own record button. The log should show `Sony FF02 02 d5 20` and
    then `Relay: start the Pocket`.
 4. **S3 (Sony Wi-Fi):** *Sony settings over Wi-Fi*. Put the camera on the same network as the
@@ -68,5 +72,14 @@ cd tools/rig/App && BUNDLE_ID=com.vanpelt.rig ./pull-log.sh
 
 The log's share button exports everything for the spike notes.
 
-Testing from the Mac without touching the phone: `LAUNCH_ARGS=--pocket-test ./build-iphone.sh`
-records 3 s on the Pocket once it connects; `--find-sony` runs the Wi-Fi search. Then `./pull-log.sh`.
+Testing from the Mac without touching the phone: `./rig-command.sh` drops a command into the
+running app (it's picked up within a second), then `./pull-log.sh` shows what happened:
+
+```bash
+cd tools/rig/App && BUNDLE_ID=com.vanpelt.rig ./rig-command.sh wifi-record start
+```
+
+Commands: `wifi-record start|stop` (Pocket over Wi-Fi), `wifi` (find or send the Pocket to the
+network), `record start|stop [target]` (Do Record over Bluetooth), `probe [step]` and `scan` (the
+Bluetooth experiments), `test`, `find-sony`. Launch arguments (`LAUNCH_ARGS=--pocket-test` and so
+on) also work but devicectl doesn't always pass them.

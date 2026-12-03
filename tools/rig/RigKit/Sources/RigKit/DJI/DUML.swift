@@ -29,11 +29,18 @@ public enum DUML {
         case paired
         /// The Pocket is asking on its screen; another message follows once you accept.
         case waitingForApproval
+        /// `00 06`: seen right after a Wi-Fi session closes (here and in OpenPocketCine); asking
+        /// again a few seconds later works.
+        case busy
     }
 
     public static func pairAnswer(_ frame: DUMLFrame) -> PairAnswer? {
         guard frame.id == pairID else { return nil }
-        return frame.payload == [0, 1] ? .paired : .waitingForApproval
+        switch frame.payload {
+        case [0, 1]: return .paired
+        case [0, 6]: return .busy
+        default: return .waitingForApproval
+        }
     }
 
     public static func battery(_ frame: DUMLFrame) -> Int? {
@@ -66,7 +73,8 @@ extension DUMLFrame {
 /// over Wi-Fi: "Camera State Info" (0x02/0x80), "Camera Shot Params" (0x02/0x81) and the battery
 /// (0x0D/0x02). Whether the Pocket also pushes the camera ones over BLE is part of Spike S1.
 public struct DUMLCameraState: Equatable {
-    /// Bits 6–7 of the state flags. Nod hasn't seen it set on a recording camera yet.
+    /// Bit 7 of the state flags. Seen on a Pocket 4 over Wi-Fi: 01 idle, 41 starting, 81 recording,
+    /// C1 stopping, 01 again.
     public private(set) var recording: Bool?
     /// 0 photo, 1 video, 2 or 7 playback.
     public private(set) var mode: UInt8?
@@ -88,7 +96,7 @@ public struct DUMLCameraState: Equatable {
         switch (frame.cmdSet, frame.cmdID) {
         case (0x02, 0x80) where d.count >= 0x15:
             let flags = Bytes.u32(d, 0)
-            recording = flags & 0xC0 != 0
+            recording = flags & 0x80 != 0
             mode = d[4]
             remainingMB = Int(Bytes.u32(d, 0x09))
             remainingSeconds = Int(Bytes.u32(d, 0x11))
@@ -130,7 +138,7 @@ public struct DUMLFrameAssembler {
             }
             if start > 0 { buffer.removeFirst(start) }
             guard buffer.count >= 4 else { break }
-            let length = Int(buffer[1])
+            let length = DUMLFrame.length(buffer[1], buffer[2])
             guard length >= 13, buffer[3] == CRC.duml8(Array(buffer[0..<3])) else {
                 buffer.removeFirst()
                 continue

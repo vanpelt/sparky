@@ -38,6 +38,8 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
     /// Over DUML the Pocket doesn't push its recording state over Bluetooth, so its answer to each
     /// record command stands in for it: true if it's now recording. Its own button isn't seen.
     var onRecordAnswer: ((Bool) -> Void)?
+    /// Every reply to a command of ours; return true to keep it out of the log (the key scan).
+    var onResponse: ((DUMLFrame) -> Bool)?
     var log: (String) -> Void = { _ in }
 
     private static let fff4 = CBUUID(string: "FFF4")
@@ -57,6 +59,7 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
     private var lastDUML: [UInt32: (payload: [UInt8], at: Date)] = [:]
     private var cameraState = DUMLCameraState()
     private var pendingRecord: Bool?
+    private var busyRetries = 0
     private var attempt = 0
 
     /// Our identity to the camera. It remembers it after the first approval, so keep it stable.
@@ -111,15 +114,122 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
         requestConnection()
     }
 
-    func record(start: Bool) {
+    func record(start: Bool, target: UInt16 = DUML.cameraTarget) {
         if stage == .connectedDUML {
             dumlID &+= 1
-            log("Pocket: DUML record \(start ? "start" : "stop")")
+            log(String(format: "Pocket: DUML record %@ to %04X", start ? "start" : "stop", target))
             pendingRecord = start
-            send(DUML.record(start: start, id: dumlID))
+            send(DUML.record(start: start, id: dumlID, target: target))
         } else {
             send(Osmo.record(start: start, seq: nextSeq()))
         }
+    }
+
+    /// For the record-command probe: answer the Pocket's own requests (flags 0x40) with OK, in
+    /// case it holds commands back from a client that leaves them unanswered.
+    var answerRequests = false
+
+    /// For the probe: register with the Pocket's processors the way Mimo does over Wi-Fi (Nod's
+    /// DJILink), then keep its heartbeats going: the camera heartbeat (0x8E `00 01 14 00`) at 5 Hz and
+    /// the app announcement (0x00/0x88) every second.
+    var mimoKeepAlive = false {
+        didSet {
+            keepAliveTimer?.invalidate()
+            keepAliveTimer = nil
+            guard mimoKeepAlive else { return }
+            var identity = [UInt8](repeating: 0, count: 64)
+            identity.replaceSubrange(1...3, with: Array("APP".utf8))
+            sendDUML(target: 0x4802, type: 0x81_0040, payload: identity, "register 00/81 APP to 48")
+            sendDUML(target: 0x4802, type: 0x82_0040, payload: [0], "register 00/82 to 48")
+            var tick = 0
+            keepAliveTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                self.sendDUML(target: 0x0102, type: 0x8E_0200, payload: [0x00, 0x01, 0x14, 0x00])
+                if tick % 5 == 0 {
+                    self.sendDUML(target: 0x2802, type: 0x88_0000,
+                                  payload: [0x17, 0x00, 0x46, 0x23, 0x73, 0x41, 0x50, 0x50, 0, 0, 0, 0, 0, 0x02])
+                }
+                tick += 1
+            }
+        }
+    }
+    private var keepAliveTimer: Timer?
+
+    /// For the probe: the handshake that makes an Osmo Nano take Do Record over Bluetooth
+    /// (action-multicam-remote, nano-dash): `00/2B [04 00]` to 0xF0, then `00/2B [01 01]` to 0xF0
+    /// every second, and the wake `53/10 [00 00 00 00]` to 0x1C.
+    var nanoKeepAlive = false {
+        didSet {
+            nanoTimer?.invalidate()
+            nanoTimer = nil
+            guard nanoKeepAlive else { return }
+            sendDUML(target: 0xF002, type: 0x2B_0040, payload: [0x04, 0x00], "00/2B 04 00 to F0")
+            sendDUML(target: 0xF002, type: 0x2B_0040, payload: [0x01, 0x01], "00/2B 01 01 to F0")
+            sendDUML(target: 0x1C02, type: 0x10_5340, payload: [0, 0, 0, 0], "53/10 wake to 1C")
+            sendDUML(target: 0x0402, type: 0xDA_0340, payload: [0x05, 0xFF, 0xFF, 0xFF, 0xFF], "03/DA to the gimbal (Mimo)")
+            nanoTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                self?.sendDUML(target: 0xF002, type: 0x2B_0040, payload: [0x01, 0x01])
+            }
+        }
+    }
+    private var nanoTimer: Timer?
+
+    // MARK: Station mode
+
+    private var replies: [UInt16: ([UInt8]?) -> Void] = [:]
+
+    /// Sends a DUML request and hands its reply's payload to `reply` (nil after `timeout`).
+    func request(_ make: (UInt16) -> DUMLFrame, timeout: TimeInterval = 3, reply: @escaping ([UInt8]?) -> Void) {
+        dumlID &+= 1
+        let id = dumlID
+        replies[id] = reply
+        send(make(id))
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            self?.replies.removeValue(forKey: id)?(nil)
+        }
+    }
+
+    /// Puts the Pocket on a Wi-Fi network as a client ("station mode", OpenPocketCine): video
+    /// mode first (a later mode change dropped station control there), then `07/48 [01]`, ~10 s,
+    /// then `07/47` with the network. `done` gets nil on success, else what went wrong.
+    func joinWiFi(ssid: String, password: String, done: @escaping (String?) -> Void) {
+        guard stage == .connectedDUML else { done("the Pocket isn't connected over Bluetooth"); return }
+        func hex(_ payload: [UInt8]?) -> String { payload.map { Bytes.hex($0) } ?? "no answer" }
+        request({ DUML.wifiRole(id: $0) }, timeout: 1.5) { [weak self] role in
+            guard let self else { return }
+            self.log("Pocket Wi-Fi role (00 00 own network, 00 01 client): \(hex(role))")
+            self.request({ DUMLFrame(target: DUML.wifiCameraTarget, id: $0, type: 0xE1_0240, payload: [0x01]) }, timeout: 1.5) { mode in
+                self.log("Pocket video mode → \(hex(mode))")
+                self.request({ DUML.stationMode(true, id: $0) }) { switched in
+                    self.log("Pocket station mode → \(hex(switched))")
+                    guard let switched, switched.first == 0 else {
+                        done("the Pocket refused station mode (\(hex(switched)))")
+                        return
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
+                        self.log("Pocket: join \(ssid)")
+                        self.request({ DUML.joinWiFi(ssid: ssid, password: password, id: $0) }, timeout: 30) { joined in
+                            self.log("Pocket join \(ssid) → \(hex(joined))")
+                            guard let joined, joined.count >= 2, joined[0] == 0, joined[1] == 0 else {
+                                done(joined == nil ? "the Pocket didn't answer the join"
+                                     : "the Pocket couldn't join \(ssid) (\(hex(joined))); WPA3 networks fail, WPA2 works")
+                                return
+                            }
+                            done(nil)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sends any DUML command, for the probe.
+    @discardableResult
+    func sendDUML(target: UInt16, type: UInt32, payload: [UInt8], _ label: String? = nil) -> UInt16 {
+        dumlID &+= 1
+        if let label { log("Pocket probe: \(label)") }
+        send(DUMLFrame(target: target, id: dumlID, type: type, payload: payload), quiet: label == nil)
+        return dumlID
     }
 
     func wake() {
@@ -160,11 +270,11 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
         send(frame.encode(), String(format: "%02X%02X", frame.cmdSet, frame.cmdID))
     }
 
-    private func send(_ frame: DUMLFrame) {
-        send(frame.encode(), String(format: "DUML %02X/%02X", frame.cmdSet, frame.cmdID))
+    private func send(_ frame: DUMLFrame, quiet: Bool = false) {
+        send(frame.encode(), String(format: "DUML %02X/%02X", frame.cmdSet, frame.cmdID), quiet: quiet)
     }
 
-    private func send(_ bytes: [UInt8], _ label: String) {
+    private func send(_ bytes: [UInt8], _ label: String, quiet: Bool = false) {
         guard let peripheral, let write else {
             log("Pocket not ready; dropped \(label)")
             return
@@ -178,7 +288,7 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
             peripheral.writeValue(Data(bytes[start..<end]), for: write, type: type)
             start = end
         }
-        log("Pocket ← \(Bytes.hex(bytes))")
+        if !quiet { log("Pocket ← \(Bytes.hex(bytes))") }
     }
 
     // MARK: DJI camera protocol
@@ -225,6 +335,14 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
             switch answer {
             case .paired: connectedOverDUML()
             case .waitingForApproval: stage = .waitingForApproval
+            case .busy:
+                busyRetries += 1
+                guard busyRetries <= 3 else { stage = .rejected; return }
+                log("Pocket busy (00 06); asking again in 3 s")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                    guard let self, !self.isConnected, self.write != nil else { return }
+                    self.requestDUML()
+                }
             }
             return
         }
@@ -236,6 +354,32 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
             log("Pocket DUML record answer: \(frame.payload.first.map { $0 == 0 ? "OK" : String(format: "error %02X", $0) } ?? "empty")")
             if let start = pendingRecord { onRecordAnswer?(ok ? start : !start) }
             pendingRecord = nil
+            return
+        }
+        // OpenPocketCine acknowledges the Pocket's 07/46 (approval) request; so does Rig, always.
+        if answerRequests || (frame.cmdSet == 0x07 && frame.cmdID == 0x46), !frame.isResponse, frame.flags & 0x40 != 0 {
+            // Back to the sender, same id and command, flagged as a reply.
+            // 00/81 asks who we are: Mimo answers with its "APP" device info (osmosis,
+            // open-mimo-control). Everything else gets a plain OK.
+            var answer: [UInt8] = [0]
+            if frame.cmdSet == 0x00, frame.cmdID == 0x81 {
+                answer = [0] + Array("APP".utf8) + [UInt8](repeating: 0, count: 37) + [0x02]
+                    + [UInt8](repeating: 0, count: 8) + [0x02, 0x08] + [UInt8](repeating: 0, count: 10)
+            }
+            let reply = DUMLFrame(target: frame.target >> 8 | frame.target << 8, id: frame.id,
+                                  type: frame.type & 0xFFFF00 | 0x80, payload: answer)
+            log(String(format: "Pocket: answering its %02X/%02X with OK", frame.cmdSet, frame.cmdID))
+            send(reply)
+        }
+        if frame.isResponse {
+            if let reply = replies.removeValue(forKey: frame.id) {
+                reply(frame.payload)
+                return
+            }
+            if onResponse?(frame) == true { return }
+            // Answers to our own commands: always worth a line.
+            log(String(format: "Pocket answered %02X/%02X from %04X id %04X: %@", frame.cmdSet, frame.cmdID,
+                       frame.target, frame.id, Bytes.hex(frame.payload)))
             return
         }
         if cameraState.apply(frame), let status = cameraState.status {
@@ -258,8 +402,9 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
     private func connectedOverDUML() {
         guard stage != .connectedDUML else { return }
         proto = .duml
+        busyRetries = 0
         stage = .connectedDUML
-        log("Pocket paired over DUML. Start/Stop send DJI's Do Record; status comes from its camera-state pushes, if it sends them over Bluetooth.")
+        log("Pocket paired over DUML (Bluetooth). It records only over Wi-Fi; Bluetooth sets that up.")
     }
 
     private static func stableBytes(_ key: String, _ count: Int) -> [UInt8] {

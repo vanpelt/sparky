@@ -7,7 +7,7 @@ struct RigApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RigView(rig: rig, wifi: rig.wifi)
+            RigView(rig: rig, wifi: rig.wifi, pocketWiFi: rig.pocketWiFi)
         }
     }
 }

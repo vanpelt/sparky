@@ -218,14 +218,31 @@ configures the ESP32 and shows its status.
   starts and stops recording, and the relay fires on it.
 - **S1: DUML, not DJI's camera protocol.** The Pocket 4 never answers `00/19`. It pairs over DUML
   (Moblin's request; it answers `00 03` or `00 02`, then pushes once you accept, and `00 01` from
-  then on) and accepts **Do Record** (`02/02`, 1 start, 0 stop) over Bluetooth, replying `00`, but
-  only when it's addressed to its main processor (`0x08`, target bytes `02 08`), not to the camera
-  (`0x01`) as over Wi-Fi.
-- **No recording state over Bluetooth.** The Pocket pushes `00/F1`, `21/06`, `21/08`, `04/38`,
-  `0D/02` (battery) and some requests (`00/74`, `00/81`, `00/A6`, `00/DA`, `07/46`), but not
-  "Camera State Info" (`02/80`). So Rig takes the Pocket's answer to each record command as its
-  state, and doesn't see the Pocket's own record button. Finding a state query or push over
-  Bluetooth is next.
+  then on; `00 06` right after a Wi-Fi session closes, and asking again 3 s later works).
+- **The Pocket 4 can't be made to record over Bluetooth.** **Do Record** (`02/02`, 1 start, 0
+  stop) to `0x08` is answered `00` but nothing records; to the camera (`0x01`) it gets no answer;
+  to `0x07` `E0`. `PocketProbe.swift` tried 11 variants on the hardware: other receivers, Moblin's
+  clean-up, Mimo's heartbeat, answering the Pocket's own requests (`00/81` with Mimo's "APP"
+  blob), Mimo's registration, and the Osmo Nano's Bluetooth handshake. None recorded. The camera
+  does answer `02/8E` key reads over Bluetooth (about 15 keys, `PocketKeyScan`), but no key is a
+  record switch. DJI's official remote protocol (`0xAA`) needs `FA` in byte 4 of the advert; the
+  Pocket 4 advertises `aa 08 21 00 00 …`. Four other projects failed the same way
+  ([research/](research/pocket4-bluetooth-record.md)).
+- **It records over Wi-Fi, in station mode, on the Sony's network.** Over Bluetooth: `07/48 [01]`
+  (answered `00 00`), ~10 s, `07/47` with the length-prefixed SSID and password (answered
+  `00 00` then `00 00 00`). The Pocket joins as a client, keeps it across app launches, and
+  answers on TCP 7001. Rig finds it with a subnet sweep of 7001, opens Nod's UDP 9004 session
+  (TCP 7001 poke, handshake, ~50 Hz acks, 5 Hz `02/8E 00 01 14 00` heartbeat) and sends Do Record
+  to `0x01`: `00`, and camera state (`02/80` byte 0) goes `01` idle → `41` starting → `81`
+  recording → `C1` stopping → `01`. The Pocket was recording about 1.3 s after the command
+  (including up to 1 s of the Mac's command-file polling). `07/39` and `02/E1` got no answer over
+  Bluetooth. Untested: whether station mode survives a power cycle, a WPA3 network, the
+  Personal Hotspot, and whether the session survives the phone sleeping (Rig reconnects before a
+  record command if it went quiet).
+- **No recording state over Bluetooth**, but over Wi-Fi there is. Over Bluetooth the Pocket pushes
+  `00/F1`, `21/06`, `21/08`, `04/38`, `0D/02` (battery) and some requests (`00/74`, `00/81`,
+  `00/A6`, `00/DA`, `07/46`), never "Camera State Info" (`02/80`). Over Wi-Fi it pushes `02/80`,
+  so Rig shows the Pocket's real state, including its own record button.
 - **S3: yes.** Rig finds the a7 V on home Wi-Fi by sweeping the subnet, logs in over SSH and opens
   PTP/IP.
 

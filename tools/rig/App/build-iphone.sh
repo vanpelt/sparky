@@ -20,5 +20,5 @@ echo "Built $APP"
 DEVICE=${DEVICE:-$(xcrun devicectl list devices 2>/dev/null | grep physical | grep -v unavailable | grep -oE '[0-9A-Fa-f]{8}-[0-9A-Fa-f-]{16,27}' | head -1)}
 if [ -n "$DEVICE" ]; then
     xcrun devicectl device install app --device "$DEVICE" "$APP"
-    xcrun devicectl device process launch --device "$DEVICE" --terminate-existing "$BUNDLE_ID" ${LAUNCH_ARGS:-} || true
+    xcrun devicectl device process launch --device "$DEVICE" --terminate-existing "$BUNDLE_ID" ${LAUNCH_ARGS:+-- $LAUNCH_ARGS} || true
 fi

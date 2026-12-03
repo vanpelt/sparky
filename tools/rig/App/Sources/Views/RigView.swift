@@ -5,6 +5,7 @@ import SwiftUI
 struct RigView: View {
     @ObservedObject var rig: Rig
     @ObservedObject var wifi: SonyWiFi
+    @ObservedObject var pocketWiFi: PocketWiFi
     @State private var finding = false
 
     var body: some View {
@@ -22,8 +23,9 @@ struct RigView: View {
                     Button("Press Record") { rig.pressSonyRecord() }.disabled(!rig.sonyReady)
                 }
 
-                Section("Pocket 4") {
-                    row("Link", rig.pocketStage.rawValue)
+                Section {
+                    row("Bluetooth", rig.pocketStage.rawValue)
+                    row("Wi-Fi", pocketWiFi.stage == .connected ? "Connected, \(pocketWiFi.host ?? "")" : pocketWiFi.stage.rawValue)
                     if let pocket = rig.pocket {
                         row("Mode", "\(pocket.modeName), \(pocket.resolutionName), \(pocket.framesPerSecond.map { "\($0)p" } ?? "?")")
                         row("Recording", pocket.isRecording ? "Yes, \(pocket.recordSeconds) s" : "No")
@@ -38,8 +40,25 @@ struct RigView: View {
                         Button("Stop") { rig.pocketRecord(false) }
                     }
                     .buttonStyle(.borderless)
-                    .disabled(!rig.pocketConnected)
+                    .disabled(!rig.pocketConnected && !pocketWiFi.isConnected)
+                    if let note = rig.pocketWiFiNote {
+                        HStack {
+                            ProgressView()
+                            Text(note).foregroundStyle(.secondary)
+                        }
+                    } else if !pocketWiFi.isConnected, !pocketWiFi.ssid.isEmpty {
+                        Button("Put the Pocket on Wi-Fi") { rig.connectPocketWiFi() }
+                    }
+                    NavigationLink(pocketWiFi.ssid.isEmpty ? "Set up Pocket Wi-Fi" : "Pocket Wi-Fi settings") {
+                        PocketWiFiSettingsView(rig: rig, pocketWiFi: pocketWiFi)
+                    }
                     Button("Pair again") { rig.hub.pocket.repair() }
+                } header: {
+                    Text("Pocket 4")
+                } footer: {
+                    if pocketWiFi.ssid.isEmpty {
+                        Text("The Pocket 4 only records when told over Wi-Fi. Set up Pocket Wi-Fi so it joins the same network as the Sony.")
+                    }
                 }
 
                 Section {
