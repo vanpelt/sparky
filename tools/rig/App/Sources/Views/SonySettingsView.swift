@@ -24,7 +24,9 @@ struct SonySettingsView: View {
                         .textInputAutocapitalization(.never)
                     SecureField("Password", text: $password)
                 }
-                if wifi.connected {
+                if wifi.searching {
+                    Button("Stop looking") { wifi.disconnect() }
+                } else if wifi.connected {
                     Button("Disconnect") { wifi.disconnect() }
                     Button("Press Record (Wi-Fi)") { wifi.toggleRecord() }
                 } else {
@@ -34,6 +36,21 @@ struct SonySettingsView: View {
                 }
             } footer: {
                 Text(wifi.state + ". Close Monitor & Control first: the camera takes one Wi-Fi remote at a time.")
+            }
+
+            if wifi.notFound, !wifi.connected {
+                Section {
+                    Label("Remote Shooting is on: Menu › Network › Transfer/Remote › Remote Shoot Function › Remote Shooting.",
+                          systemImage: "1.circle")
+                    Label("The camera is on the same Wi-Fi as this iPhone (Network › Wi-Fi › Access Point Set), not a guest network, or on this iPhone's Personal Hotspot.",
+                          systemImage: "2.circle")
+                    Label("The camera is awake. Its Wi-Fi drops when it powers off or sleeps.", systemImage: "3.circle")
+                } header: {
+                    Text("Can't find the camera")
+                } footer: {
+                    Text(wifi.searching ? "Rig keeps looking for two minutes and connects as soon as the camera shows up." :
+                        "Tap Connect to look again. Or type the camera's address, from Network › Wi-Fi › IP Address on the camera.")
+                }
             }
 
             if wifi.connected {

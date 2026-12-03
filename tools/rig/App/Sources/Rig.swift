@@ -57,6 +57,9 @@ final class Rig: ObservableObject {
             self.perform(self.relay.tick(at: Date()))
         }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        // For testing from the Mac: `devicectl device process launch … --find-sony` runs the Wi-Fi
+        // search without anyone tapping Connect; the result lands in the log.
+        if ProcessInfo.processInfo.arguments.contains("--find-sony") { wifi.connect(host: "") }
     }
 
     var pocketConnected: Bool { pocketStage == .connected || pocketStage == .connectedDUML }

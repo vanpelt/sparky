@@ -65,8 +65,11 @@ static long now_ms(void)
 
 // Every other address on each network the phone is on: Wi-Fi (en*) and its own hotspot
 // (bridge*). Networks bigger than a /23 are cut down to the /24 around the phone.
+static char g_swept[256]; // which networks the last sweep covered, for the log
+
 static int neighbours(uint32_t *hosts, int max)
 {
+    g_swept[0] = 0;
     struct ifaddrs *list;
     if (getifaddrs(&list) != 0) return 0;
     int count = 0;
@@ -78,6 +81,11 @@ static int neighbours(uint32_t *hosts, int max)
         uint32_t mask = ntohl(((struct sockaddr_in *)i->ifa_netmask)->sin_addr.s_addr);
         if (mask < 0xFFFFFE00u) mask = 0xFFFFFF00u;
         uint32_t net = self & mask, last = net | ~mask;
+        char text[INET_ADDRSTRLEN], line[64];
+        struct in_addr me = {htonl(self)};
+        inet_ntop(AF_INET, &me, text, sizeof text);
+        snprintf(line, sizeof line, "%s%s %s/%d", g_swept[0] ? ", " : "", i->ifa_name, text, 32 - __builtin_ctz(mask));
+        if (strlen(g_swept) + strlen(line) < sizeof g_swept) strcat(g_swept, line);
         for (uint32_t host = net + 1; host < last && count < max; host++) {
             if (host != self) hosts[count++] = host;
         }
@@ -189,6 +197,20 @@ int cam_discover(char *out, int cap)
         strcat(out, text);
     }
     return found;
+}
+
+int cam_is_sony(const char *host)
+{
+    struct in_addr address;
+    if (inet_pton(AF_INET, host, &address) != 1) return 0;
+    uint32_t one = ntohl(address.s_addr), open;
+    char banner[256];
+    return sweep(&one, 1, RemotePort, 1000, &open, 1) == 1 || sony_banner(one, banner, sizeof banner);
+}
+
+const char *cam_swept(void)
+{
+    return g_swept;
 }
 
 int cam_ssh_open(const char *host, int timeout_ms)

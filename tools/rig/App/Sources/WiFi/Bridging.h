@@ -7,6 +7,10 @@
 // Sony cameras on every network the phone is on (home Wi-Fi or its own hotspot), as
 // comma-separated addresses in `out`. Returns how many. Takes about a second.
 int cam_discover(char *out, int cap);
+// The networks the last cam_discover swept, e.g. "en0 10.0.0.42/24".
+const char *cam_swept(void);
+// Whether `host` looks like a Sony camera with Remote Shooting on (the same tests as cam_discover).
+int cam_is_sony(const char *host);
 // Whether `host` takes connections on the SSH port Rig logs in through.
 int cam_ssh_open(const char *host, int timeout_ms);
 

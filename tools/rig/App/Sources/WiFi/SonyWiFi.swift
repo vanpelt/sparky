@@ -13,6 +13,14 @@ final class SonyWiFi: ObservableObject {
     @Published private(set) var properties: [UInt16: SonyProperty] = [:]
     @Published private(set) var connected = false
     @Published var needsLogin = false
+    /// Searching the network for the camera, which can go on for a while (see `keepLooking`).
+    @Published private(set) var searching = false
+    /// The last search came up empty: the settings screen shows what to check.
+    @Published private(set) var notFound = false
+
+    /// How long to keep sweeping for a camera that isn't there yet, so switching Remote Shooting
+    /// on connects without another tap.
+    private static let keepLooking: TimeInterval = 120
 
     var log: (String) -> Void = { _ in }
     var onRecording: ((Bool) -> Void)?
@@ -70,8 +78,22 @@ final class SonyWiFi: ObservableObject {
             DispatchQueue.main.async { self.connected = false }
         }
         show("Looking for the camera")
-        guard let address = find(host) else {
-            show(host.isEmpty ? "No Sony found on this network. Is the camera on it with Remote Shooting on? (If iOS just asked for Local Network access, allow it and try again.)" : "No camera at \(host)")
+        DispatchQueue.main.async { self.searching = true }
+        let started = Date()
+        var address = find(host)
+        while address == nil, host.isEmpty, Date().timeIntervalSince(started) < Self.keepLooking, !isStopping {
+            DispatchQueue.main.async { self.notFound = true }
+            show("No Sony on this network yet. Still looking…")
+            for _ in 0..<30 where !isStopping { Thread.sleep(forTimeInterval: 0.1) }
+            if !isStopping { address = find(host) }
+        }
+        let gotOne = address != nil
+        DispatchQueue.main.async {
+            self.searching = false
+            self.notFound = !gotOne
+        }
+        guard let address else {
+            show(isStopping ? "Stopped looking" : host.isEmpty ? "No Sony found on this network" : "No camera at \(host)")
             return
         }
         show("Found the camera at \(address)")
@@ -142,6 +164,12 @@ final class SonyWiFi: ObservableObject {
         }
     }
 
+    private var isStopping: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopping
+    }
+
     private func publish(_ session: SonyPTPSession) {
         let snapshot = session.properties
         DispatchQueue.main.async { self.properties = snapshot }
@@ -151,14 +179,15 @@ final class SonyWiFi: ObservableObject {
 
     private func find(_ host: String) -> String? {
         if !host.isEmpty { return cam_ssh_open(host, 2000) != 0 ? host : nil }
-        if let last = UserDefaults.standard.string(forKey: Self.lastHostKey), cam_ssh_open(last, 1000) != 0 {
+        if let last = UserDefaults.standard.string(forKey: Self.lastHostKey), cam_is_sony(last) != 0 {
             log("Trying \(last), where the camera was last time")
             return last
         }
         var out = [CChar](repeating: 0, count: 256)
         let count = cam_discover(&out, 256)
         let found = String(cString: out).split(separator: ",").map(String.init)
-        log(count == 0 ? "Sweep found no Sony" : "Sweep found: \(found.joined(separator: ", "))")
+        let swept = String(cString: cam_swept())
+        log("Swept \(swept.isEmpty ? "no networks (is Wi-Fi on?)" : swept): \(count == 0 ? "no Sony" : found.joined(separator: ", "))")
         return found.first
     }
 }
