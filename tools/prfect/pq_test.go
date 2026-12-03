@@ -517,7 +517,9 @@ func TestPQKeyChoice(t *testing.T) {
 
 // tabLink.pqKey over the pairing channel's ciphers, against a stand-in relay.
 func TestPairPQKey(t *testing.T) {
-	keys, err := derivePairKeys("pair-id", []byte("d"), []byte("c"), []byte("t"), []byte("a"), make([]byte, 32), make([]byte, 32))
+	z := make([]byte, 32)
+	keys, err := derivePairKeys(pairTranscript{ID: "pair-id", DevicePub: []byte("d"), CLIPub: []byte("c"), TabPub: []byte("t"), Account: []byte("a")},
+		pairSecrets{Ephemeral: z, Static: z, PQEphemeral: z, PQAccount: z})
 	must(t, err)
 	xk, _ := boxSuites[pqSuite].KEM.GenerateKey()
 	pub := xk.PublicKey().Bytes()

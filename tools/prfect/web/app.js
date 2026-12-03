@@ -1945,14 +1945,23 @@ async function accept(x) {
     toast(`Ignored an unverified device connection: ${problem}`, true);
     return;
   }
-  // Answer with the key the device pinned: a retired one if it hasn't followed a rotation yet.
+  // Answer with the keys the device pinned: retired ones if it hasn't followed a rotation yet.
   const pinned = x.pinned && C.ringKey(state.ring, x.pinned);
-  const pair = new P.Pairing(x, pinned ? { priv: pinned.priv, pub: pinned.pub } : { priv: state.priv, pub: state.pub });
+  const pq = x.pinnedPQ && C.ringKey(state.ring, x.pinnedPQ);
+  const account = pinned ? { priv: pinned.priv, pub: pinned.pub } : { priv: state.priv, pub: state.pub };
+  if (pq?.suite !== PQ) {
+    // The handshake needs the post-quantum key the device pinned at enrollment (pair.go).
+    const reason = "this vault doesn't hold the post-quantum key that device pinned: unlock with your passkey, or run prfect login --force there";
+    trace(`“${x.device.label}” tried to connect: ${reason}`, "bad");
+    await new P.Pairing(x, account).decline(reason).catch(() => {});
+    return;
+  }
+  const pair = new P.Pairing(x, { ...account, pqPriv: pq.priv, pqPub: pq.pub });
   pair.reqs = [];
   try { await pair.connect(); }
   catch (e) { if (e.status === 409) return; throw e; } // another tab got it
   state.pairs.set(pair.id, pair);
-  trace(`“${x.device.label}” connected: its signature checked out, and only your account key could answer it`, "key");
+  trace(`“${x.device.label}” connected: its signature checked out, and only your account keys (P-256 and post-quantum) could answer it`, "key");
   renderDevices();
   try {
     for await (const m of pair.messages()) {

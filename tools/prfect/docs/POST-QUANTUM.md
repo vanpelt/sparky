@@ -1,6 +1,6 @@
 # Post-quantum: where prfect stands and how to upgrade
 
-**Status (Dec 2026): post-quantum is the default.** Every account gets a suite-3 key, X-Wing (ML-KEM-768 + X25519), at its first passkey unlock, and every new item, upload, run report and settings box is sealed with it. There is no per-item switch. The P-256 key stays as the account's *identity*: the key devices and tokens pin, rotations follow, and the pairing handshake proves the tab holds. Items sealed with P-256 before stay suite 2 until something re-seals them. This doc covers why it changed, what is still exposed, what's built, and what's next.
+**Status (Dec 2026): post-quantum is the default.** Every account gets a suite-3 key, X-Wing (ML-KEM-768 + X25519), at its first passkey unlock, and every new item, upload, run report and settings box is sealed with it. There is no per-item switch. The P-256 key stays as the account's *identity*: the key tokens pin and rotations follow. Trusted devices pin both keys, and the pairing handshake is hybrid: it proves the tab holds both private keys, and its channel stays private as long as either P-256 or ML-KEM-768 holds. Items sealed with P-256 before stay suite 2 until something re-seals them. This doc covers why it changed, what is still exposed, what's built, and what's next.
 
 ## Why it changed: the NSA advisory (2 Dec 2026)
 
@@ -24,10 +24,9 @@ For prfect that changes the threat in three ways:
 | What | Why it matters | Plan |
 |---|---|---|
 | Items sealed before the switch | Openable by whoever holds a copy | Not planned while prfect has one user: upload them again, then delete the old ones. A copy taken earlier stays exposed either way. |
-| **The pairing handshake** (`pair.go`, `web/pair.js`) | Ephemeral and static P-256 ECDH. It carries each box's HPKE secret to `prfect download`/`run`, suite-3 ones included, plus rotation hand-off keys. The server relays it, so it can record it. Recovering the account key would also let someone pose as the tab. | **Next:** add ML-KEM to the handshake, and authenticate the tab with the suite-3 key. |
 | Team keys and share envelopes | Team items are suite 2; an envelope uses the recipient's default suite (P-256) | Suite-3 team keys and envelopes in the item's suite |
 | Device keys (ECDSA P-256) | A forged signature can sign in as the device and ask for decryption; the per-item Allow still stands, except inside a 15-minute auto-approve window | The Secure Enclave only offers P-256: add a second factor the server can't forge. File-based keys can move to P-384. |
-| The identity key itself | What devices and tokens pin | Make suite 3 the identity once pairing no longer needs a P-256 key |
+| The identity key itself | What tokens pin and rotations follow; one half of the pairing handshake | Make suite 3 the identity, and rotate it with the same HMAC statements |
 | `prfect run`'s local CA | Lives for one run, in memory | P-384 |
 
 ## What a quantum computer would break
@@ -45,7 +44,7 @@ The attack is "harvest now, decrypt later": someone records ciphertext today and
 | Passkey sign-in | ECDSA P-256 | Only for authentication. A future forgery could sign in, but sign-in alone opens no data. |
 | Transport | TLS | The browser's choice. Chrome, Safari and Firefox already use hybrid ML-KEM by default. |
 
-So the job for data at rest was narrow: **replace the key exchange in the sealed box.** Nothing else in the key hierarchy needed to change. The pairing channel and device signatures are the rest of the work ("Still on P-256" above).
+So the job for data at rest was narrow: **replace the key exchange in the sealed box.** Nothing else in the key hierarchy needed to change. The pairing channel was next ("Pairing" below); device signatures are the rest of the work ("Still on P-256" above).
 
 ## The seams it's built on
 
@@ -77,10 +76,17 @@ So the job for data at rest was narrow: **replace the key exchange in the sealed
 **Sealing.** Uploads, new databases, credentials, credential sets and the settings box are sealed with suite 3 (`sealSuite()`); there is no switch. Until the account has its key, the tab refuses to seal, as the CLI does, rather than fall back to P-256. Saving a database, editing a set and renaming keep the item's suite (`b.suite`, read from the box when it's opened), so an older item stays suite 2 until it's re-sealed. Labels are sealed with their item's suite. The server enforces both. The list marks suite-3 items **PQ** (from the label's first byte), and the item details name the suite. Teams still use P-256 team keys.
 
 **CLI.** `prfect upload` always seals to the account's suite-3 key (`--pq` is accepted and ignored). It must not trust `/api/pubkey` for that key, and P-256 ECDH keys can't sign, so the identity key can't vouch for it in a statement the CLI checks offline. So (`pq.go`):
-- **A trusted device** pins it at enrollment: the approving tab MACs the suite-3 key along with the identity key, with the secret in the link's `#fragment` (`enrollPinStatement`). A device enrolled before its account had the key asks the tab over the pairing channel on its first upload: `{type: "pqkey"}`, answered with `{type: "pqkey", suite: 3, pub}`. The pairing handshake proves the tab holds the pinned account private key (`pair.go`), and the channel is end-to-end encrypted. The tab answers from its keyring, whose suite-3 entry it decrypted with the master key and checked against the seed. The CLI refuses if the tab and the server disagree, and otherwise pins the key (`devices.json`, `pqPub`). Later runs use the pin and only ask again if the server's listing changes.
+- **A trusted device** pins it at enrollment: the approving tab MACs the suite-3 key along with the identity key, with the secret in the link's `#fragment` (`enrollPinStatement`). The pin is in `devices.json` (`pqPub`). A device enrolled before its account had the key can't pair any more (below), so it has to enroll again: `prfect login --force`. If the server's listing ever differs from the pin, the CLI asks the tab over the pairing channel, `{type: "pqkey"}`, answered with `{type: "pqkey", suite: 3, pub}` from the tab's keyring, and refuses if the tab and the server disagree.
 - **Token ingest** has no channel to the tab, so a token's first upload needs `--pq-pin <fingerprint>`. The vault shows it on the card and puts it in a new token's command line. It's pinned after that (`pins.json`, `<server>#<user>#3`). There is no trust on first use for this key.
 - With no suite-3 key, it refuses: unlock the vault with the passkey once, which makes it. It never falls back to P-256.
 - **Run reports** (`runs.go`) are sealed to the device's pinned suite-3 key when it has one.
+
+**Pairing** (`pair.go`, protocol v3, and `web/pair.js`). The handshake carries each box's HPKE secret to `prfect download` and `prfect run`, plus rotation hand-off keys, through a relay the server could record. It used to be P-256 ECDH alone: ephemeral-ephemeral for secrecy, and the account key's static ECDH to prove the tab. Now each half has an X-Wing partner, using HPKE's exporter (RFC 9180 section 5.3) so both sides reuse the same audited KEM code as the boxes:
+- The CLI makes an ephemeral X-Wing key `e` next to its P-256 one, encapsulates to the account's pinned suite-3 key `Q`, and signs both public keys and the encapsulation with its device key.
+- The tab encapsulates to `e` and decapsulates to `Q`'s secret. Both secrets go into the HKDF input with the two ECDH outputs, and every public value and encapsulation goes into the transcript hash.
+- The hello's MAC therefore proves the tab holds **both** account private keys. Someone who has recovered the P-256 key still can't pose as the tab, and a recorded channel stays shut as long as ML-KEM-768 holds.
+
+There's no P-256-only fallback. The relay refuses an offer without the post-quantum half (an old CLI), the tab refuses one too, and the CLI refuses a tab that answers without it. A tab that doesn't hold the suite-3 key the device pinned declines and says why. `TestPairInteropWithBrowser` runs the real `Pairing.connect` against Go, `TestPairNeedsBothAccountKeys` checks a tab with only one of the two keys fails, and the e2e pairs for real.
 
 **Downloads.** `prfect download` and `prfect run` work for suite-3 items unchanged: `boxSecret` hands the CLI X-Wing's shared secret (the KEM output, not an exported key), and `hpkeKeyNonce` runs the RFC 9180 key schedule with the box's KEM id. `TestXWingFixture` and `TestInteropXWing` check a secret from hpke-js opens the box in Go, and the e2e downloads suite-3 items through the tab.
 
@@ -94,16 +100,16 @@ So the job for data at rest was narrow: **replace the key exchange in the sealed
 
 ## Still planned
 
-1. **A post-quantum pairing handshake,** authenticated with the suite-3 key. This is the gap that matters most now: see "Still on P-256".
+1. ~~A post-quantum pairing handshake~~: done, see "Pairing" above.
 2. **Post-quantum team keys,** and share envelopes in the item's suite.
-3. **Suite 3 as the identity key** (`makeDefault: true`, `defaultSuite` = 3) once pairing no longer needs a P-256 key.
+3. **Suite 3 as the identity key** (`makeDefault: true`, `defaultSuite` = 3). Pairing already authenticates the tab with it; tokens and rotations still follow the P-256 key.
 4. **Ingest pins for rotation.** A rotated suite-3 key is re-confirmed through the tab automatically, but token machines need a new `--pq-pin`. The fix is to extend the rotation statements in [ROTATION.md](ROTATION.md) to suite-3 keys. Those statements are HMACs under each follower's hand-off key, so they are already post-quantum safe and need no ML-DSA key.
 5. **Signatures:** a second factor for device keys that the server can't forge, P-384 for file-based device keys and the local CA, and ML-DSA once it's available where we need it.
 6. **WebCrypto ML-KEM.** Once browsers ship it, hold the ML-KEM half as a non-extractable `CryptoKey` and drop the cache compromise.
 
 ## When to revisit
 
-- The NSA, NIST or the AI labs publish details of the attack on 256-bit curves. That sets how urgent items 1 and 5 are, and whether X25519 in X-Wing still adds anything.
+- The NSA, NIST or the AI labs publish details of the attack on 256-bit curves. That sets how urgent items 3 and 5 are, and whether X25519 in X-Wing still adds anything.
 - Browsers ship ML-KEM in WebCrypto.
 - The hybrid HPKE draft becomes an RFC with stable codepoints.
 - Any result against ML-KEM-768 that is better than theoretical.

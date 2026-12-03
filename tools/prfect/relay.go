@@ -43,9 +43,12 @@ type pairSession struct {
 	id       string
 	userID   int64
 	deviceID string
-	cliPub   b64 // the CLI's ephemeral key, signed by the device key
+	cliPub   b64 // the CLI's ephemeral P-256 key, signed by the device key
+	cliPQ    b64 // its ephemeral X-Wing key, signed too
+	cliPQEnc b64 // its X-Wing encapsulation to the account's post-quantum key, signed too
 	cliSig   b64
 	pinned   b64 // the account key the device pinned, so the tab answers with that key (rotation.go)
+	pinnedPQ b64 // and the post-quantum key it pinned
 	ip, ua   string
 	created  time.Time
 	claimed  bool
@@ -311,18 +314,26 @@ func (s *Server) pairCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Pub b64 `json:"pub"`
-		Sig b64 `json:"sig"`
-		// The account key this device pinned. Only a hint: if the server
-		// changed it, the tab answers with the wrong key and the CLI refuses.
-		Pinned b64 `json:"pinned"`
+		Pub   b64 `json:"pub"`
+		PQPub b64 `json:"pqPub"`
+		PQEnc b64 `json:"pqEnc"`
+		Sig   b64 `json:"sig"`
+		// The account keys this device pinned. Only hints: if the server
+		// changed them, the tab answers with the wrong keys and the CLI refuses.
+		Pinned   b64 `json:"pinned"`
+		PinnedPQ b64 `json:"pinnedPQ"`
 	}
-	if err := readJSON(r, &req); err != nil || len(req.Pub) != 65 || len(req.Pinned) > 4096 {
+	pq := boxSuites[pqSuite]
+	if err := readJSON(r, &req); err != nil || len(req.Pub) != 65 || len(req.Pinned) > 4096 || len(req.PinnedPQ) > 4096 {
 		fail(w, 400, "bad request")
 		return
 	}
+	if len(req.PQPub) != pq.PubLen || len(req.PQEnc) != pq.EncLen {
+		fail(w, 400, "this prfect is too old to pair: pairing is post-quantum now, so update it (prfect upgrade)")
+		return
+	}
 	dev, err := s.store.DeviceByID(t.deviceID)
-	if err != nil || !verifyDeviceSig(dev.Pub, pairCLIMessage(dev.ID, req.Pub), req.Sig) {
+	if err != nil || !verifyDeviceSig(dev.Pub, pairCLIMessage(dev.ID, req.Pub, req.PQPub, req.PQEnc), req.Sig) {
 		fail(w, 401, "bad device signature")
 		return
 	}
@@ -331,7 +342,8 @@ func (s *Server) pairCreate(w http.ResponseWriter, r *http.Request) {
 		ua = ua[:160]
 	}
 	p, err := s.pairs.create(t.userID, func(p *pairSession) {
-		p.deviceID, p.cliPub, p.cliSig, p.pinned, p.ip, p.ua = dev.ID, req.Pub, req.Sig, req.Pinned, clientIP(r), ua
+		p.deviceID, p.cliPub, p.cliPQ, p.cliPQEnc, p.cliSig, p.ip, p.ua = dev.ID, req.Pub, req.PQPub, req.PQEnc, req.Sig, clientIP(r), ua
+		p.pinned, p.pinnedPQ = req.Pinned, req.PinnedPQ
 	})
 	if err != nil {
 		fail(w, 429, err.Error())
@@ -349,7 +361,8 @@ func (s *Server) pairIncoming(w http.ResponseWriter, r *http.Request, u *User) {
 		if err != nil {
 			continue
 		}
-		out = append(out, map[string]any{"id": p.id, "device": dev, "cliPub": p.cliPub, "sig": p.cliSig, "pinned": p.pinned,
+		out = append(out, map[string]any{"id": p.id, "device": dev, "cliPub": p.cliPub, "cliPQ": p.cliPQ, "cliPQEnc": p.cliPQEnc,
+			"sig": p.cliSig, "pinned": p.pinned, "pinnedPQ": p.pinnedPQ,
 			"ip": p.ip, "userAgent": p.ua, "createdAt": p.created.Unix(), "sameIP": p.ip == clientIP(r)})
 	}
 	writeJSON(w, 200, out)

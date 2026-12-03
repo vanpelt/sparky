@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hmac"
+	"crypto/hpke"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/json"
@@ -50,15 +53,21 @@ func newFileKey(t *testing.T) *fileKey {
 	return &fileKey{k}
 }
 
-// web/pair.js + web/crypto.js against pair.go: Go plays the CLI (and fixes
-// the tab's ephemeral key so one run checks both directions), Node plays the
-// tab with a non-extractable account key, as the app does.
+// web/pair.js + web/crypto.js against pair.go: Go plays the CLI, and Node
+// plays the tab through the real Pairing.connect (its relay calls stubbed),
+// with a non-extractable P-256 account key and an X-Wing key from its seed, as
+// the app does. They talk over stdin/stdout: the tab's hello, then one message
+// each way.
 const pairJS = `
 import * as C from "./web/crypto.js";
 import * as P from "./web/pair.js";
+import { createInterface } from "node:readline";
 const d = C.b64u.decode;
-const [acctPkcs8, acctPub, box, tabPkcs8, incomingJSON, m0] = process.argv.slice(1);
+const [acctPkcs8, acctPub, pqSeed, box, incomingJSON] = process.argv.slice(1);
 const priv = await crypto.subtle.importKey("pkcs8", d(acctPkcs8), { name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+const xw = C.SUITES[3].cs.kem;
+const pqKey = await xw.generateKeyPairDerand(d(pqSeed));
+const pqPub = new Uint8Array(await xw.serializePublicKey(pqKey.publicKey));
 const x = P.decodeIncoming(JSON.parse(incomingJSON));
 
 // The vault MACs the device record at approval; a tampered record must fail.
@@ -69,24 +78,112 @@ const verified = await P.verifyIncoming(macKey, x);
 const relabeled = await P.verifyIncoming(macKey, { ...x, device: { ...x.device, label: "evil" } });
 const otherVault = await P.verifyIncoming(await C.deviceMacKey(await newAmk()), x);
 const swappedKey = await P.verifyIncoming(macKey, { ...x, cliPub: x.device.pub });
+const swappedEnc = await P.verifyIncoming(macKey, { ...x, cliPQEnc: x.cliPQEnc.map((b, i) => (i ? b : b ^ 1)) });
+const noPQ = await P.verifyIncoming(macKey, { ...x, cliPQ: null, cliPQEnc: null });
 
-// Tab side of the handshake, with the ephemeral key Go chose.
-const tab = await crypto.subtle.importKey("pkcs8", d(tabPkcs8), { name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
-const jwk = await crypto.subtle.exportKey("jwk", tab);
-const tabPub = new Uint8Array(await crypto.subtle.exportKey("raw",
-  await crypto.subtle.importKey("jwk", { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y }, { name: "ECDH", namedCurve: "P-256" }, true, [])));
-const cli = await crypto.subtle.importKey("raw", x.cliPub, { name: "ECDH", namedCurve: "P-256" }, false, []);
-const eph = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: cli }, tab, 256));
-const stat = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: cli }, priv, 256));
-const k = await P.deriveKeys(x.id, x.device.pub, x.cliPub, tabPub, d(acctPub), eph, stat);
-const req = await P.openMsg(k.fromCli, k.th, 0, JSON.parse(m0));
+// The tab's side of the handshake: Pairing.connect, with the relay stubbed.
+const sent = [];
+const pair = new P.Pairing(x, { priv, pub: d(acctPub), pqPriv: pqKey.privateKey, pqPub });
+pair.call = async (method, path, body) => { if (path === "tab") sent.push(body); return {}; };
+await pair.connect();
+console.log(JSON.stringify({ hello: sent[0], verified, relabeled, otherVault, swappedKey, swappedEnc, noPQ }));
+
+const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
+const m0 = JSON.parse((await lines.next()).value);
+const req = await P.openMsg(pair.keys.fromCli, pair.keys.th, 0, m0);
 let replayed = false;
-try { await P.openMsg(k.fromCli, k.th, 1, JSON.parse(m0)); replayed = true; } catch {}
+try { await P.openMsg(pair.keys.fromCli, pair.keys.th, 1, m0); replayed = true; } catch {}
 const { suite, secret } = await C.boxSecret(priv, d(acctPub), d(box));
-const reply = await P.sealMsg(k.toCli, k.th, 0, { type: "key", id: req.id, suite, secret: C.b64u.encode(secret) });
-console.log(JSON.stringify({ proof: C.b64u.encode(k.proof), verified, relabeled, otherVault, swappedKey, req, replayed, reply,
+await pair.send({ type: "key", id: req.id, suite, secret: C.b64u.encode(secret) });
+console.log(JSON.stringify({ req, replayed, reply: sent[1],
   enroll: P.parseEnrollLink("#enroll=abcdefghijklmnop.0123456789abcdef0123"), badEnroll: P.parseEnrollLink("#enroll=x.y") }));
+process.exit(0);
 `
+
+// newCLIOffer makes what the CLI sends in step 1, signed by devKey.
+type cliOffer struct {
+	c          *ecdh.PrivateKey
+	e          hpke.PrivateKey
+	acctEnc, s []byte // encQ and sQ
+	sig        []byte
+}
+
+func newCLIOffer(t *testing.T, devID string, devKey deviceKey, accountPQ []byte) cliOffer {
+	c, _ := ecdh.P256().GenerateKey(rand.Reader)
+	e, err := boxSuites[pqSuite].KEM.GenerateKey()
+	must(t, err)
+	enc, sQ, err := pqEncap(accountPQ, pairInfoAcct)
+	must(t, err)
+	sig, err := devKey.Sign(pairCLIMessage(devID, c.PublicKey().Bytes(), e.PublicKey().Bytes(), enc))
+	must(t, err)
+	return cliOffer{c, e, enc, sQ, sig}
+}
+
+func (o cliOffer) fields() map[string]any {
+	return map[string]any{"pub": b64u(o.c.PublicKey().Bytes()), "pqPub": b64u(o.e.PublicKey().Bytes()), "pqEnc": b64u(o.acctEnc), "sig": b64u(o.sig)}
+}
+
+// goTab computes the tab's side of the handshake in Go, as pair.js does, with
+// whatever account keys it's given: the CLI's keys only match a tab that
+// holds both of the keys the device pinned.
+func goTab(t *testing.T, id string, devPub []byte, o cliOffer, a *ecdh.PrivateKey, aPub []byte, q hpke.PrivateKey, qPub []byte) (pairKeys, []byte, []byte) {
+	tab, _ := ecdh.P256().GenerateKey(rand.Reader)
+	eph, _ := tab.ECDH(o.c.PublicKey())
+	static, _ := a.ECDH(o.c.PublicKey())
+	ephEnc, sE, err := pqEncap(o.e.PublicKey().Bytes(), pairInfoEph)
+	must(t, err)
+	sQ, err := pqDecap(q, o.acctEnc, pairInfoAcct)
+	must(t, err)
+	k, err := derivePairKeys(pairTranscript{ID: id, DevicePub: devPub, CLIPub: o.c.PublicKey().Bytes(), TabPub: tab.PublicKey().Bytes(), Account: aPub,
+		CLIPQPub: o.e.PublicKey().Bytes(), AccountPQ: qPub, AcctEnc: o.acctEnc, EphEnc: ephEnc},
+		pairSecrets{Ephemeral: eph, Static: static, PQEphemeral: sE, PQAccount: sQ})
+	must(t, err)
+	return k, tab.PublicKey().Bytes(), ephEnc
+}
+
+// cliKeys is the CLI's side, from the tab's hello.
+func cliKeys(t *testing.T, id string, devPub []byte, o cliOffer, aPub, qPub, tabPub, ephEnc []byte) pairKeys {
+	tpk, err := ecdh.P256().NewPublicKey(tabPub)
+	must(t, err)
+	apk, _ := ecdh.P256().NewPublicKey(aPub)
+	eph, _ := o.c.ECDH(tpk)
+	static, _ := o.c.ECDH(apk)
+	sE, err := pqDecap(o.e, ephEnc, pairInfoEph)
+	must(t, err)
+	k, err := derivePairKeys(pairTranscript{ID: id, DevicePub: devPub, CLIPub: o.c.PublicKey().Bytes(), TabPub: tabPub, Account: aPub,
+		CLIPQPub: o.e.PublicKey().Bytes(), AccountPQ: qPub, AcctEnc: o.acctEnc, EphEnc: ephEnc},
+		pairSecrets{Ephemeral: eph, Static: static, PQEphemeral: sE, PQAccount: o.s})
+	must(t, err)
+	return k
+}
+
+// The hybrid handshake authenticates the tab with both account keys: a
+// stand-in that has only one of them (say, it broke P-256 but not ML-KEM, or
+// the reverse) can't produce the hello's proof.
+func TestPairNeedsBothAccountKeys(t *testing.T) {
+	a, _ := ecdh.P256().GenerateKey(rand.Reader)
+	q, _ := boxSuites[pqSuite].KEM.GenerateKey()
+	otherA, _ := ecdh.P256().GenerateKey(rand.Reader)
+	otherQ, _ := boxSuites[pqSuite].KEM.GenerateKey()
+	aPub, qPub := a.PublicKey().Bytes(), q.PublicKey().Bytes()
+	dev := newFileKey(t)
+	o := newCLIOffer(t, "dev-1", dev, qPub)
+	for _, c := range []struct {
+		name string
+		a    *ecdh.PrivateKey
+		q    hpke.PrivateKey
+		ok   bool
+	}{{"the real tab", a, q, true}, {"P-256 key only", a, otherQ, false}, {"X-Wing key only", otherA, q, false}} {
+		tk, tabPub, ephEnc := goTab(t, "p1", dev.Public(), o, c.a, aPub, c.q, qPub)
+		ck := cliKeys(t, "p1", dev.Public(), o, aPub, qPub, tabPub, ephEnc)
+		if got := hmac.Equal(tabProof(tk), tabProof(ck)); got != c.ok {
+			t.Errorf("%s: proof accepted = %v, want %v", c.name, got, c.ok)
+		}
+	}
+	if _, err := derivePairKeys(pairTranscript{}, pairSecrets{Ephemeral: make([]byte, 32), Static: make([]byte, 32)}); err == nil {
+		t.Error("derivePairKeys accepted a handshake without its post-quantum secrets")
+	}
+}
 
 func TestPairInteropWithBrowser(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
@@ -95,53 +192,65 @@ func TestPairInteropWithBrowser(t *testing.T) {
 	acct, _ := ecdh.P256().GenerateKey(rand.Reader)
 	acctPKCS8, _ := x509.MarshalPKCS8PrivateKey(acct)
 	acctPub := acct.PublicKey().Bytes()
+	q, _ := boxSuites[pqSuite].KEM.GenerateKey()
+	qSeed, _ := q.Bytes()
+	qPub := q.PublicKey().Bytes()
 	box, err := seal(boxSuites[2], acctPub, SealMeta{Name: "secret-plan.txt"}, []byte("opened without the key"))
 	must(t, err)
 
 	devKey := newFileKey(t)
-	cli, _ := ecdh.P256().GenerateKey(rand.Reader)
-	tab, _ := ecdh.P256().GenerateKey(rand.Reader)
-	tabPKCS8, _ := x509.MarshalPKCS8PrivateKey(tab)
 	devID, pairID := "device-test-id-0001", "pair-test-id"
-	sig, err := devKey.Sign(pairCLIMessage(devID, cli.PublicKey().Bytes()))
-	must(t, err)
-	incoming, _ := json.Marshal(map[string]any{
-		"id": pairID, "cliPub": b64u(cli.PublicKey().Bytes()), "sig": b64u(sig),
-		"device": map[string]any{"id": devID, "label": "studio-mac", "storage": "secure-enclave", "pub": b64u(devKey.Public()), "mac": ""},
-	})
+	o := newCLIOffer(t, devID, devKey, qPub)
+	inc := o.fields()
+	inc["id"], inc["cliPub"], inc["cliPQ"], inc["cliPQEnc"] = pairID, inc["pub"], inc["pqPub"], inc["pqEnc"]
+	inc["device"] = map[string]any{"id": devID, "label": "studio-mac", "storage": "secure-enclave", "pub": b64u(devKey.Public()), "mac": ""}
+	incoming, _ := json.Marshal(inc)
 
-	eph, _ := cli.ECDH(tab.PublicKey())
-	static, _ := cli.ECDH(acct.PublicKey())
-	keys, err := derivePairKeys(pairID, devKey.Public(), cli.PublicKey().Bytes(), tab.PublicKey().Bytes(), acctPub, eph, static)
-	must(t, err)
-	out, in := newPairCipher(keys.cliToTab, keys.th), newPairCipher(keys.tabToCli, keys.th)
-	m0, _ := json.Marshal(out.seal(pairMsg{Type: "open", ID: 7}))
-
-	res, err := exec.Command("node", "--input-type=module", "-e", pairJS,
-		b64u(acctPKCS8), b64u(acctPub), b64u(box), b64u(tabPKCS8), string(incoming), string(m0)).CombinedOutput()
-	if err != nil {
-		t.Fatalf("node: %v\n%s", err, res)
+	cmd := exec.Command("node", "--input-type=module", "-e", pairJS, b64u(acctPKCS8), b64u(acctPub), b64u(qSeed), b64u(box), string(incoming))
+	stdin, _ := cmd.StdinPipe()
+	stdout, _ := cmd.StdoutPipe()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	must(t, cmd.Start())
+	lines := bufio.NewScanner(stdout)
+	lines.Buffer(nil, 1<<20)
+	next := func(v any) {
+		if !lines.Scan() {
+			t.Fatalf("node said nothing more: %s", stderr.String())
+		}
+		if err := json.Unmarshal(lines.Bytes(), v); err != nil {
+			t.Fatalf("%v: %s", err, lines.Bytes())
+		}
 	}
-	var r struct {
-		Proof                                       string
-		Verified, Relabeled, OtherVault, SwappedKey *string
-		Req                                         pairMsg
-		Replayed                                    bool
-		Reply                                       pairWire
-		Enroll, BadEnroll                           map[string]string
+	var r1 struct {
+		Hello                                                         pairWire
+		Verified, Relabeled, OtherVault, SwappedKey, SwappedEnc, NoPQ *string
 	}
-	if err := json.Unmarshal(res, &r); err != nil {
-		t.Fatalf("%v: %s", err, res)
+	next(&r1)
+	if r1.Verified != nil {
+		t.Fatalf("a genuine device was rejected: %s", *r1.Verified)
 	}
-	if r.Verified != nil {
-		t.Fatalf("a genuine device was rejected: %s", *r.Verified)
+	if r1.Relabeled == nil || r1.OtherVault == nil || r1.SwappedKey == nil || r1.SwappedEnc == nil || r1.NoPQ == nil {
+		t.Fatalf("tab accepted a tampered device record, another vault's device, an unsigned CLI key or encapsulation, or a classical-only CLI: %+v", r1)
 	}
-	if r.Relabeled == nil || r.OtherVault == nil || r.SwappedKey == nil {
-		t.Fatal("tab accepted a tampered device record, another vault's device, or an unsigned CLI key")
-	}
-	if r.Proof != b64u(tabProof(keys)) {
+	tabPub, _ := unb64u(r1.Hello.Pub)
+	ephEnc, _ := unb64u(r1.Hello.PQEnc)
+	keys := cliKeys(t, pairID, devKey.Public(), o, acctPub, qPub, tabPub, ephEnc)
+	if r1.Hello.T != "hello" || r1.Hello.MAC != b64u(tabProof(keys)) {
 		t.Fatal("tab's hello proof differs from Go's")
 	}
+	out, in := newPairCipher(keys.cliToTab, keys.th), newPairCipher(keys.tabToCli, keys.th)
+	m0, _ := json.Marshal(out.seal(pairMsg{Type: "open", ID: 7}))
+	stdin.Write(append(m0, '\n'))
+
+	var r struct {
+		Req               pairMsg
+		Replayed          bool
+		Reply             pairWire
+		Enroll, BadEnroll map[string]string
+	}
+	next(&r)
+	cmd.Wait()
 	if r.Req.Type != "open" || r.Req.ID != 7 || r.Replayed {
 		t.Fatalf("JS side: %+v", r)
 	}
@@ -320,9 +429,18 @@ func TestPairRelay(t *testing.T) {
 	tokA, _ := s.signIn("dev-a-000000000000", keyA)
 	tokB, _ := s.signIn("dev-b-000000000000", keyB)
 
-	cli, _ := ecdh.P256().GenerateKey(rand.Reader)
-	sig, _ := keyA.Sign(pairCLIMessage("dev-a-000000000000", cli.PublicKey().Bytes()))
-	offer := map[string]any{"pub": b64u(cli.PublicKey().Bytes()), "sig": b64u(sig)}
+	q, _ := boxSuites[pqSuite].KEM.GenerateKey()
+	o := newCLIOffer(t, "dev-a-000000000000", keyA, q.PublicKey().Bytes())
+	offer, sig := o.fields(), o.sig
+	classic := map[string]any{"pub": offer["pub"], "sig": offer["sig"]}
+	if code := s.do("POST", "/api/pair", tokA, classic, nil); code != 400 {
+		t.Fatalf("the relay took a pairing without the post-quantum half: %d", code)
+	}
+	tampered := o.fields()
+	tampered["pqEnc"] = b64u(make([]byte, boxSuites[pqSuite].EncLen))
+	if code := s.do("POST", "/api/pair", tokA, tampered, nil); code != 401 {
+		t.Fatalf("the relay took an encapsulation the device didn't sign: %d", code)
+	}
 	if code := s.do("POST", "/api/pair", "prf_alice", offer, nil); code != 401 {
 		t.Fatalf("an upload token started a pairing: %d", code)
 	}
@@ -340,7 +458,7 @@ func TestPairRelay(t *testing.T) {
 
 	var incoming []map[string]any
 	s.do("GET", "/api/pair/incoming", "alice", nil, &incoming)
-	if len(incoming) != 1 || incoming[0]["id"] != p.ID || incoming[0]["sig"] != b64u(sig) {
+	if len(incoming) != 1 || incoming[0]["id"] != p.ID || incoming[0]["sig"] != b64u(sig) || incoming[0]["cliPQEnc"] != offer["pqEnc"] {
 		t.Fatalf("incoming: %v", incoming)
 	}
 	if !s.srv.pairs.tabOnline(alice.ID) {

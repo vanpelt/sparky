@@ -7,6 +7,7 @@ import (
 	"crypto/ecdh"
 	"crypto/hkdf"
 	"crypto/hmac"
+	"crypto/hpke"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -32,25 +33,37 @@ import (
 // the account private key. The user's unlocked browser tab does the one step
 // that needs the key, and only after the user approves it there.
 //
-// Protocol (web/pair.js is the other half; the relay is relay.go). The CLI
+// Protocol v3 (web/pair.js is the other half; the relay is relay.go). The CLI
 // must be a trusted device (`prfect login`, login.go): it holds a device key d
-// whose public half the vault holder approved, and it pinned the account
-// public key A at enrollment.
+// whose public half the vault holder approved, and at enrollment it pinned the
+// account's P-256 identity key A and its post-quantum (X-Wing) key Q.
 //
-//  1. The CLI makes an ephemeral P-256 key pair c, signs
-//     "prfect/v2/pair-cli" || 0 || device id || 0 || c.pub with d, and creates
-//     a pairing. Unlocked tabs are long-polling for exactly this.
+// The handshake is hybrid: every secret has a P-256 half and an X-Wing half,
+// so the channel stays confidential, and the tab stays authenticated, as long
+// as either P-256 or ML-KEM-768 holds (docs/POST-QUANTUM.md). The X-Wing halves
+// are HPKE base-mode exporter secrets (RFC 9180 section 5.3), which both Go
+// and hpke-js already implement: no hand-rolled KEM code.
+//
+//  1. The CLI makes an ephemeral P-256 key pair c and an ephemeral X-Wing key
+//     pair e, and encapsulates to Q: encQ, with secret
+//     sQ = HPKE(Q, info "prfect/v3/pair/account").Export("prfect/v3/pair", 32).
+//     It signs "prfect/v3/pair-cli" || 0 || device id || 0 || c.pub || e.pub || encQ
+//     with d, and creates a pairing. Unlocked tabs are long-polling for it.
 //  2. A tab checks the device record's MAC (only the vault holder can make
-//     one, see devices.go) and the signature, so it knows c belongs to that
-//     device. It makes an ephemeral key pair t and derives
-//     th  = SHA-256("prfect/v2/pair" || 0 || id || 0 || d.pub || c.pub || t.pub || A)
-//     ikm = ECDH(t, c) || ECDH(a, c)        (a = the account private key)
+//     one, see devices.go) and the signature, so it knows c, e and encQ come
+//     from that device. It makes an ephemeral P-256 key pair t, encapsulates
+//     to e (encE, secret sE, info "prfect/v3/pair/ephemeral"), decapsulates
+//     encQ with Q's private key (sQ), and derives
+//     th  = SHA-256("prfect/v3/pair" || 0 || id || 0 || d.pub || c.pub || t.pub || A
+//                   || e.pub || Q || encQ || encE)
+//     ikm = ECDH(t, c) || ECDH(a, c) || sE || sQ        (a = A's private key)
 //     okm = HKDF-SHA256(ikm, salt = "", info = th, 96 bytes)
 //     = key CLI->tab || key tab->CLI || confirm key
-//     and sends {t:"hello", pub: t.pub, mac: HMAC(confirm, "prfect/v2/pair/tab")}.
-//     The CLI computes ECDH(c, A) for the second half, so a valid MAC proves
-//     the other end holds the account private key: the relay can't stand in
-//     for the tab, and it can't stand in for the CLI without the device key.
+//     and sends {t:"hello", pub: t.pub, pqEnc: encE, mac: HMAC(confirm, "prfect/v3/pair/tab")}.
+//     A valid MAC proves the other end holds both of the account's private
+//     keys, a and Q's: the relay can't stand in for the tab even if it could
+//     break one of them, and it can't stand in for the CLI without the device
+//     key. Every field has a fixed length, so th's concatenation is unambiguous.
 //  3. Everything after that is {t:"msg", n, ct}: AES-256-GCM with a per-direction
 //     counter nonce and th as AAD. Messages must arrive in order.
 //  4. The CLI asks {type:"open", id}. The tab fetches the box itself, decrypts
@@ -65,35 +78,86 @@ import (
 //     own keyring, so the server can't substitute one (pq.go).
 
 const (
-	pairLabel    = "prfect/v2/pair"
-	pairTabProof = "prfect/v2/pair/tab"
+	pairLabel      = "prfect/v3/pair"
+	pairTabProof   = "prfect/v3/pair/tab"
+	pairInfoAcct   = "prfect/v3/pair/account"   // HPKE info: the CLI's encapsulation to Q
+	pairInfoEph    = "prfect/v3/pair/ephemeral" // HPKE info: the tab's encapsulation to e
+	pairExportCtx  = "prfect/v3/pair"           // HPKE exporter context for both
+	pairExportSize = 32
 )
 
-func pairCLIMessage(deviceID string, cliPub []byte) []byte {
-	return append([]byte("prfect/v2/pair-cli\x00"+deviceID+"\x00"), cliPub...)
+func pairCLIMessage(deviceID string, cliPub, pqPub, pqEnc []byte) []byte {
+	m := []byte("prfect/v3/pair-cli\x00" + deviceID + "\x00")
+	for _, b := range [][]byte{cliPub, pqPub, pqEnc} {
+		m = append(m, b...)
+	}
+	return m
 }
 
 type pairKeys struct {
 	th, cliToTab, tabToCli, confirm []byte
 }
 
-// derivePairKeys: ephemeral is ECDH(c, t), static is ECDH(c, A) = ECDH(a, c).
-func derivePairKeys(id string, devicePub, cliPub, tabPub, accountPub, ephemeral, static []byte) (pairKeys, error) {
+// pairTranscript is everything both ends agree on, in th's order.
+type pairTranscript struct {
+	ID                                   string
+	DevicePub, CLIPub, TabPub, Account   []byte // P-256: d, c, t, A
+	CLIPQPub, AccountPQ, AcctEnc, EphEnc []byte // X-Wing: e, Q, encQ, encE
+}
+
+// pairSecrets: Ephemeral is ECDH(c, t), Static is ECDH(c, A) = ECDH(a, c),
+// PQEphemeral is sE (encapsulated to e), PQAccount is sQ (encapsulated to Q).
+type pairSecrets struct{ Ephemeral, Static, PQEphemeral, PQAccount []byte }
+
+func derivePairKeys(t pairTranscript, s pairSecrets) (pairKeys, error) {
 	h := sha256.New()
 	h.Write([]byte(pairLabel))
 	h.Write([]byte{0})
-	h.Write([]byte(id))
+	h.Write([]byte(t.ID))
 	h.Write([]byte{0})
-	for _, b := range [][]byte{devicePub, cliPub, tabPub, accountPub} {
+	for _, b := range [][]byte{t.DevicePub, t.CLIPub, t.TabPub, t.Account, t.CLIPQPub, t.AccountPQ, t.AcctEnc, t.EphEnc} {
 		h.Write(b)
 	}
 	th := h.Sum(nil)
-	ikm := append(append([]byte{}, ephemeral...), static...)
+	var ikm []byte
+	for _, b := range [][]byte{s.Ephemeral, s.Static, s.PQEphemeral, s.PQAccount} {
+		if len(b) != 32 {
+			return pairKeys{}, errors.New("pairing: a shared secret is missing")
+		}
+		ikm = append(ikm, b...)
+	}
 	okm, err := hkdf.Key(sha256.New, ikm, nil, string(th), 96)
 	if err != nil {
 		return pairKeys{}, err
 	}
 	return pairKeys{th, okm[:32], okm[32:64], okm[64:]}, nil
+}
+
+// pqEncap encapsulates to an X-Wing public key and returns HPKE's exporter
+// secret: the post-quantum half of a pairing secret.
+func pqEncap(pub []byte, info string) (enc, secret []byte, err error) {
+	pk, err := boxSuites[pqSuite].PublicKey(pub)
+	if err != nil {
+		return nil, nil, err
+	}
+	enc, s, err := hpke.NewSender(pk, hpke.HKDFSHA256(), hpke.AES256GCM(), []byte(info))
+	if err != nil {
+		return nil, nil, err
+	}
+	secret, err = s.Export(pairExportCtx, pairExportSize)
+	return enc, secret, err
+}
+
+// pqDecap is pqEncap's other end.
+func pqDecap(priv hpke.PrivateKey, enc []byte, info string) ([]byte, error) {
+	if len(enc) != boxSuites[pqSuite].EncLen {
+		return nil, errors.New("pairing: malformed post-quantum encapsulation")
+	}
+	r, err := hpke.NewRecipient(enc, priv, hpke.HKDFSHA256(), hpke.AES256GCM(), []byte(info))
+	if err != nil {
+		return nil, err
+	}
+	return r.Export(pairExportCtx, pairExportSize)
 }
 
 func tabProof(k pairKeys) []byte {
@@ -127,6 +191,11 @@ type pairWire struct {
 	CT  string `json:"ct,omitempty"`
 	Pub string `json:"pub,omitempty"`
 	MAC string `json:"mac,omitempty"`
+	// PQEnc (hello only) is the tab's X-Wing encapsulation to the CLI's
+	// ephemeral key: encE in the protocol above.
+	PQEnc string `json:"pqEnc,omitempty"`
+	// Reason (decline only) says why the tab won't pair.
+	Reason string `json:"reason,omitempty"`
 	// Caps (hello only) is what the tab supports beyond the base protocol:
 	// "pin" (confirmPin). It isn't authenticated; a relay that strips it only
 	// costs the device a hand-off key, never a wrong pin.
@@ -322,6 +391,12 @@ type pairOpts struct {
 
 var errNoTab = errors.New("no unlocked prfect tab is open")
 
+// errNoPQPin: pairing authenticates the tab with the account's post-quantum
+// key too, and this device never pinned one (it enrolled before its account
+// had one). Enrollment is the one place that pin can come from without
+// trusting P-256: the approving tab MACs it with a secret the server never sees.
+var errNoPQPin = errors.New("this device hasn't pinned your account's post-quantum key, which pairing now needs: run `prfect login --force` once to enroll it again (unlock your vault with your passkey first, so the account has that key)")
+
 func startPairingWith(srv, cmd string, ids []int64, o pairOpts) (*tabLink, error) {
 	dev, key, token, err := deviceSession(srv)
 	var moved *errPinMoved
@@ -339,9 +414,22 @@ func startPairingWith(srv, cmd string, ids []int64, o pairOpts) (*tabLink, error
 	if err != nil {
 		return nil, err
 	}
+	accountPQ, err := unb64u(dev.PQPub)
+	if err != nil || dev.PQPub == "" {
+		return nil, errNoPQPin
+	}
 	priv, _ := ecdh.P256().GenerateKey(rand.Reader)
 	cliPub := priv.PublicKey().Bytes()
-	sig, err := key.Sign(pairCLIMessage(dev.ID, cliPub))
+	pqPriv, err := boxSuites[pqSuite].KEM.GenerateKey()
+	if err != nil {
+		return nil, err
+	}
+	pqPub := pqPriv.PublicKey().Bytes()
+	acctEnc, sQ, err := pqEncap(accountPQ, pairInfoAcct)
+	if err != nil {
+		return nil, fmt.Errorf("the post-quantum key this device pinned: %w", err)
+	}
+	sig, err := key.Sign(pairCLIMessage(dev.ID, cliPub, pqPub, acctEnc))
 	if err != nil {
 		return nil, err
 	}
@@ -349,9 +437,11 @@ func startPairingWith(srv, cmd string, ids []int64, o pairOpts) (*tabLink, error
 		ID        string
 		TabOnline bool `json:"tabOnline"`
 	}
-	// pinned tells the tab which keyring key to answer with (a device that
-	// hasn't followed a rotation yet pinned a retired one).
-	if err := c.do("POST", "/api/pair", map[string]string{"pub": b64u(cliPub), "sig": b64u(sig), "pinned": dev.AccountPub}, &created); err != nil {
+	// pinned and pinnedPQ tell the tab which keyring keys to answer with (a
+	// device that hasn't followed a rotation yet pinned a retired one).
+	offer := map[string]string{"pub": b64u(cliPub), "pqPub": b64u(pqPub), "pqEnc": b64u(acctEnc), "sig": b64u(sig),
+		"pinned": dev.AccountPub, "pinnedPQ": dev.PQPub}
+	if err := c.do("POST", "/api/pair", offer, &created); err != nil {
 		return nil, err
 	}
 	c.id = created.ID
@@ -373,7 +463,7 @@ func startPairingWith(srv, cmd string, ids []int64, o pairOpts) (*tabLink, error
 		return fail(err)
 	}
 	if w.T == "decline" {
-		return fail(errors.New("declined in the browser"))
+		return fail(errors.New("declined in the browser" + suffix(w.Reason)))
 	}
 	tabPub, err := unb64u(w.Pub)
 	if w.T != "hello" || err != nil {
@@ -391,7 +481,17 @@ func startPairingWith(srv, cmd string, ids []int64, o pairOpts) (*tabLink, error
 	if err != nil {
 		return fail(err)
 	}
-	keys, err := derivePairKeys(c.id, key.Public(), cliPub, tabPub, accountPub, eph, static)
+	ephEnc, err := unb64u(w.PQEnc)
+	if err != nil || len(ephEnc) == 0 {
+		return fail(errors.New("this prfect tab doesn't speak the post-quantum handshake: reload it, then try again"))
+	}
+	sE, err := pqDecap(pqPriv, ephEnc, pairInfoEph)
+	if err != nil {
+		return fail(err)
+	}
+	keys, err := derivePairKeys(pairTranscript{ID: c.id, DevicePub: key.Public(), CLIPub: cliPub, TabPub: tabPub, Account: accountPub,
+		CLIPQPub: pqPub, AccountPQ: accountPQ, AcctEnc: acctEnc, EphEnc: ephEnc},
+		pairSecrets{Ephemeral: eph, Static: static, PQEphemeral: sE, PQAccount: sQ})
 	if err != nil {
 		return fail(err)
 	}
