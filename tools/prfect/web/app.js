@@ -414,9 +414,9 @@ async function upload(items, team = null) {
   for (const item of items) {
     const it = await sealItem(item);
     if (it.content.length > MAX_ITEM) throw new Error(`${it.title} is ${fmtBytes(it.content.length)}${item.kind === "folder" ? " compressed" : ""}: over the ${MAX_ITEM >> 20} MB per-item limit`);
-    // A team item goes to the team's key; anything else is sealed post-quantum (sealSuite).
+    // A team item goes to the team's key; anything else is sealed post-quantum.
     const tk = team && teamWriteKey(team);
-    const suite = tk ? tk.suite : item.suite ?? sealSuite();
+    const suite = tk ? tk.suite : PQ;
     const pub = tk ? tk.pub : writePub(suite);
     const box = await C.seal(pub, it.meta, it.content, suite);
     const label = await C.sealLabel(pub, it.label, suite);
@@ -1008,16 +1008,9 @@ async function renderVault() {
 // (TEAM_SUITE).
 
 const PQ = 3;
-const pqPrefKey = () => `prfect.pqDefault.${state.me?.user}`; // only to clear what older tabs left behind
 /** The account's active suite-3 key as the server lists it ({ kid, pub }), or undefined. */
 const pqListed = () => state.me?.account?.keys?.find((k) => k.suite === PQ && !k.retired);
 const pqEnabled = () => !!pqListed();
-/**
- * The suite new personal items are sealed with: always post-quantum. Before
- * the account has its key (made at the next passkey unlock), writePub refuses
- * rather than fall back to P-256, as `prfect upload` does.
- */
-const sealSuite = () => PQ;
 /** The suite an item's label (and so the item) is sealed with, from its first byte. */
 const labelSuite = (b) => (b.label ? C.boxSuite(b64u.decode(b.label)) : suiteId());
 /** A cached ring without an active key the server lists (made on another device): unlock again. */
@@ -2251,7 +2244,7 @@ async function rotateAccountKey() {
     const done = [];
     // The post-quantum key first: it's what new items are sealed with.
     try {
-      for (const old of [pq, def].filter((k, i, a) => k && a.indexOf(k) === i)) {
+      for (const old of [pq, def].filter(Boolean)) {
         const r = await rotateOne(old, old === def);
         ring = C.keyOrder([{ kid: r.kid, suite: old.suite, pub: r.pub, priv: r.priv, retired: null },
           ...ring.map((x) => (x.kid === old.kid ? { ...x, retired: r.at } : x))]);
@@ -2499,7 +2492,7 @@ async function enrollPin(id, secret) {
 // Sealed like any new item (post-quantum), opened with the ring, so the
 // server learns only that settings exist and their size.
 
-const SETTINGS_DEFAULTS = { v: 1, autoRotate: true }; // older settings may hold pqDefault: post-quantum is no longer optional
+const SETTINGS_DEFAULTS = { v: 1, autoRotate: true };
 const SETTINGS_NAME = "prfect-settings";
 
 async function loadSettings() {
@@ -2519,15 +2512,13 @@ async function loadSettings() {
   state.settingsSaved = saved; // only what was set: defaults aren't written, so they can change later
   state.settings = { ...SETTINGS_DEFAULTS, ...saved };
   state.settingsVersion = r.version;
-  localStorage.removeItem(pqPrefKey()); // "default new items to post-quantum" from older tabs: always on now
 }
 
 /** Merge patch into the settings and save them, sealed like a new item. */
 async function saveSettings(patch, retry = true) {
   const next = { ...state.settingsSaved, ...patch, v: 1 };
   const body = new TextEncoder().encode(JSON.stringify(next));
-  const suite = sealSuite();
-  const box = await C.seal(writePub(suite), { name: SETTINGS_NAME, type: "application/json", size: body.length }, body, suite);
+  const box = await C.seal(writePub(PQ), { name: SETTINGS_NAME, type: "application/json", size: body.length }, body, PQ);
   const r = await fetch("/api/settings", { method: "PUT", body: box,
     headers: { "Content-Type": "application/octet-stream", "If-Match": String(state.settingsVersion || 0) } });
   if (r.status === 409 && retry) { await loadSettings(); return saveSettings(patch, false); } // another tab saved: apply ours on top
@@ -2535,16 +2526,16 @@ async function saveSettings(patch, retry = true) {
   state.settingsVersion = (await r.json()).version;
   state.settingsSaved = next;
   state.settings = { ...SETTINGS_DEFAULTS, ...next };
-  state.settingsKey = C.activeKey(state.ring, suite) ?? defaultRingKey();
+  state.settingsKey = C.activeKey(state.ring, PQ);
 }
 
 /** After a rotation, a retired key, or a new post-quantum key: re-seal the settings to the key new items use. */
 async function resealSettings() {
   const k = state.settingsKey; // the ring key that opened them (null: none saved yet)
-  const want = state.ring && C.activeKey(state.ring, sealSuite());
+  const want = state.ring && C.activeKey(state.ring, PQ);
   if (state.settings && k && want && !C.ringKey([k], want.pub)) {
     await saveSettings({});
-    trace(`Re-sealed your synced settings to the ${want.suite === PQ ? "post-quantum" : "new"} account key`);
+    trace("Re-sealed your synced settings to the post-quantum account key");
   }
 }
 

@@ -76,8 +76,9 @@ var boxSuites = map[byte]*BoxSuite{
 
 // defaultSuite is the account's identity key: the one devices and tokens pin,
 // rotations follow, and the pairing handshake proves the tab holds (pair.go).
-// It stays P-256 until that handshake is post-quantum. It is not what new
-// items are sealed with: see pqSuite.
+// It is not what new items are sealed with: see pqSuite. Pairing, tokens and
+// devices pin and follow the suite-3 key too, so the identity being P-256
+// costs only sign-in strength, not secrecy (docs/POST-QUANTUM.md).
 const defaultSuite byte = 2
 
 // pqSuite is what new items are sealed with: every account gets a suite-3 key

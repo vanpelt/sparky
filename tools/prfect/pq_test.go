@@ -615,9 +615,9 @@ func TestPQKeyRotation(t *testing.T) {
 		t.Fatalf("rotate the suite-3 key: %d (the default must stay put)", code)
 	}
 
-	// Making a new suite-3 key the default would retire q2 with no statement for it.
+	// The default rotates within its suite: a suite-3 key never takes it over.
 	if code := add(map[string]any{"pub": b64u(xwing()), "makeDefault": true, "rotation": map[string]any{"oldPub": b64u(u.AccountPub), "at": 1, "macs": map[string]string{}}}); code != 409 {
-		t.Fatalf("a cross-suite rotation retired the pinned suite-3 key without a statement: %d", code)
+		t.Fatalf("a rotation moved the default to suite 3: %d", code)
 	}
 
 	// The device pinned q1 at enrollment, and follows to q2 when it signs in.

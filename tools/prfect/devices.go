@@ -354,10 +354,8 @@ func (s *Server) deviceSignIn(w http.ResponseWriter, r *http.Request) {
 	s.devs.mu.Unlock()
 	resp := map[string]any{"token": tok, "expiresIn": int(devTokenTTL / time.Second),
 		"user": u.Name, "label": dev.Label, "suite": u.AccountSuite, "accountPub": b64(u.AccountPub)}
-	for _, k := range u.Keys {
-		if k.Suite == pqSuite && k.Retired == nil {
-			resp["pqPub"] = b64(k.Pub) // so the device follows a rotation of it too (follow.go)
-		}
+	if k := u.ActiveKey(pqSuite); k != nil {
+		resp["pqPub"] = b64(k.Pub) // so the device follows a rotation of it too (follow.go)
 	}
 	writeJSON(w, 200, resp)
 }

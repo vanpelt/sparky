@@ -557,13 +557,11 @@ console.log("3e. post-quantum boxes (suite 3, X-Wing): the default");
   const devPQ = Object.values(JSON.parse(readFileSync(cliConfig("devices.json"), "utf8")))[0].pqPub;
   const u1 = runCLI(["upload", "--server", ORIGIN, pqf]);
   ok(!!devPQ && u1.code === 0 && u1.out.includes("post-quantum)") && !u1.out.includes("Asking your vault tab"), "upload seals to the suite-3 key the device pinned at enrollment, without asking the tab");
-  const u2 = runCLI(["upload", "--server", ORIGIN, "--pq", "--title", "will (again)", pqf]);
-  ok(u2.code === 0 && u2.out.includes("post-quantum)"), "the old --pq flag is still accepted");
   const tok2 = runCLI(["upload", "--server", ORIGIN, "--token", token, "--title", "will (token)", pqf]);
   ok(tok2.code === 0 && tok2.out.includes("post-quantum)"), "a token seals post-quantum with the key it pinned from --pq-pin in step 2");
   await js(`location.reload()`);
   await waitFor(`!!${rowOf("will (token)")}`, "CLI PQ uploads listed", 10000);
-  ok(await js(`["will.txt", "will (again)", "will (token)"].every(t => !![...document.querySelectorAll('#blobs li')].find(l => l.querySelector('button.linkish')?.textContent === t)?.querySelector('.pill.pq'))`),
+  ok(await js(`["will.txt", "will (token)"].every(t => !![...document.querySelectorAll('#blobs li')].find(l => l.querySelector('button.linkish')?.textContent === t)?.querySelector('.pill.pq'))`),
     "CLI uploads are marked PQ in the vault");
   await openItem("will (token)");
   await waitFor(`document.querySelector('#preview pre')?.textContent === 'my post-quantum will'`, "decrypt CLI PQ upload");
@@ -571,7 +569,7 @@ console.log("3e. post-quantum boxes (suite 3, X-Wing): the default");
 
   // Back to the items the later steps expect.
   await js(`[...document.querySelectorAll('#preview .pv-head button')].find(b => b.textContent === 'Close')?.click()`);
-  for (const t of ["pq-note.txt", "PQ ledger", "will.txt", "will (again)", "will (token)"]) {
+  for (const t of ["pq-note.txt", "PQ ledger", "will.txt", "will (token)"]) {
     const del = `${rowOf(t)}.querySelector('button.del')`;
     await js(`${del}.click()`); await js(`${del}.click()`);
     await waitFor(`!${rowOf(t)}`, `delete ${t}`);
@@ -789,11 +787,9 @@ console.log("9. rotation: PRF salt, account key, re-sealing, and devices and tok
   const s1 = await settings();
   const sealed1 = Buffer.from(s1.sealed, "base64url");
   ok(!sealed1.toString("latin1").includes("autoRotate") && sealed1[0] === 3, "turning yearly rotation off saved a sealed settings box, post-quantum (no plaintext on the server)");
-  await js(`localStorage.setItem('prfect.pqDefault.alice', '1')`); // the post-quantum default as older tabs kept it
   await js(`location.reload()`);
   await waitFor(`document.querySelector('#auto-rotate') && !document.querySelector('#auto-rotate').disabled`, "account key panel after reload", 10000);
   ok(await js(`document.querySelector('#auto-rotate').checked === false && !document.querySelector('#pq-default')`), "settings survive a reload, with no post-quantum preference left to set");
-  ok(await js(`localStorage.getItem('prfect.pqDefault.alice') === null`), "the old localStorage post-quantum default is cleared");
 
   // The yearly notice: age the key, then unlock.
   await js(`document.querySelector('#auto-rotate').click()`); // back on

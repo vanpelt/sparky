@@ -181,8 +181,6 @@ prfect upload --token prf_… --pin 3f2a… --pq-pin 9c1d… backup.tar`,
 	token := f.String("token", os.Getenv("PRFECT_TOKEN"), "upload token from the web vault (or $PRFECT_TOKEN)")
 	pin := f.String("pin", "", "account key fingerprint to require (default: trust on first use)")
 	title := f.String("title", "", "title in the vault (one path only; default: the file name)")
-	f.Bool("pq", true, "")
-	f.MarkDeprecated("pq", "uploads are always post-quantum now")
 	pqPin := f.String("pq-pin", "", "with --token: the post-quantum key's fingerprint, from the vault (needed the first time)")
 	c.Run = func(_ *cobra.Command, args []string) {
 		if *title != "" && len(args) > 1 {
@@ -296,53 +294,49 @@ prfect upload --token prf_… --pin 3f2a… --pq-pin 9c1d… backup.tar`,
 
 		// 2b. Seal to the suite-3 key, once it's authenticated (pq.go). The
 		//     P-256 key pinned above is only the account's identity now.
-		{
-			listed := listedKey(pk.Keys, pqSuite)
-			var pub []byte
-			var changed bool
-			if dev != nil {
-				pub, changed, err = pqKeyForDevice(dev, listed, func() ([]byte, error) {
-					notef("Asking your vault tab to confirm the post-quantum key (once per key)…")
-					link, err := startPairing(*server, "prfect upload (confirming the post-quantum key)", nil, true)
-					if err != nil {
-						return nil, err
-					}
-					defer link.close()
-					return link.pqKey()
-				})
-				if err == nil && changed {
-					devs := loadDevices()
-					devs[*server].PQPub = dev.PQPub
-					err = saveDevices(devs)
+		listed := listedKey(pk.Keys, pqSuite)
+		var pub []byte
+		var changed bool
+		if dev != nil {
+			pub, changed, err = pqKeyForDevice(dev, listed, func() ([]byte, error) {
+				notef("Asking your vault tab to confirm the post-quantum key (once per key)…")
+				link, err := startPairing(*server, "prfect upload (confirming the post-quantum key)", nil, true)
+				if err != nil {
+					return nil, err
 				}
-			} else {
-				var n int
-				pub, changed, n, err = pqKeyForToken(pins, key+"#3", *pqPin, listed, followKey, func() ([]Rotation, error) {
-					l, err := fetchRotations(*server, *token)
-					if err != nil {
-						return nil, err
-					}
-					return l.Rotations, nil
-				})
-				if n > 0 {
-					okf("followed %s to the new post-quantum key %s %s", plural(n, "key rotation"), boldStyle.Render(fingerprint(pub)), dimStyle.Render("(statement verified with this token's hand-off key)"))
-					changed = false // said already
-					b, _ := json.MarshalIndent(pins, "", "  ")
-					err = os.WriteFile(pinPath(), b, 0o600)
+				defer link.close()
+				return link.pqKey()
+			})
+			if err == nil && changed {
+				devs := loadDevices()
+				devs[*server].PQPub = dev.PQPub
+				err = saveDevices(devs)
+			}
+		} else {
+			var n int
+			pub, changed, n, err = pqKeyForToken(pins, key+"#3", *pqPin, listed, followKey, func() ([]Rotation, error) {
+				l, err := fetchRotations(*server, *token)
+				if err != nil {
+					return nil, err
 				}
-				if err == nil && changed {
-					b, _ := json.MarshalIndent(pins, "", "  ")
-					err = os.WriteFile(pinPath(), b, 0o600)
-				}
+				return l.Rotations, nil
+			})
+			if err == nil && (changed || n > 0) {
+				b, _ := json.MarshalIndent(pins, "", "  ")
+				err = os.WriteFile(pinPath(), b, 0o600)
 			}
-			if err != nil {
-				log.Fatal(err)
+			if err == nil && n > 0 {
+				okf("followed %s to the new post-quantum key %s %s", plural(n, "key rotation"), boldStyle.Render(fingerprint(pub)), dimStyle.Render("(statement verified with this token's hand-off key)"))
+				changed = false // said already
 			}
-			if changed {
-				notef("pinned the post-quantum key %s", boldStyle.Render(fingerprint(pub)))
-			}
-			suite, raw = boxSuites[pqSuite], pub
 		}
+		if err != nil {
+			log.Fatal(err)
+		}
+		if changed {
+			notef("pinned the post-quantum key %s", boldStyle.Render(fingerprint(pub)))
+		}
+		suite, raw = boxSuites[pqSuite], pub
 
 		// 3. Seal and upload each file. After this the plaintext only exists on
 		//    this machine and on whichever device holds the passkey.
