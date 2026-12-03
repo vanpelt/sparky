@@ -50,9 +50,9 @@ cd tools/rig/App && BUNDLE_ID=com.vanpelt.rig ./pull-log.sh
 2. **S1 (Pocket):** the Pocket row should reach *Connected* and show its mode and frame rate. Then
    try **Start**/**Stop**. If the Pocket sends nothing back in DJI's camera protocol within 4 s,
    Rig pairs over DUML the way Moblin and Nod (`tools/nod`) do (accept on the Pocket's screen) and
-   the row says *Connected over DUML*. There, Start/Stop send DJI's "Do Record", which Nod proved on
-   this Pocket over Wi-Fi, and status comes from the camera-state pushes Nod decoded. Over
-   Bluetooth both are new: the log shows every DUML push and the record reply. **Pair again**
+   the row says *Connected over DUML*. That's what the Pocket 4 does: Start/Stop send DJI's "Do
+   Record" and the Pocket answers OK. It doesn't report its recording state over Bluetooth, so the
+   Recording row is its last answer. **Pair again**
    starts over with DJI's camera protocol. Quit Mimo and Nod first: the Pocket talks to one app.
 3. **S2 (Sony):** press the a7 V's own record button. The log should show `Sony FF02 02 d5 20` and
    then `Relay: start the Pocket`.
@@ -67,3 +67,6 @@ cd tools/rig/App && BUNDLE_ID=com.vanpelt.rig ./pull-log.sh
 6. **Zoom:** drag the rocker. Further from the centre is faster; let go to stop.
 
 The log's share button exports everything for the spike notes.
+
+Testing from the Mac without touching the phone: `LAUNCH_ARGS=--pocket-test ./build-iphone.sh`
+records 3 s on the Pocket once it connects; `--find-sony` runs the Wi-Fi search. Then `./pull-log.sh`.

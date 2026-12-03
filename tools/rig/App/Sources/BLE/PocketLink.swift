@@ -35,6 +35,9 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
     var onStage: ((Stage) -> Void)?
     var onStatus: ((OsmoStatus) -> Void)?
     var onBattery: ((Int) -> Void)?
+    /// Over DUML the Pocket doesn't push its recording state over Bluetooth, so its answer to each
+    /// record command stands in for it: true if it's now recording. Its own button isn't seen.
+    var onRecordAnswer: ((Bool) -> Void)?
     var log: (String) -> Void = { _ in }
 
     private static let fff4 = CBUUID(string: "FFF4")
@@ -53,6 +56,7 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
     private var lastStatus: OsmoStatus?
     private var lastDUML: [UInt32: (payload: [UInt8], at: Date)] = [:]
     private var cameraState = DUMLCameraState()
+    private var pendingRecord: Bool?
     private var attempt = 0
 
     /// Our identity to the camera. It remembers it after the first approval, so keep it stable.
@@ -111,6 +115,7 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
         if stage == .connectedDUML {
             dumlID &+= 1
             log("Pocket: DUML record \(start ? "start" : "stop")")
+            pendingRecord = start
             send(DUML.record(start: start, id: dumlID))
         } else {
             send(Osmo.record(start: start, seq: nextSeq()))
@@ -227,7 +232,11 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
         if stage == .waitingForApproval, proto == .duml || !sawOsmo { connectedOverDUML() }
         if let battery = DUML.battery(frame) { onBattery?(battery) }
         if DUML.isRecordReply(frame) {
+            let ok = frame.payload.first == 0
             log("Pocket DUML record answer: \(frame.payload.first.map { $0 == 0 ? "OK" : String(format: "error %02X", $0) } ?? "empty")")
+            if let start = pendingRecord { onRecordAnswer?(ok ? start : !start) }
+            pendingRecord = nil
+            return
         }
         if cameraState.apply(frame), let status = cameraState.status {
             if status != lastStatus {

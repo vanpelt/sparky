@@ -28,6 +28,9 @@ struct RigView: View {
                         row("Mode", "\(pocket.modeName), \(pocket.resolutionName), \(pocket.framesPerSecond.map { "\($0)p" } ?? "?")")
                         row("Recording", pocket.isRecording ? "Yes, \(pocket.recordSeconds) s" : "No")
                     }
+                    if rig.pocket == nil, let recording = rig.pocketRecording {
+                        row("Recording", recording ? "Yes (it said OK)" : "No")
+                    }
                     if let battery = rig.pocketBattery { row("Battery", "\(battery)%") }
                     HStack {
                         Button("Start") { rig.pocketRecord(true) }

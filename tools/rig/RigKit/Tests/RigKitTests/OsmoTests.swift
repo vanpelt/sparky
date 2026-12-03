@@ -163,9 +163,9 @@ final class DUMLCameraStateTests: XCTestCase {
     }
 
     func testRecordCommandMatchesNod() {
-        // Nod sends Do Record from the app (0x02) to the camera (0x01): camera set 0x02, id 0x02.
+        // Over BLE, from the app (0x02) to the Pocket's processor (0x08): camera set 0x02, id 0x02.
         let frame = DUML.record(start: true, id: 7)
-        XCTAssertEqual(Array(frame.encode()[4...5]), [0x02, 0x01])
+        XCTAssertEqual(Array(frame.encode()[4...5]), [0x02, 0x08])
         XCTAssertEqual(frame.cmdSet, 0x02)
         XCTAssertEqual(frame.cmdID, 0x02)
         XCTAssertEqual(frame.payload, [1])

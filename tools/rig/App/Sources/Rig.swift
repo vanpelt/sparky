@@ -11,6 +11,7 @@ final class Rig: ObservableObject {
     @Published private(set) var pocketStage = PocketLink.Stage.idle
     @Published private(set) var pocket: OsmoStatus?
     @Published private(set) var pocketBattery: Int?
+    @Published private(set) var pocketRecording: Bool?
     @Published private(set) var found: [BLEHub.Found] = []
     @Published private(set) var alert: String?
     @Published private(set) var lines: [String] = []
@@ -23,6 +24,7 @@ final class Rig: ObservableObject {
     private var relay = RecordRelay()
     private var rocker = ZoomRocker()
     private var timer: Timer?
+    private var pocketTest = false
 
     init() {
         hub.log = { [weak self] in self?.log($0) }
@@ -41,12 +43,21 @@ final class Rig: ObservableObject {
             guard let self else { return }
             if case let .recording(on) = event { self.sony(recording: on) }
         }
-        hub.pocket.onStage = { [weak self] in self?.pocketStage = $0 }
+        hub.pocket.onStage = { [weak self] stage in
+            guard let self else { return }
+            self.pocketStage = stage
+        }
         hub.pocket.onBattery = { [weak self] in self?.pocketBattery = $0 }
+        hub.pocket.onRecordAnswer = { [weak self] recording in
+            guard let self else { return }
+            self.pocketRecording = recording
+            self.perform(self.relay.pocket(recording: recording, at: Date()))
+        }
         hub.pocket.onStatus = { [weak self] status in
             guard let self else { return }
             self.pocket = status
             if let battery = status.battery { self.pocketBattery = battery }
+            self.pocketRecording = status.isRecording
             self.perform(self.relay.pocket(recording: status.isRecording, at: Date()))
         }
         // While the Wi-Fi link is up its record state counts too: the fallback if Spike S2 fails.
@@ -55,11 +66,21 @@ final class Rig: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.perform(self.relay.tick(at: Date()))
+            if self.pocketTest, self.pocketConnected {
+                self.pocketTest = false
+                self.log("Pocket test: start, then stop in 3 s")
+                self.hub.pocket.record(start: true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.hub.pocket.record(start: false) }
+            }
         }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         // For testing from the Mac: `devicectl device process launch … --find-sony` runs the Wi-Fi
         // search without anyone tapping Connect; the result lands in the log.
         if ProcessInfo.processInfo.arguments.contains("--find-sony") { wifi.connect(host: "") }
+        // `--pocket-test`: once the Pocket connects, record for 3 s, then stop.
+        pocketTest = ProcessInfo.processInfo.arguments.contains("--pocket-test")
+        let arguments = ProcessInfo.processInfo.arguments.dropFirst().filter { $0.hasPrefix("--") }
+        if !arguments.isEmpty { log("Launched with \(arguments.joined(separator: " "))") }
     }
 
     var pocketConnected: Bool { pocketStage == .connected || pocketStage == .connectedDUML }

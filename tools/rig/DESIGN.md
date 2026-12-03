@@ -212,6 +212,23 @@ pairs with the Sony as a separate remote, so the camera has the phone (Monitor &
 remote (the ESP32), and it relays `FF02 → 1D/03` to the Pocket by itself. Rig then only
 configures the ESP32 and shows its status.
 
+## Results on the hardware (2026-12-03)
+
+- **S2: yes.** The a7 V notifies `02 D5 20` / `02 D5 00` on `FF02` when its own record button
+  starts and stops recording, and the relay fires on it.
+- **S1: DUML, not DJI's camera protocol.** The Pocket 4 never answers `00/19`. It pairs over DUML
+  (Moblin's request; it answers `00 03` or `00 02`, then pushes once you accept, and `00 01` from
+  then on) and accepts **Do Record** (`02/02`, 1 start, 0 stop) over Bluetooth, replying `00`, but
+  only when it's addressed to its main processor (`0x08`, target bytes `02 08`), not to the camera
+  (`0x01`) as over Wi-Fi.
+- **No recording state over Bluetooth.** The Pocket pushes `00/F1`, `21/06`, `21/08`, `04/38`,
+  `0D/02` (battery) and some requests (`00/74`, `00/81`, `00/A6`, `00/DA`, `07/46`), but not
+  "Camera State Info" (`02/80`). So Rig takes the Pocket's answer to each record command as its
+  state, and doesn't see the Pocket's own record button. Finding a state query or push over
+  Bluetooth is next.
+- **S3: yes.** Rig finds the a7 V on home Wi-Fi by sweeping the subnet, logs in over SSH and opens
+  PTP/IP.
+
 ## 3. Spikes (with the hardware, before building the app)
 
 Each answers a yes/no question. All need a real iPhone and both cameras.

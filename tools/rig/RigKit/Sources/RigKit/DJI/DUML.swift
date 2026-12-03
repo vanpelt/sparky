@@ -41,10 +41,15 @@ public enum DUML {
         return Int(frame.payload[20])
     }
 
-    /// DJI's "Do Record" (camera set 0x02, id 0x02; 1 starts, 0 stops), app (0x02) to camera (0x01).
-    /// Nod (tools/nod) confirmed it on a Pocket 4 over Wi-Fi; over BLE it is untested.
-    public static func record(start: Bool, id: UInt16) -> DUMLFrame {
-        DUMLFrame(target: 0x0102, id: id, type: 0x02_0240, payload: [start ? 1 : 0])
+    /// Where camera commands go over BLE: the Pocket's main processor (0x08). Nod sends them to the
+    /// camera (0x01) over Wi-Fi, but over BLE the Pocket ignored Do Record sent there, and answered
+    /// camera-set commands (0x02/0xE1, 0x02/0x8E) sent here (~/Library/Logs/Nod/stream-ble.log).
+    public static let cameraTarget: UInt16 = 0x0802
+
+    /// DJI's "Do Record" (camera set 0x02, id 0x02; 1 starts, 0 stops). Nod (tools/nod) confirmed it
+    /// on a Pocket 4 over Wi-Fi.
+    public static func record(start: Bool, id: UInt16, target: UInt16 = cameraTarget) -> DUMLFrame {
+        DUMLFrame(target: target, id: id, type: 0x02_0240, payload: [start ? 1 : 0])
     }
 
     public static func isRecordReply(_ frame: DUMLFrame) -> Bool {
