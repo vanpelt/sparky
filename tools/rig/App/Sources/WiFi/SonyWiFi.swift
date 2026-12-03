@@ -22,7 +22,8 @@ final class SonyWiFi: ObservableObject {
     private var stopping = false
     private var running = false
 
-    /// `host` empty means look for the camera on the iPhone's Personal Hotspot (172.20.10.x).
+    /// `host` empty means find the camera: the last address that worked, else a sweep of every
+    /// network the phone is on (home Wi-Fi or its Personal Hotspot).
     func connect(host: String, user: String? = nil, password: String? = nil) {
         lock.lock()
         defer { lock.unlock() }
@@ -70,9 +71,10 @@ final class SonyWiFi: ObservableObject {
         }
         show("Looking for the camera")
         guard let address = find(host) else {
-            show(host.isEmpty ? "Not found on the hotspot. Is the camera on and joined to it?" : "No camera at \(host)")
+            show(host.isEmpty ? "No Sony found on this network. Is the camera on it with Remote Shooting on? (If iOS just asked for Local Network access, allow it and try again.)" : "No camera at \(host)")
             return
         }
+        show("Found the camera at \(address)")
         var found = [CChar](repeating: 0, count: 65)
         guard cam_ssh_hello(address, &found, 65) == 0 else {
             show("The camera wouldn't connect. Is Remote Shooting on?")
@@ -95,6 +97,7 @@ final class SonyWiFi: ObservableObject {
             return
         }
         Logins.save(fingerprint, login)
+        UserDefaults.standard.set(address, forKey: Self.lastHostKey)
 
         let session = SonyPTPSession(channels: SSHChannels())
         session.log = log
@@ -144,10 +147,19 @@ final class SonyWiFi: ObservableObject {
         DispatchQueue.main.async { self.properties = snapshot }
     }
 
+    private static let lastHostKey = "rig.sony.lastHost"
+
     private func find(_ host: String) -> String? {
-        if !host.isEmpty { return cam_reachable(host, 2000) != 0 ? host : nil }
-        var out = [CChar](repeating: 0, count: 32)
-        return cam_find("172.20.10.", &out, 32) == 0 ? String(cString: out) : nil
+        if !host.isEmpty { return cam_ssh_open(host, 2000) != 0 ? host : nil }
+        if let last = UserDefaults.standard.string(forKey: Self.lastHostKey), cam_ssh_open(last, 1000) != 0 {
+            log("Trying \(last), where the camera was last time")
+            return last
+        }
+        var out = [CChar](repeating: 0, count: 256)
+        let count = cam_discover(&out, 256)
+        let found = String(cString: out).split(separator: ",").map(String.init)
+        log(count == 0 ? "Sweep found no Sony" : "Sweep found: \(found.joined(separator: ", "))")
+        return found.first
     }
 }
 

@@ -56,9 +56,12 @@ cd tools/rig/App && BUNDLE_ID=com.vanpelt.rig ./pull-log.sh
    starts over with DJI's camera protocol. Quit Mimo and Nod first: the Pocket talks to one app.
 3. **S2 (Sony):** press the a7 V's own record button. The log should show `Sony FF02 02 d5 20` and
    then `Relay: start the Pocket`.
-4. **S3 (Sony Wi-Fi):** *Sony settings over Wi-Fi*. The camera joins the iPhone's Personal Hotspot
-   (*Network › Wi-Fi › Access Point Set*) with *Remote Shooting* on. Enter the user and password
-   from *Access Authen. Info*. Turn on *Show every property* to find the a7 V's picture profile,
+4. **S3 (Sony Wi-Fi):** *Sony settings over Wi-Fi*. Put the camera on the same network as the
+   phone (home Wi-Fi, or the iPhone's Personal Hotspot) with *Remote Shooting* on. Leave the
+   address empty and tap **Connect**: Rig tries where the camera was last time, else sweeps the
+   network for it (Sony's port 64321, then an SSH greeting that looks like a Sony's). The first
+   time, allow Local Network access and tap Connect again. Enter the user and password from
+   *Access Authen. Info*. Turn on *Show every property* to find the a7 V's picture profile,
    timecode and focus/zoom codes.
 5. **S4/S6:** lock the phone, or open Monitor & Control, and roll the Sony from its button.
 6. **Zoom:** drag the rocker. Further from the centre is faster; let go to stop.

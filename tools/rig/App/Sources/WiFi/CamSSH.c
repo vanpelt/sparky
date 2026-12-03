@@ -1,12 +1,15 @@
 // From RemoteCam (RemingtonWilcox/RemoteCam, app/CamRemote.iOS/Sources/CamSSH.c), MIT License,
 // Copyright (c) 2026 Remington Wilcox. Changed for Rig: login falls back to SSH password auth when
-// the camera doesn't offer keyboard-interactive (sony-alpha-python logs in either way).
+// the camera doesn't offer keyboard-interactive (sony-alpha-python logs in either way), and
+// cam_discover sweeps every network the phone is on instead of only the hotspot's addresses.
 
 #include "Bridging.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <libssh2.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -53,25 +56,147 @@ static int connect_to(const char *host, int port, int timeout_ms)
     return fd;
 }
 
-int cam_reachable(const char *host, int timeout_ms)
+static long now_ms(void)
 {
-    int fd = connect_to(host, RemotePort, timeout_ms);
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+// Every other address on each network the phone is on: Wi-Fi (en*) and its own hotspot
+// (bridge*). Networks bigger than a /23 are cut down to the /24 around the phone.
+static int neighbours(uint32_t *hosts, int max)
+{
+    struct ifaddrs *list;
+    if (getifaddrs(&list) != 0) return 0;
+    int count = 0;
+    for (struct ifaddrs *i = list; i; i = i->ifa_next) {
+        if (!i->ifa_addr || !i->ifa_netmask || i->ifa_addr->sa_family != AF_INET) continue;
+        if (!(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK)) continue;
+        if (strncmp(i->ifa_name, "en", 2) != 0 && strncmp(i->ifa_name, "bridge", 6) != 0) continue;
+        uint32_t self = ntohl(((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr);
+        uint32_t mask = ntohl(((struct sockaddr_in *)i->ifa_netmask)->sin_addr.s_addr);
+        if (mask < 0xFFFFFE00u) mask = 0xFFFFFF00u;
+        uint32_t net = self & mask, last = net | ~mask;
+        for (uint32_t host = net + 1; host < last && count < max; host++) {
+            if (host != self) hosts[count++] = host;
+        }
+    }
+    freeifaddrs(list);
+    return count;
+}
+
+// Tries `port` on every host at once, in batches small enough for iOS's file limit.
+// Returns how many answered; their addresses go in `open`.
+static int sweep(const uint32_t *hosts, int count, int port, int timeout_ms, uint32_t *open, int max_open)
+{
+    enum { Batch = 96 };
+    int found = 0;
+    for (int start = 0; start < count && found < max_open; start += Batch) {
+        int n = count - start < Batch ? count - start : Batch;
+        struct pollfd polls[Batch];
+        uint32_t which[Batch];
+        int waiting = 0;
+        for (int k = 0; k < n; k++) {
+            int fd = socket(AF_INET, SOCK_STREAM, 0);
+            if (fd < 0) continue;
+            int on = 1;
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+            fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+            struct sockaddr_in address = {0};
+            address.sin_len = sizeof address;
+            address.sin_family = AF_INET;
+            address.sin_port = htons(port);
+            address.sin_addr.s_addr = htonl(hosts[start + k]);
+            if (connect(fd, (struct sockaddr *)&address, sizeof address) == 0) {
+                if (found < max_open) open[found++] = hosts[start + k];
+                close(fd);
+            } else if (errno == EINPROGRESS) {
+                polls[waiting] = (struct pollfd){fd, POLLOUT, 0};
+                which[waiting++] = hosts[start + k];
+            } else {
+                close(fd);
+            }
+        }
+        long deadline = now_ms() + timeout_ms;
+        int pending = waiting;
+        while (pending > 0) {
+            long left = deadline - now_ms();
+            if (left <= 0 || poll(polls, waiting, (int)left) <= 0) break;
+            for (int k = 0; k < waiting; k++) {
+                if (polls[k].fd < 0 || !polls[k].revents) continue;
+                int failure = 0;
+                socklen_t size = sizeof failure;
+                if (getsockopt(polls[k].fd, SOL_SOCKET, SO_ERROR, &failure, &size) == 0 && failure == 0 &&
+                    found < max_open) {
+                    open[found++] = which[k];
+                }
+                close(polls[k].fd);
+                polls[k].fd = -1; // poll skips negative descriptors
+                pending--;
+            }
+        }
+        for (int k = 0; k < waiting; k++) {
+            if (polls[k].fd >= 0) close(polls[k].fd);
+        }
+    }
+    return found;
+}
+
+// True if the SSH server at `host` greets like a Sony camera (sony-alpha-python's test:
+// OpenSSH with an "Ubuntu-p<digits>" suffix).
+static int sony_banner(uint32_t host, char *banner, int cap)
+{
+    char text[INET_ADDRSTRLEN];
+    struct in_addr address = {htonl(host)};
+    inet_ntop(AF_INET, &address, text, sizeof text);
+    int fd = connect_to(text, 22, 1000);
+    if (fd < 0) return 0;
+    struct pollfd p = {fd, POLLIN, 0};
+    ssize_t n = poll(&p, 1, 1500) > 0 ? recv(fd, banner, cap - 1, 0) : -1;
+    close(fd);
+    if (n <= 0) return 0;
+    banner[n] = 0;
+    char *end = strpbrk(banner, "\r\n");
+    if (end) *end = 0;
+    return strncmp(banner, "SSH-2.0-OpenSSH", 15) == 0 && strstr(banner, "Ubuntu-p") != NULL;
+}
+
+int cam_discover(char *out, int cap)
+{
+    static uint32_t hosts[1024];
+    uint32_t open[16];
+    char text[INET_ADDRSTRLEN];
+    out[0] = 0;
+    int count = neighbours(hosts, 1024);
+    if (count == 0) return 0;
+
+    // Sony's own port first; then anything with SSH whose greeting looks like a Sony's.
+    int found = sweep(hosts, count, RemotePort, 600, open, 16);
+    if (found == 0) {
+        uint32_t ssh[16];
+        int candidates = sweep(hosts, count, 22, 600, ssh, 16);
+        for (int k = 0; k < candidates; k++) {
+            char banner[256];
+            if (sony_banner(ssh[k], banner, sizeof banner)) open[found++] = ssh[k];
+        }
+    }
+    for (int k = 0; k < found; k++) {
+        struct in_addr address = {htonl(open[k])};
+        inet_ntop(AF_INET, &address, text, sizeof text);
+        if ((int)(strlen(out) + strlen(text) + 2) > cap) break;
+        if (k > 0) strcat(out, ",");
+        strcat(out, text);
+    }
+    return found;
+}
+
+int cam_ssh_open(const char *host, int timeout_ms)
+{
+    int fd = connect_to(host, 22, timeout_ms);
     if (fd < 0) return 0;
     close(fd);
     return 1;
-}
-
-int cam_find(const char *prefix, char *out, int cap)
-{
-    for (int last = 2; last < 15; last++) {
-        char host[32];
-        snprintf(host, sizeof host, "%s%d", prefix, last);
-        if (cam_reachable(host, 350)) {
-            snprintf(out, cap, "%s", host);
-            return 0;
-        }
-    }
-    return -1;
 }
 
 static void answer_prompts(const char *name, int name_len, const char *instruction, int instruction_len,

@@ -14,7 +14,7 @@ struct SonySettingsView: View {
     var body: some View {
         List {
             Section {
-                TextField("Camera address (empty: iPhone hotspot)", text: $host)
+                TextField("Camera address (empty: find it)", text: $host)
                     .keyboardType(.numbersAndPunctuation)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)

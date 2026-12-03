@@ -4,8 +4,11 @@
 // SSH to a Sony camera and two forwarded channels to its PTP/IP port, from RemoteCam
 // (RemingtonWilcox/RemoteCam, MIT). Channel 0 carries commands, channel 1 events.
 // Call everything from one thread.
-int cam_reachable(const char *host, int timeout_ms);
-int cam_find(const char *prefix, char *out, int cap);
+// Sony cameras on every network the phone is on (home Wi-Fi or its own hotspot), as
+// comma-separated addresses in `out`. Returns how many. Takes about a second.
+int cam_discover(char *out, int cap);
+// Whether `host` takes connections on the SSH port Rig logs in through.
+int cam_ssh_open(const char *host, int timeout_ms);
 
 #define CAM_UNREACHABLE (-1)
 #define CAM_BAD_LOGIN (-3)
