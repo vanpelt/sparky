@@ -1004,7 +1004,8 @@ async function renderVault() {
 // and every new item is sealed with it. The P-256 key stays: it is the
 // account's identity (what devices pin and the pairing handshake proves) and
 // it opens older items. Saves and renames keep an item's suite (b.suite, read
-// from the box), and the server checks that too. Teams are still P-256.
+// from the box), and the server checks that too. Team keys are X-Wing too
+// (TEAM_SUITE).
 
 const PQ = 3;
 const pqPrefKey = () => `prfect.pqDefault.${state.me?.user}`; // only to clear what older tabs left behind
@@ -1081,7 +1082,7 @@ async function renderPQ() {
   }
   const fp = await C.fingerprint(b64u.decode(l.pub));
   el.replaceChildren(
-    h("p", { class: "sub" }, h("span", { class: "pill pq" }, "on"), " Every new item is sealed post-quantum, with X-Wing (ML-KEM-768 + X25519). Items sealed with P-256 before stay as they are. Teams stay P-256 for now."),
+    h("p", { class: "sub" }, h("span", { class: "pill pq" }, "on"), " Every new item is sealed post-quantum, with X-Wing (ML-KEM-768 + X25519). Items sealed with P-256 before stay as they are. Teams use X-Wing keys too."),
     whyPQ(),
     h("p", { class: "muted mt6" }, "Post-quantum key ", h("code", { id: "pq-fp" }, fp), ". ", h("code", {}, "prfect upload"),
       " seals to it; with a token add ", h("code", {}, `--pq-pin ${fp}`), " the first time."));

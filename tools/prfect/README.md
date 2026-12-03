@@ -48,7 +48,7 @@ go run . login                 # add --touchid to require Touch ID for every use
 
 The CLI talks to **https://prfect.cvp.sh** by default. For a local server, `export PRFECT_SERVER=http://localhost:8787` (or pass `--server`). Signed macOS builds come from GitHub Releases; see [`RELEASING.md`](docs/RELEASING.md).
 
-- **Where the device key lives.** On a Mac, `login` creates the device key in the **Secure Enclave**: a P-256 signing key that can't be exported. `se.swift` is embedded in the binary and compiled with `swiftc` the first time it's needed. Elsewhere, the key goes in a 0600 software key file, and the UI warns about it. [`DEVICE-KEYS.md`](docs/DEVICE-KEYS.md) has the plan for doing better: a required passphrase, and TPM-held keys on Linux.
+- **Where the device key lives.** On a Mac, `login` creates the device key in the **Secure Enclave**: a P-256 signing key that can't be exported. `se.swift` is embedded in the binary and compiled with `swiftc` the first time it's needed. Elsewhere, the key is an ECDSA P-384 key in a 0600 software key file, and the UI warns about it. [`DEVICE-KEYS.md`](docs/DEVICE-KEYS.md) has the plan for doing better: a required passphrase, and TPM-held keys on Linux.
 - **What you see.** The CLI prints the key's fingerprint and opens the vault, which shows a full-screen warning listing:
   - that fingerprint, to compare with your terminal
   - the computer, OS and user the device reports

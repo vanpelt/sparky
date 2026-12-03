@@ -595,7 +595,7 @@
   <tbody>
     <tr><td>Passkey PRF</td><td>HMAC-SHA-256</td><td><span class="pill ok">safe</span> symmetric</td></tr>
     <tr><td>KEKs, slots, private keys at rest</td><td>HKDF-SHA-256, AES-256-KW, AES-256-GCM</td><td><span class="pill ok">safe</span> 256-bit keys keep 128-bit security even against Grover's algorithm</td></tr>
-    <tr><td>Passkey and device signatures</td><td>ECDSA P-256</td><td><span class="pill k">sign-in only</span> a forgery could sign in, but that decrypts nothing by itself</td></tr>
+    <tr><td>Passkey and device signatures</td><td>ECDSA P-256 (passkeys, Secure Enclave), P-384 (software device keys)</td><td><span class="pill k">sign-in only</span> a forgery could sign in, but that decrypts nothing by itself</td></tr>
     <tr><td>Transport</td><td>TLS</td><td><span class="pill ok">browser's job</span> current browsers already negotiate hybrid ML-KEM key exchange</td></tr>
     <tr><td>Tab ↔ CLI pairing</td><td>ECDH P-256 + X-Wing (ML-KEM-768)</td><td><span class="pill ok">safe</span> hybrid: holds while either does, and the tab proves both account keys</td></tr>
     <tr><td><strong>Sealed boxes, suite 2 (before Dec 2026)</strong></td><td><strong>HPKE DHKEM(P-256)</strong></td><td><span class="pill warn">exposed if copied</span></td></tr>

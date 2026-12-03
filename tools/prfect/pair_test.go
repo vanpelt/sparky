@@ -47,8 +47,11 @@ func TestHPKEKeyScheduleVector(t *testing.T) {
 	}
 }
 
-func newFileKey(t *testing.T) *fileKey {
-	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+// newFileKey makes a software device key as newDeviceKey does: P-384.
+func newFileKey(t *testing.T) *fileKey { return newCurveKey(t, elliptic.P384()) }
+
+func newCurveKey(t *testing.T, c elliptic.Curve) *fileKey {
+	k, err := ecdsa.GenerateKey(c, rand.Reader)
 	must(t, err)
 	return &fileKey{k}
 }
@@ -185,10 +188,17 @@ func TestPairNeedsBothAccountKeys(t *testing.T) {
 	}
 }
 
+// Both device curves: P-256 (Secure Enclave) and P-384 (software key file).
 func TestPairInteropWithBrowser(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node not installed")
 	}
+	for _, c := range []elliptic.Curve{elliptic.P256(), elliptic.P384()} {
+		t.Run(c.Params().Name, func(t *testing.T) { pairInterop(t, newCurveKey(t, c)) })
+	}
+}
+
+func pairInterop(t *testing.T, devKey *fileKey) {
 	acct, _ := ecdh.P256().GenerateKey(rand.Reader)
 	acctPKCS8, _ := x509.MarshalPKCS8PrivateKey(acct)
 	acctPub := acct.PublicKey().Bytes()
@@ -198,7 +208,6 @@ func TestPairInteropWithBrowser(t *testing.T) {
 	box, err := seal(boxSuites[2], acctPub, SealMeta{Name: "secret-plan.txt"}, []byte("opened without the key"))
 	must(t, err)
 
-	devKey := newFileKey(t)
 	devID, pairID := "device-test-id-0001", "pair-test-id"
 	o := newCLIOffer(t, devID, devKey, qPub)
 	inc := o.fields()

@@ -536,7 +536,8 @@ func (c *closeNotifyConn) Close() error {
 
 // localCA lives in memory and dies with the process. It's name-constrained
 // to the credentials' hosts, so even if a command trusted it beyond this run
-// it couldn't vouch for any other site.
+// it couldn't vouch for any other site. Its keys are P-384, past the 256-bit
+// curves the NSA advisory flags (POST-QUANTUM.md).
 type localCA struct {
 	cert   *x509.Certificate
 	key    *ecdsa.PrivateKey
@@ -546,7 +547,7 @@ type localCA struct {
 }
 
 func newLocalCA(creds []*credential, expires time.Time) (*localCA, error) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}
@@ -597,7 +598,7 @@ func (ca *localCA) leaf(host string) (*tls.Certificate, error) {
 	if c := ca.leaves[host]; c != nil {
 		return c, nil
 	}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}

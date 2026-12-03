@@ -159,14 +159,14 @@ type fileKey struct{ k *ecdsa.PrivateKey }
 func (f *fileKey) Public() []byte  { b, _ := f.k.PublicKey.Bytes(); return b }
 func (f *fileKey) Storage() string { return "file" }
 func (f *fileKey) Sign(msg []byte) ([]byte, error) {
-	h := sha256.Sum256(msg)
-	r, s, err := ecdsa.Sign(rand.Reader, f.k, h[:])
+	r, s, err := ecdsa.Sign(rand.Reader, f.k, deviceDigest(f.k.Curve, msg))
 	if err != nil {
 		return nil, err
 	}
-	sig := make([]byte, 64)
-	r.FillBytes(sig[:32])
-	s.FillBytes(sig[32:])
+	n := (f.k.Curve.Params().BitSize + 7) / 8
+	sig := make([]byte, 2*n)
+	r.FillBytes(sig[:n])
+	s.FillBytes(sig[n:])
 	return sig, nil
 }
 
@@ -202,7 +202,9 @@ func newDeviceKey(keystore string, touchID bool) (deviceKey, keyFile, error) {
 	if touchID {
 		return nil, keyFile{}, errors.New("--touchid needs the Secure Enclave")
 	}
-	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	// P-384: the Secure Enclave has only P-256, but a software key can step
+	// past the 256-bit curves the NSA advisory flags (POST-QUANTUM.md).
+	k, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return nil, keyFile{}, err
 	}

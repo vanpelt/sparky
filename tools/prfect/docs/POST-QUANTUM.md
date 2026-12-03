@@ -24,9 +24,18 @@ For prfect that changes the threat in three ways:
 | What | Why it matters | Plan |
 |---|---|---|
 | Items sealed before the switch | Openable by whoever holds a copy | Not planned while prfect has one user: upload them again, then delete the old ones. A copy taken earlier stays exposed either way. |
-| Device keys (ECDSA P-256) | A forged signature can sign in as the device and ask for decryption; the per-item Allow still stands, except inside a 15-minute auto-approve window | The Secure Enclave only offers P-256: add a second factor the server can't forge. File-based keys can move to P-384. |
+| Secure Enclave device keys (ECDSA P-256) | A forged signature can sign in as the device and ask for decryption; the per-item Allow still stands, except inside a 15-minute auto-approve window | The Secure Enclave only offers P-256: add a second factor the server can't forge. Software key files are P-384 already (see "Signatures" below). |
 | The identity key itself | The account's default key, pinned next to the suite-3 one; one half of the pairing handshake | Make suite 3 the identity |
-| `prfect run`'s local CA | Lives for one run, in memory | P-384 |
+
+## Signatures
+
+The advisory names P-384 as a stopgap for signatures until ML-DSA is available, so prfect uses it wherever it picks the curve:
+
+- **Software device keys** (`--keystore file`, and anywhere without a Secure Enclave) are ECDSA P-384 with SHA-384. The server tells the curve from the key's length (65 bytes for P-256, 97 for P-384) and checks a raw r‖s signature of the matching size (`verifyDeviceSig` in `devices.go`). The tab does the same when it checks a device's signature during pairing (`verifyCliKey` in `pair.js`).
+- **Secure Enclave keys stay P-256,** the only curve it offers, and keep working unchanged.
+- **`prfect run`'s CA** and the leaf certificates it issues are P-384, signed with ECDSA-SHA384.
+
+An existing key file stays P-256 until you run `prfect login` again, which makes a P-384 key.
 
 ## What a quantum computer would break
 
@@ -40,7 +49,7 @@ The attack is "harvest now, decrypt later": someone records ciphertext today and
 | Recovery code | 160-bit secret → HKDF | No: brute force stays infeasible even with Grover |
 | **Sealed boxes, suite 2 (items from before Dec 2026)** | **HPKE DHKEM(P-256)** | **Yes.** A recorded box plus the public account key is enough, and after the NSA advisory perhaps without a quantum computer. |
 | Sealed boxes, suite 3 (the default) | HPKE X-Wing (ML-KEM-768 + X25519) | No: ML-KEM-768 would have to fall too |
-| Passkey sign-in | ECDSA P-256 | Only for authentication. A future forgery could sign in, but sign-in alone opens no data. |
+| Passkey sign-in | ECDSA P-256 (the authenticator picks) | Only for authentication. A future forgery could sign in, but sign-in alone opens no data. |
 | Transport | TLS | The browser's choice. Chrome, Safari and Firefox already use hybrid ML-KEM by default. |
 
 So the job for data at rest was narrow: **replace the key exchange in the sealed box.** Nothing else in the key hierarchy needed to change. The pairing channel was next ("Pairing" below); device signatures are the rest of the work ("Still on P-256" above).
@@ -103,7 +112,7 @@ There's no P-256-only fallback. The relay refuses an offer without the post-quan
 2. ~~Post-quantum team keys and share envelopes~~: done. Envelopes (shares, team keys) are sealed to the recipient's suite-3 key once they have one: the server's `SealKey`, and the fingerprint others pin for them. New teams get X-Wing keys; an admin's tab moves an older P-256 team by itself, with a P-256 → X-Wing rotation statement, and members' tabs re-seal its items to the new key (the one change of suite the server allows, and only for team items whose suite has no active key) ([SHARING.md](SHARING.md)).
 3. **Suite 3 as the identity key** (`makeDefault: true`, `defaultSuite` = 3). Pairing already authenticates the tab with it, and rotations of it are followed.
 4. ~~Ingest pins for rotation~~: done. **Rotate now** (and the yearly rotation) rotate the suite-3 key too, with an "old Q → new Q" statement per follower, the same HMAC as for the identity key ([ROTATION.md](ROTATION.md)). A device follows at sign-in (`followDevicePQ`), a token at upload (`pqKeyForToken`), and an old `--pq-pin` keeps working. Those statements are HMACs, so they are post-quantum safe and need no ML-DSA key.
-5. **Signatures:** a second factor for device keys that the server can't forge, P-384 for file-based device keys and the local CA, and ML-DSA once it's available where we need it.
+5. **Signatures:** a second factor for Secure Enclave device keys that the server can't forge, and ML-DSA once it's available where we need it. (P-384 for software device keys and the run CA is done: "Signatures" above.)
 6. **WebCrypto ML-KEM.** Once browsers ship it, hold the ML-KEM half as a non-extractable `CryptoKey` and drop the cache compromise.
 
 ## When to revisit

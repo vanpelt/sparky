@@ -45,11 +45,16 @@ export function parseEnrollLink(hash) {
   return m ? { id: m[1], fingerprint: m[2], secret: m[3] || null } : null;
 }
 
-/** The CLI's ephemeral keys and its encapsulation must be signed by the (MAC-checked) device key. */
+/**
+ * The CLI's ephemeral keys and its encapsulation must be signed by the
+ * (MAC-checked) device key: P-256 with SHA-256 from the Secure Enclave, or
+ * P-384 with SHA-384 from a software key file (devices.go).
+ */
 export async function verifyCliKey(device, cliPub, cliPQ, cliPQEnc, sig) {
-  const key = await subtle.importKey("raw", device.pub, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+  const p384 = device.pub.length === 97;
+  const key = await subtle.importKey("raw", device.pub, { name: "ECDSA", namedCurve: p384 ? "P-384" : "P-256" }, false, ["verify"]);
   const msg = concat(enc.encode(`prfect/v3/pair-cli\0${device.id}\0`), cliPub, cliPQ, cliPQEnc);
-  return subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, sig, msg);
+  return subtle.verify({ name: "ECDSA", hash: p384 ? "SHA-384" : "SHA-256" }, key, sig, msg);
 }
 
 /**
