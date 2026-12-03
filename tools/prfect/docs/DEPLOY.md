@@ -92,24 +92,31 @@ The production workflow stamps the vault footer with the source commit's time
 (a "Signed build" link to `/build.html`), writes the manifest to `web/build.json`,
 then builds the container and checks every static web asset after deployment.
 `/build.html` re-downloads every file listed in `/build.json`, hashes it in the
-browser, and shows the live CSP and security headers. It also asks GitHub's
-attestations API (`/repos/vanpelt/sparky/attestations/sha256:<manifest hash>`,
-CORS-open, no token) whether `prfect-deploy.yml` on main, on a GitHub-hosted
-runner, signed that exact manifest for that commit; a manual `pnpm run deploy` or
-any other unsigned build turns the page red. For that, `/build.html` alone gets
-`connect-src 'self' https://api.github.com`; every other page keeps `'self'`
-(`TestOnlyBuildPageReachesGitHub`). All of this runs code the server sent and
-trusts GitHub's API instead of checking the Sigstore chain, so it catches stale
-caches, half-finished and unsigned deploys, not a hostile server; the page says
-so and gives the commands for an independent check. The
+browser, and shows the live CSP and security headers. It also reads GitHub's
+signed statement about the build: the Worker fetches the deploy workflow's
+Sigstore bundle from the release below and serves it at
+`/build/attestation/<commit>.json` (edge-cached; the browser can't fetch release
+assets itself, and going through the Worker avoids GitHub's per-IP API limit,
+which shared corporate proxies hit). The page checks that it names this
+manifest's hash, `prfect-deploy.yml` on main, this commit and a GitHub-hosted
+runner; a manual `pnpm run deploy` or any other unsigned build turns it red. No
+page, `/build.html` included, connects anywhere but this origin
+(`TestEveryPageConnectsOnlyToSelf`). The page doesn't verify the bundle's
+signature, and the Worker and page come from the deployment being checked, so
+this catches stale caches, half-finished and unsigned deploys, not a hostile
+deployment; the page says so and gives the commands for an independent check. The
 manifest can't list its own hash, so `web-build.py check` compares `/build.json`
 byte for byte with the signed copy. Both jobs run `prepare`, and it uses the commit
 time rather than the clock, so their manifests are identical. A
 separate job publishes the manifest and its GitHub Actions provenance bundle in
 the [web build release](https://github.com/vanpelt/sparky/releases/tag/prfect-web-builds).
 Each asset name includes the full commit SHA. The workflow verifies and uploads the bundle
-first, publishes the manifest last, and never overwrites an existing asset. The
-release has room for 500 builds under GitHub’s 1,000-asset limit.
+first, publishes the manifest last, and never overwrites an existing asset. It
+then deletes all but the newest 50 builds, which keeps the release well under
+GitHub's 1,000-asset limit. The release is a convenience copy: the attestations
+themselves stay in GitHub's attestation store, so an older build can still be
+checked with `gh attestation verify <manifest> --repo vanpelt/sparky …` (no
+`--bundle`) from a manifest you kept or regenerate with `web-build.py prepare`.
 
 The separate `prfect web monitor` workflow runs daily at 12:17 UTC and can also
 be dispatched manually. It takes the latest manifest from GitHub, verifies its

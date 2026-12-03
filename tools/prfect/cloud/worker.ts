@@ -23,8 +23,53 @@ const HOST = "prfect.cvp.sh";
 const PORT = 8080;
 const IDLE_MS = 15 * 60 * 1000; // keep the container warm this long after the last request
 
+// /build.html checks the web build against GitHub's signature for it. The
+// browser can't fetch release assets itself (no CORS), and the page's CSP stays
+// connect-src 'self', so the Worker fetches the Sigstore bundle the deploy
+// workflow published and serves it same-origin. A bundle never changes once
+// published, so it's cached at the edge; a missing one only briefly (it's
+// published a few minutes after each deploy). The page checks what it says.
+const BUILD_RELEASES = "https://github.com/vanpelt/sparky/releases/download/prfect-web-builds/";
+const BUILD_ATTESTATION = /^\/build\/attestation\/([0-9a-f]{40})\.json$/;
+const BUNDLE_MAX = 256 * 1024;
+
+async function buildAttestation(request: Request, sha: string, ctx: ExecutionContext): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "HEAD") return new Response(null, { status: 405 });
+  const headers = (cache: string, type = "application/json") => ({
+    "Content-Type": type,
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": cache,
+    "Strict-Transport-Security": "max-age=63072000; includeSubDomains",
+  });
+  const key = new Request(`https://${HOST}/build/attestation/${sha}.json`);
+  const cached = await caches.default.match(key);
+  if (cached) return cached;
+  let res: Response;
+  try {
+    const up = await fetch(`${BUILD_RELEASES}prfect-web-${sha}.sigstore.json`, {
+      headers: { "User-Agent": "prfect.cvp.sh build attestation proxy" },
+    });
+    if (up.status === 404) {
+      res = new Response("no signature published for this build yet\n", { status: 404, headers: headers("public, max-age=60", "text/plain; charset=utf-8") });
+    } else if (!up.ok) {
+      return new Response(`GitHub answered HTTP ${up.status}\n`, { status: 502, headers: headers("no-store", "text/plain; charset=utf-8") });
+    } else {
+      const body = await up.arrayBuffer();
+      if (body.byteLength > BUNDLE_MAX) {
+        return new Response("bundle too large\n", { status: 502, headers: headers("no-store", "text/plain; charset=utf-8") });
+      }
+      res = new Response(body, { headers: headers("public, max-age=86400, immutable") });
+    }
+  } catch {
+    return new Response("GitHub couldn't be reached\n", { status: 502, headers: headers("no-store", "text/plain; charset=utf-8") });
+  }
+  ctx.waitUntil(caches.default.put(key, res.clone()));
+  return res;
+}
+
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (url.protocol !== "https:") {
       url.protocol = "https:";
@@ -42,6 +87,8 @@ export default {
         },
       });
     }
+    const build = BUILD_ATTESTATION.exec(url.pathname);
+    if (build) return buildAttestation(request, build[1], ctx);
     // The client's address, for the device-approval screen. Only this Worker
     // can reach the container, so the server can trust this header; anything a
     // client sent under the same name is dropped first.

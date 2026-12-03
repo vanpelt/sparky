@@ -22,20 +22,16 @@ func TestCacheControlForbidsTransforms(t *testing.T) {
 	}
 }
 
-// Only the build page may reach GitHub's API; every other page, the vault
-// included, keeps connect-src 'self'.
-func TestOnlyBuildPageReachesGitHub(t *testing.T) {
+// No page talks to anyone but this server, the build page included: it gets
+// GitHub's signature through the Worker (/build/attestation/<sha>.json).
+func TestEveryPageConnectsOnlyToSelf(t *testing.T) {
 	s := &Server{}
 	h := s.securityHeaders(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	for path, want := range map[string]bool{"/build.html": true, "/": false, "/index.html": false, "/build.js": false, "/how.html": false, "/build.html/x": false} {
+	for _, path := range []string{"/", "/index.html", "/build.html", "/build.js", "/how.html"} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
-		csp := rec.Header().Get("Content-Security-Policy")
-		if got := strings.Contains(csp, "api.github.com"); got != want {
-			t.Errorf("%s: CSP mentions api.github.com = %v, want %v (%s)", path, got, want, csp)
-		}
-		if !strings.Contains(csp, "connect-src 'self'") {
-			t.Errorf("%s: connect-src lost 'self': %s", path, csp)
+		if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "connect-src 'self';") {
+			t.Errorf("%s: connect-src isn't just 'self': %s", path, csp)
 		}
 	}
 }
