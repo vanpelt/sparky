@@ -126,6 +126,39 @@ ESP32-C6, and furble runs on ESP32 boards. Power from a small USB-C pack, or fro
 USB-C port (15 and later supply about 4.5 W to accessories). The phone app would then only
 configure it.
 
+## 2a. Running beside Sony's Monitor & Control
+
+Sony's [Monitor & Control][mc] (a7 V supported) is a far better monitor than anything we'd build
+on PTP/IP live view (~8 fps, 1024×576). So Rig should be a **background companion**: you use
+Monitor & Control, and Rig keeps the Pocket in step.
+
+The constraint: **the a7 V takes one Wi-Fi remote at a time**, and Monitor & Control holds it. So
+while you're monitoring, Rig has no PTP/IP session with the Sony. That splits Rig's work:
+
+| Work | Link | Runs while you're in Monitor & Control? |
+|---|---|---|
+| Record relay (Sony rolls → Pocket rolls) | BLE + BLE | **Yes.** `bluetooth-central` background mode wakes Rig for each notification, and it can write to the Pocket. State restoration relaunches it if iOS kills it for memory (not if you swipe it away). |
+| Pocket status (rolling, fps, battery, space) | BLE | **Yes**, same mechanism |
+| Rig status on screen | Live Activity | **Yes.** A Live Activity in the Dynamic Island and on the lock screen ("● both rolling", "⚠ Pocket stopped", Pocket battery). Rig updates it locally when a BLE event wakes it. Plus a notification banner and haptic on a mismatch. |
+| Sony settings check or apply | PTP/IP | **No.** Do it *before* opening Monitor & Control: Rig connects, matches the profile, disconnects. Monitor & Control then shows the same settings. |
+| Sony settings changed later in Monitor & Control | – | Rig can't see them. Re-check when you come back to Rig. |
+
+What iOS won't allow: keeping a PTP/IP socket alive in the background, or drawing on top of
+another app. iPhone has no split screen. On an **iPad**, Split View or Stage Manager can show
+Monitor & Control and Rig side by side, so Rig can stay in the foreground.
+
+Network: Monitor & Control's Bluetooth-pairing route has the iPhone join the **camera's own
+access point**, and Sony says to turn Personal Hotspot off. That's fine for Rig in this mode,
+since it only needs BLE. Its other route, through a wireless router, works with the UniFi travel
+router, and then Rig's PTP/IP step can run on the same network before you hand over.
+
+The unknown is BLE. Monitor & Control pairs with the a7 V over Bluetooth to set up Wi-Fi, and Rig
+wants the same camera's BLE **remote** service (`8000FF00…`) for the record notifications. Does
+the a7 V allow both at once from the same phone (Spike S6)? If not, the ESP32 earns its place: it
+pairs with the Sony as a separate remote, so the camera has the phone (Monitor & Control) and a
+remote (the ESP32), and it relays `FF02 → 1D/03` to the Pocket by itself. Rig then only
+configures the ESP32 and shows its status.
+
 ## 3. Spikes (with the hardware, before building the app)
 
 Each answers a yes/no question. All need a real iPhone and both cameras.
@@ -138,7 +171,10 @@ Each answers a yes/no question. All need a real iPhone and both cameras.
 | **S4** | Can all three links run at once? Sony BLE remote, Pocket BLE and Sony Wi-Fi. | Spikes S1–S3 in one app; record ten takes with the phone locked | Drop the Sony BLE link and use PTP/IP events |
 | **S5** | Which BLE commands does Mimo send to change Pocket settings? | Install Apple's **Bluetooth logging profile** on the iPhone, use Mimo to change fps, D-Log M, bitrate, WB and shutter one at a time, take a sysdiagnose, open the HCI log in PacketLogger, decode the `0x55` frames with Moblin's `DjiMessage` parser | If Mimo sets these over Wi-Fi rather than BLE, settings stay manual (checked, not set) |
 
-S1 and S2 alone decide wish 2. S3 and S5 decide wish 1.
+| **S6** | Can Rig hold the Sony's BLE remote link while Monitor & Control is connected? | Connect Monitor & Control (Bluetooth pairing route), then from Rig in the background subscribe to `FF02` and roll from the body; check that Monitor & Control keeps its connection | ESP32 as a separate BLE remote and relay (§2a) |
+
+S1 and S2 alone decide wish 2. S3 and S5 decide wish 1. S6 decides whether the phone can do it
+all alongside Monitor & Control.
 
 ## 4. Building it
 
@@ -177,3 +213,4 @@ benefit without mapping focal planes.
 [crc]: https://support.d-imaging.sony.co.jp/app/cameraremotecommand/en/index.html
 [remotecam]: https://github.com/RemingtonWilcox/RemoteCam
 [sony-remote]: https://github.com/bgrigsby8/sony-remote/pull/3
+[mc]: https://helpguide.sony.net/promobile/mc/v1/en/contents/connecting_bluetooth.html
