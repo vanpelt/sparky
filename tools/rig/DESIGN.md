@@ -1,0 +1,179 @@
+# Rig — design
+
+*Working name. Status: feasibility research, nothing built. 2026-12-03.*
+
+An iPhone app that runs a two-camera rig: a **Sony a7 V** with the **E PZ 18-160** (close-ups,
+zoom) and a **DJI Osmo Pocket 4** in the same cage (the wide shot). It keeps the cameras'
+settings matched, rolls the Pocket when the Sony rolls, and hands Dailies clips it can line up
+(see `tools/dailies/DESIGN.md` on PR #105, where Sony is milestone M2+).
+
+## Wishlist and verdict
+
+| # | Wish | Sony a7 V | Pocket 4 | Verdict |
+|---|---|---|---|---|
+| 1 | Settings in sync (log, bitrate, WB, fps, shutter) | **Read and write** over Wi-Fi PTP/IP (Sony Camera Remote Command; a7 V added Feb 2026) | **Read** fps, resolution and mode from the status push (if Pocket 4 speaks DJI's published protocol). **No public write command** for any setting | Sony: yes. DJI: check and warn now; set only after reverse-engineering Mimo |
+| 2 | Record together, triggered by the Sony's own button | Camera reports record start and stop: BLE remote notification `02 D5 20`/`02 D5 00`, and a property-change event over PTP/IP | Record start/stop over BLE is in DJI's published protocol (`1D/03`). Tested on Action/360, **not on Pocket** | Very likely, **phone only, no relay hardware** |
+| 3 | Focus follows the Sony | Focus position is readable over PTP/IP (movie mode only, per a 7RM5 report). It is a lens-step value, not metres | No known focus command over BLE | Last, and probably not worth it (see §5) |
+
+The pleasant surprise: **neither wish 1 nor wish 2 needs the iPhone to join the DJI's Wi-Fi.**
+The Pocket's control and status run over BLE. Wi-Fi is only needed for the Sony, and there the
+camera joins the iPhone's network, not the other way round.
+
+## 1. What each camera exposes
+
+### DJI Osmo Pocket 4: BLE only
+
+There is no official Osmo SDK, but there are two DJI BLE protocols in the open:
+
+- **DJI's own "R SDK" camera protocol** ([dji-sdk/Osmo-GPS-Controller-Demo][dji-demo]). This is
+  what DJI's GPS remote speaks. Frames start `0xAA` with CRC-16 and CRC-32. GATT service `FFF0`;
+  write `FFF5`, notify `FFF4`. Officially supported on Action 4, 5 Pro and 6 and Osmo 360;
+  **Pocket not listed.** Docs are under DJI's EULA; the demo code is MIT.
+  - `00/19` connection request. First pairing shows a code on the camera that you accept; after
+    that `verify_mode 0` reconnects silently.
+  - `1D/03` record start (0) / stop (1). `1D/04` mode switch. `00/1A` sleep; wake by advertising.
+  - `1D/05` subscribe to status with `push_mode 3`. The camera then pushes `1D/02` on every change:
+    mode, `camera_status` (`0x03` = recording), resolution, **fps index**, EIS, record time,
+    remaining space, battery.
+  - `00/11` key report: the remote says "my Record button was pressed".
+- **DUML over BLE**, reverse-engineered from Mimo. Frames start `0x55`, CRC-8 then CRC-16.
+  [Moblin][moblin] (iOS, Swift, MIT) uses it to pair and to join the camera to Wi-Fi for RTMP
+  streaming. Moblin **recognises the Pocket 4** (manufacturer data model bytes `21 00`; Pocket 4
+  Pro `DA 00`) and its README says it was tested with one. [lib-osmo-ble][lib-osmo-ble]
+  documents the Pocket 3: pairing PIN, Wi-Fi join, livestream config, gimbal telemetry and
+  commands, and a ~10 Hz `CameraStatus` blob with no field layout.
+
+Nobody documents a BLE command that **changes a setting**: frame rate, resolution, D-Log M,
+bitrate, WB, ISO, shutter or focus. Mimo can change them, so the commands exist; we would have to
+capture them (see Spike S5).
+
+Pocket 4 hardware notes: BLE 5.4, Wi-Fi 6, and timecode that DJI says drifts under one frame in
+8 hours. The DJI clips in Dailies' 2026-11-29 shoot had timecode about 2 minutes off, so the
+Pocket's timecode was never set to anything.
+
+### Sony a7 V: BLE remote + Wi-Fi PTP/IP
+
+- **BLE remote** (the RMT-P1BT protocol; [freemote][freemote], [furble][furble]). Service
+  `8000FF00-FF00-FFFF-FFFF-FFFFFFFFFFFF`; write `FF01`, notify `FF02`. Bonded pairing from the
+  camera's *Bluetooth Rmt Ctrl* menu.
+  - Commands: record down/up `01 0F`/`01 0E`; shutter half and full; AF-On; C1. Zoom T/W
+    `02 45 xx`/`02 47 xx` with a speed byte, which drives the PZ 18-160's power zoom. Focus near/far
+    `02 6B`/`02 6D`.
+  - Notifications on `FF02`: focus `02 3F 20/00`, shutter `02 A0`, **recording
+    `02 D5 20` (started) / `02 D5 00` (stopped).** Whether this fires when recording starts from
+    the camera's own button is not documented anywhere I could read: Spike S2.
+- **Wi-Fi PTP/IP** ([Camera Remote Command][crc], Sony's published PTP extension; the a7 V was
+  added in the February 2026 release). Set up under *Access Authen.*: user, password and an SSH
+  fingerprint. Sony's C++ SDK runs on Windows, macOS and Linux, not iOS. But
+  [RemoteCam][remotecam]'s iPhone app speaks SSH + PTP/IP directly, so a native iOS client is
+  proven, and you have your own reverse-engineered client.
+  - Covers exposure, WB, focus mode, file format and frame rate, live view (~1024×576, ~8 fps on
+    the A7S III), record, and property-change events.
+  - Focus position (`FocusPositionCurrentValue`/`FocusPositionSetting`) and zoom position are in
+    the SDK. One report says a 7RM5 refuses the absolute set commands over USB and only reports
+    focus position in movie mode ([sony-remote PR #3][sony-remote]).
+  - The camera talks to **one remote at a time**: close Creators' App.
+  - Sony warns that the older "Camera Control PTP 2" commands may stop working on some models
+    from 2027. Use the current command set.
+
+## 2. Architecture: the phone is the hub
+
+```
+            BLE (bonded)                         BLE (DJI pairing)
+ Sony a7 V ───────────────┐            ┌──────────────── Osmo Pocket 4
+  FF01/FF02: record, zoom │            │ FFF4/FFF5: record, status push,
+  rec-state notifications │  iPhone    │ (settings once reverse-engineered)
+                          ├── app ─────┤
+ Sony a7 V ───────────────┘            
+  Wi-Fi PTP/IP over SSH: settings, events, focus/zoom position, live view
+  (camera joins the iPhone's Personal Hotspot, or the UniFi travel router)
+```
+
+- **Record relay (wish 2).** Sony `FF02` says "recording started" → app writes `1D/03 start` to
+  the Pocket. Both are BLE, and **iOS keeps delivering BLE notifications and accepts writes while
+  the app is in the background or the phone is locked** (`bluetooth-central` background mode plus
+  state restoration). A Wi-Fi TCP socket gets no such guarantee. So the relay runs on BLE, and
+  Wi-Fi is for setup and the monitoring screen. Fallback: the PTP/IP property-change event, with
+  the app in the foreground.
+- **Start offset doesn't matter.** Expect the Pocket to start somewhere between about 100 and
+  400 ms after the Sony. Dailies lines up overlapping coverage in post, by timecode or audio, so
+  a frame-accurate start isn't needed, only that both cameras are rolling. Also relay *stop*, and
+  show a red banner if one camera is rolling and the other isn't.
+- **Settings check (wish 1).** A "rig profile" holds fps, resolution, log, WB K, shutter angle and
+  bitrate. Pressing *Match* writes the profile to the Sony over PTP/IP and compares it against the
+  Pocket's status push. Until Pocket writes are known, the app tells you what to change on the
+  Pocket by hand, and suggests saving it as a Pocket custom mode so it's one tap next time.
+- **Timecode.** Set the Sony to Free Run time-of-day (over PTP/IP if the property is writable). If
+  the Pocket's timecode can be set from Mimo or a DJI Mic 3, Dailies can line up the two cameras
+  by timecode instead of audio. Worth checking in Mimo.
+- **Zoom.** The PZ 18-160 is a power zoom, so the app can drive it: zoom presets ("wide to
+  waist-up") and a slider, over BLE (`02 45/47 speed`) or PTP/IP.
+
+### Network for the Sony
+
+1. **iPhone Personal Hotspot** (RemoteCam's documented setup): the a7 V joins it as a client
+   (*Wi-Fi Connect → Access Point Set*). Nothing else to carry; the phone keeps cellular data.
+   The app needs the Local Network permission. Hotspot needs a carrier plan that allows it.
+2. **UniFi travel router**: phone and Sony both join it. Use this when the hotspot misbehaves or
+   when the Mac running Dailies should also see the camera. No firmware hacking needed.
+
+### When an ESP32 would help
+
+Not for v1. It helps if the relay has to work with **no phone at all**: an ESP32 on the cage,
+acting as BLE central to both cameras, runs `FF02 → 1D/03` the same way. Check which chip the
+CN105 board has: ESP32, -C3, -S3 and -C6 have BLE, the -S2 does not. DJI's demo targets the
+ESP32-C6, and furble runs on ESP32 boards. Power from a small USB-C pack, or from the iPhone's
+USB-C port (15 and later supply about 4.5 W to accessories). The phone app would then only
+configure it.
+
+## 3. Spikes (with the hardware, before building the app)
+
+Each answers a yes/no question. All need a real iPhone and both cameras.
+
+| Spike | Question | How | If no |
+|---|---|---|---|
+| **S1** | Does the Pocket 4 speak DJI's R SDK protocol (`00/19` connect, `1D/03` record, `1D/05` status)? | Port the demo's frame and CRCs to CoreBluetooth; scan for manufacturer data `AA 08 … FA`; connect, accept on the Pocket, toggle record, subscribe to status | Use DUML via Moblin's pairing, and find the record command in an S5 capture |
+| **S2** | Does the a7 V notify `02 D5 20` on `FF02` when its **own** button starts recording? | Bond as a BLE remote, subscribe to `FF02`, press the body's record button | Use the PTP/IP property-change event (foreground only), or poll |
+| **S3** | Can an iPhone app drive the a7 V over PTP/IP on Personal Hotspot? | Your existing client, or a port of RemoteCam's iOS path: connect with Access Authen; read and write frame rate, record setting, picture profile, WB K, shutter, ISO, timecode; watch events; read focus position in movie mode; drive the PZ 18-160's zoom | Travel router; or USB-C PTP from the phone (a different transport, same commands) |
+| **S4** | Can all three links run at once? Sony BLE remote, Pocket BLE and Sony Wi-Fi. | Spikes S1–S3 in one app; record ten takes with the phone locked | Drop the Sony BLE link and use PTP/IP events |
+| **S5** | Which BLE commands does Mimo send to change Pocket settings? | Install Apple's **Bluetooth logging profile** on the iPhone, use Mimo to change fps, D-Log M, bitrate, WB and shutter one at a time, take a sysdiagnose, open the HCI log in PacketLogger, decode the `0x55` frames with Moblin's `DjiMessage` parser | If Mimo sets these over Wi-Fi rather than BLE, settings stay manual (checked, not set) |
+
+S1 and S2 alone decide wish 2. S3 and S5 decide wish 1.
+
+## 4. Building it
+
+- New SwiftUI iOS app; a CoreBluetooth layer with one actor per camera (`SonyBLE`, `PocketBLE`)
+  and `SonyPTPIP` over `Network.framework` plus an SSH client (e.g. SwiftNIO SSH).
+- Borrow, with attribution: Moblin's `DjiMessage` and `DjiDevice` (MIT) for DUML framing and
+  Pocket 4 detection; DJI's demo (MIT code) for R SDK frames; freemote (Apache-2.0) and furble
+  (MIT) for the Sony BLE codes. Don't copy DJI's protocol PDFs, which are under DJI's EULA; write
+  our own notes. Check RemoteCam's licence before reusing any of it.
+- Screens: **Rig** (both cameras, connected/recording/battery/space, the big relay switch),
+  **Match** (profile vs actual, per field, with *Apply* for what we can set and a checklist for
+  what we can't), **Zoom** (presets, slider), **Live** (Sony live view, foreground only).
+- After each take, log `{take, sony start, pocket start, settings}` to a small JSON in iCloud
+  Drive. Dailies can use it to pair the a7 V and Pocket clips into coverage groups without
+  guessing.
+
+## 5. Why focus sync is last
+
+- The Sony reports focus as a lens-specific step value, not a distance. Turning it into metres
+  needs a calibration table for each lens and each zoom position. The PZ 18-160 is a zoom, so
+  that is a 2-D table.
+- Nobody has found a BLE command that sets the Pocket's focus.
+- The Pocket has a short focal length and a 1" sensor, so its depth of field is already deep at
+  wide framing, and its own AF/ActiveTrack keeps the subject sharp. A focus mismatch on the wide
+  camera rarely shows.
+
+If S5 turns up a manual-focus distance command, revisit it: lock both cameras' AF onto the same
+subject with a Sony AF-On press (BLE `01 15`) plus Pocket subject tracking. That gets most of the
+benefit without mapping focal planes.
+
+[dji-demo]: https://github.com/dji-sdk/Osmo-GPS-Controller-Demo
+[moblin]: https://github.com/eerimoq/Moblin
+[lib-osmo-ble]: https://github.com/yigitkonur/lib-osmo-ble
+[freemote]: https://github.com/coral/freemote
+[furble]: https://github.com/gkoh/furble
+[crc]: https://support.d-imaging.sony.co.jp/app/cameraremotecommand/en/index.html
+[remotecam]: https://github.com/RemingtonWilcox/RemoteCam
+[sony-remote]: https://github.com/bgrigsby8/sony-remote/pull/3
