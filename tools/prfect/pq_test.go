@@ -463,7 +463,7 @@ func TestPQUploadRules(t *testing.T) {
 
 func itoa(n int64) string { b, _ := json.Marshal(n); return string(b) }
 
-// How `prfect upload --pq` authenticates the suite-3 key (pq.go).
+// How `prfect upload` authenticates the suite-3 key (pq.go).
 func TestPQKeyChoice(t *testing.T) {
 	xk, _ := boxSuites[pqSuite].KEM.GenerateKey()
 	pub := xk.PublicKey().Bytes()
@@ -475,7 +475,7 @@ func TestPQKeyChoice(t *testing.T) {
 	asked := 0
 	tab := func(k []byte) func() ([]byte, error) { return func() ([]byte, error) { asked++; return k, nil } }
 	dev := &deviceConfig{}
-	if _, _, err := pqKeyForDevice(dev, nil, tab(pub)); err == nil || !strings.Contains(err.Error(), "enable post-quantum boxes in your vault first") {
+	if _, _, err := pqKeyForDevice(dev, nil, tab(pub)); err == nil || !strings.Contains(err.Error(), "no post-quantum key yet") {
 		t.Fatalf("no suite-3 key: %v", err)
 	}
 	if _, _, err := pqKeyForDevice(dev, evilPub, tab(pub)); err == nil || !strings.Contains(err.Error(), "REFUSING") || dev.PQPub != "" {

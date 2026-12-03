@@ -60,7 +60,7 @@ import (
 //     plaintext never crosses the relay. Suite-3 (X-Wing) boxes work the same
 //     way: the secret is X-Wing's shared secret, and the key schedule below
 //     takes the KEM id from the box's suite.
-//  5. `prfect upload --pq` asks {type:"pqkey"} and gets {type:"pqkey",
+//  5. `prfect upload` asks {type:"pqkey"} and gets {type:"pqkey",
 //     suite: 3, pub}: the account's post-quantum public key, from the tab's
 //     own keyring, so the server can't substitute one (pq.go).
 

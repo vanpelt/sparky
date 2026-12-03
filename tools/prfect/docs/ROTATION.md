@@ -81,7 +81,7 @@ Each of these was checked against the code (`web/crypto.js`, `web/app.js`, `web/
      - **Lock** or sign-out, which also drop the ring and the device cache
      - the page going away, through `pagehide`: closing the tab, navigating away, or going into the back/forward cache. That drops only the AMK and keeps the device cache.
      - a reload
-   - **Coming back.** A page restored from the back/forward cache, or reloaded, is "unlocked · device cache". Anything that needs the AMK then asks for the passkey first, instead of failing. That covers rotating, adding a passkey, enabling post-quantum boxes and a new recovery code.
+   - **Coming back.** A page restored from the back/forward cache, or reloaded, is "unlocked · device cache". Anything that needs the AMK then asks for the passkey first, instead of failing. That covers rotating, adding a passkey, making the post-quantum key and a new recovery code.
    - **A countdown in progress.** A yearly-rotation countdown sees the key gone and waits for the next unlock.
    - **Raw bytes in JavaScript.** Once per unlock, `deviceMacKey` exports the AMK to a `Uint8Array` to derive the device-MAC key. That array, and the derived key's bytes, are zeroed in a `finally` as soon as the MAC key is imported (`wipe` in `crypto.js`).
    - **Best effort.** JavaScript can't guarantee no other copy exists: the browser's own buffers and the garbage collector are out of reach. It only keeps these arrays from holding the secret for the life of the page. The e2e checks the arrays are zero after an unlock.
@@ -229,14 +229,14 @@ After a rotation the vault offers **Re-seal N older items**:
 
 ## Synced settings
 
-A few choices should follow you between browsers: yearly rotation, and "default new items to post-quantum". They live in **one sealed box per account** (`settings.go`):
-- **Sealing.** The tab seals `{"v":1, "pqDefault": …, "autoRotate": …}` to the account's default key, with the default suite. Only values you set are stored, so defaults can change later. The format is extensible.
+A few choices should follow you between browsers: today, yearly rotation. They live in **one sealed box per account** (`settings.go`):
+- **Sealing.** The tab seals `{"v":1, "autoRotate": …}` like any new item: post-quantum, to the account's suite-3 key. Only values you set are stored, so defaults can change later. The format is extensible. Older boxes may still hold `pqDefault`, which nothing reads now.
 - **The API.**
   - `GET /api/settings` returns `{sealed, version}`.
   - `PUT /api/settings` takes the box as the body, with `If-Match: <version>` (0 for the first save) and a 16 KB cap. A stale version gets 409, and the tab reloads, re-applies its change and saves again.
   - The server checks the box is for a suite the account has an active key for, as it does for titles.
-- **Reading.** The tab opens the box with the keyring, so a rotation never makes it unreadable. Rotating and re-sealing re-seal it to the new key.
-- **Migration.** "Default new items to post-quantum" used to be in this browser's localStorage. The first unlocked load moves it into the settings box, once, then removes the local value.
+- **Reading.** The tab opens the box with the keyring, so a rotation never makes it unreadable. When the key new items use changes (the account's first suite-3 key, or a rotation of that suite), the tab re-seals it.
+- **Migration.** "Default new items to post-quantum" was once in this browser's localStorage, then in this box. Post-quantum is no longer optional, so the tab just removes the local value.
 - **What the server learns:** that a settings box exists, its size, and when it changes. While the vault is locked, the switches that need the settings are greyed out.
 
 ## Upload tokens

@@ -321,7 +321,7 @@ async function newXWingKey(amk) {
  * The X-Wing private key from its wrapped seed. With pub (openKeyring passes
  * the server's copy) it also checks the seed derives that public key, so the
  * server can't pair a genuine wrapped seed with a public key of its own: the
- * tab hands this pub to `prfect upload --pq` as authentic (pq.go).
+ * tab hands this pub to `prfect upload` as authentic (pq.go).
  */
 async function openXWing(amk, wrappedPriv, pub) {
   const seed = new Uint8Array(await subtle.decrypt({ name: "AES-GCM", iv: wrappedPriv.slice(0, 12), additionalData: XWING_AAD },

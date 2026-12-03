@@ -7,8 +7,8 @@ import (
 	"time"
 )
 
-// Post-quantum uploads: `prfect upload --pq` seals to the account's suite-3
-// (X-Wing) key instead of its default P-256 one. See docs/POST-QUANTUM.md.
+// Post-quantum uploads: `prfect upload` seals to the account's suite-3
+// (X-Wing) key, never to its P-256 identity key. See docs/POST-QUANTUM.md.
 //
 // The ingest CLI pins the account's default key, and the server could list
 // any suite-3 key it likes, so the CLI must not take /api/pubkey's word for
@@ -22,12 +22,12 @@ import (
 //     the seed, so the server can't substitute one. The CLI pins it
 //     (deviceConfig.PQPub) and only asks again if the server's listing
 //     changes. It refuses if the tab and the server disagree.
-//   - Token ingest has no channel to the tab, so the first --pq upload needs
-//     --pq-pin with the fingerprint the vault shows under Post-quantum boxes,
-//     like --pin. It is pinned after that (pins.json, "<server>#<user>#3").
-//     Trust on first use, which plain token uploads allow, isn't offered.
+//   - Token ingest has no channel to the tab, so its first upload needs
+//     --pq-pin with the fingerprint the vault shows under Post-quantum boxes
+//     (and in the token's command line). It is pinned after that (pins.json,
+//     "<server>#<user>#3"). Trust on first use isn't offered for this key.
 
-var errPQOff = errors.New("this account has no post-quantum key: enable post-quantum boxes in your vault first (the Post-quantum boxes card), then try again")
+var errPQOff = errors.New("this account has no post-quantum key yet: unlock your vault with your passkey once (that makes it), then try again")
 
 // listedKey is the active key of suite in /api/pubkey's keys, or nil.
 func listedKey(keys []pubKeyEntry, suite byte) []byte {
@@ -84,7 +84,7 @@ func pqKeyForToken(pins map[string]string, pinKey, pinFlag string, listed []byte
 	case pinned != "":
 		return listed, false, nil
 	case pinFlag == "":
-		return nil, false, errors.New("--pq with a token needs --pq-pin <fingerprint> the first time: copy it from Post-quantum boxes in your vault (the server alone can't be trusted to name the key)")
+		return nil, false, errors.New("a token upload needs --pq-pin <fingerprint> the first time: copy it from Post-quantum boxes in your vault, or from the token's command line there (the server alone can't be trusted to name the key)")
 	}
 	pins[pinKey] = fp
 	return listed, true, nil
