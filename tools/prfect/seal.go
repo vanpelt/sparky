@@ -74,10 +74,17 @@ var boxSuites = map[byte]*BoxSuite{
 	},
 }
 
-// defaultSuite is what new accounts get. Suite 3 is chosen per box, opt-in.
+// defaultSuite is the account's identity key: the one devices and tokens pin,
+// rotations follow, and the pairing handshake proves the tab holds (pair.go).
+// It is not what new items are sealed with: see pqSuite. Pairing, tokens and
+// devices pin and follow the suite-3 key too, so the identity being P-256
+// costs only sign-in strength, not secrecy (docs/POST-QUANTUM.md).
 const defaultSuite byte = 2
 
-// pqSuite is the post-quantum suite a box can be sealed with instead.
+// pqSuite is what new items are sealed with: every account gets a suite-3 key
+// at its first passkey unlock, and writers (the vault, prfect upload, run
+// reports) use it. Suite 2 stays readable for older items. P-256 is no longer
+// trusted to keep data secret: see docs/POST-QUANTUM.md.
 const pqSuite byte = 3
 
 func suiteByID(id byte) (*BoxSuite, error) {

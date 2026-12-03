@@ -27,7 +27,7 @@ your tab:  box ─decap(your private key)→ secret ─seal to Bob's account key
 Bob's tab: envelope ─open with Bob's keyring→ secret ─HPKE key schedule→ AES key, nonce ─→ opens the box
 ```
 
-- **The envelope** is an ordinary sealed box to Bob's default account key, named `prfect-share`. It holds the secret for the item and the secret for its title box (the label), plus the item id and owner. Bob's tab refuses an envelope whose id or owner doesn't match the row it came with.
+- **The envelope** is an ordinary sealed box to Bob's post-quantum (X-Wing) account key, or his default key if he has none yet (the server's `SealKey`), named `prfect-share`. It holds the secret for the item and the secret for its title box (the label), plus the item id and owner. Bob's tab refuses an envelope whose id or owner doesn't match the row it came with.
 - **It costs about 200 bytes**, whatever the item's size. Nothing is re-encrypted.
 - **Opening it** uses `openWithSecret` in `crypto.js`. It runs RFC 9180's base-mode key schedule with WebCrypto HMAC and is checked against Go's `hpkeKeyNonce` in `teams_test.go`, for both suites.
 
@@ -66,7 +66,7 @@ That last pair can only come from a recipient who saved the box itself while the
 
 ### How it works
 
-A team has its own **keyring** (`team_keys`), just like an account: P-256 key pairs, one active, with retired ones kept so older items still open.
+A team has its own **keyring** (`team_keys`), just like an account: X-Wing key pairs (P-256 for keys from before December 2026), one active, with retired ones kept so older items still open.
 
 - **The server holds only the public keys.** Each private key reaches each member as an **envelope** (`team_envelopes`): a sealed box to that member's account key, named `prfect-team-key`. The envelope holds:
   - the team's uid and the key's number
@@ -154,14 +154,16 @@ Team names are plaintext so the server can show them before anything is unlocked
 
 ## Post-quantum
 
-- **Team keys are P-256 (suite 2) for now**, so team items are too.
-- **An envelope is sealed with the recipient's default suite.** So a post-quantum item shared with someone whose default is P-256 travels in a P-256 envelope: its secret is only as safe as that envelope. A per-suite envelope would close that gap.
+- **Envelopes go to the recipient's X-Wing key.** `GET /api/users/{name}`, team member rows and share recipients give each account's `SealKey`: its active suite-3 key once it has one (made at its first passkey unlock), else its default. That is also the fingerprint you compare and pin, and the one your own link and QR code show (`sealKey` in `/api/me`). A contact pinned on their P-256 key from before shows as "key changed" once: compare again.
+- **Team keys are X-Wing,** so team items are suite 3. `newTeamKey` makes them; the envelope holds the 32-byte seed, and `openTeamKey` checks it derives the listed public key.
+- **Older P-256 teams move by themselves.** When an admin's tab opens a team whose active key is P-256, it rotates it to a new X-Wing key: an ordinary team rotation (`oldSuite: 2`, `suite: 3`), MAC'd with the P-256 key's hand-off secret, so members follow it as they follow any rotation. The server accepts that one move, never back (`RotateTeamKey`).
+- **Then its items move.** A member's tab re-seals each of the team's older items, and its title, to the X-Wing key (`moveTeamItem`). The server allows a team item's new version to change suite only when its old suite has no active key in the team. Saving or renaming one re-seals it the same way. A personal item still keeps its suite.
 
 ## The API
 
 | Route | Who | What |
 |---|---|---|
-| `GET /api/users/{name}` | any session | the public-key directory: id, default suite and key, fingerprint |
+| `GET /api/users/{name}` | any session | the public-key directory: id, and the key to seal to (`SealKey`: post-quantum if they have one) and its fingerprint |
 | `GET /api/shares` | recipient | items shared with you, with your envelopes |
 | `GET /api/blobs/{id}/shares` | owner | recipients, their keys, stale or not |
 | `PUT /api/blobs/{id}/shares/{uid}` | owner | add or refresh one envelope |
@@ -172,7 +174,7 @@ Team names are plaintext so the server can show them before anything is unlocked
 | `POST /api/teams/{id}/members` | admin | `{user, role, envelopes: {kid: …}}`, one for every key |
 | `PATCH /api/teams/{id}/members/{uid}` | admin | `{role}`; a team keeps one admin |
 | `DELETE /api/teams/{id}/members/me` | member | leave; marks the team for rotation |
-| `POST /api/teams/{id}/rotate` | admin | `{kid, suite, pub, at, mac, oldPub, envelopes: {user id: …}, remove: […]}` |
+| `POST /api/teams/{id}/rotate` | admin | `{kid, suite, pub, at, mac, oldPub, oldSuite, envelopes: {user id: …}, remove: […]}`; `oldSuite` 2 with `suite` 3 moves the team to post-quantum |
 | `GET`/`POST /api/teams/{id}/blobs` | member | list or upload team items |
 
 Team items otherwise use the usual `/api/blobs/{id}` routes (`GET`, `PUT`, `PATCH`, `DELETE`), which check `BlobAccess`.

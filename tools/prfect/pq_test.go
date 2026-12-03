@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Post-quantum suite 3 (X-Wing). See docs/POST-QUANTUM.md and pq.go.
@@ -463,7 +465,7 @@ func TestPQUploadRules(t *testing.T) {
 
 func itoa(n int64) string { b, _ := json.Marshal(n); return string(b) }
 
-// How `prfect upload --pq` authenticates the suite-3 key (pq.go).
+// How `prfect upload` authenticates the suite-3 key (pq.go).
 func TestPQKeyChoice(t *testing.T) {
 	xk, _ := boxSuites[pqSuite].KEM.GenerateKey()
 	pub := xk.PublicKey().Bytes()
@@ -475,7 +477,7 @@ func TestPQKeyChoice(t *testing.T) {
 	asked := 0
 	tab := func(k []byte) func() ([]byte, error) { return func() ([]byte, error) { asked++; return k, nil } }
 	dev := &deviceConfig{}
-	if _, _, err := pqKeyForDevice(dev, nil, tab(pub)); err == nil || !strings.Contains(err.Error(), "enable post-quantum boxes in your vault first") {
+	if _, _, err := pqKeyForDevice(dev, nil, tab(pub)); err == nil || !strings.Contains(err.Error(), "no post-quantum key yet") {
 		t.Fatalf("no suite-3 key: %v", err)
 	}
 	if _, _, err := pqKeyForDevice(dev, evilPub, tab(pub)); err == nil || !strings.Contains(err.Error(), "REFUSING") || dev.PQPub != "" {
@@ -494,30 +496,37 @@ func TestPQKeyChoice(t *testing.T) {
 	}
 
 	// Token ingest: never trust on first use.
-	pins := map[string]string{}
-	if _, _, err := pqKeyForToken(pins, "k#3", "", pub); err == nil || !strings.Contains(err.Error(), "--pq-pin") {
+	pins := tokenPins{}
+	noRots := func() ([]Rotation, error) { return nil, nil }
+	tok := func(pin string, listed []byte) (bool, error) {
+		_, changed, _, err := pqKeyForToken(pins, "k#3", pin, listed, nil, noRots)
+		return changed, err
+	}
+	if _, err := tok("", pub); err == nil || !strings.Contains(err.Error(), "--pq-pin") {
 		t.Fatalf("token without --pq-pin: %v", err)
 	}
-	if _, _, err := pqKeyForToken(pins, "k#3", fingerprint(evilPub), pub); err == nil || !strings.Contains(err.Error(), "REFUSING") {
+	if _, err := tok(fingerprint(evilPub), pub); err == nil || !strings.Contains(err.Error(), "REFUSING") {
 		t.Fatalf("--pq-pin mismatch: %v", err)
 	}
-	if _, changed, err := pqKeyForToken(pins, "k#3", fp, pub); err != nil || !changed || pins["k#3"] != fp {
+	if changed, err := tok(fp, pub); err != nil || !changed || pins["k#3"] != fp {
 		t.Fatalf("--pq-pin match: %v", err)
 	}
-	if _, changed, err := pqKeyForToken(pins, "k#3", "", pub); err != nil || changed {
+	if changed, err := tok("", pub); err != nil || changed {
 		t.Fatalf("pinned: %v", err)
 	}
-	if _, _, err := pqKeyForToken(pins, "k#3", "", evilPub); err == nil || !strings.Contains(err.Error(), "changed") {
+	if _, err := tok("", evilPub); err == nil || !strings.Contains(err.Error(), "changed") {
 		t.Fatalf("pinned key swapped: %v", err)
 	}
-	if _, _, err := pqKeyForToken(pins, "k#3", "", nil); err != errPQOff {
+	if _, _, _, err := pqKeyForToken(pins, "k#3", "", nil, nil, noRots); err != errPQOff {
 		t.Fatalf("token, no suite-3 key: %v", err)
 	}
 }
 
 // tabLink.pqKey over the pairing channel's ciphers, against a stand-in relay.
 func TestPairPQKey(t *testing.T) {
-	keys, err := derivePairKeys("pair-id", []byte("d"), []byte("c"), []byte("t"), []byte("a"), make([]byte, 32), make([]byte, 32))
+	z := make([]byte, 32)
+	keys, err := derivePairKeys(pairTranscript{ID: "pair-id", DevicePub: []byte("d"), CLIPub: []byte("c"), TabPub: []byte("t"), Account: []byte("a")},
+		pairSecrets{Ephemeral: z, Static: z, PQEphemeral: z, PQAccount: z})
 	must(t, err)
 	xk, _ := boxSuites[pqSuite].KEM.GenerateKey()
 	pub := xk.PublicKey().Bytes()
@@ -553,5 +562,105 @@ func TestPairPQKey(t *testing.T) {
 	}
 	if _, err := run(pairMsg{Type: "pqkey", Suite: 3, Pub: b64u(pub[:65])}); err == nil {
 		t.Fatal("accepted a malformed suite-3 key")
+	}
+}
+
+// Rotating the post-quantum key: the tab MACs "old Q → new Q" for each
+// follower, the server stores it against the active suite-3 key (not the
+// default), a device follows at sign-in and a token at upload, and neither
+// follows a statement the server made up.
+func TestPQKeyRotation(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", home)
+	s := newTestServer(t)
+	srv := s.ts.URL
+	u, _ := setupUser(t, s.store, "alice")
+	must(t, s.store.AddSession("alice", u.ID))
+	devID, devKey := enrollDevice(t, s, "alice")
+	var tok struct{ Token, ID string }
+	if code := s.do("POST", "/api/tokens", "alice", map[string]any{"label": "cron"}, &tok); code != 200 {
+		t.Fatalf("token: %d", code)
+	}
+	macKey := make([]byte, 32)
+	rand.Read(macKey)
+	dF, tF := followKeyFor(macKey, "device:"+devID), followKeyFor(macKey, "token:"+tok.ID)
+	xwing := func() []byte { k, _ := boxSuites[pqSuite].KEM.GenerateKey(); return k.PublicKey().Bytes() }
+	add := func(body map[string]any) int {
+		body["suite"], body["wrappedPriv"] = 3, b64u(wrapped())
+		return s.do("POST", "/api/account/keys", "alice", body, nil)
+	}
+	q1 := xwing()
+	if code := add(map[string]any{"pub": b64u(q1), "rotation": map[string]any{"oldPub": b64u(u.AccountPub), "at": 1, "macs": map[string]string{}}}); code != 409 {
+		t.Fatalf("rotated a suite-3 key the account doesn't have: %d", code)
+	}
+	if code := add(map[string]any{"pub": b64u(q1)}); code != 200 {
+		t.Fatalf("add the suite-3 key: %d", code)
+	}
+	rotate := func(old []byte, mac func(newPub []byte, at int64) map[string]string) ([]byte, int) {
+		q := xwing()
+		at := time.Now().Unix()
+		return q, add(map[string]any{"pub": b64u(q), "rotation": map[string]any{"oldPub": b64u(old), "at": at, "macs": mac(q, at)}})
+	}
+	honest := func(from []byte) func([]byte, int64) map[string]string {
+		return func(q []byte, at int64) map[string]string {
+			return map[string]string{"device:" + devID: b64u(rotationMAC(dF, 3, from, 3, q, at)), "token:" + tok.ID: b64u(rotationMAC(tF, 3, from, 3, q, at))}
+		}
+	}
+	if _, code := rotate(u.AccountPub, honest(u.AccountPub)); code != 409 {
+		t.Fatalf("a suite-3 rotation from the P-256 key: %d", code)
+	}
+	q2, code := rotate(q1, honest(q1))
+	if u2, _ := s.store.UserByID(u.ID); code != 200 || !bytes.Equal(u2.AccountPub, u.AccountPub) || !bytes.Equal(u2.ActiveKey(3).Pub, q2) {
+		t.Fatalf("rotate the suite-3 key: %d (the default must stay put)", code)
+	}
+
+	// The default rotates within its suite: a suite-3 key never takes it over.
+	if code := add(map[string]any{"pub": b64u(xwing()), "makeDefault": true, "rotation": map[string]any{"oldPub": b64u(u.AccountPub), "at": 1, "macs": map[string]string{}}}); code != 409 {
+		t.Fatalf("a rotation moved the default to suite 3: %d", code)
+	}
+
+	// The device pinned q1 at enrollment, and follows to q2 when it signs in.
+	b, _ := json.Marshal(keyFile{"file", devKey.Public(), mustPKCS8(t, devKey)})
+	keyPath := home + "/dev.key"
+	must(t, writeFile(keyPath, b))
+	must(t, saveDevices(map[string]*deviceConfig{srv: {ID: devID, User: "alice", KeyFile: keyPath, Storage: "file",
+		AccountPub: b64u(u.AccountPub), Suite: 2, PQPub: b64u(q1), Follow: b64u(dF)}}))
+	if d, _, _, err := deviceSession(srv); err != nil || d.PQPub != b64u(q2) || loadDevices()[srv].PQPub != b64u(q2) {
+		t.Fatalf("device didn't follow a verified suite-3 rotation: %v", err)
+	}
+
+	// The token pinned q1 with --pq-pin, and follows at its next upload.
+	rots := func() ([]Rotation, error) {
+		var l rotationList
+		if code := s.do("GET", "/api/account/rotations", tok.Token, nil, &l); code != 200 {
+			return nil, fmt.Errorf("rotations: %d", code)
+		}
+		return l.Rotations, nil
+	}
+	pins := tokenPins{"k#3": fingerprint(q1)}
+	if got, changed, n, err := pqKeyForToken(pins, "k#3", "", q2, tF, rots); err != nil || !changed || n != 1 || !bytes.Equal(got, q2) || pins["k#3"] != fingerprint(q2) {
+		t.Fatalf("token didn't follow: %v %d", err, n)
+	}
+	if _, _, _, err := pqKeyForToken(pins, "k#3", fingerprint(q1), q2, tF, rots); err != nil {
+		t.Fatalf("the old --pq-pin from a cron line, after following: %v", err)
+	}
+	if _, _, _, err := pqKeyForToken(tokenPins{"k#3": fingerprint(q1)}, "k#3", "", q2, nil, rots); err == nil || !strings.Contains(err.Error(), "post-quantum key changed") || !strings.Contains(err.Error(), "--pq-pin") {
+		t.Fatalf("a token without its hand-off key followed a rotation, or the refusal names the wrong key: %v", err)
+	}
+
+	// A statement nobody with the hand-off key made: neither follows.
+	forge := func([]byte, int64) map[string]string {
+		return map[string]string{"device:" + devID: b64u(make([]byte, 32)), "token:" + tok.ID: b64u(make([]byte, 32))}
+	}
+	q3, code := rotate(q2, forge)
+	if code != 200 {
+		t.Fatalf("rotate: %d", code)
+	}
+	if d, _, _, err := deviceSession(srv); err != nil || d.PQPub != b64u(q2) {
+		t.Fatalf("device followed a forged suite-3 rotation (or failed outright): %v", err)
+	}
+	if _, _, _, err := pqKeyForToken(pins, "k#3", "", q3, tF, rots); err == nil || !strings.Contains(err.Error(), "REFUSING") {
+		t.Fatalf("token followed a forged suite-3 rotation: %v", err)
 	}
 }

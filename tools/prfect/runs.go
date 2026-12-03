@@ -359,7 +359,12 @@ func (rp *runReporter) sealed() ([]byte, error) {
 		runRecord
 		Host string `json:"host"`
 	}{rec, host})
-	suiteID := rp.dev.Suite
+	// Post-quantum when this device has pinned the suite-3 key (at enrollment,
+	// or at its first upload: pq.go); else the identity key it pinned.
+	suiteID, pinned := rp.dev.Suite, rp.dev.AccountPub
+	if rp.dev.PQPub != "" {
+		suiteID, pinned = pqSuite, rp.dev.PQPub
+	}
 	if suiteID == 0 {
 		suiteID = defaultSuite
 	}
@@ -367,7 +372,7 @@ func (rp *runReporter) sealed() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	pub, err := unb64u(rp.dev.AccountPub)
+	pub, err := unb64u(pinned)
 	if err != nil {
 		return nil, err
 	}

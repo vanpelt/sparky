@@ -267,6 +267,7 @@ async function adopt(user, amk, { ring, pub }) {
   localStorage.setItem("prfect.lastUser", user);
   trace(`Private key${ring.length > 1 ? "s" : ""} (and the device-check key) cached in IndexedDB as non-extractable CryptoKeys`);
   await refresh();
+  await ensurePQ().catch((e) => trace(`Couldn't make the post-quantum key (${e.message}): new items can't be sealed until it's made (Post-quantum boxes, or the next unlock)`, "bad"));
 }
 
 /**
@@ -413,9 +414,10 @@ async function upload(items, team = null) {
   for (const item of items) {
     const it = await sealItem(item);
     if (it.content.length > MAX_ITEM) throw new Error(`${it.title} is ${fmtBytes(it.content.length)}${item.kind === "folder" ? " compressed" : ""}: over the ${MAX_ITEM >> 20} MB per-item limit`);
-    // A team item goes to the team's key; else the item's own choice, else the upload form's (post-quantum section).
-    const suite = team ? TEAM_SUITE : item.suite ?? uploadSuite();
-    const pub = team ? teamWriteKey(team).pub : writePub(suite);
+    // A team item goes to the team's key; anything else is sealed post-quantum.
+    const tk = team && teamWriteKey(team);
+    const suite = tk ? tk.suite : PQ;
+    const pub = tk ? tk.pub : writePub(suite);
     const box = await C.seal(pub, it.meta, it.content, suite);
     const label = await C.sealLabel(pub, it.label, suite);
     const r = await fetch(team ? `/api/teams/${team.id}/blobs` : "/api/blobs", { method: "POST", body: box, headers: { "Content-Type": "application/octet-stream", "X-Prfect-Label": b64u.encode(label) } });
@@ -446,6 +448,10 @@ async function openLabelOf(b) {
 
 /** suite: the item's own (a label is sealed with its item's suite; the server checks). */
 async function relabel(b, label, suite = suiteId()) {
+  if (b.team && suite !== teamWriteKey(b.team).suite) { // the label must match its item's suite: move the item too
+    if (!(await moveTeamItem(b, label))) throw new Error("It changed meanwhile: reload and rename it again");
+    return;
+  }
   const sealed = await C.sealLabel(pubFor(b, suite), label, suite);
   await send("PATCH", `/api/blobs/${b.id}`, { label: b64u.encode(sealed) });
 }
@@ -567,7 +573,6 @@ async function newCredential(team = null) {
   const hosts = h("input", { placeholder: "api.example.com, *.example.com", spellcheck: "false" });
   const env = h("input", { placeholder: "e.g. GH_TOKEN", spellcheck: "false" });
   const header = h("input", { placeholder: "optional, e.g. Authorization: Bearer {secret}", spellcheck: "false" });
-  const pq = team ? { el: null, suite: () => TEAM_SUITE } : pqChoice(); // team keys are P-256 for now
   const presets = h("div", { class: "row wrap" }, h("span", { class: "muted" }, "Presets:"),
     ...Object.entries(CRED_PRESETS).map(([k, v]) => h("button", { type: "button", class: "small ghost", onclick: () => {
       hosts.value = v.hosts; env.value = v.env; header.value = v.header;
@@ -583,7 +588,6 @@ async function newCredential(team = null) {
       field("Hosts", hosts, "Where the secret may go. Nowhere else ever gets it."),
       field("Env variable", env, "The command reads its key from here; it gets the placeholder."),
       field("Header", header, "Optional. Added only when a request has no such header, so plain curl works too. Tools that read the env variable send their own."),
-      pq.el,
     ],
     actions: [{ label: "Cancel", value: null }, { label: "Seal credential", kind: "", run: async () => {
       const c = { v: 1, secret: secret.value.trim(), hosts: hosts.value.toLowerCase().split(/[\s,]+/).filter(Boolean) };
@@ -595,7 +599,7 @@ async function newCredential(team = null) {
     cancel: null,
   });
   if (!cred) return;
-  const item = { kind: "cred", ...cred, suite: pq.suite() };
+  const item = { kind: "cred", ...cred };
   await upload([item], team);
   toast(`Sealed. Use it with: prfect run --cred ${item.id} -- <command>`);
 }
@@ -662,7 +666,6 @@ async function credentialSetForm(existing, team = null) {
   const name = h("input", { value: existing?.title || "", placeholder: "e.g. Agent tools", maxlength: 120 });
   const boxes = creds.map((c) => h("input", { type: "checkbox", value: c.id, checked: !!existing?.members.includes(c.id) }));
   const missing = existing?.members.filter((m) => !creds.some((c) => c.id === m)) || [];
-  const pq = existing || team ? null : pqChoice(); // an edit keeps the set's suite; team keys are P-256
   return modal({
     title: existing ? `Edit “${existing.title}”` : team ? `New credential set for “${team.name}”` : "New credential set",
     body: [
@@ -672,12 +675,11 @@ async function credentialSetForm(existing, team = null) {
         h("ul", { class: "checks" }, ...creds.map((c, i) => h("li", {}, h("label", {}, boxes[i], ` 🔑 ${c.title} `, h("span", { class: "muted" }, c.from ? `#${c.id}, team ${c.from}` : `#${c.id}`)))))),
       !team && creds.some((c) => c.from) && h("p", { class: "muted" }, "Mix in your teams' credentials if you like. When one of yours uses the same env variable or header as a team's, prfect run uses yours."),
       missing.length > 0 && h("p", { class: "muted" }, `Saving drops ${missing.map((m) => `#${m}`).join(", ")}: no longer in ${team ? "the team vault" : "the vault"}.`),
-      pq?.el,
     ],
     actions: [{ label: "Cancel", value: null }, { label: existing ? "Save" : "Seal set", kind: "", run: async () => {
       const members = boxes.filter((x) => x.checked).map((x) => Number(x.value));
       if (!members.length) throw new Error("Pick at least one credential");
-      return { title: name.value.trim() || "Credential set", members, ...(pq && { suite: pq.suite() }) };
+      return { title: name.value.trim() || "Credential set", members };
     } }],
     onOpen: () => name.focus(),
     cancel: null,
@@ -708,7 +710,7 @@ async function openCredentialSet(b, content, title, version) {
     const set = await credentialSetForm({ b, title, members, version }, b.team || null);
     if (!set) return;
     const it = await sealItem({ kind: "credset", ...set });
-    const suite = b.team ? TEAM_SUITE : b.suite ?? suiteId(); // a new version keeps the item's suite
+    const suite = itemSuite(b); // a new version keeps the item's suite (a team's: its key's)
     const box = await C.seal(pubFor(b, suite), it.meta, it.content, suite);
     const r = await fetch(`/api/blobs/${b.id}`, { method: "PUT", body: box, headers: { "Content-Type": "application/octet-stream", "If-Match": String(version) } });
     const j = await r.json().catch(() => ({}));
@@ -736,10 +738,9 @@ const dirty = () => !!state.dbEdit && state.dbEdit.db.mark() !== state.dbEdit.sa
 async function newDatabase(team = null) {
   if (!state.priv) throw new Error("Unlock first to create a database");
   const input = h("input", { value: "Untitled database", maxlength: 120 });
-  const pq = team ? { el: null, suite: () => TEAM_SUITE } : pqChoice();
   const title = await modal({
     title: "New database",
-    body: [h("p", { class: "muted" }, "An empty SQLite database, sealed into your vault. You edit it here, in memory; Save re-seals it."), input, pq.el],
+    body: [h("p", { class: "muted" }, "An empty SQLite database, sealed into your vault. You edit it here, in memory; Save re-seals it."), input],
     actions: [{ label: "Cancel", value: null }, { label: "Create", kind: "", run: async () => input.value.trim() || "Untitled database" }],
     onOpen: () => { input.focus(); input.select(); input.addEventListener("keydown", (e) => { if (e.key === "Enter") e.target.closest("dialog").querySelector("button:last-child").click(); }); },
     cancel: null,
@@ -748,7 +749,7 @@ async function newDatabase(team = null) {
   const db = await Database.open(null);
   const bytes = db.export();
   db.close();
-  const item = { kind: "db", title, bytes, suite: pq.suite() };
+  const item = { kind: "db", title, bytes };
   await upload([item], team);
   const b = await findItem(item.id, team);
   if (b) await openBlob(b);
@@ -863,7 +864,7 @@ async function saveDatabase(force = false) {
   const bytes = d.db.export();
   if (bytes.length > MAX_ITEM) throw new Error(`The database is ${fmtBytes(bytes.length)}: over the ${MAX_ITEM >> 20} MB per-item limit`);
   const mark = d.db.mark();
-  const suite = d.b.suite ?? suiteId(); // a new version keeps the item's suite
+  const suite = itemSuite(d.b); // a new version keeps the item's suite (a team's: its key's)
   const box = await C.seal(pubFor(d.b, suite), { name: d.name, type: SQLITE_TYPE, size: bytes.length, kind: "database", source: "browser", modified: Math.floor(Date.now() / 1000) }, bytes, suite);
   const r = await fetch(`/api/blobs/${d.b.id}`, { method: "PUT", body: box, headers: { "Content-Type": "application/octet-stream", "If-Match": force ? "*" : String(d.version) } });
   const j = await r.json().catch(() => ({}));
@@ -998,24 +999,21 @@ async function renderVault() {
   reshareStale(blobs); // not awaited: owners keep shares current in the background
 }
 
-// ---- post-quantum boxes: suite 3 (X-Wing), opt-in per item (docs/POST-QUANTUM.md) ----
-// The default stays suite 2 (P-256). "Enable post-quantum boxes" adds one
-// X-Wing key to the keyring, once; after that, every place an item is made
-// offers "Post-quantum (X-Wing)". Saves and renames keep an item's suite
-// (b.suite, read from the box), and the server checks that too.
+// ---- post-quantum boxes: suite 3 (X-Wing), the default (docs/POST-QUANTUM.md) ----
+// Every account gets one X-Wing key at its first passkey unlock (ensurePQ),
+// and every new item is sealed with it. The P-256 key stays: it is the
+// account's identity (what devices pin and the pairing handshake proves) and
+// it opens older items. Saves and renames keep an item's suite (b.suite, read
+// from the box), and the server checks that too. Team keys are X-Wing too
+// (TEAM_SUITE).
 
 const PQ = 3;
-const PQ_COST = "About 1.1 KB more per item. Its key sits in this page's memory while unlocked, since browsers have no ML-KEM yet.";
-const PQ_TIP = "Seal with X-Wing (ML-KEM-768 + X25519): a copy taken today stays shut even to a future quantum computer, unless it's a galactic one. " + PQ_COST;
-const pqPrefKey = () => `prfect.pqDefault.${state.me?.user}`;
 /** The account's active suite-3 key as the server lists it ({ kid, pub }), or undefined. */
 const pqListed = () => state.me?.account?.keys?.find((k) => k.suite === PQ && !k.retired);
 const pqEnabled = () => !!pqListed();
-// Once enabled, new items default to post-quantum unless the synced setting says otherwise (was localStorage).
-const pqDefault = () => pqEnabled() && state.settings?.pqDefault !== false; // before settings load: on
 /** The suite an item's label (and so the item) is sealed with, from its first byte. */
 const labelSuite = (b) => (b.label ? C.boxSuite(b64u.decode(b.label)) : suiteId());
-/** A cached ring without an active key the server lists (enabled on another device): unlock again. */
+/** A cached ring without an active key the server lists (made on another device): unlock again. */
 const pqMissing = (ring, account) =>
   !!account?.keys?.some((k) => k.suite === PQ && !k.retired && !C.ringKey(ring, b64u.decode(k.pub)));
 
@@ -1029,39 +1027,31 @@ function writePub(suite) {
   const k = C.activeKey(state.ring, PQ);
   if (k) return k.pub;
   const l = pqListed();
-  if (!l) throw new Error("Post-quantum boxes aren't enabled for this account");
+  if (!l) throw new Error("This account has no post-quantum key yet: unlock with your passkey to make it");
   return b64u.decode(l.pub);
 }
 
-/** The upload form's choice. */
-const uploadSuite = () => ($("#pq-upload")?.checked && pqEnabled() ? PQ : suiteId());
-
-/** Make the account's suite-3 key: once, while unlocked, never the default. */
-async function enablePQ() {
+/**
+ * Make the account's suite-3 key if it has none. adopt runs this at every
+ * passkey unlock, so new and existing accounts get one without asking;
+ * unlock: true (the card's button) asks for the passkey when the master key
+ * isn't in memory. The key never becomes the default: see seal.go.
+ */
+async function ensurePQ({ unlock = false } = {}) {
+  if (C.activeKey(state.ring, PQ) || pqListed()) return; // listed but not in this ring: restoreRing asks to unlock again
   if (!state.amk) {
+    if (!unlock) return;
     toast("Confirm with your passkey: the post-quantum key is wrapped under your master key.");
-    await unlockWithPasskey({ username: state.me.user }); // also reopens the keyring
+    return unlockWithPasskey({ username: state.me.user }); // adopt makes it
   }
-  if (C.activeKey(state.ring, PQ)) return;
   const k = await C.newAccountKey(state.amk, PQ);
   const { kid, fingerprint } = await send("POST", "/api/account/keys",
     { suite: PQ, pub: b64u.encode(k.pub), wrappedPriv: b64u.encode(k.wrappedPriv), makeDefault: false });
   state.ring = C.keyOrder([...state.ring, { kid, suite: PQ, pub: k.pub, priv: k.privateKey, retired: null }]);
   await C.cache.put(state.me.user, { priv: state.priv, pub: state.pub, ring: state.ring, macKey: state.macKey });
-  trace(`Post-quantum boxes enabled: made an X-Wing (ML-KEM-768 + X25519) key ${fingerprint}, wrapped under your master key. Your default stays P-256.`, "key");
-  toast("Post-quantum boxes enabled");
+  trace(`Made this account's post-quantum key ${fingerprint}: X-Wing (ML-KEM-768 + X25519), wrapped under your master key. New items are sealed with it.`, "key");
   await refresh();
-}
-
-/**
- * A "Post-quantum" switch for a form, on by default. Shown only once the
- * account has post-quantum boxes (the Post-quantum card enables them).
- */
-function pqChoice() {
-  if (!pqEnabled()) return { el: null, suite: () => suiteId() };
-  const input = h("input", { type: "checkbox", role: "switch", class: "pq-box", checked: pqDefault() });
-  const el = h("label", { class: "switch", title: PQ_TIP }, input, h("span", { class: "track" }), "Post-quantum", h("span", { class: "hint" }, "X-Wing"));
-  return { el, suite: () => (input.checked ? PQ : suiteId()) };
+  await resealSettings().catch((e) => trace(`Re-sealing your settings failed: ${e.message}`, "bad")); // synced settings move to it too
 }
 
 /** The small marker on suite-3 items in the list. */
@@ -1077,51 +1067,35 @@ async function renderPQ() {
   if (!el) return;
   const l = pqListed();
   if (!l) {
-    $("#pq-upload-switch").hidden = true;
-    $("#pq-upload").checked = false;
-    renderPQ.synced = false; // when it's enabled, the switch starts at the default
     el.replaceChildren(
-      h("p", { class: "sub" }, "Seal chosen items with X-Wing (ML-KEM-768 + X25519), so a copy taken today stays shut even to a future quantum computer."),
-      galactic(),
-      h("p", { class: "muted" }, PQ_COST),
-      h("button", { id: "btn-pq-enable", class: "small", onclick: (e) => guard(e.target, enablePQ) }, "Enable post-quantum boxes"));
+      h("p", { class: "sub" }, "This account has no post-quantum key yet, so new items can't be sealed: prfect no longer seals with P-256. Unlocking with your passkey makes the key, an X-Wing (ML-KEM-768 + X25519) key wrapped under your master key."),
+      whyPQ(),
+      h("button", { id: "btn-pq-enable", class: "small", onclick: (e) => guard(e.target, () => ensurePQ({ unlock: true })) }, "Make the post-quantum key"));
     return;
   }
   const fp = await C.fingerprint(b64u.decode(l.pub));
-  const pref = h("input", { type: "checkbox", role: "switch", id: "pq-default", checked: pqDefault() });
-  pref.disabled = !state.settings; // locked: the synced settings can't be read or sealed
-  pref.addEventListener("change", () => guard(null, async () => {
-    try { await saveSettings({ pqDefault: pref.checked }); } catch (e) { pref.checked = pqDefault(); throw e; }
-    $("#pq-upload").checked = pref.checked;
-  }));
   el.replaceChildren(
-    h("p", { class: "sub" }, h("span", { class: "pill pq" }, "on"), " New items are sealed post-quantum. Turn the ", h("em", {}, "Post-quantum"), " switch off on any item you'd rather keep small. Teams stay P-256 for now."),
-    galactic(),
-    h("div", { class: "switch-line" }, h("label", { class: "switch" }, pref, h("span", { class: "track" }), "Post-quantum by default"),
-      h("span", { class: "muted" }, "Off: new items start as P-256, and you switch post-quantum on per item. Synced to your other browsers.")),
-    h("p", { class: "muted mt6" }, "Post-quantum key ", h("code", { id: "pq-fp" }, fp), ". From a trusted device: ", h("code", {}, "prfect upload --pq"),
-      "; with a token add ", h("code", {}, `--pq-pin ${fp}`), "."));
-  // The upload switch appears with post-quantum boxes, set to the default.
-  $("#pq-upload-switch").hidden = false;
-  if (!renderPQ.synced && state.settings) { $("#pq-upload").checked = pqDefault(); renderPQ.synced = true; }
+    h("p", { class: "sub" }, h("span", { class: "pill pq" }, "on"), " Every new item is sealed post-quantum, with X-Wing (ML-KEM-768 + X25519). Items sealed with P-256 before stay as they are. Teams use X-Wing keys too."),
+    whyPQ(),
+    h("p", { class: "muted mt6" }, "Post-quantum key ", h("code", { id: "pq-fp" }, fp), ". ", h("code", {}, "prfect upload"),
+      " seals to it; with a token add ", h("code", {}, `--pq-pin ${fp}`), " the first time."));
 }
 
-/** The state of the art, Nov 2026. */
-const galactic = () => h("p", { class: "muted" }, "Late in 2026 Anthropic published a quantum attack on ML-KEM's lattices. Reviewers called its cost “galactic”, so your boxes are fine unless someone builds a galaxy-sized quantum computer. X-Wing keeps X25519 too, so a flaw in ML-KEM alone opens nothing on any computer that exists.");
+/** Why, as of December 2026. */
+const whyPQ = () => h("p", { class: "muted" }, "In December 2026 the NSA urged an immediate move to post-quantum cryptography and away from 256-bit elliptic curves such as P-256 and X25519, after disclosures that read as a classical attack rather than a quantum one. X-Wing keeps these items shut as long as ML-KEM-768 holds. Its key sits in this page's memory while unlocked, since browsers have no ML-KEM yet.");
 
-/** `prfect upload --pq` asks for the suite-3 key over the pairing channel (pq.go). */
+/** `prfect upload` asks for the suite-3 key over the pairing channel (pq.go). */
 async function pairPQKey(pair) {
   const k = C.activeKey(state.ring, PQ);
   if (!k) {
-    const reason = pqEnabled() ? "this tab's keys predate post-quantum boxes: lock and unlock it, then try again" : "post-quantum boxes aren't enabled in this vault";
+    const reason = pqEnabled() ? "this tab's keys predate the post-quantum key: lock and unlock it, then try again" : "this vault has no post-quantum key yet: unlock it with your passkey, then try again";
     trace(`“${pair.device.label}” asked for the post-quantum key: ${reason}`, "bad");
     return pair.send({ type: "deny", reason });
   }
   await pair.send({ type: "pqkey", suite: PQ, pub: b64u.encode(k.pub) });
-  trace(`Confirmed the post-quantum key ${await C.fingerprint(k.pub)} to “${pair.device.label}” for prfect upload --pq`, "key");
+  trace(`Confirmed the post-quantum key ${await C.fingerprint(k.pub)} to “${pair.device.label}” for prfect upload`, "key");
 }
 
-$("#pq-upload-switch").title = PQ_TIP;
 
 // ---- team vaults and shared items (teams.go, docs/SHARING.md) ----
 // A team has its own key pair. Its private half reaches each member as an
@@ -1137,7 +1111,11 @@ $("#pq-upload-switch").title = PQ_TIP;
 // changes through a rotation statement MAC'd with the old key's hand-off
 // secret, which the server never has.
 
-const TEAM_SUITE = 2; // team keys are P-256 for now
+// A team has one active key: X-Wing (suite 3) since teams went post-quantum,
+// P-256 (suite 2) for a team an admin's tab hasn't moved yet (loadTeams).
+const TEAM_SUITE = 3;
+/** The team's active key, as the server lists it. */
+const teamListed = (team) => team.keys.filter((k) => !k.retired).sort((a, b) => b.kid - a.kid)[0];
 const teamKeyCache = new Map(); // envelope -> opened team key (ring entry + hand-off secret)
 const shareCache = new Map();   // share envelope -> its secrets
 
@@ -1147,9 +1125,47 @@ const ringOf = (b) => (b?.team ? b.team.ring : state.ring);
 /** The key to seal a team's new items to: its active key, if the tab could verify it. */
 function teamWriteKey(team) {
   if (team.problem) throw new Error(`Not sealing to team “${team.name}”: ${team.problem}`);
-  const k = team.ring && C.activeKey(team.ring, TEAM_SUITE);
+  const listed = teamListed(team);
+  const k = team.ring && listed && team.ring.find((x) => x.kid === listed.kid);
   if (!k) throw new Error(`Unlock to add to team “${team.name}”`);
   return k;
+}
+
+/** The suite a new version of b is sealed with: its own, or its team key's (which may have moved to post-quantum). */
+const itemSuite = (b) => (b.team ? teamWriteKey(b.team).suite : b.suite ?? suiteId());
+
+/**
+ * Re-seal a team item, and its title (label, if given, else its current one),
+ * to the team's active key: for items sealed before the team moved to
+ * post-quantum. The server accepts that one change of suite for team items.
+ */
+async function moveTeamItem(b, label = null) {
+  const tk = teamWriteKey(b.team);
+  const resp = await fetch(`/api/blobs/${b.id}`);
+  if (!resp.ok) throw new Error(`#${b.id}: ${resp.status}`);
+  const version = Number(resp.headers.get("X-Prfect-Version") || 1);
+  const box = new Uint8Array(await resp.arrayBuffer());
+  if (!label && C.boxSuite(box) === tk.suite) return false; // already on the team's key
+  const opened = await C.openAny(b.team.ring, box);
+  label = label ?? await labelOf(b);
+  const headers = { "Content-Type": "application/octet-stream", "If-Match": String(version) };
+  if (label) headers["X-Prfect-Label"] = b64u.encode(await C.sealLabel(tk.pub, label, tk.suite));
+  const r = await fetch(`/api/blobs/${b.id}`, { method: "PUT", body: await C.seal(tk.pub, opened.meta, opened.content, tk.suite), headers });
+  if (r.status === 409) return false; // changed meanwhile: its next save seals it to the new key anyway
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `re-seal #${b.id}: ${r.status}`);
+  b.suite = tk.suite;
+  return true;
+}
+
+/** Move a post-quantum team's older items to its key, in the background. */
+async function moveTeamItems(team) {
+  const tk = teamWriteKey(team);
+  let n = 0;
+  for (const b of ((await get(`/api/teams/${team.id}/blobs`)) || []).map((x) => ({ ...x, team }))) {
+    if ((b.label && C.boxSuite(b64u.decode(b.label)) === tk.suite) || !state.priv) continue; // unlabeled: moveTeamItem looks at the box
+    try { if (await moveTeamItem(b)) n++; } catch (e) { trace(`Team “${team.name}” #${b.id} stays on its old key: ${e.message}`, "bad"); }
+  }
+  if (n) trace(`Re-sealed ${n} item${n === 1 ? "" : "s"} of team “${team.name}” to its post-quantum key`, "key");
 }
 
 /** The public key a new version or label of b is sealed to. */
@@ -1226,7 +1242,7 @@ async function pinnedKey(name, pubB64, { quiet = false } = {}) {
     title: pinned ? `${name}'s key changed` : `Check ${name}'s key`,
     body: [
       pinned
-        ? h("p", {}, "The server now says ", h("strong", {}, name), "'s account key is a different one. That's expected if they rotated their key (", h("em", {}, "Rotate now"), ", or the yearly rotation), and it's also what a server substituting its own key would look like.")
+        ? h("p", {}, "The server now says ", h("strong", {}, name), "'s account key is a different one. That's expected if they rotated their key (", h("em", {}, "Rotate now"), ", or the yearly rotation), or got their post-quantum key, which prfect now seals to. It's also what a server substituting its own key would look like.")
         : h("p", {}, "This is the first time you're sealing something to ", h("strong", {}, name), ". The server says this is their account key. Ask them to read theirs to you, by phone or in person: it's behind the QR button next to their name. Quicker next time: scan their QR code, and prfect checks it for you."),
       pinned && h("div", { class: "fp" }, h("div", { class: "muted" }, "Pinned before"), h("code", {}, spaced(pinned))),
       h("div", { class: "fp" }, h("div", { class: "muted" }, pinned ? "Now" : `${name}'s key`), h("code", {}, spaced(fp))),
@@ -1240,10 +1256,14 @@ async function pinnedKey(name, pubB64, { quiet = false } = {}) {
   return pub;
 }
 
+/** The key others seal envelopes to for you (the server's SealKey): your post-quantum key once you have one. */
+const ownSealKey = () => C.activeKey(state.ring, PQ) ?? defaultRingKey();
+
 /** Your own key, as a team member row lists it: it must be the one this tab holds. */
 function selfKey(m) {
-  if (!state.pub || b64u.encode(state.pub) !== m.publicKey) throw new Error("Your account key changed in another browser: reload this tab");
-  return state.pub;
+  const mine = state.ring && ownSealKey();
+  if (!mine || b64u.encode(mine.pub) !== m.publicKey) throw new Error("Your account key changed in another browser: reload this tab");
+  return mine.pub;
 }
 
 // ---- linked accounts: a link (or its QR code) that vouches for your key ----
@@ -1255,7 +1275,9 @@ function selfKey(m) {
 // the fingerprint check makes. After that, sharing with you or adding you to
 // a team asks them nothing.
 
-const linkURL = () => `${location.origin}/#link=${encodeURIComponent(state.me.user)}&fp=${state.me.fingerprint}`;
+/** What others pin for you: your post-quantum key's fingerprint, once you have one (sealKey in /api/me). */
+const myFp = () => state.me.sealKey?.fingerprint ?? state.me.fingerprint;
+const linkURL = () => `${location.origin}/#link=${encodeURIComponent(state.me.user)}&fp=${myFp()}`;
 
 /** A QR code as an SVG: dark modules on white, with the quiet zone scanners need. */
 function linkQR(text) {
@@ -1300,7 +1322,7 @@ async function linkDialog() {
       h("div", { class: "qr-wrap" }, linkQR(url)),
       h("p", { class: "muted center" }, "They scan this with their phone's camera, or open your link. prfect checks that the key the server gives them is the one in the link, and then they can share with you and add you to teams without another check."),
       h("ol", { class: "cmds" }, h("li", {}, h("span", { class: "step" }, "Your link"), h("code", { id: "my-link" }, url), iconButton("copy", "Copy your link", { "data-copy": "my-link" }))),
-      h("p", { class: "muted" }, "Reading it out instead? Your key is ", h("code", { id: "me-fp" }, spaced(state.me.fingerprint)), "."),
+      h("p", { class: "muted" }, "Reading it out instead? Your key is ", h("code", { id: "me-fp" }, spaced(myFp())), "."),
       h("h3", { class: "m-sub" }, "Linked accounts"),
       list,
     ],
@@ -1404,15 +1426,27 @@ async function loadTeams() {
   }
   state.teams = teams;
   for (const t of teams) {
-    if (t.needsRotation && t.role === "admin" && !t.problem && state.settings && !rotatingTeams.has(t.id)) {
+    if (!t.problem && teamListed(t)?.suite === TEAM_SUITE && t.keys.some((k) => k.suite !== TEAM_SUITE) && state.priv && !movedTeams.has(t.id)) {
+      movedTeams.add(t.id);
+      moveTeamItems(t).catch((e) => trace(`Team “${t.name}”: moving older items to its post-quantum key failed: ${e.message}`, "bad"));
+    }
+    // Moving to post-quantum is tried once per tab, and never asks: a member whose
+    // key isn't pinned (or changed) leaves it for a rotation the admin starts.
+    const upgrade = teamListed(t)?.suite !== TEAM_SUITE && !upgradeTried.has(t.id);
+    if ((t.needsRotation || upgrade) && t.role === "admin" && !t.problem && state.settings && !rotatingTeams.has(t.id)) {
       rotatingTeams.add(t.id);
-      rotateTeam(t).then(() => trace(`Someone left team “${t.name}”: rotated its key so they can't open what's added from now on`, "key"))
-        .catch((e) => trace(`Team “${t.name}” needs a new key (someone left): ${e.message}`, "bad"))
+      if (!t.needsRotation) upgradeTried.add(t.id);
+      rotateTeam(t, [], { quiet: !t.needsRotation }).then(() => trace(t.needsRotation ? `Someone left team “${t.name}”: rotated its key so they can't open what's added from now on`
+        : `Moved team “${t.name}” to a post-quantum (X-Wing) key, vouched for by its P-256 key`, "key"))
+        .catch((e) => trace(t.needsRotation ? `Team “${t.name}” needs a new key (someone left): ${e.message}`
+          : `Team “${t.name}” stays on its P-256 key for now: ${e.message}`, "bad"))
         .finally(() => { rotatingTeams.delete(t.id); loadTeams().then(renderTeams).then(renderVault).catch(() => {}); });
     }
   }
 }
 const rotatingTeams = new Set();
+const upgradeTried = new Set(); // teams this tab tried moving to post-quantum
+const movedTeams = new Set(); // teams whose older items this tab already moved to their post-quantum key
 
 /**
  * Check the team's current key against the one this account pinned for it:
@@ -1421,7 +1455,7 @@ const rotatingTeams = new Set();
  * The first time, pin what's there. Sets team.problem if it doesn't check out.
  */
 async function verifyTeamKey(team) {
-  const listed = team.keys.find((k) => k.suite === TEAM_SUITE && !k.retired);
+  const listed = teamListed(team);
   const cur = listed && team.ring.find((k) => k.kid === listed.kid);
   if (!cur) { team.problem = "this account has no envelope for the team's current key"; return; }
   team.fingerprint = await C.fingerprint(cur.pub);
@@ -1436,7 +1470,7 @@ async function verifyTeamKey(team) {
   }
   let prev = team.ring.find((k) => k.kid === pin.kid);
   if (!prev || (await C.fingerprint(prev.pub)) !== pin.fp) { team.problem = "the key you pinned for it is gone"; return; }
-  for (const k of team.keys.filter((x) => x.suite === TEAM_SUITE && x.kid > pin.kid).sort((a, b) => a.kid - b.kid)) {
+  for (const k of team.keys.filter((x) => x.kid > pin.kid && x.kid <= listed.kid).sort((a, b) => a.kid - b.kid)) {
     const next = team.ring.find((x) => x.kid === k.kid);
     const st = next && k.rotation && C.teamRotationStatement(team.uid, k.kid, prev.suite, prev.pub, next.suite, next.pub, k.rotation.at);
     if (!st || b64u.encode(await C.rotationMac(prev.handoff, st)) !== k.rotation.mac) {
@@ -1456,11 +1490,12 @@ async function createTeam() {
     fields: [["Name", h("input", { placeholder: "e.g. Infra", maxlength: 64 })]] })) || [];
   if (!name) return;
   const uid = b64u.encode(crypto.getRandomValues(new Uint8Array(16)));
-  const k = await C.newTeamKey();
+  const k = await C.newTeamKey(TEAM_SUITE);
+  const mine = ownSealKey();
   try {
-    const envelope = await C.sealEnvelope(state.pub, defaultRingKey().suite, C.TEAM_KEY, C.teamKeyBody(uid, 1, k));
+    const envelope = await C.sealEnvelope(mine.pub, mine.suite, C.TEAM_KEY, C.teamKeyBody(uid, 1, k));
     await send("POST", "/api/teams", { uid, name, suite: k.suite, pub: b64u.encode(k.pub), envelope: b64u.encode(envelope) });
-    trace(`Made team “${name}”: a new P-256 key ${await C.fingerprint(k.pub)}, its private half sealed to your account key`, "key");
+    trace(`Made team “${name}”: a new post-quantum (X-Wing) key ${await C.fingerprint(k.pub)}, its private half sealed to your account key`, "key");
   } finally { C.wipe(k.pkcs8, k.handoff); }
   await loadTeams();
   renderTeams();
@@ -1497,22 +1532,22 @@ async function addMember(team) {
  * so old items still open for those who stay. Whoever leaves keeps whatever
  * they could already open.
  */
-async function rotateTeam(team, remove = []) {
-  const cur = C.activeKey(team.ring, TEAM_SUITE);
+async function rotateTeam(team, remove = [], { quiet = false } = {}) {
+  const cur = teamWriteKey(team);
   if (!cur?.handoff) throw new Error("This tab doesn't hold the team's current key");
   const kid = Math.max(...team.keys.map((k) => k.kid)) + 1;
   const at = Math.floor(Date.now() / 1000);
-  const k = await C.newTeamKey();
+  const k = await C.newTeamKey(TEAM_SUITE); // a P-256 team moves to post-quantum here
   try {
     const mac = await C.rotationMac(cur.handoff, C.teamRotationStatement(team.uid, kid, cur.suite, cur.pub, k.suite, k.pub, at));
     const envelopes = {};
     for (const m of team.members) {
       if (remove.includes(m.id)) continue;
-      const pub = m.id === state.me.id ? selfKey(m) : await pinnedKey(m.name, m.publicKey);
-      if (!pub) throw new Error(`Not rotating: ${m.name}'s key wasn't confirmed`);
+      const pub = m.id === state.me.id ? selfKey(m) : await pinnedKey(m.name, m.publicKey, { quiet });
+      if (!pub) throw new Error(`Not rotating: ${m.name}'s key wasn't confirmed${quiet ? " (remove and re-add them, or share with them once, to confirm it)" : ""}`);
       envelopes[m.id] = b64u.encode(await C.sealEnvelope(pub, m.suite, C.TEAM_KEY, C.teamKeyBody(team.uid, kid, k)));
     }
-    await send("POST", `/api/teams/${team.id}/rotate`, { kid, suite: k.suite, pub: b64u.encode(k.pub), at, mac: b64u.encode(mac), envelopes, remove, oldPub: b64u.encode(cur.pub) });
+    await send("POST", `/api/teams/${team.id}/rotate`, { kid, suite: k.suite, pub: b64u.encode(k.pub), at, mac: b64u.encode(mac), envelopes, remove, oldPub: b64u.encode(cur.pub), oldSuite: cur.suite });
     trace(`New key ${kid} for “${team.name}” (${await C.fingerprint(k.pub)}), sealed to ${Object.keys(envelopes).length} member${Object.keys(envelopes).length === 1 ? "" : "s"} and vouched for by key ${cur.kid}`, "key");
   } finally { C.wipe(k.pkcs8, k.handoff); }
 }
@@ -1970,14 +2005,23 @@ async function accept(x) {
     toast(`Ignored an unverified device connection: ${problem}`, true);
     return;
   }
-  // Answer with the key the device pinned: a retired one if it hasn't followed a rotation yet.
+  // Answer with the keys the device pinned: retired ones if it hasn't followed a rotation yet.
   const pinned = x.pinned && C.ringKey(state.ring, x.pinned);
-  const pair = new P.Pairing(x, pinned ? { priv: pinned.priv, pub: pinned.pub } : { priv: state.priv, pub: state.pub });
+  const pq = x.pinnedPQ && C.ringKey(state.ring, x.pinnedPQ);
+  const account = pinned ? { priv: pinned.priv, pub: pinned.pub } : { priv: state.priv, pub: state.pub };
+  if (pq?.suite !== PQ) {
+    // The handshake needs the post-quantum key the device pinned at enrollment (pair.go).
+    const reason = "this vault doesn't hold the post-quantum key that device pinned: unlock with your passkey, or run prfect login --force there";
+    trace(`“${x.device.label}” tried to connect: ${reason}`, "bad");
+    await new P.Pairing(x, account).decline(reason).catch(() => {});
+    return;
+  }
+  const pair = new P.Pairing(x, { ...account, pqPriv: pq.priv, pqPub: pq.pub });
   pair.reqs = [];
   try { await pair.connect(); }
   catch (e) { if (e.status === 409) return; throw e; } // another tab got it
   state.pairs.set(pair.id, pair);
-  trace(`“${x.device.label}” connected: its signature checked out, and only your account key could answer it`, "key");
+  trace(`“${x.device.label}” connected: its signature checked out, and only your account keys (P-256 and post-quantum) could answer it`, "key");
   renderDevices();
   try {
     for await (const m of pair.messages()) {
@@ -2178,43 +2222,67 @@ async function maybeAutoRotate() {
     if (choice === "later") return trace("Key rotation put off until your next passkey unlock");
     if (!state.amk) return;
     await rotateAccountKey();
-    toast("New account key in place. Old items still open; your devices follow it.");
+    toast("New account keys in place. Old items still open; your devices follow them.");
   } catch (e) { trace(`Automatic key rotation didn't happen (it will ask again next unlock): ${e.message}`, "bad"); }
 }
 
 /**
- * Make a new key pair for the default suite and make it the default. The old
- * key stays in the ring, retired, so every old box still opens. Each trusted
- * device and token gets a statement "old → new" MAC'd under its hand-off key,
- * so it follows without a re-login, and the server can't fake one.
+ * Rotate every active account key: the default (the P-256 identity) and the
+ * post-quantum key new items are sealed with. Each gets a new key pair in its
+ * own suite; the old ones stay in the ring, retired, so every old box still
+ * opens. Each trusted device and token gets a statement "old → new" per key,
+ * MAC'd under its hand-off key, so it follows without a re-login, and the
+ * server can't fake one.
  */
 async function rotateAccountKey() {
   state.rotating = true;
   try {
-    if (!state.amk) await unlockWithPasskey({ username: state.me.user }); // the new private key is wrapped under the master key
-    const old = defaultRingKey();
-    const k = await C.newAccountKey(state.amk, old.suite);
-    const at = Math.floor(Date.now() / 1000);
-    const macs = {};
-    // Vouch for "old → new" only if the old public key really is this private key's.
-    if (state.macKey && (old.suite !== 2 || await C.keyMatches(old.priv, old.pub))) {
-      const st = C.rotationStatement(old.suite, old.pub, k.suite, k.pub, at);
-      const followers = [...(state.me.devices || []).map((d) => `device:${d.id}`), ...(state.me.tokens || []).map((t) => `token:${t.id}`)];
-      for (const f of followers) macs[f] = b64u.encode(await C.rotationMac(await C.followKey(state.macKey, f), st));
+    if (!state.amk) await unlockWithPasskey({ username: state.me.user }); // the new private keys are wrapped under the master key
+    const def = defaultRingKey();
+    const pq = C.activeKey(state.ring, PQ);
+    let ring = state.ring;
+    const done = [];
+    // The post-quantum key first: it's what new items are sealed with.
+    try {
+      for (const old of [pq, def].filter(Boolean)) {
+        const r = await rotateOne(old, old === def);
+        ring = C.keyOrder([{ kid: r.kid, suite: old.suite, pub: r.pub, priv: r.priv, retired: null },
+          ...ring.map((x) => (x.kid === old.kid ? { ...x, retired: r.at } : x))]);
+        done.push({ ...r, old, isDefault: old === def });
+        await adoptRing(ring, done.find((d) => d.isDefault)?.pub ?? state.pub);
+      }
+    } finally {
+      // Even if a later key failed, the ones already rotated are live: show them, and move the settings along.
+      for (const d of done) {
+        trace(`Rotated the ${d.old.suite === PQ ? "post-quantum" : "P-256"} account key: kid ${d.kid} (${d.fingerprint}) is active now. Kid ${d.old.kid} is retired and still opens older items. ` +
+          `${d.followers} device${d.followers === 1 ? "" : "s"}/tokens got a hand-off statement only this vault could make`, "key");
+      }
+      if (done.length) {
+        await refresh();
+        await resealSettings().catch((e) => trace(`Re-sealing your settings failed: ${e.message}`, "bad"));
+      }
     }
-    const r = await send("POST", "/api/account/keys", {
-      suite: k.suite, pub: b64u.encode(k.pub), wrappedPriv: b64u.encode(k.wrappedPriv), makeDefault: true,
-      rotation: { oldPub: b64u.encode(old.pub), at, macs },
-    });
-    const ring = C.keyOrder([{ kid: r.kid, suite: k.suite, pub: k.pub, priv: k.privateKey, retired: null },
-      ...state.ring.map((x) => (x.kid === old.kid ? { ...x, retired: at } : x))]);
-    await adoptRing(ring, k.pub);
-    trace(`Rotated the account key: kid ${r.kid} (${r.fingerprint}) is the default now. Kid ${old.kid} is retired and still opens older items. ` +
-      `${Object.keys(macs).length} device${Object.keys(macs).length === 1 ? "" : "s"}/tokens got a hand-off statement only this vault could make`, "key");
-    await refresh();
-    await resealSettings();
-    return r;
+    return done;
   } finally { state.rotating = false; }
+}
+
+/** One key: a new pair in old's suite, with a hand-off statement per follower, posted in one request. */
+async function rotateOne(old, makeDefault) {
+  const k = await C.newAccountKey(state.amk, old.suite);
+  const at = Math.floor(Date.now() / 1000);
+  const macs = {};
+  // Vouch for "old → new" only if the old public key really is this private
+  // key's (an X-Wing seed was checked against its public key when the ring opened).
+  if (state.macKey && (old.suite !== 2 || await C.keyMatches(old.priv, old.pub))) {
+    const st = C.rotationStatement(old.suite, old.pub, k.suite, k.pub, at);
+    const followers = [...(state.me.devices || []).map((d) => `device:${d.id}`), ...(state.me.tokens || []).map((t) => `token:${t.id}`)];
+    for (const f of followers) macs[f] = b64u.encode(await C.rotationMac(await C.followKey(state.macKey, f), st));
+  }
+  const r = await send("POST", "/api/account/keys", {
+    suite: k.suite, pub: b64u.encode(k.pub), wrappedPriv: b64u.encode(k.wrappedPriv), makeDefault,
+    rotation: { oldPub: b64u.encode(old.pub), at, macs },
+  });
+  return { kid: r.kid, fingerprint: r.fingerprint, pub: k.pub, priv: k.privateKey, at, followers: Object.keys(macs).length };
 }
 
 /** Swap in a changed ring (rotation, a deleted key) and re-cache it. */
@@ -2227,19 +2295,19 @@ async function adoptRing(ring, pub) {
 async function confirmRotate() {
   const n = (state.me.devices?.length || 0) + (state.me.tokens?.length || 0);
   const ok = await modal({
-    tone: "warn", title: "Rotate your account key?",
+    tone: "warn", title: "Rotate your account keys?",
     body: [
-      h("p", {}, "prfect makes a new key pair, and everything new is sealed to it. Your old key is kept, retired, so ",
+      h("p", {}, "prfect makes new key pairs, post-quantum and P-256, and everything new is sealed to them. Your old keys are kept, retired, so ",
         h("strong", {}, "every item you already have still opens"), "."),
-      h("p", {}, n ? `Your ${n} trusted device${n === 1 ? "" : "s"} and upload token${n === 1 ? "" : "s"} get a signed hand-off, so they follow the new key without logging in again. ` +
-        "A device that never connected to a tab since it was added confirms the new key once, through an unlocked tab." : "No devices or tokens need telling."),
-      h("p", {}, "Afterwards you can re-seal older items to the new key. Rotating limits what a key that leaked ", h("em", {}, "later"),
+      h("p", {}, n ? `Your ${n} trusted device${n === 1 ? "" : "s"} and upload token${n === 1 ? "" : "s"} get a signed hand-off, so they follow the new keys without logging in again. ` +
+        "A device that never connected to a tab since it was added confirms the new keys once, through an unlocked tab." : "No devices or tokens need telling."),
+      h("p", {}, "Afterwards you can re-seal older items to the new keys. Rotating limits what a key that leaked ", h("em", {}, "later"),
         " could open; it can't take back copies someone already took."),
       h("p", { class: "muted" }, "Needs your passkey, if this tab hasn't asked for it since it loaded."),
     ],
     actions: [{ label: "Cancel", value: false }, { label: "Rotate now", value: true, kind: "" }],
   });
-  if (ok) { await rotateAccountKey(); toast("New account key in place. Old items still open."); }
+  if (ok) { await rotateAccountKey(); toast("New account keys in place. Old items still open."); }
 }
 
 // Re-sealing: open an item with the retired key that sealed it, seal it to
@@ -2421,10 +2489,10 @@ async function enrollPin(id, secret) {
 }
 
 // ---- synced settings: one sealed box per account (settings.go) ----
-// Sealed to the default key like any item, opened with the ring, so the
+// Sealed like any new item (post-quantum), opened with the ring, so the
 // server learns only that settings exist and their size.
 
-const SETTINGS_DEFAULTS = { v: 1, pqDefault: true, autoRotate: true }; // pqDefault matters only once post-quantum boxes are enabled
+const SETTINGS_DEFAULTS = { v: 1, autoRotate: true };
 const SETTINGS_NAME = "prfect-settings";
 
 async function loadSettings() {
@@ -2444,20 +2512,13 @@ async function loadSettings() {
   state.settingsSaved = saved; // only what was set: defaults aren't written, so they can change later
   state.settings = { ...SETTINGS_DEFAULTS, ...saved };
   state.settingsVersion = r.version;
-  // Once: "default new items to post-quantum" used to live in this browser's localStorage.
-  const legacy = localStorage.getItem(pqPrefKey());
-  if (legacy !== null) {
-    if (saved.pqDefault === undefined) await saveSettings({ pqDefault: legacy === "1" });
-    localStorage.removeItem(pqPrefKey());
-    trace("Moved “default new items to post-quantum” from this browser into your synced settings");
-  }
 }
 
-/** Merge patch into the settings and save them, sealed to the current default key. */
+/** Merge patch into the settings and save them, sealed like a new item. */
 async function saveSettings(patch, retry = true) {
   const next = { ...state.settingsSaved, ...patch, v: 1 };
   const body = new TextEncoder().encode(JSON.stringify(next));
-  const box = await C.seal(accountPub(), { name: SETTINGS_NAME, type: "application/json", size: body.length }, body, suiteId());
+  const box = await C.seal(writePub(PQ), { name: SETTINGS_NAME, type: "application/json", size: body.length }, body, PQ);
   const r = await fetch("/api/settings", { method: "PUT", body: box,
     headers: { "Content-Type": "application/octet-stream", "If-Match": String(state.settingsVersion || 0) } });
   if (r.status === 409 && retry) { await loadSettings(); return saveSettings(patch, false); } // another tab saved: apply ours on top
@@ -2465,15 +2526,16 @@ async function saveSettings(patch, retry = true) {
   state.settingsVersion = (await r.json()).version;
   state.settingsSaved = next;
   state.settings = { ...SETTINGS_DEFAULTS, ...next };
-  state.settingsKey = defaultRingKey();
+  state.settingsKey = C.activeKey(state.ring, PQ);
 }
 
-/** After a rotation, or before a retired key goes: re-seal the settings to the active key. */
+/** After a rotation, a retired key, or a new post-quantum key: re-seal the settings to the key new items use. */
 async function resealSettings() {
   const k = state.settingsKey; // the ring key that opened them (null: none saved yet)
-  if (state.settings && k && state.pub && !C.ringKey([k], state.pub)) {
+  const want = state.ring && C.activeKey(state.ring, PQ);
+  if (state.settings && k && want && !C.ringKey([k], want.pub)) {
     await saveSettings({});
-    trace("Re-sealed your synced settings to the new account key");
+    trace("Re-sealed your synced settings to the post-quantum account key");
   }
 }
 
@@ -2762,7 +2824,9 @@ $("#form-token").addEventListener("submit", (e) => { e.preventDefault(); guard(e
   const { token, id } = await send("POST", "/api/tokens", { label: $("#token-label").value || "ingest", days: Number($("#token-days").value) });
   const full = await tokenWithHandoff(token, id); // rotation, below
   $("#token-out").hidden = false;
-  $("#token-cmd").textContent = `prfect upload${serverFlag()} --token ${full} --pin ${state.me.fingerprint} ~/some/file.txt`;
+  const pq = pqListed();
+  const pqPin = pq ? ` --pq-pin ${await C.fingerprint(b64u.decode(pq.pub))}` : "";
+  $("#token-cmd").textContent = `prfect upload${serverFlag()} --token ${full} --pin ${state.me.fingerprint}${pqPin} ~/some/file.txt`;
   trace(`Token created: it can fetch the public key and upload sealed boxes, nothing else${full !== token ? ". The part after the dot is its rotation hand-off key, which never leaves the machine running it" : ""}`);
   refresh();
 }); });

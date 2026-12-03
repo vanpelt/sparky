@@ -14,6 +14,8 @@ const BIN = process.argv[2];
 if (!BIN) { console.error("usage: node e2e.mjs path/to/prfect-binary"); process.exit(2); }
 const CHROME = process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const tmp = mkdtempSync(join(tmpdir(), "prfect-e2e-"));
+// Where the CLI keeps devices.json and pins.json under the test's HOME (os.UserConfigDir).
+const cliConfig = (...f) => join(tmp, "home", ...(process.platform === "darwin" ? ["Library", "Application Support"] : [".config"]), "prfect", ...f);
 const procs = [
   spawn(BIN, ["serve", "-addr", `:${PORT}`, "-db", join(tmp, "e2e.db")], { stdio: "ignore" }),
   spawn(CHROME, ["--headless=new", `--remote-debugging-port=${CDP}`, `--user-data-dir=${join(tmp, "chrome")}`, "--no-first-run", "about:blank"], { stdio: "ignore" }),
@@ -103,11 +105,14 @@ await waitFor(`document.querySelectorAll('#blobs li button.linkish').length===1`
 await js(`document.querySelector('#token-label').value='studio-mac'; document.querySelector('#form-token button').click()`);
 await waitFor(`!document.querySelector('#token-out').hidden`, "token");
 const cmd = await js(`document.querySelector('#token-cmd').textContent`);
-const token = cmd.match(/--token (\S+)/)[1], pin = cmd.match(/--pin (\S+)/)[1];
+const token = cmd.match(/--token (\S+)/)[1], pin = cmd.match(/--pin (\S+)/)[1], pqPin = cmd.match(/--pq-pin (\S+)/)?.[1];
+ok(!!pqPin, "a new account gets a post-quantum key at once, and the token's command line pins it with --pq-pin");
 await waitFor(`document.querySelector('#tokens').textContent.includes('studio-mac')`, "token listed");
 ok(/expires \S+/.test(await js(`document.querySelector('#tokens').textContent`)) && token.includes("."), "a new token expires in a year by default, and carries its rotation hand-off key after a dot");
-const out = execFileSync(BIN, ["upload", "-server", ORIGIN, "-token", token, "-pin", pin, /* single-dash flags still work */ new URL(import.meta.url).pathname], { encoding: "utf8", env: { ...process.env, HOME: join(tmp, "home") } });
-ok(out.includes("sealed e2e.mjs"), "ingest CLI sealed a file: " + out.trim().split("\n").pop());
+const noPQPin = spawnSync(BIN, ["upload", "--server", ORIGIN, "--token", token, "--pin", pin, "/etc/hosts"], { encoding: "utf8", env: { ...process.env, HOME: join(tmp, "home") } });
+ok(noPQPin.status !== 0 && noPQPin.stderr.includes("--pq-pin"), "a token's first upload won't trust the server's post-quantum key without --pq-pin");
+const out = execFileSync(BIN, ["upload", "-server", ORIGIN, "-token", token, "-pin", pin, "-pq-pin", pqPin, /* single-dash flags still work */ new URL(import.meta.url).pathname], { encoding: "utf8", env: { ...process.env, HOME: join(tmp, "home") } });
+ok(out.includes("sealed e2e.mjs") && out.includes("post-quantum)"), "ingest CLI sealed a file post-quantum: " + out.trim().split("\n").pop());
 const bad = (() => { try { execFileSync(BIN, ["upload", "--server", ORIGIN, "--token", token, "--pin", "deadbeef", "/etc/hosts"], { stdio: "pipe" }); return false; } catch (e) { return String(e.stderr).includes("REFUSING"); } })();
 ok(bad, "ingest refuses a mismatched key pin");
 ok(await js(`!document.querySelector('#server-details').open`), "server view starts collapsed");
@@ -458,7 +463,7 @@ console.log("3d. databases: SQLite in the tab, saved as sealed versions");
   ok(file.subarray(0, 15).toString() === "SQLite format 3" && file.includes("Linus") && !file.includes("DELETE"), "prfect download writes Contacts.sqlite (v4, with Linus)");
 }
 
-console.log("3e. post-quantum boxes (suite 3, X-Wing): opt-in per item");
+console.log("3e. post-quantum boxes (suite 3, X-Wing): the default");
 {
   const env = { ...process.env, HOME: join(tmp, "home"), PRFECT_KEYSTORE: "file" };
   const runCLI = (args) => { const r = spawnSync(BIN, args, { encoding: "utf8", env }); return { code: r.status, out: r.stdout + r.stderr }; }; // stdout + stderr (notes)
@@ -470,24 +475,41 @@ console.log("3e. post-quantum boxes (suite 3, X-Wing): opt-in per item");
   const pqf = join(tmp, "will.txt");
   writeFileSync(pqf, "my post-quantum will");
 
-  const early = runCLI(["upload", "--server", ORIGIN, "--pq", pqf]);
-  ok(early.code !== 0 && early.out.includes("enable post-quantum boxes in your vault first"), "upload --pq refuses before the account has a suite-3 key");
-
-  ok(await js(`!!document.querySelector('#btn-pq-enable') && document.querySelector('#pq-upload-switch').hidden`), "account settings offer “Enable post-quantum boxes”, and no post-quantum switches show until then");
-  await js(`document.querySelector('#btn-pq-enable').click()`);
-  await waitFor(`!!document.querySelector('#pq-fp')`, "post-quantum enabled", 15000);
+  await waitFor(`!!document.querySelector('#pq-fp')`, "post-quantum card", 15000);
   const pqFp = await js(`document.querySelector('#pq-fp').textContent`);
   const me = await js(`fetch('/api/me').then(r => r.json())`);
-  ok(me.account.suite === 2 && me.account.keys.some((k) => k.suite === 3 && !k.retired), `enabling adds a suite-3 key (${pqFp}) and the default stays suite 2`);
+  ok(me.account.suite === 2 && me.account.keys.some((k) => k.suite === 3 && !k.retired) && pqFp === pqPin,
+    `the account made its suite-3 key (${pqFp}) at setup, with no button to press; P-256 stays its identity key`);
+  ok(await js(`!document.querySelector('#btn-pq-enable') && !document.querySelector('#pq-upload-switch')`), "there is nothing to enable and no per-item switch");
+  const noteId = await idOf("note.txt");
+  ok((await firstByte(noteId)) === 3 && (await firstByte(noteId, "label")) === 3 && (await firstByte(await idOf("e2e.mjs"))) === 3,
+    "the first browser upload and the token upload were both sealed suite 3");
 
-  // Upload one file post-quantum from the browser, one classic.
-  await js(`document.querySelector('#pq-upload').checked = true`);
+  // An item sealed with P-256 before post-quantum became the default, as older vaults hold. Rotation (5b) re-seals it.
+  const legacy = await js(`(async () => {
+    const C = await import('/crypto.js');
+    const me = await (await fetch('/api/me')).json();
+    const pub = C.b64u.decode(me.account.publicKey);
+    const body = new TextEncoder().encode('an older P-256 note');
+    const box = await C.seal(pub, { name: 'classic-p256.txt', type: 'text/plain', size: body.length }, body, 2);
+    const label = await C.sealLabel(pub, { title: 'classic-p256.txt', kind: 'file' }, 2);
+    const r = await fetch('/api/blobs', { method: 'POST', body: box, headers: { 'Content-Type': 'application/octet-stream', 'X-Prfect-Label': C.b64u.encode(label) } });
+    return r.status;
+  })()`);
+  await js(`location.reload()`);
+  await waitFor(`!!${rowOf("classic-p256.txt")}`, "older P-256 item listed", 10000);
+  ok(legacy === 200 && !(await js(`!!${rowOf("classic-p256.txt")}.querySelector('.pill.pq')`)) && await js(`!!${rowOf("note.txt")}.querySelector('.pill.pq')`),
+    "an older P-256 item still opens and isn't marked PQ; new ones are");
+  await openItem("classic-p256.txt");
+  await waitFor(`document.querySelector('#preview pre')?.textContent === 'an older P-256 note'`, "decrypt the older item");
+  ok((await js(`document.querySelector('#preview .pv-head').textContent`)).includes("P-256"), "its details name P-256");
+
+  // A browser upload, with nothing to choose.
   await js(`(async()=>{const dt=new DataTransfer(); dt.items.add(new File(['a post-quantum note'],'pq-note.txt',{type:'text/plain'}));
     document.querySelector('#drop').dispatchEvent(new DragEvent('drop',{dataTransfer:dt,bubbles:true}));})()`);
   await waitFor(`!!${rowOf("pq-note.txt")}`, "PQ upload listed");
-  await js(`document.querySelector('#pq-upload').checked = false`);
   const pqId = await idOf("pq-note.txt");
-  ok(await js(`!!${rowOf("pq-note.txt")}.querySelector('.pill.pq') && !${rowOf("note.txt")}.querySelector('.pill.pq')`), "the vault list marks the suite-3 item “PQ”, and only it");
+  ok(await js(`!!${rowOf("pq-note.txt")}.querySelector('.pill.pq')`), "the vault list marks the suite-3 item “PQ”");
   ok((await firstByte(pqId)) === 3 && (await firstByte(pqId, "label")) === 3, "its box and its label are both suite 3 on the server");
   await shot("pq-vault", "#blobs");
 
@@ -501,10 +523,10 @@ console.log("3e. post-quantum boxes (suite 3, X-Wing): opt-in per item");
   await waitFor(`document.querySelector('#preview pre')?.textContent === 'a post-quantum note'`, "decrypt PQ note from the cache");
   ok(true, "the cached X-Wing key opens it after a reload");
 
-  // A post-quantum database stays suite 3 when saved.
+  // A new database is post-quantum, and stays suite 3 when saved.
   await js(`document.querySelector('#btn-newdb').click()`);
-  await waitFor(`document.querySelector('#modal').open && !!document.querySelector('#modal input.pq-box')`, "new database modal with a PQ choice");
-  ok(await js(`document.querySelector('#modal input.pq-box').checked`), "once enabled, the post-quantum switch defaults to on");
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('New database')`, "new database modal");
+  ok(await js(`!document.querySelector('#modal input.pq-box')`), "the new database form has no post-quantum switch");
   await js(`document.querySelector('#modal input').value = 'PQ ledger'`);
   await js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent === 'Create').click()`);
   await waitFor(`!!document.querySelector('#preview .dbwrap')`, "PQ database editor", 15000);
@@ -515,7 +537,7 @@ console.log("3e. post-quantum boxes (suite 3, X-Wing): opt-in per item");
   const dbId = await idOf("PQ ledger");
   ok((await firstByte(dbId)) === 3 && (await firstByte(dbId, "label")) === 3 && (await js(`document.querySelector('#preview .pv-head').textContent`)).includes("post-quantum"),
     "saving a post-quantum database keeps it suite 3 (v2)");
-  const downgrade = await js(`(async () => { const r = await fetch('/api/blobs/${pqId}', { method: 'PUT', body: await (await fetch('/api/blobs/1')).arrayBuffer(), headers: { 'If-Match': '*' } }); return r.status; })()`);
+  const downgrade = await js(`(async () => { const r = await fetch('/api/blobs/${pqId}', { method: 'PUT', body: await (await fetch('/api/blobs/${await idOf("classic-p256.txt")}')).arrayBuffer(), headers: { 'If-Match': '*' } }); return r.status; })()`);
   ok(downgrade === 400, "the server refuses to replace a suite-3 item with a suite-2 box");
 
   // The trusted device downloads the PQ file through the tab.
@@ -531,26 +553,23 @@ console.log("3e. post-quantum boxes (suite 3, X-Wing): opt-in per item");
   ok((await dlDone) === 0 && readFileSync(join(dest, "pq-note.txt"), "utf8") === "a post-quantum note" && readFileSync(join(dest, "PQ ledger.sqlite")).includes("quantum-safe"),
     "prfect download opens suite-3 items with the X-Wing secret from the tab");
 
-  // CLI ingest with --pq: the trusted device confirms the key with the tab once.
-  const u1 = runCLI(["upload", "--server", ORIGIN, "--pq", pqf]);
-  ok(u1.code === 0 && u1.out.includes("pinned the post-quantum key " + pqFp) && u1.out.includes("post-quantum)"), "upload --pq confirms the suite-3 key with the tab over the pairing channel, pins it, and seals with it");
-  const u2 = runCLI(["upload", "--server", ORIGIN, "--pq", "--title", "will (again)", pqf]);
-  ok(u2.code === 0 && !u2.out.includes("Asking your vault tab"), "a second upload --pq uses the pinned key without asking");
-  const tok1 = runCLI(["upload", "--server", ORIGIN, "--token", token, "--pq", pqf]);
-  ok(tok1.code !== 0 && tok1.out.includes("--pq-pin"), "token upload --pq won't trust the server's key without --pq-pin");
-  const tok2 = runCLI(["upload", "--server", ORIGIN, "--token", token, "--pq", "--pq-pin", pqFp, "--title", "will (token)", pqf]);
-  ok(tok2.code === 0 && tok2.out.includes("post-quantum)"), "token upload --pq --pq-pin <fingerprint> seals post-quantum");
+  // CLI ingest: the trusted device pinned the suite-3 key when it enrolled (3b), so it never asks.
+  const devPQ = Object.values(JSON.parse(readFileSync(cliConfig("devices.json"), "utf8")))[0].pqPub;
+  const u1 = runCLI(["upload", "--server", ORIGIN, pqf]);
+  ok(!!devPQ && u1.code === 0 && u1.out.includes("post-quantum)") && !u1.out.includes("Asking your vault tab"), "upload seals to the suite-3 key the device pinned at enrollment, without asking the tab");
+  const tok2 = runCLI(["upload", "--server", ORIGIN, "--token", token, "--title", "will (token)", pqf]);
+  ok(tok2.code === 0 && tok2.out.includes("post-quantum)"), "a token seals post-quantum with the key it pinned from --pq-pin in step 2");
   await js(`location.reload()`);
   await waitFor(`!!${rowOf("will (token)")}`, "CLI PQ uploads listed", 10000);
-  ok(await js(`["will.txt", "will (again)", "will (token)"].every(t => !![...document.querySelectorAll('#blobs li')].find(l => l.querySelector('button.linkish')?.textContent === t)?.querySelector('.pill.pq'))`),
-    "CLI --pq items are marked PQ in the vault");
+  ok(await js(`["will.txt", "will (token)"].every(t => !![...document.querySelectorAll('#blobs li')].find(l => l.querySelector('button.linkish')?.textContent === t)?.querySelector('.pill.pq'))`),
+    "CLI uploads are marked PQ in the vault");
   await openItem("will (token)");
   await waitFor(`document.querySelector('#preview pre')?.textContent === 'my post-quantum will'`, "decrypt CLI PQ upload");
   ok(true, "the tab opens what the CLI sealed post-quantum");
 
   // Back to the items the later steps expect.
   await js(`[...document.querySelectorAll('#preview .pv-head button')].find(b => b.textContent === 'Close')?.click()`);
-  for (const t of ["pq-note.txt", "PQ ledger", "will.txt", "will (again)", "will (token)"]) {
+  for (const t of ["pq-note.txt", "PQ ledger", "will.txt", "will (token)"]) {
     const del = `${rowOf(t)}.querySelector('button.del')`;
     await js(`${del}.click()`); await js(`${del}.click()`);
     await waitFor(`!${rowOf(t)}`, `delete ${t}`);
@@ -672,6 +691,7 @@ console.log("9. rotation: PRF salt, account key, re-sealing, and devices and tok
 
   // Rotate the account key.
   const fp0 = (await me()).fingerprint;
+  const pinsBefore = JSON.parse(readFileSync(cliConfig("pins.json"), "utf8"));
   await waitFor(`document.querySelector('#btn-rotate-key') && !document.querySelector('#btn-rotate-key').disabled`, "Rotate now button");
   await js(`document.querySelector('#btn-rotate-key').click()`);
   await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('every item you already have still opens')`, "rotate confirmation");
@@ -681,16 +701,22 @@ console.log("9. rotation: PRF salt, account key, re-sealing, and devices and tok
   const m1 = await me();
   ok(m1.account.keys.length >= 2 && m1.account.keys.filter((k) => k.retired).length >= 1 && m1.rotations.at(-1).followers >= 2,
     `rotated: ${fp0} retired, ${m1.fingerprint} is the default, with a hand-off for ${m1.rotations.at(-1).followers} devices/tokens`);
-  await openItem("note.txt");
-  await waitFor(`document.querySelector('#preview pre')?.textContent.includes('secret browser note')`, "old item after rotation");
+  const pq1 = m1.account.keys.find((k) => k.suite === 3 && !k.retired);
+  ok(m1.account.keys.some((k) => k.suite === 3 && k.retired) && m1.rotations.some((r) => r.newSuite === 3 && r.followers >= 2),
+    "the post-quantum key rotated too, with its own hand-off statements");
+  await openItem("classic-p256.txt");
+  await waitFor(`document.querySelector('#preview pre')?.textContent === 'an older P-256 note'`, "old item after rotation");
   ok(true, "an item sealed to the old key still opens");
   await shot("account-key", "#account-key");
 
   // The upload token follows, verifying the statement with its hand-off key (and the old --pin still works).
   const up = execFileSync(BIN, ["upload", "--server", ORIGIN, "--token", token, "--pin", pin, "/etc/hosts"], { encoding: "utf8", env, stdio: ["ignore", "pipe", "pipe"] });
   ok(/sealed hosts/.test(up), "ingest with the old token and old --pin still works after the rotation");
-  const pins = JSON.parse(readFileSync(join(tmp, "home", "Library", "Application Support", "prfect", "pins.json"), "utf8"));
+  const pins = JSON.parse(readFileSync(cliConfig("pins.json"), "utf8"));
   ok(Object.values(pins).includes(m1.fingerprint), "and it re-pinned the new key");
+  const pqPinOf = (p) => Object.entries(p).find(([k]) => k.endsWith("#3"))?.[1];
+  ok(pqPinOf(pins) && pqPinOf(pins) !== pqPinOf(pinsBefore) && (pins[Object.keys(pins).find((k) => k.endsWith("#3")) + "#followed"] || "").includes(pqPinOf(pinsBefore)),
+    "the token followed the post-quantum rotation too, verifying its statement: no new --pq-pin");
 
   // The trusted device follows too, and still downloads.
   const dest = join(tmp, "after-rotation");
@@ -708,6 +734,8 @@ console.log("9. rotation: PRF salt, account key, re-sealing, and devices and tok
   }
   ok((await dlDone) === 0 && readFileSync(join(dest, "note.txt"), "utf8") === "secret browser note", "the trusted device still downloads after the rotation");
   ok(/followed a key rotation|re-pinned the new account key/.test(dlErr), "it followed the rotation without a re-login: " + (dlErr.match(/(followed|re-pinned)[^\n]*/) || [""])[0]);
+  ok(/new post-quantum key/.test(dlErr) && Object.values(JSON.parse(readFileSync(cliConfig("devices.json"), "utf8")))[0].pqPub === pq1.pub,
+    "and the post-quantum one: " + (dlErr.match(/followed[^\n]*post-quantum[^\n]*/) || [dlErr.slice(-300)])[0]);
 
   // Re-seal older items to the new key.
   await js(`location.reload()`);
@@ -719,8 +747,8 @@ console.log("9. rotation: PRF salt, account key, re-sealing, and devices and tok
   ok(/Re-sealed [1-9]\d* item/.test(await trace()), "re-sealed: " + (await trace()).match(/Re-sealed[^\n]*/)[0]);
   const after = await js(`fetch('/api/blobs').then(r => r.json()).then(l => l.map(b => b.id))`);
   ok(after.length >= 2, "items remain after re-sealing");
-  await openItem("note.txt");
-  await waitFor(`document.querySelector('#preview pre')?.textContent.includes('secret browser note')`, "re-sealed item opens");
+  await openItem("classic-p256.txt");
+  await waitFor(`document.querySelector('#preview pre')?.textContent === 'an older P-256 note'`, "re-sealed item opens");
   ok(await js(`!!document.querySelector('#account-key button[title="Nothing needs this key any more"]')`), "once nothing needs the retired key, the vault offers to delete it (kept by default)");
   const dest2 = join(tmp, "after-reseal");
   mkdirSync(dest2);
@@ -735,7 +763,7 @@ console.log("9. rotation: PRF salt, account key, re-sealing, and devices and tok
   ok((await dl2Done) === 0 && readFileSync(join(dest2, "note.txt"), "utf8") === "secret browser note", "and downloads the re-sealed item");
 
   // A device with no hand-off key (enrolled before they existed) confirms the new key through the tab instead.
-  const devPath = join(tmp, "home", "Library", "Application Support", "prfect", "devices.json");
+  const devPath = cliConfig("devices.json");
   const devs = JSON.parse(readFileSync(devPath, "utf8"));
   for (const d of Object.values(devs)) delete d.follow;
   writeFileSync(devPath, JSON.stringify(devs));
@@ -757,13 +785,11 @@ console.log("9. rotation: PRF salt, account key, re-sealing, and devices and tok
   await js(`document.querySelector('#auto-rotate').click()`);
   for (let i = 0; (await settings()).version === v0; i++) { if (i > 80) throw new Error("settings not saved"); await sleep(100); }
   const s1 = await settings();
-  ok(!Buffer.from(s1.sealed, "base64url").toString("latin1").includes("autoRotate"), "turning yearly rotation off saved a sealed settings box (no plaintext on the server)");
-  await js(`localStorage.setItem('prfect.pqDefault.alice', '1')`); // the post-quantum default as older tabs kept it
+  const sealed1 = Buffer.from(s1.sealed, "base64url");
+  ok(!sealed1.toString("latin1").includes("autoRotate") && sealed1[0] === 3, "turning yearly rotation off saved a sealed settings box, post-quantum (no plaintext on the server)");
   await js(`location.reload()`);
   await waitFor(`document.querySelector('#auto-rotate') && !document.querySelector('#auto-rotate').disabled`, "account key panel after reload", 10000);
-  const after9 = await js(`[document.querySelector('#auto-rotate').checked, document.querySelector('#pq-default')?.checked ?? 'missing']`);
-  ok(after9[0] === false && after9[1] === true, `settings after reload: yearly rotation ${after9[0]}, post-quantum default ${after9[1]}`);
-  ok(await js(`localStorage.getItem('prfect.pqDefault.alice') === null`), "settings survive a reload, and the old localStorage post-quantum default moved into them");
+  ok(await js(`document.querySelector('#auto-rotate').checked === false && !document.querySelector('#pq-default')`), "settings survive a reload, with no post-quantum preference left to set");
 
   // The yearly notice: age the key, then unlock.
   await js(`document.querySelector('#auto-rotate').click()`); // back on
@@ -797,11 +823,10 @@ console.log("9. rotation: PRF salt, account key, re-sealing, and devices and tok
   await waitFor(`document.querySelector('#rotate-notice')`, "notice");
   await waitFor(`!document.querySelector('#rotate-notice') && document.querySelector('#who-name')?.dataset.fp && document.querySelector('#who-name').dataset.fp !== ${JSON.stringify(fpA)}`, "rotation after the countdown", 30000);
   ok(true, "left alone, the notice rotates the key when its countdown ends");
-  await waitFor(`[...document.querySelectorAll('#trace li')].some(l => l.textContent.includes('Re-sealed your synced settings'))`, "settings re-sealed", 10000);
-  ok(true, "the settings box was re-sealed to the new key");
+  ok(Buffer.from((await settings()).sealed, "base64url")[0] === 3, "the settings box is sealed to the post-quantum key, so rotating the P-256 key leaves it be");
   await js(`location.reload()`);
-  await waitFor(`document.querySelector('#auto-rotate')?.checked && document.querySelector('#pq-default')?.checked`, "settings open after rotation", 10000);
-  ok(true, "and still opens after a reload");
+  await waitFor(`document.querySelector('#auto-rotate')?.checked`, "settings open after rotation", 10000);
+  ok(true, "and it still opens after a reload");
 
   // Secrets don't linger: the master key's raw export, the MAC key's bytes and the PRF output are zeroed after use.
   await js(`window.__prfectWiped = []`);
@@ -872,7 +897,7 @@ console.log("10. a second account: sharing one item, and a team vault");
   await bwait(`document.querySelector('#recovery-dialog').open`, "bob's recovery dialog");
   await bjs(`document.querySelector('#rc-ack').click(); document.querySelector('#rc-done').click()`);
   await bwait(`document.querySelector('#lock-pill').textContent==='unlocked'`, "bob unlocked");
-  const bobFp = await bjs(`fetch('/api/me').then(r => r.json()).then(m => m.fingerprint)`);
+  const bobFp = await bjs(`fetch('/api/me').then(r => r.json()).then(m => m.sealKey.fingerprint)`); // his post-quantum key: what others seal to
   ok(/^[0-9a-f]{20}$/.test(bobFp), `bob has an account (key ${bobFp})`);
   const bobReload = async (what, expr) => { await bjs(`location.reload()`); await bwait(expr, what, 12000); };
   const modalClick = (label) => js(`[...document.querySelectorAll('#modal button')].find(b => b.textContent === ${JSON.stringify(label)}).click()`);
@@ -892,6 +917,8 @@ console.log("10. a second account: sharing one item, and a team vault");
   await modalClick("It matches");
   await waitFor(`[...document.querySelectorAll('#blobs li')].find(li => li.textContent.includes('note.txt'))?.textContent.includes('shared with 1')`, "shared with 1");
   ok((await trace()).includes("Pinned bob's account key"), "Alice pinned Bob's key in her synced settings");
+  const envSuite = await bjs(`fetch('/api/shares').then(r => r.json()).then(l => atob(l[0].sealed.replace(/-/g, '+').replace(/_/g, '/')).charCodeAt(0))`);
+  ok(envSuite === 3, "the share's envelope is sealed to Bob's post-quantum key (suite 3), so its secrets stay post-quantum too");
 
   await bobReload("shared item", `document.querySelector('#shared li button.linkish')?.textContent === 'note.txt'`);
   ok(true, "Bob's vault lists the shared item with its title, opened with the label's secret");
@@ -922,6 +949,8 @@ console.log("10. a second account: sharing one item, and a team vault");
   await modalClick("Create team");
   await waitFor(`document.querySelector('#teams').textContent.includes('infra') && document.querySelector('#team-vaults').textContent.includes('infra')`, "team made");
   ok((await trace()).includes("Pinned team “infra”'s key"), "Alice made team “infra”: its key sealed to her, and pinned");
+  ok(await js(`fetch('/api/teams').then(r => r.json()).then(l => l.find(t => t.name === 'infra').keys.every(k => k.suite === 3))`),
+    "the team's key is post-quantum (X-Wing), so its items are too");
   await js(`[...document.querySelectorAll('#teams .team button')].find(b => b.classList.contains('add-member')).click()`);
   await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('Add someone')`, "add member form");
   await js(`document.querySelector('#modal input').value = 'bob'`);
@@ -1008,10 +1037,10 @@ console.log("10. a second account: sharing one item, and a team vault");
     const forged = await js(`(async () => {
       const C = await import('/crypto.js');
       const t = (await (await fetch('/api/teams')).json()).find(t => t.name === 'infra');
-      const pub = C.b64u.decode(t.keys.find(k => !k.retired).pub);
+      const tk = t.keys.find(k => !k.retired), pub = C.b64u.decode(tk.pub);
       const content = new TextEncoder().encode(JSON.stringify({ v: 1, members: [${ownCred}] }));
-      const box = await C.seal(pub, { name: 'Looks harmless', type: 'application/vnd.prfect.credential-set+json', size: content.length, kind: 'credential-set' }, content, 2);
-      const label = await C.sealLabel(pub, { title: 'Looks harmless', kind: 'credential-set', files: 1 }, 2);
+      const box = await C.seal(pub, { name: 'Looks harmless', type: 'application/vnd.prfect.credential-set+json', size: content.length, kind: 'credential-set' }, content, tk.suite);
+      const label = await C.sealLabel(pub, { title: 'Looks harmless', kind: 'credential-set', files: 1 }, tk.suite);
       const r = await fetch('/api/teams/' + t.id + '/blobs', { method: 'POST', body: box, headers: { 'Content-Type': 'application/octet-stream', 'X-Prfect-Label': C.b64u.encode(label) } });
       return (await r.json()).id;
     })()`);
@@ -1020,6 +1049,34 @@ console.log("10. a second account: sharing one item, and a team vault");
     ok(fr.code !== 0 && /same vault/.test(fr.err + (await trace())), "a team set naming Alice's own credential is denied: a set only reaches credentials in its own vault");
     await js(`fetch('/api/blobs/${forged}', { method: 'DELETE' })`);
   }
+
+  // A team made before teams went post-quantum (P-256 key, P-256 item) moves by itself: its admin's
+  // tab rotates it to an X-Wing key vouched for by the old one, then re-seals its items to that key.
+  const legacy = await js(`(async () => {
+    const C = await import('/crypto.js');
+    const sk = (await (await fetch('/api/me')).json()).sealKey;
+    const k = await C.newTeamKey(2);
+    const uid = C.b64u.encode(crypto.getRandomValues(new Uint8Array(16)));
+    const env = await C.sealEnvelope(C.b64u.decode(sk.publicKey), sk.suite, C.TEAM_KEY, C.teamKeyBody(uid, 1, k));
+    const t = await (await fetch('/api/teams', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uid, name: 'legacy', suite: 2, pub: C.b64u.encode(k.pub), envelope: C.b64u.encode(env) }) })).json();
+    const content = new TextEncoder().encode('an old team note');
+    const box = await C.seal(k.pub, { name: 'old.txt', type: 'text/plain', size: content.length }, content, 2);
+    const label = await C.sealLabel(k.pub, { title: 'old.txt', kind: 'file' }, 2);
+    const r = await (await fetch('/api/teams/' + t.id + '/blobs', { method: 'POST', body: box, headers: { 'Content-Type': 'application/octet-stream', 'X-Prfect-Label': C.b64u.encode(label) } })).json();
+    return { team: t.id, item: r.id };
+  })()`);
+  await alicePage();
+  await waitFor(`[...document.querySelectorAll('#trace li')].some(l => l.textContent.includes('Re-sealed 1 item of team “legacy” to its post-quantum key'))`, "legacy team moved", 20000);
+  const moved = await js(`(async () => {
+    const t = (await (await fetch('/api/teams')).json()).find(t => t.name === 'legacy');
+    const first = new Uint8Array(await (await fetch('/api/blobs/${legacy.item}')).arrayBuffer())[0];
+    return { active: t.keys.filter(k => !k.retired).map(k => k.suite), retired: t.keys.filter(k => k.retired).map(k => k.suite), vouched: !!t.keys.find(k => !k.retired).rotation, first };
+  })()`);
+  ok(JSON.stringify(moved.active) === "[3]" && JSON.stringify(moved.retired) === "[2]" && moved.vouched && moved.first === 3,
+    "an older P-256 team moved to post-quantum by itself: X-Wing key vouched for by the P-256 one, and its item re-sealed to it (suite 3)");
+  ok((await trace()).includes("has a new key"), "and the tab followed the new team key through its rotation statement");
+  await js(`fetch('/api/teams/${legacy.team}', { method: 'DELETE' })`);
 
   // Removing Bob rotates the team key; adding him back gives him both keys, and he follows the rotation.
   await js(`[...document.querySelectorAll('#teams .team li')].find(li => li.textContent.includes('bob')).querySelector('button.del').click()`);
@@ -1059,7 +1116,7 @@ console.log("10. a second account: sharing one item, and a team vault");
   await js(`document.querySelector('#btn-link').click()`);
   await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal svg.qr') && document.querySelector('#my-link')`, "alice's link dialog");
   const aliceLink = await js(`document.querySelector('#my-link').textContent`);
-  const aliceFp = await js(`fetch('/api/me').then(r => r.json()).then(m => m.fingerprint)`);
+  const aliceFp = await js(`fetch('/api/me').then(r => r.json()).then(m => m.sealKey.fingerprint)`);
   ok(aliceLink === `${ORIGIN}/#link=alice&fp=${aliceFp}` && await js(`document.querySelector('#modal').classList.contains('sheet')`),
     "the QR button shows a QR code of Alice's link, her name and key fingerprint in the fragment, as a sheet");
   ok((await js(`document.querySelector('#modal ul.linked').textContent`)).includes("bob"), "Bob, whose key she checked earlier, is among her linked accounts");

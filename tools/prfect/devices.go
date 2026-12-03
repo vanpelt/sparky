@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/binary"
 	"errors"
 	"math/big"
@@ -120,21 +121,39 @@ func (s *Server) deviceRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/devices/{id}", s.authed(s.deviceDelete))
 }
 
-// parseDeviceKey accepts an uncompressed P-256 point.
+// parseDeviceKey accepts an uncompressed P-256 point (the Secure Enclave's
+// only curve) or P-384 point (software key files, see POST-QUANTUM.md).
 func parseDeviceKey(pub []byte) (*ecdsa.PublicKey, error) {
+	if len(pub) == 97 {
+		return ecdsa.ParseUncompressedPublicKey(elliptic.P384(), pub)
+	}
 	return ecdsa.ParseUncompressedPublicKey(elliptic.P256(), pub)
 }
 
-// verifyDeviceSig checks a raw r||s (64-byte) ECDSA-SHA256 signature, the
-// format both CryptoKit and WebCrypto produce.
-func verifyDeviceSig(pub []byte, msg, sig []byte) bool {
-	k, err := parseDeviceKey(pub)
-	if err != nil || len(sig) != 64 {
-		return false
+// deviceDigest hashes msg the way the key's curve signs: SHA-256 for P-256
+// (CryptoKit, WebCrypto), SHA-384 for P-384.
+func deviceDigest(c elliptic.Curve, msg []byte) []byte {
+	if c == elliptic.P384() {
+		h := sha512.Sum384(msg)
+		return h[:]
 	}
 	h := sha256.Sum256(msg)
-	r, ss := new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:])
-	return ecdsa.Verify(k, h[:], r, ss)
+	return h[:]
+}
+
+// verifyDeviceSig checks a raw r||s ECDSA signature (64 bytes for P-256, 96
+// for P-384), the format CryptoKit and WebCrypto produce.
+func verifyDeviceSig(pub []byte, msg, sig []byte) bool {
+	k, err := parseDeviceKey(pub)
+	if err != nil {
+		return false
+	}
+	n := (k.Curve.Params().BitSize + 7) / 8
+	if len(sig) != 2*n {
+		return false
+	}
+	r, ss := new(big.Int).SetBytes(sig[:n]), new(big.Int).SetBytes(sig[n:])
+	return ecdsa.Verify(k, deviceDigest(k.Curve, msg), r, ss)
 }
 
 func deviceAuthMessage(nonce, deviceID string) []byte {
@@ -152,11 +171,15 @@ func (s *Server) enrollStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := parseDeviceKey(req.Pub); err != nil {
-		fail(w, 400, "device key must be an uncompressed P-256 point")
+		fail(w, 400, "device key must be an uncompressed P-256 or P-384 point")
 		return
 	}
 	if req.Storage != "secure-enclave" && req.Storage != "file" {
 		fail(w, 400, "storage must be secure-enclave or file")
+		return
+	}
+	if req.Storage == "secure-enclave" && len(req.Pub) != 65 {
+		fail(w, 400, "a Secure Enclave key is P-256") // so the tab never labels a software key as hardware
 		return
 	}
 	trim := func(v string) string {
@@ -329,8 +352,12 @@ func (s *Server) deviceSignIn(w http.ResponseWriter, r *http.Request) {
 	s.devs.mu.Lock()
 	s.devs.tokens[tok] = &devToken{userID: u.ID, deviceID: dev.ID, label: dev.Label, expires: time.Now().Add(devTokenTTL)}
 	s.devs.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"token": tok, "expiresIn": int(devTokenTTL / time.Second),
-		"user": u.Name, "label": dev.Label, "suite": u.AccountSuite, "accountPub": b64(u.AccountPub)})
+	resp := map[string]any{"token": tok, "expiresIn": int(devTokenTTL / time.Second),
+		"user": u.Name, "label": dev.Label, "suite": u.AccountSuite, "accountPub": b64(u.AccountPub)}
+	if k := u.ActiveKey(pqSuite); k != nil {
+		resp["pqPub"] = b64(k.Pub) // so the device follows a rotation of it too (follow.go)
+	}
+	writeJSON(w, 200, resp)
 }
 
 // deviceToken resolves a dev_ bearer token.

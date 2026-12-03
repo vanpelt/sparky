@@ -321,7 +321,7 @@ async function newXWingKey(amk) {
  * The X-Wing private key from its wrapped seed. With pub (openKeyring passes
  * the server's copy) it also checks the seed derives that public key, so the
  * server can't pair a genuine wrapped seed with a public key of its own: the
- * tab hands this pub to `prfect upload --pq` as authentic (pq.go).
+ * tab hands this pub to `prfect upload` as authentic (pq.go).
  */
 async function openXWing(amk, wrappedPriv, pub) {
   const seed = new Uint8Array(await subtle.decrypt({ name: "AES-GCM", iv: wrappedPriv.slice(0, 12), additionalData: XWING_AAD },
@@ -553,13 +553,22 @@ export async function openEnvelope(ring, sealed, name) {
 }
 
 // ---- team keys (teams.go) ----
-// A team key pair is P-256, like an account key. Its private half never
+// A team key pair is X-Wing (suite 3) for new teams and rotations, P-256
+// (suite 2) for keys made before; like an account key either way. Its private half never
 // reaches the server except inside envelopes, and its hand-off secret (32
 // random bytes, made with it) lets members check "this key → the next one"
 // statements at a rotation, as follow keys do for devices (rotation, above).
 
-/** A new team key: { suite, pub, pkcs8, handoff } (the last two are secret bytes: wipe them after sealing). */
-export async function newTeamKey() {
+/**
+ * A new team key: { suite, pub, pkcs8, handoff }. The last two are secret
+ * bytes (wipe them after sealing); for suite 3, "pkcs8" is the 32-byte X-Wing seed.
+ */
+export async function newTeamKey(suite = 3) {
+  if (suite === 3) {
+    const seed = crypto.getRandomValues(new Uint8Array(32));
+    const kp = await xwing().generateKeyPairDerand(seed);
+    return { suite, pub: new Uint8Array(await xwing().serializePublicKey(kp.publicKey)), pkcs8: seed, handoff: crypto.getRandomValues(new Uint8Array(32)) };
+  }
   const kp = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
   return {
     suite: 2,
@@ -583,12 +592,22 @@ export const teamKeyBody = (team, kid, k) =>
 export async function openTeamKey(ring, sealed, expect) {
   const e = await openEnvelope(ring, sealed, TEAM_KEY);
   const pub = b64u.decode(e.pub);
-  if (e.team !== expect.team || e.kid !== expect.kid || e.suite !== 2 || !sameBytes(pub, expect.pub)) {
+  if (e.team !== expect.team || e.kid !== expect.kid || (e.suite !== 2 && e.suite !== 3) || !sameBytes(pub, expect.pub)) {
     throw new Error(`team key ${expect.kid}: the envelope is for a different key than the server lists`);
   }
   const pkcs8 = b64u.decode(e.priv);
-  const priv = await importPriv(pkcs8);
-  if (!(await keyMatches(priv, pub))) throw new Error(`team key ${expect.kid}: its private key doesn't match its public key`);
+  let priv;
+  if (e.suite === 3) {
+    // From a copy: the caller wipes pkcs8, and the key may keep the bytes it was made from.
+    const kp = pkcs8.length === 32 && await xwing().generateKeyPairDerand(pkcs8.slice());
+    if (!kp || !sameBytes(new Uint8Array(await xwing().serializePublicKey(kp.publicKey)), pub)) {
+      throw new Error(`team key ${expect.kid}: its private key doesn't match its public key`);
+    }
+    priv = kp.privateKey;
+  } else {
+    priv = await importPriv(pkcs8);
+    if (!(await keyMatches(priv, pub))) throw new Error(`team key ${expect.kid}: its private key doesn't match its public key`);
+  }
   return { kid: e.kid, suite: e.suite, pub, priv, retired: expect.retired ?? null, handoff: b64u.decode(e.handoff), pkcs8 };
 }
 

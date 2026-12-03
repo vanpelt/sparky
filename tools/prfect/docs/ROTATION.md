@@ -81,7 +81,7 @@ Each of these was checked against the code (`web/crypto.js`, `web/app.js`, `web/
      - **Lock** or sign-out, which also drop the ring and the device cache
      - the page going away, through `pagehide`: closing the tab, navigating away, or going into the back/forward cache. That drops only the AMK and keeps the device cache.
      - a reload
-   - **Coming back.** A page restored from the back/forward cache, or reloaded, is "unlocked · device cache". Anything that needs the AMK then asks for the passkey first, instead of failing. That covers rotating, adding a passkey, enabling post-quantum boxes and a new recovery code.
+   - **Coming back.** A page restored from the back/forward cache, or reloaded, is "unlocked · device cache". Anything that needs the AMK then asks for the passkey first, instead of failing. That covers rotating, adding a passkey, making the post-quantum key and a new recovery code.
    - **A countdown in progress.** A yearly-rotation countdown sees the key gone and waits for the next unlock.
    - **Raw bytes in JavaScript.** Once per unlock, `deviceMacKey` exports the AMK to a `Uint8Array` to derive the device-MAC key. That array, and the derived key's bytes, are zeroed in a `finally` as soon as the MAC key is imported (`wipe` in `crypto.js`).
    - **Best effort.** JavaScript can't guarantee no other copy exists: the browser's own buffers and the garbage collector are out of reach. It only keeps these arrays from holding the secret for the life of the page. The e2e checks the arrays are zero after an unlock.
@@ -155,9 +155,9 @@ There is no one-click account deletion yet. Rotating the account key or the reco
 Rotating then does this, in `rotateAccountKey` in `app.js`:
 
 1. Needs the master key, so a Touch ID if this tab loaded from the device cache.
-2. Makes a key pair for the **default key's own suite** and wraps it under the AMK.
+2. Makes a key pair for each **active key's own suite**, the post-quantum key first, then the default (P-256 identity) key, and wraps each under the AMK. Each key below goes through steps 3–5 in its own request (`rotateOne`).
 3. Builds a rotation statement for "old key → new key". That is a fixed label, then each key's suite, length and public key, then the time (`rotationMessage` / `rotationStatement`). The tab MACs it once per follower: every trusted device and every upload token.
-4. Posts `POST /api/account/keys {suite, pub, wrappedPriv, makeDefault: true, rotation: {oldPub, at, macs}}`. The new key, the retired old key and the statement land in one transaction (`RotateAccountKey`), so no follower ever sees the new key without its statement. The server refuses a statement whose `oldPub` isn't the current default.
+4. Posts `POST /api/account/keys {suite, pub, wrappedPriv, makeDefault, rotation: {oldPub, at, macs}}`, with `makeDefault` true for the default key. The new key, the retired old key and the statement land in one transaction (`RotateAccountKey`), so no follower ever sees the new key without its statement. The server refuses a statement whose `oldPub` isn't the key being replaced: the current default, or, for a key in another suite that doesn't become the default, that suite's active key.
 5. The ring and the device cache are updated in place, and the old key is kept, retired. The synced settings are re-sealed to the new key.
 
 ### The hand-off: how pinned devices and tokens follow
@@ -180,6 +180,7 @@ The device-MAC key comes from the AMK (it is what already stops the server from 
 **Following** (`follow.go`):
 - **A device.** When `/api/devices/auth` returns a different key from the pinned one, the CLI fetches `/api/account/rotations`. The server returns only the statements MAC'd for *this* follower, which it knows from the bearer token. The CLI walks the chain from its pin to the server's key, checks every MAC with F, re-pins in `devices.json`, and says so in one line.
 - **A token.** The same, against `pins.json`. An old `--pin` from a cron line keeps working: pins remember the fingerprints they followed from (`server#user#followed`).
+- **The post-quantum key** rotates alongside, with statements of its own ("old Q → new Q", suite 3 both sides). `/api/devices/auth` also returns the active suite-3 key, so a device follows it at sign-in, by the same chain walk (`followDevicePQ`); if none verifies it keeps the old pin, which still pairs, since the tab keeps retired keys. A token follows at upload (`pqKeyForToken`, pins `server#user#3`), and an old `--pq-pin` keeps working.
 
 **Why a malicious server can't use this:**
 - **Forging a statement** needs F, so it would need the device-MAC key, so the master key.
@@ -229,14 +230,14 @@ After a rotation the vault offers **Re-seal N older items**:
 
 ## Synced settings
 
-A few choices should follow you between browsers: yearly rotation, and "default new items to post-quantum". They live in **one sealed box per account** (`settings.go`):
-- **Sealing.** The tab seals `{"v":1, "pqDefault": …, "autoRotate": …}` to the account's default key, with the default suite. Only values you set are stored, so defaults can change later. The format is extensible.
+A few choices should follow you between browsers: today, yearly rotation. They live in **one sealed box per account** (`settings.go`):
+- **Sealing.** The tab seals `{"v":1, "autoRotate": …}` like any new item: post-quantum, to the account's suite-3 key. Only values you set are stored, so defaults can change later. The format is extensible. Older boxes may still hold `pqDefault`, which nothing reads now.
 - **The API.**
   - `GET /api/settings` returns `{sealed, version}`.
   - `PUT /api/settings` takes the box as the body, with `If-Match: <version>` (0 for the first save) and a 16 KB cap. A stale version gets 409, and the tab reloads, re-applies its change and saves again.
   - The server checks the box is for a suite the account has an active key for, as it does for titles.
-- **Reading.** The tab opens the box with the keyring, so a rotation never makes it unreadable. Rotating and re-sealing re-seal it to the new key.
-- **Migration.** "Default new items to post-quantum" used to be in this browser's localStorage. The first unlocked load moves it into the settings box, once, then removes the local value.
+- **Reading.** The tab opens the box with the keyring, so a rotation never makes it unreadable. When the key new items use changes (the account's first suite-3 key, or a rotation of that suite), the tab re-seals it.
+- **Migration.** "Default new items to post-quantum" was once in this browser's localStorage, then in this box. Post-quantum is no longer optional, so the tab just removes the local value.
 - **What the server learns:** that a settings box exists, its size, and when it changes. While the vault is locked, the switches that need the settings are greyed out.
 
 ## Upload tokens
@@ -279,5 +280,4 @@ A few choices should follow you between browsers: yearly rotation, and "default 
 
 - **Convert to post-quantum.** A per-item (or "all items") button that re-seals suite-2 items to the suite-3 key. Re-sealing deliberately keeps each item's suite today.
 - **Per-file keys** (sharing, in How it works) would cut re-sealing from re-encrypting each item to re-wrapping a small key.
-- **Rotating non-default suites from the UI.** An account's active suite-3 key rotates by posting a new suite-3 key the same way (no `rotation` needed: devices confirm suite-3 keys over the pairing channel, `pq.go`). There's no button yet.
 - **Clearing the master key sooner,** for example after some idle time, at the cost of a Touch ID more often. (It is already dropped when the page goes away.)

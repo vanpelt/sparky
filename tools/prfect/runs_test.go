@@ -79,3 +79,30 @@ func TestListRunsDropsDeadAndForeign(t *testing.T) {
 		t.Fatalf("stale records kept: %v", left)
 	}
 }
+
+// A run's report is sealed post-quantum once the device pinned the suite-3
+// key, and to the identity key before that.
+func TestRunReportSuite(t *testing.T) {
+	xk, _ := boxSuites[pqSuite].KEM.GenerateKey()
+	pk, _ := boxSuites[defaultSuite].KEM.GenerateKey()
+	dev := &deviceConfig{Suite: defaultSuite, AccountPub: b64u(pk.PublicKey().Bytes())}
+	rp := &runReporter{dev: dev, snapshot: func() runRecord { return runRecord{Mode: "command", Command: "gh api user"} }}
+	for _, c := range []struct {
+		pq   string
+		want byte
+	}{{"", defaultSuite}, {b64u(xk.PublicKey().Bytes()), pqSuite}} {
+		dev.PQPub = c.pq
+		box, err := rp.sealed()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if box[0] != c.want {
+			t.Fatalf("pinned pq key %v: sealed with suite %d, want %d", c.pq != "", box[0], c.want)
+		}
+	}
+	dev.PQPub = b64u(xk.PublicKey().Bytes())
+	box, _ := rp.sealed()
+	if meta, content, err := open(xk, box); err != nil || meta.Kind != "run" || !strings.Contains(string(content), "gh api user") {
+		t.Fatalf("the X-Wing key doesn't open the report: %v %+v", err, meta)
+	}
+}

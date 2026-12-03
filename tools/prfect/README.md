@@ -48,7 +48,7 @@ go run . login                 # add --touchid to require Touch ID for every use
 
 The CLI talks to **https://prfect.cvp.sh** by default. For a local server, `export PRFECT_SERVER=http://localhost:8787` (or pass `--server`). Signed macOS builds come from GitHub Releases; see [`RELEASING.md`](docs/RELEASING.md).
 
-- **Where the device key lives.** On a Mac, `login` creates the device key in the **Secure Enclave**: a P-256 signing key that can't be exported. `se.swift` is embedded in the binary and compiled with `swiftc` the first time it's needed. Elsewhere, the key goes in a 0600 software key file, and the UI warns about it. [`DEVICE-KEYS.md`](docs/DEVICE-KEYS.md) has the plan for doing better: a required passphrase, and TPM-held keys on Linux.
+- **Where the device key lives.** On a Mac, `login` creates the device key in the **Secure Enclave**: a P-256 signing key that can't be exported. `se.swift` is embedded in the binary and compiled with `swiftc` the first time it's needed. Elsewhere, the key is an ECDSA P-384 key in a 0600 software key file, and the UI warns about it. [`DEVICE-KEYS.md`](docs/DEVICE-KEYS.md) has the plan for doing better: a required passphrase, and TPM-held keys on Linux.
 - **What you see.** The CLI prints the key's fingerprint and opens the vault, which shows a full-screen warning listing:
   - that fingerprint, to compare with your terminal
   - the computer, OS and user the device reports
@@ -61,10 +61,10 @@ The CLI talks to **https://prfect.cvp.sh** by default. For a local server, `expo
 
 ```sh
 go run . upload file… folder/…                          # as this trusted device; --title "…" for one path
-go run . upload --token prf_… --pin <fingerprint> file… # or with an upload-only token, for scripts and servers
+go run . upload --token prf_… --pin <fp> --pq-pin <fp> file… # or with an upload-only token, for scripts and servers
 ```
 
-Add `--pq` to seal post-quantum (X-Wing) once it's enabled in the vault ([POST-QUANTUM.md](docs/POST-QUANTUM.md)). A trusted device pins the account key when it's approved: the key the approving tab MACs with a secret from the link's `#fragment`, which the server never sees, so a server that lies at enrollment gets `REFUSING`. Token-based ingest pins it on first use (`~/Library/Application Support/prfect/pins.json`), or from `--pin`. Either way, it refuses to seal if the server returns a different key, unless it follows a rotation your vault signed ([ROTATION.md](docs/ROTATION.md)). That is what stops a malicious server from quietly swapping in its own key. New tokens expire in a year unless you choose "never".
+Everything is sealed post-quantum (X-Wing), to a key the account makes at its first passkey unlock; a token's first upload needs `--pq-pin <fingerprint>`, which the vault shows ([POST-QUANTUM.md](docs/POST-QUANTUM.md)). A trusted device pins the account key when it's approved: the key the approving tab MACs with a secret from the link's `#fragment`, which the server never sees, so a server that lies at enrollment gets `REFUSING`. Token-based ingest pins it on first use (`~/Library/Application Support/prfect/pins.json`), or from `--pin`. Either way, it refuses to seal if the server returns a different key, unless it follows a rotation your vault signed ([ROTATION.md](docs/ROTATION.md)). That is what stops a malicious server from quietly swapping in its own key. New tokens expire in a year unless you choose "never".
 
 **Decrypt from the command line, without the key.** `prfect download` borrows your unlocked browser tab instead of holding the private key:
 
@@ -73,7 +73,7 @@ go run . download 42 43        # writes the files to --dir (default .)
 ```
 
 - **How it connects.** Unlocked prfect tabs listen for trusted devices. If none is open, the CLI opens one, and you unlock it with your passkey.
-- **Handshake.** The CLI signs a fresh ephemeral key with its device key. The tab checks that signature and the device's MAC, then answers with a key exchange that only the holder of the account private key can complete. Neither the relay nor anyone else can impersonate either end, and everything after the handshake is end-to-end encrypted.
+- **Handshake.** The CLI signs fresh ephemeral keys with its device key. The tab checks that signature and the device's MAC, then answers with a key exchange that only the holder of both account private keys can complete. It's hybrid, P-256 ECDH plus X-Wing (ML-KEM-768), so it holds as long as either does (see [POST-QUANTUM.md](docs/POST-QUANTUM.md)). Neither the relay nor anyone else can impersonate either end, and everything after the handshake is end-to-end encrypted.
 - **Approval.** For each file, the tab decrypts the box locally and asks in a modal: **Deny**, **Allow once**, or **Allow & auto-approve for 15 min**. Auto-approving means later `prfect download` runs, including new ones, go through without a prompt until the window ends.
 - **What the CLI gets.** On Allow, the tab hands the CLI only that box's HPKE shared secret, and the server lets the pairing download that box once. The CLI runs the rest of the HPKE key schedule itself (`hpkeKeyNonce` in `pair.go`). The secret opens no other box, the private key never leaves the tab, and the plaintext never crosses the server.
 
@@ -98,7 +98,7 @@ Design notes and runbooks live in [`docs/`](docs/):
 - [RELEASING.md](docs/RELEASING.md): signed, notarized CLI releases
 - [RUN.md](docs/RUN.md): `prfect run`, the credential proxy
 - [DATABASES.md](docs/DATABASES.md): the in-browser SQLite editor, and the sync design
-- [POST-QUANTUM.md](docs/POST-QUANTUM.md): the quantum risk, opt-in post-quantum items (X-Wing), and what's still planned
+- [POST-QUANTUM.md](docs/POST-QUANTUM.md): the NSA's December 2026 advisory, post-quantum by default (X-Wing), what's still on P-256, and what's planned
 - [SHARING.md](docs/SHARING.md): sharing one item with another account, team vaults, how team keys rotate, and pinning other people's keys
 - [TAILSCALE.md](docs/TAILSCALE.md): a design note: tailnet identity for sign-in and uploads, approval windows, a custodian agent, and the line Tailscale mustn't cross
 - [ROTATION.md](docs/ROTATION.md): what rotates and when (PRF salt, account key, re-sealing, tokens, synced settings), how pinned devices follow a new key, the enrollment pin, and why the master key isn't rotated (with every place it could leak)
@@ -116,8 +116,8 @@ Design notes and runbooks live in [`docs/`](docs/):
 | **Account keypair** | P-256 ECDH. P-256 rather than X25519 because it's the Secure Enclave's curve. | `account_keys`, the keyring: public key, and private key AES-GCM under the AMK. `users.account_pub` mirrors the default one. |
 | **Sealed box** | `suite (0x02) ‖ HPKE.Seal(accountPub, info="prfect/v2/box", meta ‖ content)`, RFC 9180 base mode, DHKEM(P-256, HKDF-SHA256) / HKDF-SHA256 / AES-256-GCM; filename and type are inside the ciphertext | `BlobStore` object at a random key; `blobs` row holds key + size |
 | **Share envelope** | an item's (and its label's) HPKE shared secret, sealed to the recipient's account key: opens that one box | `shares`, one row per item and recipient |
-| **Team keyring** | P-256 key pairs like an account's; each private key, with a hand-off secret, reaches each member in an envelope sealed to their account key | `team_keys` (public keys, rotation MACs), `team_envelopes` |
-| **Post-quantum box** (opt-in per item) | `suite (0x03) ‖ HPKE.Seal(x-wingPub, info="prfect/v3/box", …)`, X-Wing (ML-KEM-768 + X25519, KEM 0x647a) / HKDF-SHA256 / AES-256-GCM; about 1.05 KB bigger. Its private key is the 32-byte X-Wing seed, AES-GCM under the AMK | the same; the key is a second `account_keys` row |
+| **Team keyring** | X-Wing key pairs (P-256 before Dec 2026, moved over automatically); each private key, with a hand-off secret, reaches each member in an envelope sealed to their account key | `team_keys` (public keys, rotation MACs), `team_envelopes` |
+| **Post-quantum box** (every new item) | `suite (0x03) ‖ HPKE.Seal(x-wingPub, info="prfect/v3/box", …)`, X-Wing (ML-KEM-768 + X25519, KEM 0x647a) / HKDF-SHA256 / AES-256-GCM; about 1.05 KB bigger. Its private key is the 32-byte X-Wing seed, AES-GCM under the AMK | the same; the key is a second `account_keys` row |
 
 - **Signing in and unlocking are one ceremony.** The same `navigator.credentials.get()` authenticates to the server and evaluates the PRF. The PRF *results* are stripped before the response is posted (`webauthn.js`).
 - **Recovery, in order of preference.**
@@ -128,7 +128,7 @@ Design notes and runbooks live in [`docs/`](docs/):
 - **PRF at registration.** Some platforms return PRF results from `create()` and others only report `enabled`. When there are no results, the client runs one immediate `get()` pinned to the new credential.
 - **HPKE on both sides.** Go uses the standard library's `crypto/hpke`. The browser uses [hpke-js](https://github.com/dajiaji/hpke-js), vendored unminified at `web/vendor/hpke.js` (rebuild it with `hpke-build/`). hpke-js does the work with WebCrypto and gets the key pair, so it uses the cached private key only for ECDH `deriveBits`, and that key stays non-extractable. Both implementations are tested against the RFC 9180 test vector for this ciphersuite (`testdata/`), and for suite 3 against the draft-ietf-hpke-pq X-Wing vector and a frozen prfect box. X-Wing comes from `@hpke/hybridkem-x-wing` (ML-KEM in JavaScript, since WebCrypto has none yet).
 - **Blob storage.** `BlobStore` is a small interface (`Put`/`Get`/`Delete`) with directory and S3-compatible implementations. Uploads stream through the server into the store, and they need a `Content-Length`. Object keys are random, so listing the bucket shows nothing about who owns what. A leaked bucket exposes only ciphertext, sizes and timestamps. Delete removes the row before the object, so a failure leaves an orphaned ciphertext object, never a dangling row.
-- **Swappable box suites.** The first byte of a box names its suite (`boxSuites` in `seal.go`, `SUITES` in `crypto.js`, kept identical by a test). Each account has a default suite (`users.account_suite`) and a keyring with at most one active key per suite (`account_keys`). A box names its suite but not its key: the tab tries that suite's keys, newest first. The server refuses a box unless the account has an active key for its suite, and the ingest CLI refuses suites it doesn't know. That made post-quantum a new suite rather than a new format: suite 3 (X-Wing) is there to choose per item, after **Enable post-quantum boxes** in the vault, and `prfect upload --pq` uses it. Saves and renames keep an item's suite. See [POST-QUANTUM.md](docs/POST-QUANTUM.md), including how the CLI authenticates that key and why its seed can't be a non-extractable key.
+- **Swappable box suites.** The first byte of a box names its suite (`boxSuites` in `seal.go`, `SUITES` in `crypto.js`, kept identical by a test). Each account has a default suite (`users.account_suite`) and a keyring with at most one active key per suite (`account_keys`). A box names its suite but not its key: the tab tries that suite's keys, newest first. The server refuses a box unless the account has an active key for its suite, and the ingest CLI refuses suites it doesn't know. That made post-quantum a new suite rather than a new format: suite 3 (X-Wing) is what every new item is sealed with, while the P-256 default key stays the account's identity. Saves and renames keep an item's suite. See [POST-QUANTUM.md](docs/POST-QUANTUM.md), including how the CLI authenticates that key and why its seed can't be a non-extractable key.
 - **Items are files or folders, each with a title.**
   - A folder is sealed as **one** item: a gzipped tar (`folder.go`, `web/tar.js`). The server then learns a single size, not how many files the folder has or how big each one is.
   - `prfect download` extracts a folder into a new directory and refuses paths that would escape it. Extraction stops past 2 GB, so a tiny "gzip bomb" sealed by a token holder can't fill the disk.
@@ -166,7 +166,7 @@ go test ./...   # RFC 9180 vector (Go + hpke-js), Go ⇄ web/crypto.js interop, 
                 # device enrollment and sign-in, the relay's access rules,
                 # both blob stores (S3 against an in-process gofakes3), HTTP upload/download/delete on S3,
                 # the keyring (migration, adding keys, upload rules, opening with a retired key in Go and crypto.js),
-                # post-quantum suite 3 (X-Wing vector + frozen box in Go and hpke-js, interop, key format, upload --pq)
+                # post-quantum suite 3 (X-Wing vector + frozen box in Go and hpke-js, interop, key format, upload key pinning)
                 # teams and shares: the API's access rules, share and team-key envelopes in crypto.js,
                 # opening a box by its secret (Go ⇄ browser), team rotation statements
 go build -o /tmp/prfect . && node e2e.mjs /tmp/prfect   # E2E_SHOTS=dir also saves the pairing prompt;
@@ -194,7 +194,7 @@ PRFECT_TOOLS_TEST=1 go test -run 'RealTools|InDocker' -v   # curl, python, node,
   - the approval dialog names the hosts
   - `prfect run` gives the command a placeholder, a proxy and a CA bundle, never the secret
   - a credential set approved in one dialog, the length picked there, and `--docker`'s env file
-- post-quantum items: enabling them, a PQ upload, database and download, and `upload --pq` as a device and with a token
+- post-quantum by default: the key made at setup, suite-3 uploads, database and download, an older P-256 item, and CLI uploads as a device and with a token
 - remembering who to unlock as after signing out
 - a second account: sharing an item after comparing fingerprints, a rename re-sharing by itself, a team vault with a team credential set used by `prfect run` (and a forged set reaching a personal credential denied), removing and re-adding a member (a forged rotation refused, the real one followed), unsharing
 

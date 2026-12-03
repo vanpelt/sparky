@@ -72,7 +72,7 @@ CREATE TABLE IF NOT EXISTS devices (
 	id          TEXT PRIMARY KEY,            -- the enrollment id
 	user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 	label       TEXT NOT NULL,
-	pub         BLOB NOT NULL,               -- P-256 ECDSA public key (65 bytes); the private half stays on the device
+	pub         BLOB NOT NULL,               -- ECDSA public key, uncompressed: P-256 (65 bytes, Secure Enclave) or P-384 (97, key files); the private half stays on the device
 	storage     TEXT NOT NULL,               -- "secure-enclave" or "file", as the device reported it
 	info        TEXT NOT NULL,               -- what the device said about itself at enrollment (JSON)
 	mac         BLOB NOT NULL,               -- HMAC by a key only the vault holder has: the server can't add devices
@@ -232,6 +232,19 @@ type AccountKey struct {
 	Created     int64  `json:"created"`
 	Retired     *int64 `json:"retired"` // nil: active
 }
+
+// SealKey is the key other accounts seal envelopes (shares, team keys) to:
+// the active post-quantum key if the account has one, else the default.
+func (u *User) SealKey() (byte, []byte) {
+	if k := u.ActiveKey(pqSuite); k != nil {
+		return k.Suite, k.Pub
+	}
+	return u.AccountSuite, u.AccountPub
+}
+
+// sealKeySQL selects a user's SealKey (suite, then pub) for the users row u.
+const sealKeySQL = `coalesce((SELECT k.suite FROM account_keys k WHERE k.user_id = u.id AND k.suite = 3 AND k.retired_at IS NULL), u.account_suite),
+	coalesce((SELECT k.pub FROM account_keys k WHERE k.user_id = u.id AND k.suite = 3 AND k.retired_at IS NULL), u.account_pub)`
 
 // ActiveKey is the account's active key for a suite, or nil.
 func (u *User) ActiveKey(suite byte) *AccountKey {

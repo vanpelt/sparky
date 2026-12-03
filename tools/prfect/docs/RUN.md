@@ -81,6 +81,7 @@ Checked on OrbStack with a `FROM scratch` image holding only a static Go client,
 
 The CA is generated in memory for each run, and its private key never touches disk. Its certificate is written to a temporary folder that is removed afterwards.
 
+- **P-384.** The CA and its leaf certificates use ECDSA P-384, past the 256-bit curves the NSA advisory flags ([POST-QUANTUM.md](POST-QUANTUM.md)).
 - **Name-constrained.** The CA is valid only for the credential's hosts, and for no IP address, so even a leaked copy can't vouch for any other site.
 - **Added for the command only, not system-wide.** The command trusts it through these variables:
 

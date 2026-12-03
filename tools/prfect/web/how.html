@@ -338,7 +338,7 @@
     <text class="fs12" x="810" y="121" text-anchor="middle">② check the device's MAC</text>
     <text class="fs12" x="810" y="137" text-anchor="middle">and its signature on c</text>
     <line class="ln k" x1="810" y1="172" x2="154" y2="172" marker-end="url(#ar-k)"/>
-    <text class="lbl k" x="480" y="164" text-anchor="middle">③ key t + proof of the account private key: keys from ECDH(t, c) ‖ ECDH(a, c)</text>
+    <text class="lbl k" x="480" y="164" text-anchor="middle">③ key t + proof of both account keys: ECDH(t, c) ‖ ECDH(a, c) ‖ two ML-KEM secrets</text>
     <text class="lbl" x="480" y="198" text-anchor="middle">from here on, AES-256-GCM both ways: the relay sees only ciphertext</text>
     <line class="ln" x1="150" y1="230" x2="806" y2="230" marker-end="url(#ar)"/>
     <text class="lbl" x="480" y="222" text-anchor="middle">④ "open #42"</text>
@@ -356,7 +356,7 @@
     <text class="t" x="190" y="455" text-anchor="middle">⑨ finish HPKE, write the file</text>
     <text class="sub" x="190" y="475" text-anchor="middle">no private key ever on this machine</text>
   </svg>
-  <figcaption>The second ECDH in step ③ uses the account private key <code>a</code>, which only an unlocked tab has, so a valid proof means the relay can't pretend to be your tab. It can't pretend to be the CLI either, because step ① needs the device key. "Trust for 15 min" lets later requests from that device through without asking, until the window ends. The full protocol is at the top of <code>pair.go</code>.</figcaption>
+  <figcaption>The second ECDH in step ③ uses the account private key <code>a</code>, and one of the two X-Wing (ML-KEM) secrets needs your post-quantum account key. Only an unlocked tab has them, so a valid proof means the relay can't pretend to be your tab, even if it broke P-256. The other X-Wing secret is fresh, so a recorded channel stays shut as long as either P-256 or ML-KEM-768 holds. It can't pretend to be the CLI either, because step ① needs the device key. "Trust for 15 min" lets later requests from that device through without asking, until the window ends. The full protocol is at the top of <code>pair.go</code>.</figcaption>
 </figure>
 
 <h2 id="server">What the server sees</h2>
@@ -373,7 +373,7 @@
       <li>each item's title, as its own small sealed box</li>
       <li>trusted devices: public key, the name and OS they report, the IP last seen, and a MAC it can't forge</li>
       <li>hashes of upload tokens and device sessions, their labels, and when each token expires and was last used</li>
-      <li>your synced settings (yearly rotation, the post-quantum default) as <em>one sealed box</em>: it sees that they exist, their size and when they change</li>
+      <li>your synced settings (yearly rotation) as <em>one sealed box</em>: it sees that they exist, their size and when they change</li>
       <li>key rotation statements, MAC'd for each device and token with keys it can't compute</li>
     </ul>
   </div>
@@ -429,7 +429,7 @@
     <tr><td><a href="https://www.rfc-editor.org/rfc/rfc3394">AES Key Wrap</a> (RFC 3394)</td><td>Key slots: the AMK wrapped under each KEK.</td></tr>
     <tr><td><a href="https://csrc.nist.gov/pubs/sp/800/38/d/final">AES-GCM</a> (NIST SP 800-38D)</td><td>Encrypts the private key under the AMK, and is the AEAD inside HPKE.</td></tr>
     <tr><td><a href="https://www.rfc-editor.org/rfc/rfc9180">HPKE</a> (RFC 9180)</td><td>Sealed boxes, via Go <code>crypto/hpke</code> and <a href="https://github.com/dajiaji/hpke-js">hpke-js</a>.</td></tr>
-    <tr><td>X-Wing (<a href="https://datatracker.ietf.org/doc/draft-ietf-hpke-pq/">draft-ietf-hpke-pq</a>, <a href="https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/">draft-connolly-cfrg-xwing-kem</a>), ML-KEM (FIPS 203)</td><td>Opt-in <a href="#pq">post-quantum items</a> (box suite 3).</td></tr>
+    <tr><td>X-Wing (<a href="https://datatracker.ietf.org/doc/draft-ietf-hpke-pq/">draft-ietf-hpke-pq</a>, <a href="https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/">draft-connolly-cfrg-xwing-kem</a>), ML-KEM (FIPS 203)</td><td><a href="#pq">Post-quantum items</a> (box suite 3): every new item.</td></tr>
     <tr><td>ECDH on P-256 (NIST SP 800-56A, FIPS 186-5)</td><td>The account key pair, on the same curve as the Secure Enclave.</td></tr>
     <tr><td><a href="https://www.w3.org/TR/WebCryptoAPI/">Web Crypto API</a> (W3C)</td><td>All browser crypto, including keys marked non-extractable.</td></tr>
     <tr><td><a href="https://www.w3.org/TR/CSP3/">Content Security Policy 3</a> and <a href="https://www.w3.org/TR/trusted-types/">Trusted Types</a> (W3C)</td><td>Only the site's own code runs on the page, and no string can become HTML or script.</td></tr>
@@ -460,11 +460,11 @@
     <tr><td>Recovery code</td><td>Re-wrap one slot</td><td><span class="pill ok">built</span></td></tr>
     <tr><td>A trusted device's key</td><td>Remove the device, then <code>prfect login</code> again</td><td><span class="pill ok">built</span></td></tr>
     <tr><td>PRF salt</td><td>Sign-in evaluates the new and old salts in one ceremony (<code>first</code>/<code>second</code>) and re-wraps that passkey's slot. No extra prompt. It only matters if a PRF output ever leaked.</td><td><span class="pill ok">built</span></td></tr>
-    <tr><td>Account key pair</td><td><strong>Rotate now</strong>, or yearly: at the first passkey unlock after a year, a notice counts down and rotates, with <strong>Not now</strong> and <strong>Turn off yearly rotation</strong>. Old keys stay in the keyring, retired, so old boxes still open. Devices and upload tokens follow a statement MAC'd with a hand-off key only your vault can make.</td><td><span class="pill ok">built</span></td></tr>
+    <tr><td>Account key pairs</td><td><strong>Rotate now</strong>, or yearly, rotates both the post-quantum and the P-256 key: at the first passkey unlock after a year, a notice counts down and rotates, with <strong>Not now</strong> and <strong>Turn off yearly rotation</strong>. Old keys stay in the keyring, retired, so old boxes still open. Devices and upload tokens follow a statement MAC'd with a hand-off key only your vault can make.</td><td><span class="pill ok">built</span></td></tr>
     <tr><td>Re-encrypting old data</td><td><strong>Re-seal N older items</strong>: open each with its retired key, seal it to the active key of the same suite, in the background. Items keep their suite. With per-file keys (below), this would re-wrap a small key instead.</td><td><span class="pill ok">built</span></td></tr>
     <tr><td>Upload tokens</td><td>Expire in a year by default, with "never" for cron jobs that must not lapse. The vault shows each token's age and last use.</td><td><span class="pill ok">built</span></td></tr>
     <tr><td>Master key</td><td>Not rotated: see <a href="#amk">below</a>. If it leaks, the fix is a new account.</td><td><span class="pill k">by design</span></td></tr>
-    <tr><td>Converting items to post-quantum</td><td>A button that re-seals chosen P-256 items to your X-Wing key</td><td><span class="pill warn">next</span></td></tr>
+    <tr><td>A post-quantum pairing channel</td><td>Hybrid: X-Wing (ML-KEM) secrets next to the P-256 ones in the tab ↔ CLI handshake, and the tab proves itself with your X-Wing key too</td><td><span class="pill ok">built</span></td></tr>
   </tbody>
 </table>
 
@@ -473,7 +473,7 @@
 <ul>
   <li><strong>The post-quantum key is copied out of the page.</strong> Browsers have no ML-KEM yet, so while you're unlocked the X-Wing key is plain bytes in the page. Its copy in the device cache is wrapped under a key stored right beside it. Script on the page, from a cross-site scripting bug or a hostile extension, can read it.</li>
   <li><strong>An old device cache is lifted off a disk.</strong> "Non-extractable" stops <em>script</em> from reading a key. The browser still writes the key's bytes into its profile on disk, so an old laptop or a profile backup can hold a working private key.</li>
-  <li><strong>A future quantum computer</strong> works the private key out from the public one.</li>
+  <li><strong>A break of P-256,</strong> classical or quantum, works the private key out from the public one. That opens items sealed before December 2026; new ones are post-quantum.</li>
 </ul>
 <div class="two">
   <div class="card never">
@@ -567,44 +567,43 @@
 <p><strong>Removing someone rotates the team key.</strong> The admin's tab makes a new key, seals it to everyone who stays, and writes "old key → new key", MAC'd with a hand-off secret that came inside the old key's envelopes. Members' tabs follow a new team key only when that MAC checks out. The server never has a hand-off secret, so it can't slip in a team key of its own. The person removed keeps what they already had, but nothing added from then on opens for them. The details, and what this doesn't cover, are in <a href="https://github.com/vanpelt/sparky/blob/main/tools/prfect/docs/SHARING.md"><code>SHARING.md</code></a>.</p>
 
 <h3 id="pq">Post-quantum</h3>
-<p><strong>The short version: nothing in prfect can be broken by a quantum computer today, because no such computer exists.</strong> Most expert estimates put one large enough to break today's public-key cryptography a decade or more away, and none of them are confident. If one does arrive, the exposure is narrow, and progress toward it is public. If you don't want to wait and see, you can already seal chosen items post-quantum (below).</p>
-<p><strong>What an attacker would need, all three at once:</strong></p>
+<p><strong>The short version: every new item is sealed post-quantum, and P-256 is no longer trusted to keep data secret.</strong> On 2 December 2026 the NSA urged an immediate move to post-quantum cryptography, citing discoveries that AI companies had disclosed to the U.S. government. <a href="https://words.filippo.io/nsa-advisory/">Read between the lines</a>, it says 256-bit elliptic curves (P-256 and X25519) are likely weaker than we thought, by an attack that doesn't need a quantum computer, and that ML-KEM is fine. So prfect stopped treating post-quantum as a choice.</p>
+<p><strong>What changed for P-256 boxes.</strong> Opening one used to need a large quantum computer, years away. Now it may only need:</p>
 <ol>
-  <li><strong>A copy of your sealed boxes, taken now.</strong> That means access to prfect's storage: the operator, someone who breaches it, or a leaked backup. Watching your network traffic doesn't work: browsers, the prfect CLI and Cloudflare already use post-quantum TLS.</li>
-  <li><strong>A large quantum computer later.</strong> It would recover the account private key from the public key, which isn't secret, and use it to open the P-256 boxes they kept.</li>
-  <li><strong>Data that's still worth something by then.</strong> A file you need kept secret for ten years or more is exposed. An API key you've rotated since is not.</li>
+  <li><strong>A copy of the box.</strong> That means access to prfect's storage: the operator, someone who breaches it, or a leaked backup. Watching your network traffic doesn't work: browsers, the prfect CLI and Cloudflare already use post-quantum TLS.</li>
+  <li><strong>The account public key,</strong> which isn't secret, and an attack the NSA calls not yet "widespread": read it as expensive, one key at a time. One account key opens every P-256 box in that vault.</li>
 </ol>
 <div class="two">
   <div class="card know">
-    <h3>Would be exposed</h3>
+    <h3>Exposed</h3>
     <ul>
-      <li>the contents and titles of P-256 boxes <em>they had already copied</em></li>
-      <li>a passkey signature could be forged to sign in, but signing in only gets the same ciphertext the server already has</li>
+      <li>the contents and titles of items sealed with P-256 (suite 2), from before December 2026</li>
+      <li>a passkey or device signature could be forged to sign in, but signing in only gets the same ciphertext the server already has, and every download still needs your Allow</li>
     </ul>
   </div>
   <div class="card never">
     <h3>Stays safe</h3>
     <ul>
       <li>your passkeys' PRF secret, the master key, slots and recovery code: all symmetric</li>
-      <li>boxes nobody copied</li>
-      <li><strong>post-quantum (suite 3) items</strong>, even if someone copied them today</li>
+      <li><strong>post-quantum (suite 3) items</strong>, which is every new one, even if someone copied them today</li>
     </ul>
   </div>
 </div>
-<p><strong>In practice:</strong> rotating long-lived credentials, which is good hygiene anyway, already limits the damage. Post-quantum items matter most for files that must stay secret for decades, and for sharing, once other people's files are in the mix. Here is where each layer stands:</p>
+<p>Here is where each layer stands:</p>
 <table>
-  <thead><tr><th>Layer</th><th>Algorithm</th><th>Against a quantum attacker</th></tr></thead>
+  <thead><tr><th>Layer</th><th>Algorithm</th><th>Status</th></tr></thead>
   <tbody>
     <tr><td>Passkey PRF</td><td>HMAC-SHA-256</td><td><span class="pill ok">safe</span> symmetric</td></tr>
-    <tr><td>KEKs, slots, private keys at rest</td><td>HKDF-SHA-256, AES-256-KW, AES-256-GCM</td><td><span class="pill ok">safe</span> 256-bit keys keep 128-bit security against Grover's algorithm</td></tr>
-    <tr><td>Passkey signatures</td><td>ECDSA P-256</td><td><span class="pill k">sign-in only</span> forgeable someday, but that can't decrypt data recorded earlier</td></tr>
+    <tr><td>KEKs, slots, private keys at rest</td><td>HKDF-SHA-256, AES-256-KW, AES-256-GCM</td><td><span class="pill ok">safe</span> 256-bit keys keep 128-bit security even against Grover's algorithm</td></tr>
+    <tr><td>Passkey and device signatures</td><td>ECDSA P-256 (passkeys, Secure Enclave), P-384 (software device keys)</td><td><span class="pill k">sign-in only</span> a forgery could sign in, but that decrypts nothing by itself</td></tr>
     <tr><td>Transport</td><td>TLS</td><td><span class="pill ok">browser's job</span> current browsers already negotiate hybrid ML-KEM key exchange</td></tr>
-    <tr><td><strong>Sealed boxes, suite 2 (the default)</strong></td><td><strong>HPKE DHKEM(P-256)</strong></td><td><span class="pill warn">exposed if copied</span> boxes someone kept could be opened later</td></tr>
-    <tr><td><strong>Sealed boxes, suite 3 (opt-in)</strong></td><td><strong>HPKE X-Wing: ML-KEM-768 + X25519</strong></td><td><span class="pill ok">safe</span> opening one takes breaking ML-KEM <em>and</em> X25519, so harvest-now-decrypt-later gets nothing. Anthropic's November 2026 quantum attack on ML-KEM's lattices has a cost reviewers called “galactic”: fine, unless your adversary owns a galaxy's worth of quantum computer (which would make short work of X25519 too). And since X-Wing keeps X25519, a flaw in ML-KEM alone opens nothing on any computer that exists.</td></tr>
+    <tr><td>Tab ↔ CLI pairing</td><td>ECDH P-256 + X-Wing (ML-KEM-768)</td><td><span class="pill ok">safe</span> hybrid: holds while either does, and the tab proves both account keys</td></tr>
+    <tr><td><strong>Sealed boxes, suite 2 (before Dec 2026)</strong></td><td><strong>HPKE DHKEM(P-256)</strong></td><td><span class="pill warn">exposed if copied</span></td></tr>
+    <tr><td><strong>Sealed boxes, suite 3 (every new item)</strong></td><td><strong>HPKE X-Wing: ML-KEM-768 + X25519</strong></td><td><span class="pill ok">safe</span> stays shut as long as ML-KEM-768 holds, which the NSA's advisory and the lattice research both still back</td></tr>
   </tbody>
 </table>
-<p><strong>Post-quantum items, opt-in.</strong> Under <em>Post-quantum boxes</em> in the vault, <strong>Enable post-quantum boxes</strong> adds a second account key, once: an X-Wing key (HPKE KEM <code>0x647a</code>), wrapped under your master key like the P-256 one. After that, every place you make an item offers <strong>Post-quantum (X-Wing)</strong>, off by default: uploads, new databases, credentials and credential sets. The item's first byte is then suite 3. Saving a database, editing a set or renaming keeps the item's suite, and the server checks that, so nothing slips back to P-256. <code>prfect download</code> works the same way, and <code>prfect upload --pq</code> seals post-quantum from the command line. Your default stays P-256, so older CLIs keep working.</p>
-<p><strong>How the CLI knows the post-quantum key is yours.</strong> Upload machines pin the P-256 account key. A P-256 ECDH key can't sign, so it can't vouch for the new key in a statement checked offline. Instead, a trusted device asks your open tab over the pairing channel, whose handshake already proves the tab holds your pinned account key. The tab answers with the X-Wing public key from its own keyring, which it decrypted with your master key and checked against the key's seed. The CLI pins that key and refuses if the server ever names another one. An upload token has no channel to the tab, so the first <code>--pq</code> upload needs <code>--pq-pin</code> with the fingerprint the vault shows.</p>
+<p><strong>Post-quantum by default.</strong> Each account has a second key, made at its first passkey unlock: an X-Wing key (HPKE KEM <code>0x647a</code>), wrapped under your master key like the P-256 one. Every new item is sealed with it: uploads, new databases, credentials, credential sets, your synced settings, and <code>prfect upload</code> and <code>prfect run</code> from the command line. There is no switch. The item's first byte is then suite 3, and saving or renaming keeps it, which the server checks. Older items stay P-256 and still open. The P-256 key stays too, as your account's identity. Trusted devices and upload tokens pin both keys and follow a rotation of either, and the pairing handshake proves your tab holds both.</p>
+<p><strong>How the CLI knows the post-quantum key is yours.</strong> A P-256 ECDH key can't sign, so the identity key can't vouch for the new key in a statement checked offline. Instead, when you approve a trusted device, your tab MACs both keys with a secret from the enrollment link that the server never sees. A device enrolled before its account had the key enrolls again (<code>prfect login --force</code>), since pairing now needs it. The CLI pins the key and refuses if the server ever names another one. An upload token has no channel to the tab, so its first upload needs <code>--pq-pin</code> with the fingerprint the vault shows (a new token's command line includes it).</p>
 <p><strong>What it costs:</strong></p>
 <ul>
   <li><strong>No ML-KEM in WebCrypto yet,</strong> so the browser runs hpke-js's JavaScript ML-KEM, and the X-Wing key is 32 bytes in page memory while the vault is unlocked, not a non-extractable <code>CryptoKey</code>. On this device the cache keeps it wrapped under a non-extractable AES key in IndexedDB, so its bytes aren't stored in the clear, but script on the page could still unwrap it. The P-256 key keeps its stronger protection.</li>
@@ -612,7 +611,8 @@
   <li><strong>The curve is X25519, not P-256.</strong> X-Wing is the only hybrid both Go and hpke-js support today, so this key won't match the Secure Enclave's curve.</li>
   <li><strong>Hybrid HPKE is still an IETF draft</strong> (draft-ietf-hpke-pq; X-Wing is draft-connolly-cfrg-xwing-kem). Both sides are pinned to the same draft vector, and if the final RFC changes anything, that becomes suite 4 while suite 3 stays readable.</li>
 </ul>
-<p><strong>Still to come:</strong> making post-quantum the default for new accounts, re-sealing old items in the background, and moving the ML-KEM key into WebCrypto once browsers ship it. The plan and checklist are in <a href="https://github.com/vanpelt/sparky/blob/main/tools/prfect/docs/POST-QUANTUM.md"><code>POST-QUANTUM.md</code></a>.</p>
+<p>Shares and team keys travel in envelopes sealed to each person's post-quantum key, and team keys are X-Wing too; an older P-256 team moves over by itself the next time an admin opens the vault.</p>
+<p><strong>Still to come:</strong> moving the ML-KEM key into WebCrypto once browsers ship it. The plan is in <a href="https://github.com/vanpelt/sparky/blob/main/tools/prfect/docs/POST-QUANTUM.md"><code>POST-QUANTUM.md</code></a>.</p>
 
 <footer>prfect is a prototype in <a href="https://github.com/vanpelt/sparky/tree/main/tools/prfect">vanpelt/sparky</a>. Read <code>web/crypto.js</code>: all the browser's key handling is in about 260 lines.</footer>
 </main>

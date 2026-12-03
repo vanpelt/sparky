@@ -229,10 +229,11 @@ func (st *Store) addRotation(tx *sql.Tx, userID, kid int64, oldSuite byte, oldPu
 	return nil
 }
 
-// RotateAccountKey is AddAccountKey for a key that becomes the default, plus
-// its rotation statement, in one transaction: a follower never sees the new
-// key without the statement that lets it follow.
-func (st *Store) RotateAccountKey(userID int64, suite byte, pub, wrappedPriv []byte, rot *rotationReq) (int64, error) {
+// RotateAccountKey is AddAccountKey plus its rotation statement, in one
+// transaction: a follower never sees the new key without the statement that
+// lets it follow. The statement is from the key the new one replaces: the
+// active key of the same suite (the default, or the post-quantum key).
+func (st *Store) RotateAccountKey(userID int64, suite byte, pub, wrappedPriv []byte, makeDefault bool, rot *rotationReq) (int64, error) {
 	tx, err := st.db.Begin()
 	if err != nil {
 		return 0, err
@@ -246,10 +247,21 @@ func (st *Store) RotateAccountKey(userID int64, suite byte, pub, wrappedPriv []b
 	if oldPub == nil {
 		return 0, errors.New("account has no key yet")
 	}
+	if suite != oldSuite {
+		// A statement covers one key, in its own suite: the default rotates
+		// within the default suite, and the post-quantum key within suite 3.
+		if makeDefault {
+			return 0, fmt.Errorf("the default key rotates within suite %d", oldSuite)
+		}
+		oldSuite, oldPub = suite, nil
+		if err := tx.QueryRow(`SELECT pub FROM account_keys WHERE user_id = ? AND suite = ? AND retired_at IS NULL`, userID, suite).Scan(&oldPub); err != nil {
+			return 0, fmt.Errorf("the account has no suite-%d key to rotate", suite)
+		}
+	}
 	if !hmac.Equal(oldPub, rot.OldPub) {
 		return 0, errors.New("the account key changed since this tab loaded it: reload and try again")
 	}
-	kid, err := addAccountKeyTx(tx, userID, suite, pub, wrappedPriv, true)
+	kid, err := addAccountKeyTx(tx, userID, suite, pub, wrappedPriv, makeDefault)
 	if err != nil {
 		return 0, err
 	}
