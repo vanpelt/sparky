@@ -1,0 +1,385 @@
+import Foundation
+
+// Sony's PTP/IP control (the "Camera Remote Command" protocol), ported from RemoteCam's iPhone app:
+// RemingtonWilcox/RemoteCam, app/CamRemote.iOS/Sources/Camera.swift, MIT, © 2026 Remington Wilcox.
+// The transport (SSH port forwarding to the camera's port 15740) stays in the app; this is the part
+// that only needs bytes in and out, so it can be tested without a camera.
+
+/// The camera's two PTP/IP streams: channel 0 carries commands, channel 1 carries events.
+public protocol PTPIPChannels: AnyObject {
+    /// Exactly `count` bytes, or throw.
+    func read(_ channel: Int, count: Int, timeoutMs: Int) throws -> [UInt8]
+    /// Whatever has arrived, possibly nothing. Throws once the channel is closed.
+    func readAvailable(_ channel: Int) throws -> [UInt8]
+    func write(_ channel: Int, _ bytes: [UInt8]) throws
+}
+
+public struct PTPError: Error, CustomStringConvertible, Equatable {
+    public let description: String
+    public init(_ description: String) { self.description = description }
+    public static let busy = PTPError("camera busy with another remote")
+}
+
+public struct SonyProperty: Equatable {
+    public let code: UInt16
+    public let kind: UInt16
+    public let value: Int64
+    public let choices: [Int64]
+
+    public init(code: UInt16, kind: UInt16 = 4, value: Int64, choices: [Int64] = []) {
+        self.code = code
+        self.kind = kind
+        self.value = value
+        self.choices = choices
+    }
+}
+
+/// Property codes. The first group is RemoteCam's; the a7 V may add or renumber some (Spike S3).
+public enum SonyCode {
+    public static let shutter: UInt16 = 0xD20D
+    public static let aperture: UInt16 = 0x5007
+    public static let iso: UInt16 = 0xD21E
+    public static let whiteBalance: UInt16 = 0x5005
+    public static let colorTemp: UInt16 = 0xD20F
+    public static let focusMode: UInt16 = 0x500A
+    public static let movieFormat: UInt16 = 0xD241
+    public static let recordSetting: UInt16 = 0xD242
+    public static let frameRate: UInt16 = 0xD286
+    public static let mode: UInt16 = 0x500E
+    public static let priority: UInt16 = 0xD25A
+    public static let recording: UInt16 = 0xD21D
+    public static let batteryPercent: UInt16 = 0xD218
+    public static let batteryLevel: UInt16 = 0xD20E
+    public static let cardTime: UInt16 = 0xD24A
+    public static let movieButton: UInt16 = 0xD2C8
+    public static let nearFar: UInt16 = 0xD2D1
+
+    public static let names: [UInt16: String] = [
+        shutter: "Shutter", aperture: "Aperture", iso: "ISO", whiteBalance: "White balance", colorTemp: "Colour temp",
+        focusMode: "Focus mode", movieFormat: "File format", recordSetting: "Record setting", frameRate: "Frame rate",
+        mode: "Exposure mode", recording: "Recording", batteryPercent: "Battery", cardTime: "Card time left",
+    ]
+}
+
+/// Value names, from RemoteCam's Format.swift. Over PTP/IP some differ from Sony's SDK tables.
+public enum SonyValues {
+    public static let frameRate: [Int64: String] = [1: "120p", 2: "100p", 3: "60p", 4: "50p", 5: "30p", 6: "25p", 7: "24p"]
+    /// Nominal frames per second, to compare with other cameras. "60p" is 59.94 and so on.
+    public static let framesPerSecond: [Int64: Int] = [1: 120, 2: 100, 3: 60, 4: 50, 5: 30, 6: 25, 7: 24]
+    public static let movieFormat: [Int64: String] = [0xB: "XAVC HS 4K", 0x8: "XAVC S 4K", 0x9: "XAVC S HD",
+                                                      0xE: "XAVC S-I 4K", 0xF: "XAVC S-I HD"]
+    public static let whiteBalance: [Int64: String] = [
+        0x0002: "Auto", 0x0004: "Daylight", 0x0005: "Fluorescent", 0x0006: "Incandescent", 0x0007: "Flash",
+        0x8010: "Cloudy", 0x8011: "Shade", 0x8012: "Colour temp", 0x8020: "Custom 1", 0x8021: "Custom 2", 0x8022: "Custom 3",
+    ]
+    public static let recordSetting: [Int64: String] = Dictionary(uniqueKeysWithValues: [
+        "600M 4:2:2 10-bit", "500M 4:2:2 10-bit", "400M 4:2:0 10-bit", "300M 4:2:2 10-bit", "280M 4:2:2 10-bit",
+        "250M 4:2:2 10-bit", "240M 4:2:2 10-bit", "222M 4:2:2 10-bit", "200M 4:2:2 10-bit", "200M 4:2:0 10-bit",
+        "200M 4:2:0 8-bit", "185M 4:2:2 10-bit", "150M 4:2:0 10-bit", "150M 4:2:0 8-bit", "140M 4:2:2 10-bit",
+        "111M 4:2:2 10-bit", "100M 4:2:2 10-bit", "100M 4:2:0 10-bit", "100M 4:2:0 8-bit", "93M 4:2:2 10-bit",
+        "89M 4:2:2 10-bit", "75M 4:2:0 10-bit", "60M 4:2:0 8-bit", "50M 4:2:2 10-bit", "50M 4:2:0 10-bit",
+        "50M 4:2:0 8-bit", "45M 4:2:0 10-bit", "30M 4:2:0 10-bit", "25M 4:2:0 8-bit", "16M 4:2:0 8-bit",
+    ].enumerated().map { (Int64(0x26 + $0.offset), $0.element) })
+
+    public static func describe(_ code: UInt16, _ value: Int64) -> String {
+        switch code {
+        case SonyCode.frameRate: return frameRate[value] ?? hex(value)
+        case SonyCode.movieFormat: return movieFormat[value] ?? hex(value)
+        case SonyCode.whiteBalance: return whiteBalance[value] ?? hex(value)
+        case SonyCode.recordSetting: return recordSetting[value] ?? hex(value)
+        case SonyCode.colorTemp: return "\(value)K"
+        case SonyCode.recording: return value == 1 ? "Yes" : "No"
+        case SonyCode.batteryPercent: return (0...100).contains(value) ? "\(value)%" : "--"
+        case SonyCode.iso: return value == 0xFF_FFFF ? "Auto" : "\(value & 0xFF_FFFF)"
+        default: return hex(value)
+        }
+    }
+
+    static func hex(_ value: Int64) -> String { String(format: "0x%llX", value) }
+}
+
+public enum SonyPTP {
+    public static let ok: UInt16 = 0x2001
+    public static let commandPort: UInt16 = 15740
+
+    enum Packet {
+        static let initCommandRequest: UInt32 = 1
+        static let initCommandAck: UInt32 = 2
+        static let initEventRequest: UInt32 = 3
+        static let initEventAck: UInt32 = 4
+        static let initFail: UInt32 = 5
+        static let operationRequest: UInt32 = 6
+        static let operationResponse: UInt32 = 7
+        static let startData: UInt32 = 9
+        static let data: UInt32 = 10
+        static let endData: UInt32 = 12
+        static let probeRequest: UInt32 = 13
+        static let probeResponse: UInt32 = 14
+    }
+
+    enum Op {
+        static let getDeviceInfo: UInt16 = 0x1001
+        static let openSession: UInt16 = 0x1002
+        static let closeSession: UInt16 = 0x1003
+        static let getObject: UInt16 = 0x1009
+        static let sdioConnect: UInt16 = 0x9201
+        static let sdioGetExtDeviceInfo: UInt16 = 0x9202
+        static let setControlDeviceA: UInt16 = 0x9205
+        static let controlDeviceB: UInt16 = 0x9207
+        static let getAllExtDevicePropInfo: UInt16 = 0x9209
+    }
+
+    static let liveViewHandle: UInt32 = 0xFFFF_C002
+    /// Data type code → size in bytes.
+    static let sizes: [UInt16: Int] = [1: 1, 2: 1, 3: 2, 4: 2, 5: 4, 6: 4, 7: 8, 8: 8, 9: 16, 10: 16]
+
+    /// The reply to 0x9209: a count, then for each property its code, type, get/set and enabled
+    /// flags, default and current value, and a range or a list of choices.
+    public static func parseProperties(_ data: [UInt8]) throws -> [UInt16: SonyProperty] {
+        func need(_ pos: Int, _ bytes: Int) throws {
+            guard pos + bytes <= data.count else { throw PTPError("settings list cut short") }
+        }
+        func value(_ pos: inout Int, _ kind: UInt16) throws -> Int64 {
+            if kind == 0xFFFF { // a string: a length in UTF-16 units, then the units
+                try need(pos, 1)
+                pos += 1 + 2 * Int(data[pos])
+                return 0
+            }
+            if kind & 0x4000 != 0 { // an array
+                guard let size = sizes[kind & 0xFF] else { throw PTPError("unknown list type \(kind)") }
+                try need(pos, 4)
+                pos += 4 + Int(Bytes.u32(data, pos)) * size
+                return 0
+            }
+            guard let size = sizes[kind] else { throw PTPError("unknown type \(kind)") }
+            try need(pos, size)
+            var result: UInt64 = 0
+            for i in 0..<min(size, 8) { result |= UInt64(data[pos + i]) << (8 * UInt64(i)) }
+            pos += size
+            if kind & 1 == 1, size < 8, result >> (size * 8 - 1) == 1 { return Int64(result) - (1 << Int64(size * 8)) }
+            return Int64(bitPattern: result)
+        }
+        func list(_ pos: inout Int, _ kind: UInt16) throws -> [Int64] {
+            try need(pos, 2)
+            let count = Int(Bytes.u16(data, pos))
+            pos += 2
+            return try (0..<count).map { _ in try value(&pos, kind) }
+        }
+
+        try need(0, 8)
+        let expected = Int(Bytes.u32(data, 0))
+        var found: [UInt16: SonyProperty] = [:]
+        var pos = 8
+        while pos + 6 <= data.count, found.count < expected {
+            let code = Bytes.u16(data, pos), kind = Bytes.u16(data, pos + 2)
+            pos += 6
+            _ = try value(&pos, kind) // default
+            let current = try value(&pos, kind)
+            try need(pos, 1)
+            let form = data[pos]
+            pos += 1
+            var choices: [Int64] = []
+            if form == 1 {
+                let low = try value(&pos, kind), high = try value(&pos, kind), step = try value(&pos, kind)
+                if step > 0, (high - low) / step <= 200 { choices = Array(stride(from: low, through: high, by: Int(step))) }
+            } else if form == 2 {
+                choices = try list(&pos, kind)
+                // Newer bodies add a second list: the values that can really be set now.
+                if pos + 2 <= data.count, Bytes.u16(data, pos) < 0x200 { choices = try list(&pos, kind) }
+            }
+            found[code] = SonyProperty(code: code, kind: kind, value: current, choices: choices)
+        }
+        guard found.count == expected, pos == data.count else { throw PTPError("settings list read wrong") }
+        return found
+    }
+
+    public static let modelNames = [
+        "ILCE-7M5": "a7 V", "ILCE-7SM3": "a7S III", "ILCE-7M4": "a7 IV", "ILCE-7RM5": "a7R V", "ILCE-1": "a1",
+        "ILCE-9M3": "a9 III", "ILCE-7CM2": "a7C II", "ILCE-6700": "a6700", "ILME-FX3": "FX3", "ILME-FX30": "FX30",
+        "ZV-E1": "ZV-E1",
+    ]
+}
+
+/// One remote session with a Sony camera. Blocking: run it on its own thread, as RemoteCam does.
+public final class SonyPTPSession {
+    private let channels: PTPIPChannels
+    private var transaction: UInt32 = 0
+    private var events: [UInt8] = []
+    public private(set) var properties: [UInt16: SonyProperty] = [:]
+    public private(set) var model = ""
+    public var log: (String) -> Void = { _ in }
+
+    public init(channels: PTPIPChannels) {
+        self.channels = channels
+    }
+
+    /// The PTP/IP handshake, the session, and Sony's three-step SDIO connect.
+    /// `takeOverDial` lets the remote set exposure even where the dial says otherwise;
+    /// the camera hands control back to the dial when the session ends.
+    public func open(clientName: String = "Rig", takeOverDial: Bool = false) throws {
+        transaction = 0
+        events = []
+        let name: [UInt8] = clientName.utf16.flatMap { (unit: UInt16) -> [UInt8] in Bytes.u16(unit) } + [0, 0]
+        let guid = (0..<16).map { _ in UInt8.random(in: 0...255) }
+        var hello: [UInt8] = guid
+        hello += name
+        hello += Bytes.u32(0x0001_0000) // protocol version 1.0
+        try sendPacket(0, SonyPTP.Packet.initCommandRequest, hello)
+        let (kind, body) = try readPacket(0)
+        if kind == SonyPTP.Packet.initFail { throw PTPError.busy }
+        guard kind == SonyPTP.Packet.initCommandAck, body.count >= 4 else {
+            throw PTPError("camera refused the start, type \(kind)")
+        }
+        model = Self.modelName(body)
+        try sendPacket(1, SonyPTP.Packet.initEventRequest, Array(body[0..<4]))
+        let (eventKind, _) = try readPacket(1)
+        guard eventKind == SonyPTP.Packet.initEventAck else { throw PTPError("camera refused the event channel, type \(eventKind)") }
+        _ = try operation(SonyPTP.Op.getDeviceInfo)
+        let (rc, _) = try operation(SonyPTP.Op.openSession, [1])
+        guard rc == SonyPTP.ok || rc == 0x201E else { throw PTPError(String(format: "open session said %04X", rc)) }
+        let steps: [(UInt16, [UInt32])] = [(SonyPTP.Op.sdioConnect, [1, 0, 0]), (SonyPTP.Op.sdioConnect, [2, 0, 0]),
+                                           (SonyPTP.Op.sdioGetExtDeviceInfo, [0x012C, 0, 0]),
+                                           (SonyPTP.Op.sdioConnect, [3, 0, 0]),
+                                           (SonyPTP.Op.sdioGetExtDeviceInfo, [0x012C, 0, 0])]
+        for (code, params) in steps {
+            _ = try operation(code, params)
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+        Thread.sleep(forTimeInterval: 1)
+        _ = try refresh()
+        if takeOverDial { _ = try set(SonyCode.priority, 1) }
+        log("Opened \(model)")
+    }
+
+    /// Reads every property. Returns the codes whose value changed since the last read.
+    @discardableResult
+    public func refresh() throws -> [UInt16] {
+        let (rc, data) = try operation(SonyPTP.Op.getAllExtDevicePropInfo, [0])
+        guard rc == SonyPTP.ok else { throw PTPError(String(format: "reading settings said %04X", rc)) }
+        let fresh = try SonyPTP.parseProperties(data)
+        let changed = fresh.compactMap { (code, property) -> UInt16? in properties[code]?.value == property.value ? nil : code }
+        properties.merge(fresh) { $1 }
+        return changed
+    }
+
+    public func value(_ code: UInt16) -> Int64? { properties[code]?.value }
+    public var isRecording: Bool { value(SonyCode.recording) == 1 }
+
+    @discardableResult
+    public func set(_ code: UInt16, _ value: Int64) throws -> UInt16 {
+        guard let kind = properties[code]?.kind, let size = SonyPTP.sizes[kind] else { throw PTPError("no such setting") }
+        let rc = try send(SonyPTP.Op.setControlDeviceA, code, Array(Bytes.u64(UInt64(bitPattern: value)).prefix(size)))
+        log(String(format: "Set %04X to %llX: %04X", code, value, rc))
+        return rc
+    }
+
+    /// A button: `down` then `up`, like a finger on the camera.
+    @discardableResult
+    public func press(_ code: UInt16, down: Bool) throws -> UInt16 {
+        try send(SonyPTP.Op.controlDeviceB, code, Bytes.u16(down ? 2 : 1))
+    }
+
+    public func toggleRecording() throws {
+        try press(SonyCode.movieButton, down: true)
+        try press(SonyCode.movieButton, down: false)
+    }
+
+    /// One JPEG frame of live view, or nil if the camera had none ready.
+    public func liveViewFrame() throws -> [UInt8]? {
+        let (rc, data) = try operation(SonyPTP.Op.getObject, [SonyPTP.liveViewHandle])
+        guard rc == SonyPTP.ok else { return nil }
+        // The JPEG starts after Sony's own header; find its start marker.
+        guard let start = (0..<max(0, data.count - 1)).first(where: { data[$0] == 0xFF && data[$0 + 1] == 0xD8 }) else { return nil }
+        return Array(data[start...])
+    }
+
+    /// Drains the event channel and answers keep-alive probes. Returns the number of events seen.
+    /// (RemoteCam polls with `refresh` rather than decoding events; so does this, for now.)
+    @discardableResult
+    public func pumpEvents() throws -> Int {
+        while true {
+            let chunk = try channels.readAvailable(1)
+            if chunk.isEmpty { break }
+            events += chunk
+        }
+        var count = 0
+        while events.count >= 8, events.count >= Int(Bytes.u32(events, 0)) {
+            let size = Int(Bytes.u32(events, 0))
+            guard size >= 8 else { throw PTPError("bad event from the camera") }
+            if Bytes.u32(events, 4) == SonyPTP.Packet.probeRequest {
+                try sendPacket(1, SonyPTP.Packet.probeResponse, [])
+            } else {
+                count += 1
+            }
+            events.removeFirst(size)
+        }
+        return count
+    }
+
+    public func close() throws {
+        _ = try operation(SonyPTP.Op.closeSession)
+    }
+
+    // MARK: Packets
+
+    static func modelName(_ body: [UInt8]) -> String {
+        var units: [UInt16] = []
+        var pos = 20
+        while pos + 1 < body.count {
+            let unit = Bytes.u16(body, pos)
+            if unit == 0 { break }
+            units.append(unit)
+            pos += 2
+        }
+        let model = String(decoding: units, as: UTF16.self)
+        return SonyPTP.modelNames[model] ?? (model.isEmpty ? "Camera" : model)
+    }
+
+    private func readPacket(_ channel: Int) throws -> (UInt32, [UInt8]) {
+        let header = try channels.read(channel, count: 8, timeoutMs: 30000)
+        let size = Int(Bytes.u32(header, 0))
+        guard size >= 8 else { throw PTPError("bad packet from the camera") }
+        let body = try size > 8 ? channels.read(channel, count: size - 8, timeoutMs: 30000) : []
+        return (Bytes.u32(header, 4), body)
+    }
+
+    private func sendPacket(_ channel: Int, _ kind: UInt32, _ body: [UInt8]) throws {
+        var packet: [UInt8] = Bytes.u32(UInt32(8 + body.count))
+        packet += Bytes.u32(kind)
+        packet += body
+        try channels.write(channel, packet)
+    }
+
+    /// `phase` 1: no data out, 2: data out.
+    private func request(_ phase: UInt32, _ code: UInt16, _ params: [UInt32]) throws {
+        transaction += 1
+        var body: [UInt8] = Bytes.u32(phase)
+        body += Bytes.u16(code)
+        body += Bytes.u32(transaction)
+        for param in params { body += Bytes.u32(param) }
+        try sendPacket(0, SonyPTP.Packet.operationRequest, body)
+    }
+
+    private func response() throws -> (UInt16, [UInt8]) {
+        var data: [UInt8] = []
+        while true {
+            let (kind, body) = try readPacket(0)
+            if kind == SonyPTP.Packet.operationResponse { return (Bytes.u16(body, 0), data) }
+            if kind == SonyPTP.Packet.data || kind == SonyPTP.Packet.endData { data += body.dropFirst(4) }
+        }
+    }
+
+    private func operation(_ code: UInt16, _ params: [UInt32] = []) throws -> (UInt16, [UInt8]) {
+        try request(1, code, params)
+        return try response()
+    }
+
+    private func send(_ code: UInt16, _ param: UInt16, _ payload: [UInt8]) throws -> UInt16 {
+        try request(2, code, [UInt32(param)])
+        try sendPacket(0, SonyPTP.Packet.startData, Bytes.u32(transaction) + Bytes.u64(UInt64(payload.count)))
+        var end: [UInt8] = Bytes.u32(transaction)
+        end += payload
+        try sendPacket(0, SonyPTP.Packet.endData, end)
+        return try response().0
+    }
+}
