@@ -22,9 +22,14 @@ final class SonyWiFi: ObservableObject {
     /// on connects without another tap.
     private static let keepLooking: TimeInterval = 120
 
-    /// Connected last time and not disconnected by hand since: Rig reconnects on its own.
+    /// Connected last time and not disconnected by hand since: Rig reconnects on its own. Before
+    /// the setting exists, a camera that has ever connected counts (builds before it remembered
+    /// only the address).
     var wantsConnection: Bool {
-        get { UserDefaults.standard.bool(forKey: "rig.sony.autoConnect") }
+        get {
+            UserDefaults.standard.object(forKey: "rig.sony.autoConnect") as? Bool
+                ?? (UserDefaults.standard.string(forKey: Self.lastHostKey) != nil)
+        }
         set { UserDefaults.standard.set(newValue, forKey: "rig.sony.autoConnect") }
     }
 
