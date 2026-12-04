@@ -37,19 +37,33 @@
 
 ## Use it
 
+**Once, ever:** let panes and agents find a session's broker by themselves.
+
 ```sh
-eval "$(prfect rex up)"     # opens the prfect pane; approve sharing your credential list
-claude                      # anything started from this shell can ask
+echo 'eval "$(prfect rex hook zsh)"' >> ~/.zshrc   # or bash; one file test per prompt
+prfect rex hook claude --install                  # a Claude Code SessionStart hook
+prfect rex skill --install ~/.claude/skills       # teaches agents the rules (below)
 ```
+
+**Each session where agents need credentials:**
+
+```sh
+prfect rex up        # opens the prfect pane; approve sharing your credential list in the tab
+```
+
+That's all. Every pane in the session, including ones already open, picks up the broker at its next prompt. A Claude Code session started before or after picks it up at its next Bash command. When an agent first needs a credential, its pane shows blocked and your tab asks. Close the prfect pane, or the session, and everything it lent is gone, and the panes drop the variables.
+
+**Without the hooks,** run `eval "$(prfect rex env)"` in a pane and start the agent from that pane. `eval "$(prfect rex up)"` does both steps in the pane you start in.
 
 | Command | What it does |
 |---|---|
-| `prfect rex up` | Splits a **prfect** pane off this one, running the session's broker, and prints this shell's variables. Run it as `eval "$(prfect rex up)"`. |
-| `prfect rex env` | Prints the variables for this pane. Put `[ -n "$REX_BLOCK" ] && eval "$(prfect rex env --quiet)"` in `.zshrc` so every new pane in a session with a broker picks them up. |
+| `prfect rex up` | Splits a **prfect** pane off this one, running the session's broker. |
+| `prfect rex hook zsh\|bash\|claude` | The hooks above. The shell hooks load the broker's variables when it appears and unset them when it goes. The Claude hook writes one line to Claude Code's env file, which runs before each Bash command, so Claude's commands track the broker too (one quick local call per command while it's up). |
+| `prfect rex env` | Prints the variables for this pane. |
 | `prfect want <name> --why "…"` | An agent asks ahead, in its own words, and waits for your answer. Exits 0 once approved, 1 if not. |
 | `prfect rex status` | What's live, what's waiting for you, and what the session can ask for. |
 | `prfect rex revoke <name>` / `--all` | Ends a lease early. |
-| `prfect rex skill --install ~/.claude/skills` | Teaches coding agents the rules (below). |
+| `prfect rex skill [--install dir]` | The agent guide (SKILL.md). |
 
 ## How it works
 

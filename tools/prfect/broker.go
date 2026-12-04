@@ -929,7 +929,7 @@ an hour, or the rest of the session. Agents can ask ahead, with a reason:
 Closing the pane, or the session, ends every credential it lent.`,
 		GroupID: "vault",
 	}
-	c.AddCommand(rexUpCommand(), rexServeCommand(), rexEnvCommand(), wantCommand("want"), rexStatusCommand(), rexRevokeCommand(), rexSkillCommand())
+	c.AddCommand(rexUpCommand(), rexServeCommand(), rexEnvCommand(), wantCommand("want"), rexStatusCommand(), rexRevokeCommand(), rexSkillCommand(), rexHookCommand(), rexSockCommand())
 	return c
 }
 
@@ -1012,8 +1012,15 @@ print the variables for this shell once it's ready:
 				time.Sleep(500 * time.Millisecond)
 			}
 		}
+		if fi, err := os.Stdout.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
+			// Run plainly, not under eval: say how panes pick it up.
+			okf("the prfect pane is running for this session")
+			notef("  Panes with the shell hook pick it up at their next prompt (prfect rex hook --help).")
+			notef("  Without it: %s", cmdStyle.Render(`eval "$(prfect rex env)"`))
+			return
+		}
 		printEnv(sock, w.BlockID, false)
-		notef("%s", dimStyle.Render(`prfect: this shell now uses the session's broker (if you ran it as: eval "$(prfect rex up)")`))
+		notef("%s", dimStyle.Render("prfect: this shell now uses the session's broker"))
 	}
 	return c
 }
@@ -1133,6 +1140,198 @@ func paneError(block string) string {
 		}
 	}
 	return ""
+}
+
+func rexSockCommand() *cobra.Command {
+	return &cobra.Command{
+		Use: "sock", Short: "Print where this session's broker listens (for shell hooks)", Args: cobra.NoArgs, Hidden: true,
+		Run: func(*cobra.Command, []string) {
+			sock, err := brokerFor("")
+			if err != nil {
+				os.Exit(1)
+			}
+			fmt.Println(sock)
+		},
+	}
+}
+
+// The shell hooks: a pane notices the session's broker at each prompt, so
+// panes opened before `prfect rex up` (and ones opened after) get its
+// variables without an eval, and lose them when the broker goes. Only a
+// file test runs per prompt; prfect runs when the broker appears.
+const zshHook = `# prfect: use this Rex session's credential broker, when there is one
+_prfect_rex_precmd() {
+  [[ -n $REX_BLOCK ]] || return
+  if [[ -z $_prfect_rex_sock ]]; then
+    _prfect_rex_sock=$(%[1]s rex sock 2>/dev/null) || { _prfect_rex_sock=none; return; }
+  fi
+  if [[ -S $_prfect_rex_sock ]]; then
+    [[ -n $_prfect_rex_vars ]] && return
+    local out; out=$(PRFECT_BROKER=$_prfect_rex_sock %[1]s rex env --quiet) || return
+    [[ -n $out ]] || return
+    eval "$out"
+    _prfect_rex_vars=(${(f)"$(print -r -- "$out" | sed -n 's/^export \([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p')"})
+  elif [[ -n $_prfect_rex_vars ]]; then
+    unset $_prfect_rex_vars; _prfect_rex_vars=()
+  fi
+}
+typeset -ga _prfect_rex_vars
+autoload -Uz add-zsh-hook && add-zsh-hook precmd _prfect_rex_precmd
+`
+
+const bashHook = `# prfect: use this Rex session's credential broker, when there is one
+_prfect_rex_prompt() {
+  [ -n "$REX_BLOCK" ] || return
+  if [ -z "$_prfect_rex_sock" ]; then
+    _prfect_rex_sock=$(%[1]s rex sock 2>/dev/null) || { _prfect_rex_sock=none; return; }
+  fi
+  if [ -S "$_prfect_rex_sock" ]; then
+    [ -n "$_prfect_rex_vars" ] && return
+    local out; out=$(PRFECT_BROKER=$_prfect_rex_sock %[1]s rex env --quiet) || return
+    [ -n "$out" ] || return
+    eval "$out"
+    _prfect_rex_vars=$(printf '%%s\n' "$out" | sed -n 's/^export \([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | tr '\n' ' ')
+  elif [ -n "$_prfect_rex_vars" ]; then
+    unset $_prfect_rex_vars; _prfect_rex_vars=
+  fi
+}
+PROMPT_COMMAND="_prfect_rex_prompt${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+`
+
+func rexHookCommand() *cobra.Command {
+	c := &cobra.Command{
+		Use:   "hook zsh|bash|claude",
+		Short: "Let shells and Claude Code pick up the session's broker by themselves",
+		Long: `Print a hook that makes every Rex pane use the session's broker while it runs.
+
+zsh or bash: add to your shell's startup file. At each prompt it checks for
+the session's broker (a file test), loads its variables when it appears and
+drops them when it goes, so panes opened before prfect rex up work too:
+
+  eval "$(prfect rex hook zsh)"        # in ~/.zshrc
+
+claude: a Claude Code SessionStart hook. Claude Code runs its env file before
+every Bash command, so an agent started before the broker uses it as soon as
+it's up, and stops when it closes. Print the line, or add it to
+~/.claude/settings.json with --install:
+
+  prfect rex hook claude --install`,
+		Args:      cobra.ExactArgs(1),
+		ValidArgs: []string{"zsh", "bash", "claude"},
+	}
+	install := c.Flags().Bool("install", false, "claude: add the SessionStart hook to ~/.claude/settings.json")
+	sessionStart := c.Flags().Bool("session-start", false, "claude: run as the hook itself (writes to $CLAUDE_ENV_FILE)")
+	c.Flags().MarkHidden("session-start")
+	c.Run = func(_ *cobra.Command, args []string) {
+		self, err := os.Executable()
+		if err != nil {
+			log.Fatal(err)
+		}
+		switch args[0] {
+		case "zsh":
+			fmt.Printf(zshHook, shellQuote(self))
+		case "bash":
+			fmt.Printf(bashHook, shellQuote(self))
+		case "claude":
+			switch {
+			case *sessionStart:
+				claudeSessionStart(self)
+			case *install:
+				if err := installClaudeHook(self); err != nil {
+					log.Fatal(err)
+				}
+			default:
+				fmt.Printf("Add to ~/.claude/settings.json (or run with --install):\n\n%s\n", claudeHookJSON(self))
+			}
+		default:
+			log.Fatalf("unknown shell %q: zsh, bash or claude", args[0])
+		}
+	}
+	return c
+}
+
+// claudeSessionStart writes one line to Claude Code's env file, which it
+// runs before each Bash command: while this session's broker is up, the
+// command gets its variables (one quick prfect call); otherwise nothing.
+func claudeSessionStart(self string) {
+	f := os.Getenv("CLAUDE_ENV_FILE")
+	if f == "" || !inRex() {
+		return
+	}
+	w, err := rexWho()
+	if err != nil {
+		return
+	}
+	sock, err := brokerSock(w.SessionID)
+	if err != nil {
+		return
+	}
+	line := fmt.Sprintf("if [ -S %[1]s ]; then eval \"$(PRFECT_BROKER=%[1]s %[2]s rex env --quiet 2>/dev/null)\"; fi\n", shellQuote(sock), shellQuote(self))
+	fh, err := os.OpenFile(f, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		return
+	}
+	defer fh.Close()
+	fh.WriteString(line)
+}
+
+func claudeHookCommand(self string) string {
+	return shellQuote(self) + " rex hook claude --session-start"
+}
+
+func claudeHookJSON(self string) string {
+	b, _ := json.MarshalIndent(map[string]any{"hooks": map[string]any{"SessionStart": []any{map[string]any{
+		"hooks": []any{map[string]any{"type": "command", "command": claudeHookCommand(self)}},
+	}}}}, "", "  ")
+	return string(b)
+}
+
+// installClaudeHook adds the SessionStart hook to ~/.claude/settings.json,
+// keeping everything else in it.
+func installClaudeHook(self string) error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(home, ".claude", "settings.json")
+	settings := map[string]any{}
+	if b, err := os.ReadFile(path); err == nil {
+		if err := json.Unmarshal(b, &settings); err != nil {
+			return fmt.Errorf("%s isn't valid JSON (%v): add the hook by hand", path, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	hooks, _ := settings["hooks"].(map[string]any)
+	if hooks == nil {
+		hooks = map[string]any{}
+	}
+	starts, _ := hooks["SessionStart"].([]any)
+	cmd := claudeHookCommand(self)
+	for _, s := range starts {
+		m, _ := s.(map[string]any)
+		hs, _ := m["hooks"].([]any)
+		for _, h := range hs {
+			if hm, _ := h.(map[string]any); hm != nil && strings.Contains(fmt.Sprint(hm["command"]), "rex hook claude --session-start") {
+				okf("Claude Code already has prfect's SessionStart hook (%s)", path)
+				return nil
+			}
+		}
+	}
+	hooks["SessionStart"] = append(starts, map[string]any{"hooks": []any{map[string]any{"type": "command", "command": cmd}}})
+	settings["hooks"] = hooks
+	b, err := json.MarshalIndent(settings, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(path, append(b, '\n'), 0o600); err != nil {
+		return err
+	}
+	okf("added prfect's SessionStart hook to %s: new Claude Code sessions in Rex use the session's broker", path)
+	return nil
 }
 
 func rexEnvCommand() *cobra.Command {
