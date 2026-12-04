@@ -1,5 +1,6 @@
 import Foundation
 import RigKit
+import UIKit
 import UserNotifications
 
 /// The rig: both cameras' links, the record relay, the zoom rocker and the log.
@@ -104,6 +105,7 @@ final class Rig: ObservableObject {
             let now = Date()
             self.perform(self.relay.tick(at: now))
             self.hub.pocket.tick(at: now)
+            if UIApplication.shared.applicationState == .active { self.hub.watchdog(at: now) }
             self.keepWiFiUp(at: now)
             self.watchDrift()
             if self.pocketProbeOnLaunch, self.pocketConnected {
