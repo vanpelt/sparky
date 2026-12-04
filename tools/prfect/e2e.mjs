@@ -334,6 +334,54 @@ console.log("3b. trusted device: prfect login, then prfect download through this
   await waitFor(`![...document.querySelectorAll('#devices li.run')].length`, "run gone from the tab", 15000);
   ok(runs().length === 0, "and it's gone from the tab and from `prfect runs`");
 
+  console.log("3b4. a Rex session's broker: a catalog first, then one approval per credential, for as long as you pick");
+  {
+    const sock = join(tmp, "broker.sock");
+    const benv = { ...env, REX_BLOCK: "", PRFECT_BROKER: sock };
+    const brun = (args) => {
+      const p = spawn(BIN, args, { env: benv });
+      const r = { stdout: "", stderr: "", proc: p };
+      p.stdout.on("data", (d) => (r.stdout += d));
+      p.stderr.on("data", (d) => (r.stderr += d));
+      r.exited = new Promise((res) => p.on("exit", res));
+      return r;
+    };
+    await js(`Object.keys(localStorage).filter(k => k.startsWith('prfect.trust.')).forEach(k => localStorage.removeItem(k))`);
+    const broker = brun(["rex", "serve", "--server", ORIGIN, "--browser=false", "--session", "e2e-session", "--socket", sock]);
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('Lend credentials to Rex session')`, "catalog request");
+    const cat = await modalText();
+    ok(cat.includes("GitHub (e2e)") && cat.includes("api.github.com") && cat.includes("$GH_TOKEN") && cat.includes("Anthropic (e2e)") && !cat.includes(SECRET),
+      "the broker first asks for the catalog: names, hosts and variables, no secret");
+    await shot("rex-catalog", "#modal");
+    await click("Share the list");
+    for (let i = 0; !(await import("node:fs")).existsSync(sock); i++) { if (i > 100) throw new Error("broker socket never appeared: " + broker.stderr); await sleep(100); }
+    const exports = execFileSync(BIN, ["rex", "env"], { encoding: "utf8", env: benv });
+    ok(/export GH_TOKEN='ghp_prfect_placeholder_[0-9a-f]+'/.test(exports) && !exports.includes("ANTHROPIC_API_KEY") && !exports.includes(SECRET) && exports.includes("export PRFECT_BROKER="),
+      "`prfect rex env`: a placeholder per credential, the agent's own ANTHROPIC_* left alone, no secret");
+
+    const want = brun(["want", "github", "--why", "push the e2e branch and open a PR", "--for", "2h"]);
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants GitHub (e2e)')`, "want dialog");
+    const wm = await modalText();
+    ok(wm.includes("push the e2e branch and open a PR") && wm.includes("for 2 hours") && wm.includes("This session") && wm.includes("prfect want GitHub (e2e)"),
+      "the dialog quotes the agent's reason and offers 15 min, 1 hour or the session");
+    await shot("rex-want", "#modal");
+    await click("This session");
+    ok((await want.exited) === 0 && want.stdout.includes("approved until the end of this session"), "`prfect want` returns once approved: " + want.stdout.trim());
+    const st = JSON.parse(execFileSync(BIN, ["rex", "status", "--json"], { encoding: "utf8", env: benv }));
+    ok(st.leases.length === 1 && st.leases[0].name === "GitHub (e2e)" && st.leases[0].until === "session" && !JSON.stringify(st).includes(SECRET), "the lease is live for the session; the status holds no secret");
+    ok(await js(`[...document.querySelectorAll('#trace li')].some(l => l.textContent.includes('for the Rex session'))`), "the tab's trace records who got what, and for how long");
+
+    const want2 = brun(["want", "anthropic", "--why", "summarize the diff"]);
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants Anthropic (e2e)')`, "second want");
+    await click("Deny");
+    ok((await want2.exited) === 1 && want2.stderr.includes("not approved"), "a denial tells the agent to explain, not retry");
+
+    ok(execFileSync(BIN, ["rex", "revoke", "--all"], { encoding: "utf8", env: benv }).includes("ended 1"), "`prfect rex revoke --all` ends the lease early");
+    broker.proc.kill("SIGTERM");
+    await broker.exited;
+    ok(!(await import("node:fs")).existsSync(sock) && broker.stdout.includes("every credential this session held is gone"), "closing the broker's pane ends everything it lent");
+  }
+
   const r6 = run(["run", "--server", ORIGIN, "--browser=false", "--cred", credId, "--", "sleep", "30"]);
   await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants to use a credential')`, "second wrapped request");
   await click("Allow once");

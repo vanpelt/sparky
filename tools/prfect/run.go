@@ -469,6 +469,13 @@ func (p *credProxy) tunnel(w http.ResponseWriter, hostport string) {
 // intercept terminates TLS for a credential host and serves the requests
 // inside it, adding the credential on the way out.
 func (p *credProxy) intercept(w http.ResponseWriter, hostport string, creds []*credential) {
+	p.interceptWith(w, hostport, func(target string) http.Handler { return p.reverse("https", target, creds) })
+}
+
+// interceptWith terminates TLS for hostport with a leaf from the run's CA and
+// serves what's inside with the handler made for the upstream target (the
+// session broker, rex.go, decides per request which credentials to add).
+func (p *credProxy) interceptWith(w http.ResponseWriter, hostport string, handler func(target string) http.Handler) {
 	host, port := splitHostPort(hostport)
 	cert, err := p.ca.leaf(host)
 	if err != nil {
@@ -486,7 +493,7 @@ func (p *credProxy) intercept(w http.ResponseWriter, hostport string, creds []*c
 	tconn := tls.Server(&bufConn{Conn: conn, r: rw.Reader}, &tls.Config{
 		Certificates: []tls.Certificate{*cert}, NextProtos: []string{"http/1.1"}, MinVersion: tls.VersionTLS12,
 	})
-	srv := &http.Server{Handler: p.reverse("https", target, creds), ReadHeaderTimeout: time.Minute, ErrorLog: log.New(io.Discard, "", 0)}
+	srv := &http.Server{Handler: handler(target), ReadHeaderTimeout: time.Minute, ErrorLog: log.New(io.Discard, "", 0)}
 	srv.Serve(newOneConnListener(tconn))
 }
 
