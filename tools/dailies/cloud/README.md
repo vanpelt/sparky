@@ -1,0 +1,180 @@
+# dailies-cloud
+
+A prototype that measures whether **Cloudflare R2** (S3-compatible, no egress fees), mounted with
+**rclone**, can stand in for the Google Drive for desktop mount as the home of Dailies' camera
+originals. It runs the same clips through the same access patterns on any path, so an R2 mount, the
+Drive mount and a local disk can be compared directly.
+
+Why: Dailies' M0 spike ([DESIGN.md, "M0 results"](../DESIGN.md#m0-results-2026-11-29)) found the
+Drive mount reads metadata cheaply (ffprobe 4 s, 8.6 MB of a 431 MB clip), but decodes through the
+mount at only **~29 Mbit/s** and reads sequentially at 89 Mbit/s, while a whole-file download runs at
+340–800 Mbit/s. iPhone ProRes HQ needs ~630 Mbit/s just to play. This tool asks whether R2 behind
+an rclone VFS cache does better, and at what cost in bytes fetched.
+
+## What it measures
+
+| command | what |
+|---|---|
+| `bench api` | The object store itself, no mount: HEAD latency; ranged GET time-to-first-byte and total for 64K/1M/4M/16M at random offsets; one-stream sequential throughput; a parallel sweep (1–32 concurrent 8 MiB GETs) to find where it saturates. Each series gets a fresh connection pool and reports whether connections were reused. |
+| `bench fs FILES` | Editing patterns, through **any** path. **probe** (ffprobe wall time), **first-frame** (open + decode one frame), **scrub** (N seeded random seeks, decode one frame at each: p50/p95/max), **play** (decode T s as fast as possible: realtime factor, ≥1 keeps up), **demux** (the same span read without decoding: the I/O-only realtime factor, since this machine's software decode is slower than a Mac's hardware decode), **read** (dd-style sequential read). Every test runs **cold** then **warm**, and records the bytes the backend actually fetched. |
+| `warm LIST` | Reads a shoot's files through the mount so the VFS cache holds them: `originals`, `proxies`, or `headers` (first and last few MB of each original, where the container metadata lives). Takes a Dailies `manifest.json` or a plain list of paths. |
+| `report` | Markdown tables from `results/*.json`: backend × test × cold/warm. |
+
+**Bytes fetched** come from rclone's rc stats (`core/stats`) for a mount made by `dailies-cloud
+mount`; on other paths from the change in the file's allocated blocks (how M0 measured Drive: a
+partly downloaded file has fewer blocks than its size), else "unknown" (local disk). rclone keeps a
+closed file's handle for `--vfs-handle-caching` (5 s) and only then accounts the data in its read
+buffers, so after every test the tool waits until the count has been still for longer than that
+(about 7 s per test). Checked against loopback wire bytes here: within 1–3 MiB for the default and
+tuned profiles. Bytes rclone discards (a downloader cancelled by a far seek) are not in its count;
+with `--bwlimit` the wire carried about twice what rclone reported. Each sample records whether the
+counter had settled; `†` in the report marks one that started while earlier read-ahead was still
+arriving. `play`/`demux` report the fetch rate during playback only (bytes after open+seek, over
+the playback time) and, separately, the realtime factor including start-up.
+
+**Cold / warm.** Cold: for a managed rclone mount, unmount, wipe the VFS cache, remount; on any
+path, then drop the OS page cache (Linux root: `sync; echo 3 > /proc/sys/vm/drop_caches`; macOS:
+`sudo -n purge`, so run `sudo -v` first: `bench fs` refuses cold runs it can't make cold, unless
+you pass `--no-drop-cache`). After the drop, ffprobe and PyAV are run on tiny local clips so the
+cold test times the media file, not reloading the tools' libraries. Warm: the same test again,
+immediately. For a Drive for desktop file, cold also needs the file evicted from Drive's cache, or
+its data is still local: pass `--evict-cmd` (below). The tool checks the file's allocated blocks
+afterwards (the evict command's exit code can't be trusted: `evict.swift` exits 0 on error) and
+marks a sample that wasn't really cold with `*` in the report. Scrub reports the **first seek**
+apart from later ones: on a clip shorter than the profile's read-ahead, the first cold seek can
+pull the whole file and later "cold" seeks are cache hits (the tool warns when a clip is that
+small).
+
+Results go to `results/` (git-ignored): tool version, time, host (hostname hashed), backend label,
+endpoint host (never credentials), rclone version and exact flags, file sizes/codecs/filesystem,
+raw samples and summaries.
+
+## Setup
+
+```sh
+cd tools/dailies/cloud
+uv sync                       # boto3, PyAV; dev: pytest, moto
+uv run dailies-cloud --help
+```
+
+Needs `ffmpeg`/`ffprobe` and `rclone` on PATH (or `RCLONE_BIN`).
+
+- **Linux**: install rclone from rclone.org and `fuse3`.
+- **macOS**, pick one way to mount:
+  - **nfsmount** (no kernel extension, nothing else to install): `brew install rclone`, then
+    `mount --mode nfsmount`. Homebrew's rclone has no FUSE `mount` on macOS, but nfsmount works.
+  - **FUSE-T** (no kext, user space): `brew install macos-fuse-t/homebrew-cask/fuse-t`, plus the
+    rclone.org binary (not Homebrew's), then `--mode mount`.
+  - **macFUSE** (kernel extension, needs Reduced Security on Apple silicon): the most mature FUSE,
+    also with the rclone.org binary.
+
+Credentials: create the bucket first (Cloudflare dashboard → R2 → Create bucket; `upload` and
+`mount` don't create it), then make an R2 API token (Cloudflare dashboard → R2 → Manage API tokens,
+Object Read & Write, scoped to the bucket). Put it in `~/.config/dailies-cloud/r2.json`, **mode 0600** (the tool
+won't read it otherwise), with keys `endpoint` or `account_id`, `bucket`, `access_key_id`,
+`secret_access_key` and, for temporary credentials, `session_token`:
+
+```sh
+mkdir -p ~/.config/dailies-cloud && (umask 077 && ${EDITOR:-nano} ~/.config/dailies-cloud/r2.json)
+```
+
+Or use env vars `R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`,
+`R2_SESSION_TOKEN`, but don't type secrets on the command line (shell history): `read -s
+R2_SECRET_ACCESS_KEY && export R2_SECRET_ACCESS_KEY`, or load them from a password manager. Plain
+`http://` endpoints are refused unless they are on this machine (`--insecure-endpoint` to override).
+Each mount gets its own private rclone config (`~/.config/dailies-cloud/rclone-<id>.conf`, 0600,
+deleted by `unmount`) and rc password file; your own rclone.conf and `RCLONE_*` env vars are never
+used. Secrets are never printed or written to results.
+
+No R2 account yet? Every step below also runs against moto's S3 server on this machine (numbers are
+moto's, not R2's: its ranged GETs cost time in proportion to the object size, so `bench api` is not
+meaningful there; the mount path is exercised end to end):
+
+```sh
+uv run moto_server -p 5917 &                     # in-memory S3 on 127.0.0.1:5917
+curl -X PUT http://127.0.0.1:5917/dailies-test   # create the bucket (NO_PROXY=127.0.0.1 behind a proxy)
+export R2_ENDPOINT=http://127.0.0.1:5917 R2_BUCKET=dailies-test R2_ACCESS_KEY_ID=x R2_SECRET_ACCESS_KEY=x
+```
+
+## Run
+
+```sh
+DRIVE="$HOME/Library/CloudStorage/GoogleDrive-<account>/My Drive"
+
+# 1. media: real clips, or synthetic ones shaped like the cameras (ProRes 422 HQ 4K30 ~670 Mbit/s with
+#    two LPCM tracks; DJI-like HEVC 10-bit 4K59.94 ~125 Mbit/s with moov at the end; 1080p proxies in
+#    <camera>/ like Dailies' ~/Movies/Dailies/<day>/). 60 s is ~5 GB of ProRes: longer than any read-ahead.
+uv run dailies-cloud gen --out ~/scratch/dc-media --seconds 60
+
+# 2. upload (multipart; re-runs skip objects whose size and source mtime, or etag, match)
+uv run dailies-cloud upload ~/scratch/dc-media --prefix synth
+
+# 3. the object store, no mount
+uv run dailies-cloud bench api --prefix synth --label r2-api
+
+# 4. mount (profiles: `dailies-cloud profiles`; extra rclone flags go after --)
+uv run dailies-cloud mount ~/r2 --profile tuned --mode nfsmount     # macOS without FUSE; Linux: drop --mode
+
+# 5a. R2, through the mount (label defaults to r2-rclone-<profile>)
+uv run dailies-cloud bench fs ~/r2/synth/{IMG_0001.MOV,DJI_20261129120500_0001_D.MP4}
+
+# 5b. Drive for desktop: put the same clips in My Drive and let Drive finish uploading them (the
+#     menu bar icon goes idle). Cold runs evict each file first; quit Resolve so eviction can work.
+mkdir -p "$DRIVE/dc-media" && cp ~/scratch/dc-media/{IMG_0001.MOV,DJI_20261129120500_0001_D.MP4} "$DRIVE/dc-media/"
+uv run dailies-cloud bench fs "$DRIVE/dc-media/"{IMG_0001.MOV,DJI_20261129120500_0001_D.MP4} \
+    --label drive-desktop --evict-cmd "swift $PWD/../spikes/evict.swift {}"
+
+# 5c. local disk
+uv run dailies-cloud bench fs ~/scratch/dc-media/{IMG_0001.MOV,DJI_20261129120500_0001_D.MP4} --label local
+
+# 6. cache warming: the synthetic shoot (paths in its manifest are relative to it) ...
+uv run dailies-cloud warm ~/r2/synth/manifest.json --what headers --cold
+#    ... or a real Dailies shoot. Its manifest has absolute Drive paths, so upload with the same layout
+#    (keep the top folder name with --prefix) and rewrite paths with --map. Proxies live on local disk
+#    (~/Movies/Dailies/<day>/<camera>/): upload them too and add a second --map, or warm reads local files.
+uv run dailies-cloud upload "$DRIVE/DJI Device" --prefix "DJI Device"
+uv run dailies-cloud upload ~/Movies/Dailies/2026-11-29 --prefix proxies/2026-11-29
+uv run dailies-cloud warm ~/Movies/Dailies/2026-11-29/manifest.json --what headers --cold --map "$DRIVE=$HOME/r2"
+uv run dailies-cloud warm ~/Movies/Dailies/2026-11-29/manifest.json --what proxies \
+    --map "$HOME/Movies/Dailies=$HOME/r2/proxies"
+
+# 7. compare, then unmount
+uv run dailies-cloud report --out results.md
+uv run dailies-cloud unmount ~/r2
+```
+
+Try more than one profile (`default`, `tuned`, `scrub`, `stream`): remount with `--profile`, then
+run `bench fs` again. The label defaults to `r2-rclone-<profile>`. `report` keeps every clip run
+under a label (newest run per clip), so clips can be benchmarked one at a time.
+
+Things to keep in mind:
+
+- **Clip length vs read-ahead.** rclone reads ahead (`--vfs-read-ahead`, `--buffer-size`, chunk
+  streams). On a clip smaller than that, even a probe pulls the whole file. Use real clips, or
+  `gen --seconds 60` or more (~5 GB of ProRes), before drawing conclusions about bytes fetched.
+- **Decode is CPU-bound here** (software PyAV/ffmpeg). `play` shows what this machine can decode;
+  `demux` shows whether the backend delivers bytes fast enough, which is the question for a Mac
+  that decodes in hardware. Compare both against the `local` run.
+- **Drive cold runs**: `evict.swift` fails with `EBUSY` while another app (Resolve) has the file open.
+  Quit Resolve first. Failed evictions are detected and marked `*`, not counted as cold.
+- **Uploading from Drive**: a source file that is only partly local is first made local (read through
+  the mount, or `--materialize-cmd "... {}"`) and that time is reported apart, so the upload Mbit/s
+  is R2's, not Drive's read path. Re-runs compare size and source mtime instead of re-hashing.
+- **Busy mounts**: `unmount` (and each cold remount) refuses while a file on the mount is open
+  (Resolve, Finder, a shell inside it) instead of killing rclone under it. A mount whose rclone died
+  is cleaned up by `unmount`.
+- **Client limits**: `bench api` records its own CPU per sweep level; a level near one core is marked
+  client-bound (Python's GIL), so a plateau there is not the link. Each level runs `--repeats` times
+  on a pre-warmed pool and the median decides saturation.
+- An HTTPS proxy (`HTTPS_PROXY`) in the path changes every number. Results record when one was in use.
+
+## Tests
+
+```sh
+uv run pytest -q
+```
+
+An end-to-end run against [moto](https://github.com/getmoto/moto)'s S3 server on localhost, a
+stand-in for R2: gen, upload, bench api, rclone mount (skipped without FUSE or rclone), bench fs,
+warm from a manifest, report, unmount. With an HTTPS proxy set, localhost must be in `NO_PROXY`
+(the tool and the tests add it for loopback endpoints).
