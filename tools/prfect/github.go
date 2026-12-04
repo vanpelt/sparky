@@ -55,6 +55,16 @@ var (
 )
 
 func init() {
+	// A pane that once used a broker (prfect rex env) and outlived it keeps
+	// SSL_CERT_FILE pointing at the broker's deleted CA bundle, and Go would
+	// then trust nothing. A bundle that's gone can only hurt: drop it.
+	for _, v := range []string{"SSL_CERT_FILE", "SSL_CERT_DIR"} {
+		if f := os.Getenv(v); f != "" {
+			if _, err := os.Stat(f); err != nil {
+				os.Unsetenv(v)
+			}
+		}
+	}
 	// The end-to-end test's stand-in for GitHub (e2e.mjs). Only a test sets it.
 	if v := os.Getenv("PRFECT_TEST_GITHUB_API"); v != "" {
 		githubAPI = v
@@ -101,7 +111,7 @@ var donePage = template.Must(template.New("d").Parse(`<!doctype html>
 <meta charset="utf-8"><title>prfect: GitHub App created</title>
 <style>body{font:15px system-ui;margin:12vh auto;max-width:34em;color:#161b22}a{color:#2d5bd7}</style>
 <h2>{{if .Err}}Something went wrong{{else}}Sealed “{{.Name}}” as #{{.ID}}{{end}}</h2>
-{{if .Err}}<p>{{.Err}}</p>{{else}}<p>The private key is in your vault, sealed; this machine kept no copy. Last step: <a href="{{.Install}}">install the App</a> on the repositories agents may work on.</p>{{end}}
+{{if .Err}}<p>{{.Err}}</p>{{if .Code}}<p>GitHub made the App already. To finish it within the hour, run:<br><code>prfect github-app create --code {{.Code}}</code></p>{{end}}{{else}}<p>The private key is in your vault, sealed; this machine kept no copy. Last step: <a href="{{.Install}}">install the App</a> on the repositories agents may work on.</p>{{end}}
 `))
 
 func githubAppCommand() *cobra.Command {
@@ -183,19 +193,34 @@ within an hour (the broker renews it while the lease lasts).`,
 	name := c.Flags().String("name", "", "the App's name, unique on GitHub (default: prfect-agents-<random>)")
 	org := c.Flags().String("org", "", "create it for this organization instead of your account")
 	browser := c.Flags().Bool("browser", true, "open the browser")
+	code := c.Flags().String("code", "", "finish an App GitHub already created: the code from its redirect (valid for an hour)")
 	c.Run = func(*cobra.Command, []string) {
 		sl := newSealer(strings.TrimRight(*server, "/"), "", "", "")
 		if *name == "" {
 			*name = "prfect-agents-" + randHex(3)
 		}
-		app, err := createGithubApp(*name, *org, *browser, func(a *githubApp) (int64, error) {
+		seal := func(a *githubApp) (int64, error) {
 			content, _ := json.Marshal(a)
 			defer clear(content)
 			id, _, err := sl.put(
 				SealMeta{Name: a.Name, Type: githubAppType, Kind: githubAppKind, Size: len(content), Source: "github.com"},
 				ItemLabel{Title: "GitHub App · " + a.Name, Kind: githubAppKind}, content)
 			return id, err
-		})
+		}
+		if *code != "" {
+			app, err := convertManifest(*code)
+			if err == nil {
+				_, err = seal(app)
+				app.Key = ""
+			}
+			if err != nil {
+				log.Fatal(err)
+			}
+			okf("sealed the GitHub App %s (app id %d, owner %s) into your vault; this machine kept no copy of its key", boldStyle.Render(app.Name), app.AppID, app.Owner)
+			notef("  Next: install it on the repositories agents may use: %s", cmdStyle.Render(githubWeb+"/apps/"+app.Slug+"/installations/new"))
+			return
+		}
+		app, err := createGithubApp(*name, *org, *browser, seal)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -253,7 +278,7 @@ func createGithubApp(name, org string, openBrowser bool, seal func(*githubApp) (
 			app.Key = "" // the only copy this process had
 		}
 		if err != nil {
-			page["Err"] = err.Error()
+			page["Err"], page["Code"] = err.Error(), q.Get("code")
 		} else {
 			page["ID"], page["Install"] = id, githubWeb+"/apps/"+app.Slug+"/installations/new"
 		}
@@ -282,7 +307,7 @@ func createGithubApp(name, org string, openBrowser bool, seal func(*githubApp) (
 func convertManifest(code string) (*githubApp, error) {
 	req, _ := http.NewRequest("POST", githubAPI+"/app-manifests/"+url.PathEscape(code)+"/conversions", nil)
 	req.Header.Set("Accept", "application/vnd.github+json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := directClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -313,6 +338,11 @@ func convertManifest(code string) (*githubApp, error) {
 	return &githubApp{V: 1, AppID: got.ID, ClientID: got.ClientID, Slug: got.Slug, Name: got.Name, Owner: got.Owner.Login, HTMLURL: got.HTMLURL,
 		Key: base64.StdEncoding.EncodeToString(key)}, nil
 }
+
+// directClient ignores $HTTPS_PROXY: the answer carries the App's private
+// key, which no proxy should see. A proxy that decrypts HTTPS, a prfect
+// broker included, would.
+var directClient = &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{Proxy: nil, ForceAttemptHTTP2: true, TLSHandshakeTimeout: 15 * time.Second}}
 
 // pkcs8FromPEM reads GitHub's PKCS #1 RSA key into PKCS #8, the form
 // WebCrypto imports.
