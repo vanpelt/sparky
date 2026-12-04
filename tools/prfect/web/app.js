@@ -2029,6 +2029,7 @@ async function accept(x) {
       else if (m.type === "open") await pairOpen(pair, m.id, m.ttl);
       else if (m.type === "pqkey") await pairPQKey(pair);
       else if (m.type === "pin") await pairPin(pair);
+      else if (m.type === "catalog") await pairCatalog(pair);
       else if (m.type === "bye") break;
     }
   } finally { await endPairing(pair); }
@@ -2085,7 +2086,12 @@ async function pairOpen(pair, id, ttl) {
   pair.reqs.push(req);
   renderConnections();
   let ok;
-  if (pair.approvedViaSet?.has(id) && meta.kind === "credential") {
+  // A Rex session's broker (broker.go) asks per credential, and you pick how
+  // long: 15 minutes, an hour, or the session. Auto-approve doesn't apply.
+  const rex = !!pair.info?.rex && meta.kind === "credential";
+  if (rex) {
+    ok = await askForRex(pair, req, ttl);
+  } else if (pair.approvedViaSet?.has(id) && meta.kind === "credential") {
     ok = true;
     trace(`Gave #${id} to “${pair.device.label}” as part of a set you approved`);
   } else if (trustedUntil(pair.device.id) > Date.now()) {
@@ -2107,8 +2113,9 @@ async function pairOpen(pair, id, ttl) {
   const { suite, secret } = req.secret ? { suite: box[0], secret: req.secret } : await C.boxSecret(key.priv, key.pub, box);
   await pair.grant(id);
   // from: where it lives. prfect run lets your own credentials replace a team's.
-  await pair.send({ type: "key", id, suite, secret: b64u.encode(secret), from: from || "" });
-  trace(`Gave “${pair.device.label}” the secret for #${id} (${meta.name}) only${isCred ? `, ${usableFor(ttl)}` : "; it downloads and decrypts the box itself"}`, "key");
+  // For a Rex session, ttl is the lease you picked: seconds, or -1 for the session.
+  await pair.send({ type: "key", id, suite, secret: b64u.encode(secret), from: from || "", ...(rex && { ttl: ok }) });
+  trace(`Gave “${pair.device.label}” the secret for #${id} (${meta.name}) only${rex ? `, ${ok > 0 ? usableFor(ok) : "for the Rex session"}, for ${rexWho(pair.info.rex)}` : isCred ? `, ${usableFor(ttl)}` : "; it downloads and decrypts the box itself"}`, "key");
 }
 
 /** How long a run asks to use credentials (--for), in words. 0: as long as its command runs. */
@@ -2150,6 +2157,84 @@ function askToOpen(pair, req, ttl) {
   }).then((v) => {
     if (v === "trust") { localStorage.setItem(trustKey(d.id), String(Date.now() + 15 * 60e3)); renderDevices(); v = true; }
     return v;
+  });
+}
+
+// ---- Rex sessions: a broker lends credentials to a session's panes (broker.go, docs/REX.md) ----
+
+// Prefixes a placeholder may keep (run.go: keyPrefixes), so tools that check them are happy.
+const KEY_PREFIXES = ["sk-ant-", "sk-proj-", "sk-", "github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "glpat-", "xoxb-", "xoxp-", "npm_", "pypi-"];
+
+/** Who in Rex is asking, in a line: claude-code in “shell” · session “api-work” · on home-lab-m6. */
+function rexWho(rex) {
+  return [rex.app && `${rex.app}${rex.pane ? ` in “${rex.pane}”` : ""}`, rex.session && `session “${rex.session}”`, rex.host && `on ${rex.host.split(".")[0]}`].filter(Boolean).join(" · ");
+}
+
+/**
+ * A broker starting in a Rex session asks for the catalog: each credential's
+ * name, hosts, env variable and header template, never its secret. Its panes
+ * get placeholders for them, and ask for a secret when they first need it.
+ */
+async function pairCatalog(pair) {
+  const deny = (reason) => { trace(`Didn't share the credential list with “${pair.device.label}”: ${reason}`, "bad"); return pair.send({ type: "deny", reason }); };
+  if (!state.priv) return deny("the tab is locked");
+  const list = [];
+  for (const c of await vaultCredentials()) {
+    const o = await openForRequest(c.id);
+    let cred;
+    try { cred = !o.error && o.meta.kind === "credential" && JSON.parse(dec.decode(o.content)); } catch {}
+    if (!cred) continue;
+    list.push({ id: c.id, name: c.title, hosts: cred.hosts, env: cred.env || "", header: cred.header || "",
+      base_url: cred.base_url || "", base_url_env: cred.base_url_env || "",
+      prefix: KEY_PREFIXES.find((p) => cred.secret?.startsWith(p)) || "", from: c.from ? `team “${c.from}”` : "" });
+  }
+  if (!list.length) return deny("there are no credentials in the vault yet");
+  const rex = pair.info?.rex || {};
+  const ok = await modal({
+    title: `Lend credentials to Rex session “${rex.session || "?"}”?`,
+    body: [
+      h("p", {}, `${pair.device.label} started prfect in a Rex session. It wants the list of your credentials, so agents in the session can ask for one when they need it.`),
+      h("ul", { class: "credlist" }, ...list.map((c) => h("li", {}, h("strong", {}, `🔑 ${c.name}`), h("span", { class: "muted" }, ` → ${c.hosts.join(", ")}${c.env ? ` · $${c.env}` : ""}${c.from ? ` · ${c.from}` : ""}`)))),
+      facts([
+        ["Session", h("strong", {}, rex.session || "?"), rex.host || ""],
+        ["Device", [pair.device.info.host, pair.device.info.os].filter(Boolean).join(" · ")],
+        ["Network", h("span", {}, h("code", {}, pair.ip), " ", netChip(pair.sameIP))],
+      ]),
+      h("p", { class: "muted" }, "Only names, hosts and variable names. Each secret still needs its own approval, for as long as you choose, and closing the session's prfect pane ends them all."),
+    ],
+    actions: [{ label: "Don't share", value: false }, { label: "Share the list", value: true, kind: "", focus: true }],
+    skip: () => pair.closed,
+  });
+  if (!ok) return deny("you said no");
+  await pair.send({ type: "catalog", catalog: list });
+  trace(`Shared the names and hosts of ${list.length} credential${list.length === 1 ? "" : "s"} (no secrets) with Rex session “${rex.session}” on “${pair.device.label}”`, "key");
+}
+
+/** The dialog for a Rex pane that needs a credential. Resolves to a lease in seconds (-1: the session), or false. */
+function askForRex(pair, req, ttl) {
+  const rex = pair.info.rex, c = req.creds[0];
+  return modal({
+    tone: "warn",
+    title: `${rex.app || "A program"} wants ${c.name}`,
+    body: [
+      pair.info.purpose && h("blockquote", { class: "why" }, pair.info.purpose),
+      facts([
+        ["Asking", h("strong", {}, rexWho(rex) || pair.device.label)],
+        ["Request", h("code", {}, pair.info.cmd || "")],
+        ["Sent only to", h("strong", {}, c.hosts.join(", "))],
+        ttl > 0 && ["Asked for", usableFor(ttl)],
+        ["Device", h("span", {}, [pair.device.info.host, pair.device.info.os].filter(Boolean).join(" · "), " ", storageChip(pair.device.storage))],
+      ]),
+      h("p", { class: "muted" }, `The pane only has a placeholder. prfect on ${pair.device.label} adds the secret to HTTPS requests to these hosts until the time you pick, or until the session's prfect pane closes.`),
+    ],
+    actions: [
+      { label: "Deny", value: false },
+      { label: "15 min", value: 900 },
+      { label: "1 hour", value: 3600 },
+      { label: "This session", value: -1, kind: "", focus: true, title: "Until the Rex session, or its prfect pane, ends" },
+    ],
+    onOpen: (dlg) => { req.dismiss = dlg.dismiss; },
+    skip: () => pair.closed,
   });
 }
 

@@ -361,6 +361,11 @@ type pairMsg struct {
 	TTL    int64   `json:"ttl,omitempty"`    // open, for credentials: seconds the run asks for (0: until its command exits)
 	Follow string  `json:"follow,omitempty"` // pin: this device's rotation hand-off key (follow.go)
 	From   string  `json:"from,omitempty"`   // key: where the item lives, "" for your own vault, else e.g. team “infra” (run.go: your own credentials win)
+
+	// The Rex session broker (rex.go):
+	Purpose string         `json:"purpose,omitempty"` // info: why it's asking, in the requester's words
+	Rex     *rexInfo       `json:"rex,omitempty"`     // info: the Rex session and pane asking; the tab offers "for this session"
+	Catalog []catalogEntry `json:"catalog,omitempty"` // catalog reply: your credentials' names and hosts, never a secret
 }
 
 // tabLink is an approved, end-to-end encrypted channel to the open tab.
@@ -387,6 +392,8 @@ type pairOpts struct {
 	browser bool          // open prfect in the browser if no tab is listening
 	wait    time.Duration // for the tab's hello
 	online  bool          // only if a tab is already listening (else errNoTab)
+	purpose string        // shown in the dialog (rex.go)
+	rex     *rexInfo      // the Rex session and pane asking (rex.go)
 }
 
 var errNoTab = errors.New("no unlocked prfect tab is open")
@@ -500,7 +507,7 @@ func startPairingWith(srv, cmd string, ids []int64, o pairOpts) (*tabLink, error
 	}
 	s.out, s.in = newPairCipher(keys.cliToTab, keys.th), newPairCipher(keys.tabToCli, keys.th)
 	notef("%s", dimStyle.Render("connected to your browser over an end-to-end encrypted channel"))
-	if err := s.send(pairMsg{Type: "info", Cmd: cmd, IDs: ids}); err != nil {
+	if err := s.send(pairMsg{Type: "info", Cmd: cmd, IDs: ids, Purpose: o.purpose, Rex: o.rex}); err != nil {
 		return fail(err)
 	}
 	// A tab that offers "pin" tells this device the current account key and
@@ -603,7 +610,14 @@ func (s *tabLink) openFor(id int64, ttl time.Duration) (SealMeta, []byte, error)
 // openFrom is openFor, plus where the tab says the item lives: "" for your
 // own vault, else a team or the account that shared it.
 func (s *tabLink) openFrom(id int64, ttl time.Duration) (SealMeta, []byte, string, error) {
-	fail := func(err error) (SealMeta, []byte, string, error) { return SealMeta{}, nil, "", err }
+	meta, content, reply, err := s.openReply(id, ttl)
+	return meta, content, reply.From, err
+}
+
+// openReply is openFrom with the tab's whole answer: for the Rex broker, its
+// TTL is how long you allowed (0: as asked; -1: for the Rex session).
+func (s *tabLink) openReply(id int64, ttl time.Duration) (SealMeta, []byte, pairMsg, error) {
+	fail := func(err error) (SealMeta, []byte, pairMsg, error) { return SealMeta{}, nil, pairMsg{}, err }
 	if err := s.send(pairMsg{Type: "open", ID: id, TTL: int64(ttl / time.Second)}); err != nil {
 		return fail(err)
 	}
@@ -628,7 +642,7 @@ func (s *tabLink) openFrom(id int64, ttl time.Duration) (SealMeta, []byte, strin
 		return fail(err)
 	}
 	meta, content, err := s.c.fetchAndOpen(id, reply.Suite, ss)
-	return meta, content, reply.From, err
+	return meta, content, reply, err
 }
 
 func parseIDs(args []string) []int64 {
@@ -792,6 +806,11 @@ func outputPath(dir, name string, id int64, force bool) string {
 }
 
 func launchBrowser(url string) error {
+	// In a Rex pane, open it where you are: Rex opens URLs on the computer
+	// running the Rex app, which may not be this one (a session on a devbox).
+	if rexOpen(url) == nil {
+		return nil
+	}
 	switch runtime.GOOS {
 	case "darwin":
 		return exec.Command("open", url).Run()

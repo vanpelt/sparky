@@ -86,6 +86,8 @@ prfect run --cred 12 -- gh api user
 prfect run --cred 14 --docker -- docker run --rm my-image   # 14: a credential set
 ```
 
+**Lend credentials to a whole Rex session (prototype).** In a [Rex](https://www.superlogical.com/rex) pane, `eval "$(prfect rex up)"` opens a prfect pane running a broker for the session. Agents get placeholders. The first request that needs a secret is held, the pane shows **blocked** in Rex, and your tab asks: deny, 15 min, 1 hour, or this session. Agents can ask ahead with `prfect want github --why "…"`. See [REX.md](docs/REX.md).
+
 Credentials work until the command exits, or for `--for` (`6h`, `2d`); with no command they serve for 1 hour. `prfect runs` lists the runs on a machine, and `prfect runs stop` ends them. They also show under each trusted device in the vault, with a **Stop** button. **+ Credential set** groups several so they're approved in one dialog.
 
 The protocol is documented at the top of `pair.go`. Enrollment and device sign-in are in `devices.go` and `login.go`, and the relay is `relay.go`.
@@ -97,6 +99,7 @@ Design notes and runbooks live in [`docs/`](docs/):
 - [DEPLOY.md](docs/DEPLOY.md): running it on Cloudflare (Container, Worker, R2)
 - [RELEASING.md](docs/RELEASING.md): signed, notarized CLI releases
 - [RUN.md](docs/RUN.md): `prfect run`, the credential proxy
+- [REX.md](docs/REX.md): `prfect rex`, lending credentials to a Rex session, one approval at a time
 - [DATABASES.md](docs/DATABASES.md): the in-browser SQLite editor, and the sync design
 - [POST-QUANTUM.md](docs/POST-QUANTUM.md): the NSA's December 2026 advisory, post-quantum by default (X-Wing), what's still on P-256, and what's planned
 - [SHARING.md](docs/SHARING.md): sharing one item with another account, team vaults, how team keys rotate, and pinning other people's keys

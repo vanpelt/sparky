@@ -1,0 +1,332 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// fakeTab answers like your tab would: with the secret, or a denial.
+type fakeTab struct {
+	secret string
+	deny   bool
+	ttl    time.Duration
+	delay  time.Duration
+	asks   atomic.Int32
+	mu     sync.Mutex
+	last   grantRequest
+	info   *rexInfo
+}
+
+func (f *fakeTab) catalog(*rexInfo) ([]catalogEntry, error) { return nil, nil }
+
+func (f *fakeTab) grant(k *known, req grantRequest, info *rexInfo) (*credential, time.Duration, error) {
+	f.asks.Add(1)
+	f.mu.Lock()
+	f.last, f.info = req, info
+	f.mu.Unlock()
+	time.Sleep(f.delay)
+	if f.deny {
+		return nil, 0, errDenied{"denied in the browser"}
+	}
+	body, _ := json.Marshal(map[string]any{"v": 1, "secret": f.secret, "hosts": k.Hosts, "env": k.Env, "header": k.Header})
+	c, err := parseCredential(k.ID, SealMeta{Kind: credentialKind, Name: k.Name}, body)
+	return c, f.ttl, err
+}
+
+type brokerRig struct {
+	b     *broker
+	tab   *fakeTab
+	up    *httptest.Server
+	port  string
+	proxy *httptest.Server
+}
+
+func newBrokerRig(t *testing.T, entries func(port string) []catalogEntry) *brokerRig {
+	old := rexCLI
+	rexCLI = func(...string) ([]byte, error) { return nil, errors.New("no Rex in tests") }
+	t.Cleanup(func() { rexCLI = old })
+	up := echoUpstream(t)
+	_, port, _ := net.SplitHostPort(up.Listener.Addr().String())
+	tab := &fakeTab{secret: testSecret}
+	b, err := newBroker(rexInfo{Session: "test"}, tab, entries(port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", up.Listener.Addr().String())
+	}
+	roots := up.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	b.proxy.dial = dial
+	b.proxy.upstream = &http.Transport{DialContext: dial, TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: "example.com"}}
+	ps := httptest.NewServer(b)
+	t.Cleanup(ps.Close)
+	b.addr = ps.Listener.Addr().String()
+	return &brokerRig{b: b, tab: tab, up: up, port: port, proxy: ps}
+}
+
+func githubCatalog(port string) []catalogEntry {
+	return []catalogEntry{
+		{ID: 7, Name: "GitHub", Hosts: []string{"api.example.test:" + port}, Env: "GH_TOKEN", Prefix: "ghp_"},
+		{ID: 9, Name: "Anthropic", Hosts: []string{"llm.example.test:" + port}, Env: "ANTHROPIC_API_KEY", Header: "X-Api-Key: {secret}"},
+	}
+}
+
+func (r *brokerRig) client(user string) *http.Client {
+	pool := x509.NewCertPool()
+	pool.AddCert(r.b.proxy.ca.cert)
+	pool.AddCert(r.up.Certificate())
+	pu, _ := url.Parse(r.proxy.URL)
+	pu.User = url.UserPassword(user, r.b.proxy.nonce)
+	return &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pu), TLSClientConfig: &tls.Config{RootCAs: pool}}}
+}
+
+func (r *brokerRig) get(t *testing.T, c *http.Client, host, path string, hdr map[string]string) (int, string) {
+	t.Helper()
+	req, _ := http.NewRequest("GET", "https://"+host+":"+r.port+path, nil)
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
+}
+
+func (r *brokerRig) ph(id int64) string {
+	for _, k := range r.b.known {
+		if k.ID == id {
+			return k.placeholder()
+		}
+	}
+	return ""
+}
+
+func TestBrokerAsksOnFirstUseThenLends(t *testing.T) {
+	r := newBrokerRig(t, githubCatalog)
+	if !strings.HasPrefix(r.ph(7), "ghp_prfect_placeholder_") {
+		t.Fatalf("placeholder %q should keep the public prefix", r.ph(7))
+	}
+	c := r.client("rex-01a2")
+	code, body := r.get(t, c, "api.example.test", "/user", map[string]string{"Authorization": "token " + r.ph(7)})
+	if code != 200 || !strings.Contains(body, "token "+testSecret) {
+		t.Fatalf("got %d %s, want the secret added after approval", code, body)
+	}
+	if r.tab.asks.Load() != 1 || r.tab.last.Requester != "rex-01a2" || !strings.Contains(r.tab.last.Command, "GET api.example.test/user") {
+		t.Fatalf("the tab was asked %d times, last %+v", r.tab.asks.Load(), r.tab.last)
+	}
+	// The lease holds: no second question.
+	r.get(t, c, "api.example.test", "/repos", map[string]string{"Authorization": "token " + r.ph(7)})
+	if r.tab.asks.Load() != 1 {
+		t.Fatalf("asked again during the lease")
+	}
+	if st := r.b.status(); len(st.Leases) != 1 || st.Leases[0].Requests != 2 || st.Leases[0].Until != "session" {
+		t.Fatalf("status %+v", st)
+	}
+}
+
+func TestBrokerPassesRequestsThatDontNeedTheSecret(t *testing.T) {
+	r := newBrokerRig(t, githubCatalog)
+	c := r.client("rex-01a2")
+	// An agent calling its model API with its own key: the header is already
+	// there, and no placeholder: pass it through, ask nothing.
+	code, body := r.get(t, c, "llm.example.test", "/v1/messages", map[string]string{"X-Api-Key": "sk-ant-agents-own"})
+	if code != 200 || !strings.Contains(body, "sk-ant-agents-own") || r.tab.asks.Load() != 0 {
+		t.Fatalf("got %d %s after %d asks", code, body, r.tab.asks.Load())
+	}
+	// GitHub without the placeholder: an unauthenticated call, not ours to gate.
+	if code, _ := r.get(t, c, "api.example.test", "/zen", nil); code != 200 || r.tab.asks.Load() != 0 {
+		t.Fatalf("an unauthenticated request was held (code %d, %d asks)", code, r.tab.asks.Load())
+	}
+}
+
+func TestBrokerDenialIsAnAnswerAgentsCanRead(t *testing.T) {
+	r := newBrokerRig(t, githubCatalog)
+	r.tab.deny = true
+	c := r.client("rex-01a2")
+	code, body := r.get(t, c, "api.example.test", "/user", map[string]string{"Authorization": "token " + r.ph(7)})
+	if code != 403 || !strings.Contains(body, `did not approve the credential "GitHub"`) || !strings.Contains(body, "Don't retry") || strings.Contains(body, testSecret) {
+		t.Fatalf("got %d %q", code, body)
+	}
+	// Within the cooldown it doesn't ask again.
+	r.get(t, c, "api.example.test", "/user", map[string]string{"Authorization": "token " + r.ph(7)})
+	if r.tab.asks.Load() != 1 {
+		t.Fatalf("asked %d times during the cooldown", r.tab.asks.Load())
+	}
+}
+
+func TestBrokerCoalescesConcurrentAsks(t *testing.T) {
+	r := newBrokerRig(t, githubCatalog)
+	r.tab.delay = 200 * time.Millisecond
+	c := r.client("rex-01a2")
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if code, _ := r.get(t, c, "api.example.test", "/user", map[string]string{"Authorization": "token " + r.ph(7)}); code != 200 {
+				t.Errorf("code %d", code)
+			}
+		}()
+	}
+	wg.Wait()
+	if n := r.tab.asks.Load(); n != 1 {
+		t.Fatalf("five requests asked %d times, want one question", n)
+	}
+}
+
+func TestBrokerLeaseExpiresAndRevokes(t *testing.T) {
+	r := newBrokerRig(t, githubCatalog)
+	r.tab.ttl = 15 * time.Minute
+	now := time.Now()
+	r.b.now = func() time.Time { return now }
+	c := r.client("rex-01a2")
+	hdr := map[string]string{"Authorization": "token " + r.ph(7)}
+	r.get(t, c, "api.example.test", "/user", hdr)
+	now = now.Add(16 * time.Minute)
+	r.get(t, c, "api.example.test", "/user", hdr)
+	if r.tab.asks.Load() != 2 {
+		t.Fatalf("an expired lease was used (%d asks)", r.tab.asks.Load())
+	}
+	k, _ := r.b.find("github")
+	if r.b.revoke(k) != 1 {
+		t.Fatal("revoke found no lease")
+	}
+	if st := r.b.status(); len(st.Leases) != 0 {
+		t.Fatalf("still live after revoke: %+v", st.Leases)
+	}
+}
+
+func TestBrokerHeaderCredentialAndBaseURL(t *testing.T) {
+	r := newBrokerRig(t, githubCatalog)
+	// Base URL mode: http://addr/<nonce>/<host>/path, the header is added.
+	resp, err := http.Get("http://" + r.b.addr + "/" + r.b.proxy.nonce + "/llm.example.test:" + r.port + "/v1/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(string(b), testSecret) {
+		t.Fatalf("got %d %s", resp.StatusCode, b)
+	}
+}
+
+func TestBrokerFind(t *testing.T) {
+	r := newBrokerRig(t, githubCatalog)
+	for q, want := range map[string]int64{"github": 7, "GitHub": 7, "#9": 9, "9": 9, "anth": 9, "https://api.example.test:" + r.port + "/x": 7} {
+		k, err := r.b.find(q)
+		if err != nil || k.ID != want {
+			t.Errorf("find(%q) = %v, %v; want #%d", q, k, err, want)
+		}
+	}
+	if _, err := r.b.find("cloudflare"); err == nil || !strings.Contains(err.Error(), "GitHub") {
+		t.Errorf("an unknown name should list what exists: %v", err)
+	}
+}
+
+func TestBrokerEnvLeavesTheAgentsOwnAPIAlone(t *testing.T) {
+	r := newBrokerRig(t, githubCatalog)
+	r.b.sock, r.b.bundle, r.b.caFile = "/s", "/b", "/c"
+	env := strings.Join(r.b.env("block:01a2", false), "\n")
+	if !strings.Contains(env, "GH_TOKEN="+r.ph(7)) || strings.Contains(env, "ANTHROPIC_API_KEY") {
+		t.Fatalf("env:\n%s", env)
+	}
+	if !strings.Contains(env, "HTTPS_PROXY=http://rex-01a2:"+r.b.proxy.nonce+"@") {
+		t.Fatalf("the proxy user should name the pane:\n%s", env)
+	}
+	if !strings.Contains(strings.Join(r.b.env("block:01a2", true), "\n"), "ANTHROPIC_API_KEY="+r.ph(9)) {
+		t.Fatal("--all should include ANTHROPIC_*")
+	}
+}
+
+func TestBrokerRejectsABadCatalog(t *testing.T) {
+	for _, e := range []catalogEntry{
+		{ID: 1, Name: "x", Hosts: []string{"https://evil.test/path"}, Env: "X"},
+		{ID: 1, Name: "x", Hosts: []string{"10.0.0.1"}, Env: "X"},
+		{ID: 1, Name: "x", Hosts: []string{"a.test"}, Header: "Host: {secret}"},
+	} {
+		if _, err := newBroker(rexInfo{}, &fakeTab{}, []catalogEntry{e}); err == nil {
+			t.Errorf("accepted %+v", e)
+		}
+	}
+	// An unknown prefix isn't copied into the placeholder.
+	ks, _ := validCatalog([]catalogEntry{{ID: 1, Name: "x", Hosts: []string{"a.test"}, Env: "X", Prefix: "secretpart"}})
+	if !strings.HasPrefix(ks[0].placeholder(), "prfect_placeholder_") {
+		t.Fatalf("placeholder %q", ks[0].placeholder())
+	}
+}
+
+func TestBrokerControlSocketWant(t *testing.T) {
+	r := newBrokerRig(t, githubCatalog)
+	sock := filepath.Join(t.TempDir(), "b.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go http.Serve(ln, r.b.control())
+	t.Cleanup(func() { ln.Close() })
+	resp, err := brokerClient(sock).Post("http://broker/v1/want", "application/json", strings.NewReader(`{"query":"github","why":"open the PR","for":3600}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var w wantReply
+	json.NewDecoder(resp.Body).Decode(&w)
+	if !w.OK || w.Name != "GitHub" || w.Env != "GH_TOKEN" {
+		t.Fatalf("%+v", w)
+	}
+	if r.tab.last.Why != "open the PR" || r.tab.last.TTL != time.Hour {
+		t.Fatalf("the tab should see the reason and the time asked for: %+v", r.tab.last)
+	}
+}
+
+func TestStatusSeq(t *testing.T) {
+	got := statusSeq("prfect", "blocked", "auth", "prfect", "Approve GitHub")
+	want := "\x1b]7501;state=blocked:id=prfect:app=prfect:kind=auth:title=cHJmZWN0:msg=QXBwcm92ZSBHaXRIdWI=\x1b\\"
+	if got != want {
+		t.Fatalf("%q\n%q", got, want)
+	}
+	if statusSeq("prfect", "clear", "", "x", "y") != "\x1b]7501;state=clear:id=prfect\x1b\\" {
+		t.Fatal("clear carries only the id")
+	}
+}
+
+// TestRexLive checks the Rex plumbing in a real Rex pane:
+//
+//	PRFECT_REX_TEST=1 go test -run RexLive -v
+func TestRexLive(t *testing.T) {
+	if os.Getenv("PRFECT_REX_TEST") == "" || !inRex() {
+		t.Skip("set PRFECT_REX_TEST=1 and run in a Rex pane")
+	}
+	w, err := rexWho()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := rexPane(w.BlockID)
+	t.Logf("session %s (%q) pane %+v", w.SessionID, rexSessionLabel(w.SessionID), p)
+	if p.TTY == "" {
+		t.Fatal("no tty for the pane")
+	}
+	flagPane(p, "blocked", "auth", "prfect: test", "Approve GitHub in prfect: GET api.github.com/user")
+	out, _ := rexCLI("api", "call", "-s", w.BlockID, "com.superlogical.terminal.program_status", `{"block_id":"`+w.BlockID+`","args":{}}`)
+	flagPane(p, "clear", "", "", "")
+	if !strings.Contains(string(out), `"id":"prfect"`) || !strings.Contains(string(out), `"kind":"auth"`) {
+		t.Fatalf("Rex didn't record the status: %s", out)
+	}
+}
