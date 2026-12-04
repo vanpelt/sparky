@@ -75,6 +75,29 @@ That's all. Every pane in the session, including ones already open, picks up the
 6. **Your answer is the lease.** The tab sends the credential's HPKE secret over the pairing, as for `prfect run`, plus the length you picked. The broker decrypts the item, checks that its hosts still match the catalog, and serves it until the lease ends.
 7. **A refusal is written for the agent.** A denied or unanswered request gets `403` with a plain-text body: what was refused, *don't retry*, explain to the user why you need it, or `prfect want … --why`. A denial cools down for 90 seconds, so a looping agent can't nag.
 
+## GitHub: a token per repository
+
+A user token (`gh auth`'s `gho_…`, or a classic PAT) can do everything you can, and GitHub has no API to narrow one. A **GitHub App** can be narrowed: with its private key, `POST /app/installations/{id}/access_tokens` mints a `ghs_…` token for the repositories and permissions you name, and it expires within an hour. So prfect keeps an App instead of your token:
+
+```sh
+prfect github-app create     # one click on GitHub; the key is sealed into the vault from here
+                             # then install the App on the repositories agents may use
+prfect github-app import --app-id 123 --key app.pem   # or bring an App you already have
+```
+
+- **Making the App takes one click.** `create` serves a page on 127.0.0.1 that posts a manifest to GitHub: a private App with contents, pull requests, issues and workflows (write), and actions, checks and statuses (read). GitHub shows it and you confirm. It redirects back to the CLI with a code, and the code converts into the App and its private key. The CLI turns the key into PKCS #8 and seals it to your account key. It drops the client secret and webhook secret unread. This machine can't open what it sealed.
+- **In a session, the App is one more catalog entry,** and its placeholder (`ghs_prfect_placeholder_…`) takes `GH_TOKEN` over a plain GitHub token's. Leases are per repository. The broker reads the repository from the request: `/repos/owner/name/…` for the API, `owner/name.git` for git. Requests that don't say, such as GraphQL and `/user`, use the pane's folder's `origin` remote, then the most recent lease. A second repository is a second question with a second token.
+- **The key never leaves the tab.** The tab imports it as a **non-extractable** WebCrypto key, which the browser won't hand back even to the page that imported it, and keeps it only while unlocked. For each approval it signs an App JWT that lives 60 seconds. The broker trades the JWT for the repository's token at GitHub and drops it. The tab's CSP still allows `connect-src 'self'` only, so the tab doesn't talk to GitHub at all.
+- **The dialog shows the scope:** the repository and each permission, with writes highlighted. `prfect want github --repo owner/name --perm contents:read` narrows it further. By default a lease asks for contents, pull requests and issues (write).
+- **Renewals happen without asking.** GitHub's tokens last an hour and a lease may last longer, so the broker asks the tab for a new JWT five minutes before each token expires. It names the approval it got, and the tab signs without a dialog while that approval lasts: your pick, or a day for "this session", for as long as the tab stays open. A refused renewal ends the lease.
+- **Ending a lease revokes its token** (`DELETE /installation/token`), so it doesn't live out its hour.
+
+What it costs:
+
+- **Work shows up as the App,** as `prfect-agents-…[bot]`, not as you. For agents that's a clearer record.
+- **For its 60 seconds, the JWT can mint tokens for every installation of the App.** That's the price of keeping GitHub's API out of the tab's CSP. Minting in the tab instead would mean `connect-src https://api.github.com`, and then an injected script could write stolen data to GitHub with an attacker's own token. The scoping is GitHub's, but the device asks for it. A modified `prfect` could ask for more during those 60 seconds, within what the App can do. That's the same trust `prfect run` puts in a device holding a secret.
+- **A non-extractable key protects against the page reading it back,** not against a compromised browser. Unwrapping it from the vault means decrypting the PKCS #8 bytes in JavaScript once per unlock.
+
 ## Teaching agents
 
 `prfect rex skill` prints a SKILL.md. Its rules:
@@ -106,6 +129,6 @@ Rex reaches other hosts (`rex -S devbox`) over SSH or its own built-in Tailscale
 ### More ideas
 
 - **Approve from your phone.** The dialog is the vault's, so Rex for iPhone opening a "blocked: auth" pane could deep-link to the request.
-- **Scoped leases.** Hold GitHub to `GET` only, or to one repository's paths, with the scope shown in the dialog and enforced by the gate.
+- **More scoped leases.** Repository-scoped GitHub is built (above). The same could hold other APIs to `GET` only, or to some paths, with the scope shown in the dialog and enforced by the gate.
 - **A sealed audit trail.** Every lease, with its pane, reason and request count, sealed to the account key in the vault (TAILSCALE.md, step 2).
 - **A Lua companion.** An `init.lua` action bound to a key that opens the broker pane, and a `rex.on("terminal.program_status_changed")` hook that focuses it when a pane blocks on `auth`.

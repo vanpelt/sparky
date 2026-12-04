@@ -30,9 +30,21 @@ type fakeTab struct {
 	mu     sync.Mutex
 	last   grantRequest
 	info   *rexInfo
+	renew  string
 }
 
 func (f *fakeTab) catalog(*rexInfo) ([]catalogEntry, error) { return nil, nil }
+
+func (f *fakeTab) sign(k *known, req grantRequest, info *rexInfo, renew string) (string, time.Duration, string, error) {
+	f.asks.Add(1)
+	f.mu.Lock()
+	f.last, f.info, f.renew = req, info, renew
+	f.mu.Unlock()
+	if f.deny {
+		return "", 0, "", errDenied{"denied in the browser"}
+	}
+	return "jwt-ok", f.ttl, "lease-1", nil
+}
 
 func (f *fakeTab) grant(k *known, req grantRequest, info *rexInfo) (*credential, time.Duration, error) {
 	f.asks.Add(1)
@@ -57,10 +69,18 @@ type brokerRig struct {
 }
 
 func newBrokerRig(t *testing.T, entries func(port string) []catalogEntry) *brokerRig {
+	return newBrokerRigWith(t, nil, entries)
+}
+
+// newBrokerRigWith: every host resolves to upstream (nil: the echo server).
+func newBrokerRigWith(t *testing.T, upstream *httptest.Server, entries func(port string) []catalogEntry) *brokerRig {
 	old := rexCLI
 	rexCLI = func(...string) ([]byte, error) { return nil, errors.New("no Rex in tests") }
 	t.Cleanup(func() { rexCLI = old })
-	up := echoUpstream(t)
+	up := upstream
+	if up == nil {
+		up = echoUpstream(t)
+	}
 	_, port, _ := net.SplitHostPort(up.Listener.Addr().String())
 	tab := &fakeTab{secret: testSecret}
 	b, err := newBroker(rexInfo{Session: "test"}, tab, entries(port))

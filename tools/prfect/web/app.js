@@ -3,6 +3,7 @@ import { b64u } from "./crypto.js";
 import qrcode from "./vendor/qrcode.mjs";
 import * as W from "./webauthn.js";
 import * as P from "./pair.js";
+import * as G from "./github.js";
 import { provider, independence } from "./providers.js";
 import { writeTarGz, readTarAny } from "./tar.js";
 import { Database, isSQLite, quote } from "./db.js";
@@ -324,7 +325,7 @@ async function lock() {
   if (!(await leaveDatabase("lock"))) return;
   if (state.me) await C.cache.del(state.me.user);
   state.amk = state.priv = state.pub = state.ring = state.macKey = null;
-  state.teams = []; state.items.clear(); teamKeyCache.clear(); shareCache.clear(); labels.clear();
+  state.teams = []; state.items.clear(); teamKeyCache.clear(); shareCache.clear(); labels.clear(); ghKeys.clear(); ghLeases.clear();
   closePreview();
   for (const pair of [...state.pairs.values()]) await endPairing(pair, "tab locked");
   trace("Locked: dropped master key from memory and the private key from IndexedDB");
@@ -496,6 +497,7 @@ async function openBlob(b) {
   const pv = $("#preview");
   if (meta.kind === "database") return openDatabase(b, meta, content, title, version);
   if (meta.kind === "credential") return openCredential(b, content, title);
+  if (meta.kind === GH_APP_KIND) return openGithubApp(b, content, title);
   if (meta.kind === CRED_SET_KIND) return openCredentialSet(b, content, title, version);
   if (meta.kind === "folder") {
     const files = await readTarAny(content);
@@ -646,14 +648,14 @@ const CRED_SET_TYPE = "application/vnd.prfect.credential-set+json";
  * your teams' (from: the team's name): when a run has both, yours replace the
  * team's for the same env variable or header (run.go, preferOwn).
  */
-async function vaultCredentials(team = null) {
+async function vaultCredentials(team = null, kinds = ["credential"]) {
   const lists = team ? [[team, await get(`/api/teams/${team.id}/blobs`)]]
     : [[null, await get("/api/blobs")], ...(await Promise.all(state.teams.filter((t) => t.ring).map(async (t) => [t, await get(`/api/teams/${t.id}/blobs`)])))];
   const out = [];
   for (const [t, blobs] of lists) {
     for (const b of blobs || []) {
       const label = await labelOf(t ? { ...b, team: t } : b);
-      if (label?.kind === "credential") out.push({ id: b.id, title: label.title, from: !team && t ? t.name : "" });
+      if (kinds.includes(label?.kind)) out.push({ id: b.id, title: label.title, kind: label.kind, from: !team && t ? t.name : "" });
     }
   }
   return out;
@@ -957,7 +959,7 @@ const ago = (t) => {
  */
 async function vaultRow(b) {
   const label = await labelOf(b);
-  const icon = !state.priv ? "🔒" : { folder: "📁", database: "🗄️", credential: "🔑", [CRED_SET_KIND]: "🗝️" }[label?.kind] || "📄";
+  const icon = !state.priv ? "🔒" : { folder: "📁", database: "🗄️", credential: "🔑", [CRED_SET_KIND]: "🗝️", [GH_APP_KIND]: "🐙" }[label?.kind] || "📄";
   const stale = b.share && !b.share.item;
   const title = label?.title || (stale ? `#${b.id} (${b.owner} changed it: it opens once their vault re-shares it)`
     : state.priv ? `#${b.id} (untitled${b.share ? "" : ": open it to name it"})` : `Sealed item #${b.id}`);
@@ -2030,6 +2032,7 @@ async function accept(x) {
       else if (m.type === "pqkey") await pairPQKey(pair);
       else if (m.type === "pin") await pairPin(pair);
       else if (m.type === "catalog") await pairCatalog(pair);
+      else if (m.type === "sign") await pairSign(pair, m);
       else if (m.type === "bye") break;
     }
   } finally { await endPairing(pair); }
@@ -2179,8 +2182,15 @@ async function pairCatalog(pair) {
   const deny = (reason) => { trace(`Didn't share the credential list with “${pair.device.label}”: ${reason}`, "bad"); return pair.send({ type: "deny", reason }); };
   if (!state.priv) return deny("the tab is locked");
   const list = [];
-  for (const c of await vaultCredentials()) {
+  for (const c of await vaultCredentials(null, ["credential", GH_APP_KIND])) {
     const o = await openForRequest(c.id);
+    if (!o.error && o.meta.kind === GH_APP_KIND) {
+      // An App: the broker mints a token per repository (pairSign); it learns only the App's name.
+      let app;
+      try { app = JSON.parse(dec.decode(o.content)); } catch { continue; }
+      list.push({ id: c.id, name: c.title.replace(/^GitHub App · /, "GitHub App "), kind: GH_APP_KIND, app_id: app.app_id, hosts: ["api.github.com", "github.com", "uploads.github.com"], env: "GH_TOKEN", prefix: "ghs_", from: c.from ? `team “${c.from}”` : "" });
+      continue;
+    }
     let cred;
     try { cred = !o.error && o.meta.kind === "credential" && JSON.parse(dec.decode(o.content)); } catch {}
     if (!cred) continue;
@@ -2194,7 +2204,7 @@ async function pairCatalog(pair) {
     title: `Lend credentials to Rex session “${rex.session || "?"}”?`,
     body: [
       h("p", {}, `${pair.device.label} started prfect in a Rex session. It wants the list of your credentials, so agents in the session can ask for one when they need it.`),
-      h("ul", { class: "credlist" }, ...list.map((c) => h("li", {}, h("strong", {}, `🔑 ${c.name}`), h("span", { class: "muted" }, ` → ${c.hosts.join(", ")}${c.env ? ` · $${c.env}` : ""}${c.from ? ` · ${c.from}` : ""}`)))),
+      h("ul", { class: "credlist" }, ...list.map((c) => h("li", {}, h("strong", {}, `${c.kind === GH_APP_KIND ? "🐙" : "🔑"} ${c.name}`), h("span", { class: "muted" }, c.kind === GH_APP_KIND ? " → a token per repository, minted when asked" : ` → ${c.hosts.join(", ")}${c.env ? ` · $${c.env}` : ""}`, c.from ? ` · ${c.from}` : "")))),
       facts([
         ["Session", h("strong", {}, rex.session || "?"), rex.host || ""],
         ["Device", [pair.device.info.host, pair.device.info.os].filter(Boolean).join(" · ")],
@@ -2236,6 +2246,102 @@ function askForRex(pair, req, ttl) {
     onOpen: (dlg) => { req.dismiss = dlg.dismiss; },
     skip: () => pair.closed,
   });
+}
+
+// ---- GitHub Apps: a token per repository, signed for here (github.go, github.js) ----
+
+const GH_APP_KIND = "github-app";
+const ghKeys = new Map();   // item id → the App's key, imported non-extractable; gone on lock
+const ghLeases = new Map(); // lease id → an approval a renewal may reuse: { id, repo, perms, device, until }
+
+async function ghKey(id, app) {
+  const k = `${id}:${app.app_id}`;
+  if (!ghKeys.has(k)) ghKeys.set(k, await G.importAppKey(app.key));
+  return ghKeys.get(k);
+}
+
+/**
+ * A Rex broker asks for an App JWT for one repository and its permissions.
+ * The first time, you approve it and pick how long; renewals within that
+ * (every hour or so: GitHub's tokens last one) come back with the lease id
+ * and are signed without asking, while this tab stays open.
+ */
+async function pairSign(pair, m) {
+  const deny = (reason) => { trace(`Didn't sign for “${pair.device.label}”: ${reason}`, "bad"); return pair.send({ type: "deny", id: m.id, reason }); };
+  if (!state.priv) return deny("the tab is locked");
+  const repo = m.repos?.[0];
+  if (!repo || m.repos.length !== 1 || !/^[a-z0-9-]{1,39}\/[a-z0-9._-]{1,100}$/.test(repo)) return deny("a token is for exactly one repository");
+  const perms = m.perms || {};
+  const o = await openForRequest(m.id);
+  if (o.error) return deny(o.error);
+  if (o.meta.kind !== GH_APP_KIND) return deny("it isn't a GitHub App");
+  let app;
+  try { app = JSON.parse(dec.decode(o.content)); } catch { return deny("not a valid GitHub App"); }
+  const same = (l) => l && l.id === m.id && l.repo === repo && l.device === pair.device.id && JSON.stringify(l.perms) === JSON.stringify(perms) && l.until > Date.now();
+  let lease = m.lease && ghLeases.get(m.lease), ttl;
+  if (same(lease)) {
+    ttl = lease.ttl;
+    trace(`Renewed ${repo} for “${pair.device.label}” without asking: you approved it until ${new Date(lease.until).toLocaleTimeString()}`);
+  } else {
+    const req = { id: m.id, name: `🐙 ${o.meta.name}`, status: "asking" };
+    pair.reqs.push(req);
+    renderConnections();
+    ttl = await askForApp(pair, req, app, repo, perms, m.ttl);
+    req.status = ttl ? "allowed" : "denied";
+    renderConnections();
+    if (!ttl || !state.priv) return deny("denied in the browser");
+    // "This session" (-1): renewals for up to a day, while this tab stays open.
+    lease = { id: m.id, repo, perms, device: pair.device.id, ttl, until: Date.now() + (ttl > 0 ? ttl : 86400) * 1000 };
+    m.lease = b64u.encode(crypto.getRandomValues(new Uint8Array(12)));
+    ghLeases.set(m.lease, lease);
+  }
+  const jwt = await G.appJWT(await ghKey(m.id, app), app.client_id || app.app_id);
+  await pair.send({ type: "jwt", id: m.id, jwt, ttl, lease: m.lease });
+  trace(`Signed a 60-second request for a ${repo} token (${G.permsText(perms)}) for ${rexWho(pair.info?.rex || {}) || pair.device.label}; the App's key stays in this tab`, "key");
+}
+
+function askForApp(pair, req, app, repo, perms, ttl) {
+  const rex = pair.info?.rex || {};
+  return modal({
+    tone: "warn",
+    title: `${rex.app || pair.device.label} wants GitHub for ${repo}`,
+    body: [
+      pair.info?.purpose && h("blockquote", { class: "why" }, pair.info.purpose),
+      facts([
+        ["Repository", h("strong", {}, repo), "only this one"],
+        ["Can", h("span", {}, ...Object.entries(perms).filter(([k]) => k !== "metadata").sort().map(([k, v]) => h("span", { class: `pill ${v === "write" ? "warn" : "ok"}` }, `${k.replace(/_/g, " ")}: ${v}`)))],
+        ["Asking", h("strong", {}, rexWho(rex) || pair.device.label)],
+        ["Request", h("code", {}, pair.info?.cmd || "")],
+        ttl > 0 && ["Asked for", usableFor(ttl)],
+        ["App", `${app.name} · app ${app.app_id}`],
+      ]),
+      h("p", { class: "muted" }, `This tab signs a one-minute request with the App's key, which never leaves it. prfect on ${pair.device.label} trades it for a token that GitHub limits to ${repo} and these permissions, renewed hourly until the time you pick.`),
+    ],
+    actions: [
+      { label: "Deny", value: false },
+      { label: "15 min", value: 900 },
+      { label: "1 hour", value: 3600 },
+      { label: "This session", value: -1, kind: "", focus: true, title: "Until the Rex session, or its prfect pane, ends (renewals stop if this tab closes)" },
+    ],
+    onOpen: (dlg) => { req.dismiss = dlg.dismiss; },
+    skip: () => pair.closed,
+  });
+}
+
+function openGithubApp(b, content, title) {
+  let app;
+  try { app = JSON.parse(dec.decode(content)); } catch { throw new Error(`“${title}” isn't a valid GitHub App`); }
+  $("#preview").replaceChildren(
+    h("div", { class: "pv-head" }, h("strong", {}, `🐙 ${title}`), h("span", { class: "muted" }, ` GitHub App #${b.id}`), suiteTag(b.suite),
+      h("button", { class: "small ghost push", onclick: closePreview }, "Close")),
+    facts([
+      ["App", h("a", { href: app.html_url || `https://github.com/apps/${app.slug}`, target: "_blank", rel: "noopener" }, app.name), `app id ${app.app_id}`],
+      ["Owner", app.owner || "?"],
+      ["Private key", "sealed here; never shown, never sent", "in Rex sessions it signs one-minute requests for a single repository's token"],
+      ["Installations", h("a", { href: `https://github.com/apps/${app.slug}/installations/new`, target: "_blank", rel: "noopener" }, "Choose repositories")],
+    ]),
+    h("p", { class: "muted mt12" }, "In a Rex session, ", h("code", {}, "prfect rex up"), " lists this App. A pane that calls GitHub gets a token for its own repository after you approve it, with ", h("code", {}, "prfect want github --repo owner/name"), " to ask ahead."));
+  $("#preview").hidden = false;
 }
 
 async function endPairing(pair, reason) {

@@ -129,6 +129,7 @@ func userForBlock(block string) string {
 // and what it says it's doing, and the terminal device to write status to.
 type paneInfo struct {
 	Block, Label, App, Doing, TTY string
+	Cwd                           string // the foreground program's folder (which repository, for a GitHub App)
 }
 
 var paneCache sync.Map // block -> *paneInfo (the label and tty don't change; the status is refreshed)
@@ -156,24 +157,28 @@ func rexPane(block string) *paneInfo {
 				}
 			}
 		}
-		arg := fmt.Sprintf(`{"block_id":%q,"args":{}}`, block)
-		if out, err := rexCLI("api", "call", "-s", block, "com.superlogical.terminal.process", arg); err == nil {
-			var proc struct {
-				Foreground struct {
-					PID  int    `json:"pid"`
-					Name string `json:"name"`
-				} `json:"foreground"`
-			}
-			json.Unmarshal(out, &proc)
-			p.App = proc.Foreground.Name
-			if proc.Foreground.PID > 0 {
-				p.TTY = ttyOf(proc.Foreground.PID)
-			}
-		}
 		paneCache.Store(block, p)
 	}
-	// What the program says it's doing: its own status record (the root one).
+	// The program in front, and its folder: these change.
 	arg := fmt.Sprintf(`{"block_id":%q,"args":{}}`, block)
+	if out, err := rexCLI("api", "call", "-s", block, "com.superlogical.terminal.process", arg); err == nil {
+		var proc struct {
+			Foreground struct {
+				PID  int    `json:"pid"`
+				Name string `json:"name"`
+				Cwd  string `json:"cwd"`
+			} `json:"foreground"`
+		}
+		json.Unmarshal(out, &proc)
+		p.App, p.Cwd = proc.Foreground.Name, proc.Foreground.Cwd
+		if proc.Foreground.PID > 0 && p.TTY == "" {
+			p.TTY = ttyOf(proc.Foreground.PID)
+			c := *p
+			paneCache.Store(block, &c)
+		}
+	}
+	// What the program says it's doing: its own status record (the root one).
+	arg = fmt.Sprintf(`{"block_id":%q,"args":{}}`, block)
 	if out, err := rexCLI("api", "call", "-s", block, "com.superlogical.terminal.program_status", arg); err == nil {
 		var st struct {
 			Records []struct {

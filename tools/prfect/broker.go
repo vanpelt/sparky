@@ -64,6 +64,8 @@ type catalogEntry struct {
 	BaseURLEnv string   `json:"base_url_env,omitempty"`
 	Prefix     string   `json:"prefix,omitempty"` // the secret's well-known prefix (ghp_, sk-ant-…), for the placeholder
 	From       string   `json:"from,omitempty"`   // "" for your own vault, else e.g. team “infra”
+	Kind       string   `json:"kind,omitempty"`   // "" for a credential; "github-app": a lease mints a token for one repository (github.go)
+	AppID      int64    `json:"app_id,omitempty"` // github-app
 }
 
 // known is a catalog entry the broker can ask for: validated like a real
@@ -74,6 +76,8 @@ type known struct {
 }
 
 func (k *known) placeholder() string { return k.shape.placeholder }
+
+func (k *known) isApp() bool { return k.Kind == githubAppKind }
 
 // needs says whether a request would carry this credential's secret: it
 // holds the placeholder, or the credential adds a header it doesn't have.
@@ -111,6 +115,17 @@ func validCatalog(entries []catalogEntry) ([]*known, error) {
 			continue
 		}
 		seen[e.ID] = true
+		switch e.Kind {
+		case "":
+		case githubAppKind:
+			// Its token only ever goes to GitHub, whatever the entry says.
+			e.Hosts, e.Header, e.BaseURL, e.BaseURLEnv, e.Prefix = githubAppHosts, "", "", "", "ghs_"
+			if e.Env == "" {
+				e.Env = "GH_TOKEN"
+			}
+		default:
+			continue // a kind this prfect doesn't know
+		}
 		body, _ := json.Marshal(map[string]any{"v": 1, "secret": "catalog", "hosts": e.Hosts, "env": e.Env, "header": e.Header, "base_url": e.BaseURL, "base_url_env": e.BaseURLEnv})
 		c, err := parseCredential(e.ID, SealMeta{Kind: credentialKind, Name: e.Name}, body)
 		if err != nil {
@@ -129,11 +144,13 @@ func validCatalog(entries []catalogEntry) ([]*known, error) {
 
 // grantRequest is one ask for a credential.
 type grantRequest struct {
-	Requester string        // the proxy user: rex-<block uuid>, or "prfect" outside Rex
-	Pane      *paneInfo     // Rex's view of that pane (nil outside Rex)
-	Command   string        // what's asking: "GET api.github.com/user" or "prfect want github"
-	Why       string        // the requester's reason, if it gave one
-	TTL       time.Duration // what it asked for (0: no preference)
+	Requester string            // the proxy user: rex-<block uuid>, or "prfect" outside Rex
+	Pane      *paneInfo         // Rex's view of that pane (nil outside Rex)
+	Command   string            // what's asking: "GET api.github.com/user" or "prfect want github"
+	Why       string            // the requester's reason, if it gave one
+	TTL       time.Duration     // what it asked for (0: no preference)
+	Repo      string            // github-app: the one repository (owner/name)
+	Perms     map[string]string // github-app: the permissions (nil: leasePerms)
 }
 
 // asker is your prfect tab, as the broker sees it. Tests swap in a fake.
@@ -142,19 +159,34 @@ type asker interface {
 	// grant returns the credential and how long you allowed it: 0 for the
 	// rest of the session.
 	grant(k *known, req grantRequest, info *rexInfo) (*credential, time.Duration, error)
+	// sign asks for a GitHub App JWT for req's repository and permissions.
+	// renew names a lease the tab approved already, so it signs without
+	// asking; it returns the lease's id (to renew with) and its length.
+	sign(k *known, req grantRequest, info *rexInfo, renew string) (jwt string, ttl time.Duration, lease string, err error)
 }
 
 type lease struct {
+	key       string
+	known     *known
 	cred      *credential
 	until     time.Time // zero: until the session ends
 	grantedAt time.Time
 	for_      string         // who it was granted to first
 	panes     map[string]int // requester -> requests it went into
+
+	// github-app leases: a token for one repository, renewed before GitHub
+	// expires it, revoked when the lease ends.
+	repo     string
+	perms    map[string]string
+	tokenExp time.Time
+	renewID  string
+	req      grantRequest
 }
 
 func (l *lease) live(now time.Time) bool { return l.until.IsZero() || now.Before(l.until) }
 
 type pendingGrant struct {
+	k     *known
 	done  chan struct{}
 	cred  *credential
 	err   error
@@ -186,9 +218,9 @@ type broker struct {
 	bundle  string
 
 	mu      sync.Mutex
-	leases  map[int64]*lease
-	pending map[int64]*pendingGrant
-	denied  map[int64]time.Time
+	leases  map[string]*lease // leaseKey
+	pending map[string]*pendingGrant
+	denied  map[string]time.Time
 	events  []brokerEvent
 	changed chan struct{}
 	now     func() time.Time
@@ -217,7 +249,7 @@ func newBroker(session rexInfo, ask asker, entries []catalogEntry) (*broker, err
 	}
 	return &broker{
 		session: session, ask: ask, known: ks, proxy: p,
-		leases: map[int64]*lease{}, pending: map[int64]*pendingGrant{}, denied: map[int64]time.Time{},
+		leases: map[string]*lease{}, pending: map[string]*pendingGrant{}, denied: map[string]time.Time{},
 		changed: make(chan struct{}, 1), now: time.Now,
 	}, nil
 }
@@ -262,17 +294,29 @@ func (b *broker) find(q string) (*known, error) {
 		}
 	}
 	lq := strings.ToLower(q)
-	var prefix []*known
+	var exact, prefix []*known
 	for _, k := range b.known {
 		n := strings.ToLower(k.Name)
 		if n == lq {
-			return k, nil
+			exact = append(exact, k)
 		}
-		if strings.HasPrefix(n, lq) || strings.Contains(n, lq) {
+		if strings.Contains(n, lq) {
 			prefix = append(prefix, k)
 		}
 	}
-	if len(prefix) == 1 {
+	// "github" with both a token and an App: the App, whose tokens are narrower.
+	var apps []*known
+	for _, k := range prefix {
+		if k.isApp() {
+			apps = append(apps, k)
+		}
+	}
+	switch {
+	case len(apps) == 1:
+		return apps[0], nil
+	case len(exact) == 1:
+		return exact[0], nil
+	case len(prefix) == 1:
 		return prefix[0], nil
 	}
 	if host := strings.TrimPrefix(strings.TrimPrefix(lq, "https://"), "http://"); host != "" {
@@ -296,27 +340,31 @@ var errDeniedRecently = errors.New("denied")
 // acquire returns the credential's live lease, or asks your tab for one and
 // waits. Requests for the same credential share one question.
 func (b *broker) acquire(ctx context.Context, k *known, req grantRequest) (*credential, error) {
+	if k.isApp() && req.Repo == "" {
+		return nil, errNoRepo
+	}
+	key := leaseKey(k, req.Repo)
 	b.mu.Lock()
-	if l := b.leases[k.ID]; l != nil {
+	if l := b.leases[key]; l != nil {
 		if l.live(b.now()) {
 			l.panes[req.Requester]++
+			c := l.cred
 			b.mu.Unlock()
-			return l.cred, nil
+			return c, nil
 		}
-		delete(b.leases, k.ID)
 		b.mu.Unlock()
-		b.logf(false, "%s expired", k.Name)
+		b.endLease(l, "expired")
 		b.mu.Lock()
 	}
-	if t, ok := b.denied[k.ID]; ok && b.now().Sub(t) < denyCooldown {
+	if t, ok := b.denied[key]; ok && b.now().Sub(t) < denyCooldown {
 		b.mu.Unlock()
 		return nil, errDeniedRecently
 	}
-	p := b.pending[k.ID]
+	p := b.pending[key]
 	if p == nil {
-		p = &pendingGrant{done: make(chan struct{}), req: req, since: b.now(), from: map[string]bool{}}
-		b.pending[k.ID] = p
-		go b.resolve(k, p)
+		p = &pendingGrant{k: k, done: make(chan struct{}), req: req, since: b.now(), from: map[string]bool{}}
+		b.pending[key] = p
+		go b.resolve(k, key, p)
 	}
 	p.from[req.Requester] = true
 	b.mu.Unlock()
@@ -330,7 +378,7 @@ func (b *broker) acquire(ctx context.Context, k *known, req grantRequest) (*cred
 			return nil, p.err
 		}
 		b.mu.Lock()
-		if l := b.leases[k.ID]; l != nil {
+		if l := b.leases[key]; l != nil {
 			l.panes[req.Requester]++
 		}
 		b.mu.Unlock()
@@ -342,45 +390,79 @@ func (b *broker) acquire(ctx context.Context, k *known, req grantRequest) (*cred
 	}
 }
 
-var errAskTimeout = errors.New("no answer in prfect yet")
+var (
+	errAskTimeout = errors.New("no answer in prfect yet")
+	errNoRepo     = errors.New("which repository? A GitHub App token is for one repository")
+)
+
+// leaseKey: one lease per credential, or per credential and repository.
+func leaseKey(k *known, repo string) string {
+	if k.isApp() {
+		return fmt.Sprintf("%d:%s", k.ID, repo)
+	}
+	return strconv.FormatInt(k.ID, 10)
+}
+
+func (k *known) label(repo string) string {
+	if k.isApp() && repo != "" {
+		return k.Name + " · " + repo
+	}
+	return k.Name
+}
 
 // resolve asks the tab, while the waiting pane shows it's blocked on you.
-func (b *broker) resolve(k *known, p *pendingGrant) {
+func (b *broker) resolve(k *known, key string, p *pendingGrant) {
 	who := describeRequester(p.req)
-	flagPane(p.req.Pane, "blocked", "auth", "prfect: "+k.Name, fmt.Sprintf("Approve %s in prfect: %s", k.Name, p.req.Command))
-	b.logf(false, "asking for %s ← %s", k.Name, who)
+	name := k.label(p.req.Repo)
+	flagPane(p.req.Pane, "blocked", "auth", "prfect: "+name, fmt.Sprintf("Approve %s in prfect: %s", name, p.req.Command))
+	b.logf(false, "asking for %s ← %s", name, who)
 
 	info := b.session
 	if p.req.Pane != nil {
 		info.Pane, info.App, info.Doing = p.req.Pane.Label, p.req.Pane.App, p.req.Pane.Doing
 	}
-	c, ttl, err := b.ask.grant(k, p.req, &info)
-	if err == nil && !sameHosts(c.Hosts, k.Hosts) {
-		err = fmt.Errorf("%s changed since this session started (its hosts differ): restart the broker", k.Name)
+	l := &lease{key: key, known: k, grantedAt: b.now(), for_: who, panes: map[string]int{}, repo: p.req.Repo, req: p.req}
+	var c *credential
+	var ttl time.Duration
+	var err error
+	if k.isApp() {
+		c, ttl, err = b.mintLease(k, l, &info, "")
+	} else {
+		c, ttl, err = b.ask.grant(k, p.req, &info)
+		if err == nil && !sameHosts(c.Hosts, k.Hosts) {
+			err = fmt.Errorf("%s changed since this session started (its hosts differ): restart the broker", k.Name)
+		}
 	}
 	b.mu.Lock()
-	delete(b.pending, k.ID)
+	delete(b.pending, key)
 	if err != nil {
-		b.denied[k.ID] = b.now()
+		b.denied[key] = b.now()
 	} else {
 		c.placeholder = k.placeholder()
-		l := &lease{cred: c, grantedAt: b.now(), for_: who, panes: map[string]int{}}
+		l.cred = c
 		if ttl > 0 {
 			l.until = b.now().Add(ttl)
 		}
-		b.leases[k.ID] = l
-		delete(b.denied, k.ID)
+		b.leases[key] = l
+		delete(b.denied, key)
 	}
 	p.cred, p.err = c, err
 	close(p.done)
 	b.mu.Unlock()
 
 	if err != nil {
-		flagPane(p.req.Pane, "error", "", "prfect: "+k.Name, k.Name+" was not approved")
-		b.logf(false, "%s not approved (%v) ← %s", k.Name, err, who)
+		flagPane(p.req.Pane, "error", "", "prfect: "+name, name+" was not approved")
+		b.logf(false, "%s not approved (%v) ← %s", name, err, who)
 	} else {
-		flagPane(p.req.Pane, "done", "", "prfect: "+k.Name, k.Name+" approved "+untilText(ttl))
-		b.logf(true, "%s approved %s ← %s", k.Name, untilText(ttl), who)
+		flagPane(p.req.Pane, "done", "", "prfect: "+name, name+" approved "+untilText(ttl))
+		extra := ""
+		if k.isApp() {
+			extra = " (" + permsText(l.perms) + ")"
+		}
+		b.logf(true, "%s approved %s%s ← %s", name, untilText(ttl), extra, who)
+		if k.isApp() {
+			go b.renewLoop(l)
+		}
 	}
 	go func() { time.Sleep(10 * time.Second); flagPane(p.req.Pane, "clear", "", "", "") }()
 }
@@ -416,14 +498,19 @@ func describeRequester(r grantRequest) string {
 // revoke ends leases: one credential, or all of them (k nil).
 func (b *broker) revoke(k *known) int {
 	b.mu.Lock()
-	n := 0
-	for id := range b.leases {
-		if k == nil || id == k.ID {
-			delete(b.leases, id)
-			n++
+	var ended []*lease
+	for _, l := range b.leases {
+		if k == nil || l.known.ID == k.ID {
+			ended = append(ended, l)
 		}
 	}
 	b.mu.Unlock()
+	n := 0
+	for _, l := range ended {
+		if b.dropLease(l) {
+			n++
+		}
+	}
 	if n > 0 {
 		what := "every credential"
 		if k != nil {
@@ -501,7 +588,11 @@ func (b *broker) gated(target, hostport, requester string) http.Handler {
 			if len(path) > 60 {
 				path = path[:60] + "…"
 			}
-			c, err := b.acquire(r.Context(), k, grantRequest{Requester: requester, Pane: pane, Command: r.Method + " " + host + path})
+			req := grantRequest{Requester: requester, Pane: pane, Command: r.Method + " " + host + path}
+			if k.isApp() {
+				req.Repo = b.repoFor(k, hostport, r.URL.Path, pane)
+			}
+			c, err := b.acquire(r.Context(), k, req)
 			if err != nil {
 				b.refuse(w, k, err)
 				return
@@ -518,6 +609,10 @@ func (b *broker) refuse(w http.ResponseWriter, k *known, err error) {
 	w.Header().Set("X-Prfect", "not-approved")
 	w.WriteHeader(http.StatusForbidden)
 	switch {
+	case errors.Is(err, errNoRepo):
+		fmt.Fprintf(w, "prfect: %q mints a token for one repository, and this request doesn't say which.\n"+
+			"Run it from the repository's folder, or ask for the repository first:\n"+
+			"  prfect want %q --repo owner/name --why \"<what you're doing>\"\n", k.Name, k.Name)
 	case errors.Is(err, errAskTimeout):
 		fmt.Fprintf(w, "prfect: this request needs the user's approval to use the credential %q (%s), and they haven't answered yet.\n"+
 			"Tell the user you're waiting for them to approve %q in prfect, then retry. Or ask ahead, with a reason:\n"+
@@ -547,6 +642,8 @@ type wantReply struct {
 	Until   string   `json:"until,omitempty"`
 	Error   string   `json:"error,omitempty"`
 	Already bool     `json:"already,omitempty"`
+	Repo    string   `json:"repo,omitempty"`
+	Perms   string   `json:"perms,omitempty"`
 }
 
 func (b *broker) control() http.Handler {
@@ -563,8 +660,8 @@ func (b *broker) control() http.Handler {
 	})
 	mux.HandleFunc("POST /v1/want", func(w http.ResponseWriter, r *http.Request) {
 		var q struct {
-			Query, Why, Block string
-			For               int64
+			Query, Why, Block, Repo, Perms string
+			For                            int64
 		}
 		json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&q)
 		reply := func(v wantReply) { json.NewEncoder(w).Encode(v) }
@@ -573,12 +670,29 @@ func (b *broker) control() http.Handler {
 			reply(wantReply{Error: err.Error()})
 			return
 		}
-		b.mu.Lock()
-		l := b.leases[k.ID]
-		already := l != nil && l.live(b.now())
-		b.mu.Unlock()
 		pane := rexPane(q.Block)
 		req := grantRequest{Requester: userForBlock(q.Block), Pane: pane, Command: "prfect want " + k.Name, Why: q.Why, TTL: time.Duration(q.For) * time.Second}
+		if k.isApp() {
+			req.Repo = normRepo(q.Repo)
+			if req.Repo == "" && pane != nil {
+				req.Repo = repoOfDir(pane.Cwd)
+			}
+			if !repoRe.MatchString(req.Repo) {
+				reply(wantReply{Name: k.Name, Error: "which repository? Run it in the repository's folder, or pass --repo owner/name"})
+				return
+			}
+			perms, err := parsePerms(q.Perms)
+			if err != nil {
+				reply(wantReply{Name: k.Name, Error: err.Error()})
+				return
+			}
+			req.Perms = perms
+			req.Command = "prfect want " + k.Name + " --repo " + req.Repo
+		}
+		b.mu.Lock()
+		l := b.leases[leaseKey(k, req.Repo)]
+		already := l != nil && l.live(b.now())
+		b.mu.Unlock()
 		if pane != nil && q.Why == "" {
 			req.Why = pane.Doing
 		}
@@ -591,12 +705,17 @@ func (b *broker) control() http.Handler {
 			return
 		}
 		b.mu.Lock()
-		until := "the end of this session"
-		if l := b.leases[k.ID]; l != nil && !l.until.IsZero() {
-			until = l.until.Format("15:04")
+		until, perms := "the end of this session", ""
+		if l := b.leases[leaseKey(k, req.Repo)]; l != nil {
+			if !l.until.IsZero() {
+				until = l.until.Format("15:04")
+			}
+			if l.perms != nil {
+				perms = permsText(l.perms)
+			}
 		}
 		b.mu.Unlock()
-		reply(wantReply{OK: true, Name: k.Name, Hosts: k.Hosts, Env: k.Env, Until: until, Already: already})
+		reply(wantReply{OK: true, Name: k.Name, Hosts: k.Hosts, Env: k.Env, Until: until, Already: already, Repo: req.Repo, Perms: perms})
 	})
 	mux.HandleFunc("POST /v1/revoke", func(w http.ResponseWriter, r *http.Request) {
 		var q struct{ Query string }
@@ -629,8 +748,16 @@ func (b *broker) env(block string, all bool) []string {
 		"NODE_EXTRA_CA_CERTS=" + b.caFile, "NODE_USE_ENV_PROXY=1",
 		"PRFECT_RUN_BASE=" + base, "PRFECT_RUN_CA=" + b.caFile, "PRFECT_BROKER=" + b.sock,
 	}
+	// Two credentials for one variable (a GitHub token and a GitHub App):
+	// the App wins, since its tokens are the narrower ones.
+	owner := map[string]*known{}
 	for _, k := range b.known {
-		if k.Env != "" && (all || !agentOwned(k.Env)) {
+		if o := owner[k.Env]; k.Env != "" && (o == nil || k.isApp() && !o.isApp()) {
+			owner[k.Env] = k
+		}
+	}
+	for _, k := range b.known {
+		if k.Env != "" && owner[k.Env] == k && (all || !agentOwned(k.Env)) {
 			env = append(env, k.Env+"="+k.placeholder())
 		}
 		if k.BaseURLEnv != "" && (all || !agentOwned(k.BaseURLEnv)) {
@@ -661,6 +788,9 @@ type leaseStatus struct {
 	Requests int      `json:"requests,omitempty"`
 	For      string   `json:"for,omitempty"`
 	Since    string   `json:"since,omitempty"`
+	Repo     string   `json:"repo,omitempty"`
+	Perms    string   `json:"perms,omitempty"`
+	Kind     string   `json:"kind,omitempty"`
 }
 
 func (b *broker) status() brokerStatus {
@@ -668,23 +798,39 @@ func (b *broker) status() brokerStatus {
 	defer b.mu.Unlock()
 	now := b.now()
 	st := brokerStatus{Session: b.session.Session}
+	busy := map[int64]bool{}
+	keys := make([]string, 0, len(b.leases))
+	for key := range b.leases {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		l := b.leases[key]
+		if !l.live(now) {
+			continue
+		}
+		ls := leaseStatus{ID: l.known.ID, Name: l.known.label(l.repo), Hosts: l.known.Hosts, Env: l.known.Env, Repo: l.repo, Until: "session", For: l.for_}
+		if !l.until.IsZero() {
+			ls.Until = l.until.Format(time.RFC3339)
+		}
+		if l.perms != nil {
+			ls.Perms = permsText(l.perms)
+		}
+		for _, n := range l.panes {
+			ls.Requests += n
+		}
+		st.Leases = append(st.Leases, ls)
+		busy[l.known.ID] = true
+	}
+	for _, p := range b.pending {
+		k := p.k
+		st.Waiting = append(st.Waiting, leaseStatus{ID: k.ID, Name: k.label(p.req.Repo), Hosts: k.Hosts, Repo: p.req.Repo,
+			For: describeRequester(p.req) + " · " + p.req.Command, Since: p.since.Format(time.RFC3339)})
+		busy[k.ID] = true
+	}
 	for _, k := range b.known {
-		ls := leaseStatus{ID: k.ID, Name: k.Name, Hosts: k.Hosts, Env: k.Env}
-		switch l, p := b.leases[k.ID], b.pending[k.ID]; {
-		case l != nil && l.live(now):
-			ls.Until, ls.For = "session", l.for_
-			if !l.until.IsZero() {
-				ls.Until = l.until.Format(time.RFC3339)
-			}
-			for _, n := range l.panes {
-				ls.Requests += n
-			}
-			st.Leases = append(st.Leases, ls)
-		case p != nil:
-			ls.For, ls.Since = describeRequester(p.req)+" · "+p.req.Command, p.since.Format(time.RFC3339)
-			st.Waiting = append(st.Waiting, ls)
-		default:
-			st.Known = append(st.Known, ls)
+		if !busy[k.ID] || k.isApp() { // an App can always lend to another repository
+			st.Known = append(st.Known, leaseStatus{ID: k.ID, Name: k.Name, Hosts: k.Hosts, Env: k.Env, Kind: k.Kind})
 		}
 	}
 	return st
@@ -751,6 +897,7 @@ func (b *broker) start(sock string) error {
 	os.Chmod(sock, 0o600)
 	b.sock = sock
 	go (&http.Server{Handler: b.control(), ErrorLog: log.New(io.Discard, "", 0)}).Serve(cl)
+	go b.janitor()
 	return nil
 }
 
@@ -824,6 +971,40 @@ func (t tabAsker) grant(k *known, req grantRequest, info *rexInfo) (*credential,
 		ttl = req.TTL
 	}
 	return c, ttl, nil
+}
+
+func (t tabAsker) sign(k *known, req grantRequest, info *rexInfo, renew string) (string, time.Duration, string, error) {
+	purpose := req.Why
+	if purpose == "" && req.Pane != nil && req.Pane.Doing != "" {
+		purpose = req.Pane.Doing
+	}
+	link, err := startPairingWith(t.srv, req.Command, []int64{k.ID}, pairOpts{browser: t.browser && renew == "", wait: askTimeout, purpose: purpose, rex: info})
+	if err != nil {
+		return "", 0, "", err
+	}
+	defer link.close()
+	if err := link.send(pairMsg{Type: "sign", ID: k.ID, TTL: int64(req.TTL / time.Second), Repos: []string{req.Repo}, Perms: req.Perms, Lease: renew}); err != nil {
+		return "", 0, "", err
+	}
+	w, err := link.c.next(time.Now().Add(askTimeout))
+	if err != nil {
+		return "", 0, "", err
+	}
+	var reply pairMsg
+	if err := link.in.open(w, &reply); err != nil {
+		return "", 0, "", err
+	}
+	switch {
+	case reply.Type == "deny":
+		return "", 0, "", errDenied{reply.Reason}
+	case reply.Type != "jwt" || reply.ID != k.ID || reply.JWT == "":
+		return "", 0, "", fmt.Errorf("your prfect tab doesn't know how to sign for a GitHub App (%q): reload it to get the newest version", reply.Type)
+	}
+	var ttl time.Duration
+	if reply.TTL > 0 {
+		ttl = time.Duration(reply.TTL) * time.Second
+	}
+	return reply.JWT, ttl, reply.Lease, nil
 }
 
 // ---- the pane ----
@@ -1387,7 +1568,14 @@ prfect want api.openai.com --why "run the eval suite" --for 1h`,
 	why := c.Flags().String("why", "", "what you'll use it for: shown in the approval dialog")
 	forFlag := c.Flags().String("for", "", "how long you need it (30m, 2h); you choose in the dialog")
 	asJSON := c.Flags().Bool("json", false, "print the answer as JSON")
+	repo := c.Flags().String("repo", "", "GitHub App: the repository, owner/name (default: this folder's GitHub remote)")
+	perms := c.Flags().String("perm", "", "GitHub App: permissions, e.g. contents:read,pull_requests:write (default: contents, pull requests and issues, write)")
 	c.Run = func(_ *cobra.Command, args []string) {
+		if *repo == "" {
+			if wd, err := os.Getwd(); err == nil {
+				*repo = repoOfDir(wd)
+			}
+		}
 		ttl, err := parseFor(*forFlag)
 		if err != nil {
 			log.Fatal(err)
@@ -1396,7 +1584,7 @@ prfect want api.openai.com --why "run the eval suite" --for 1h`,
 		if err != nil {
 			log.Fatal(err)
 		}
-		body, _ := json.Marshal(map[string]any{"query": args[0], "why": *why, "block": os.Getenv("REX_BLOCK"), "for": int64(ttl / time.Second)})
+		body, _ := json.Marshal(map[string]any{"query": args[0], "why": *why, "block": os.Getenv("REX_BLOCK"), "for": int64(ttl / time.Second), "repo": *repo, "perms": *perms})
 		if !*asJSON {
 			notef("%s", dimStyle.Render("prfect: asking for "+args[0]+"; waiting for approval in the prfect tab…"))
 		}
@@ -1420,7 +1608,11 @@ prfect want api.openai.com --why "run the eval suite" --for 1h`,
 			fmt.Fprintln(stderr, errStyle.Render("✗")+" "+r.Error)
 			os.Exit(1)
 		}
-		okf("%s is approved until %s: requests to %s get it", boldStyle.Render(r.Name), r.Until, strings.Join(r.Hosts, ", "))
+		if r.Repo != "" {
+			okf("%s is approved for %s until %s (%s): GitHub enforces that scope", boldStyle.Render(r.Name), boldStyle.Render(r.Repo), r.Until, r.Perms)
+		} else {
+			okf("%s is approved until %s: requests to %s get it", boldStyle.Render(r.Name), r.Until, strings.Join(r.Hosts, ", "))
+		}
 		if r.Env != "" {
 			if os.Getenv(r.Env) != "" {
 				notef("  $%s already holds its placeholder here, so just run the tool.", r.Env)

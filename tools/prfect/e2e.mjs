@@ -380,6 +380,74 @@ console.log("3b. trusted device: prfect login, then prfect download through this
     broker.proc.kill("SIGTERM");
     await broker.exited;
     ok(!(await import("node:fs")).existsSync(sock) && broker.stdout.includes("every credential this session held is gone"), "closing the broker's pane ends everything it lent");
+    console.log("3b5. a GitHub App: a token per repository, signed for by the tab, the App's key never leaving it");
+    const { generateKeyPairSync, createVerify } = await import("node:crypto");
+    const { createServer } = await import("node:http");
+    const rsa = generateKeyPairSync("rsa", { modulusLength: 2048, publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs1", format: "pem" } });
+    const pemFile = join(tmp, "app.pem");
+    writeFileSync(pemFile, rsa.privateKey);
+    // A stand-in for api.github.com that checks the App JWT the way GitHub does.
+    const gh = { jwts: [], minted: [], revoked: [] };
+    const jwtOK = (auth) => {
+      const [h64, p64, s64] = (auth || "").replace(/^Bearer /, "").split(".");
+      const v = createVerify("RSA-SHA256"); v.update(`${h64}.${p64}`);
+      const claims = JSON.parse(Buffer.from(p64 || "", "base64url").toString() || "{}");
+      const good = !!s64 && v.verify(rsa.publicKey, Buffer.from(s64, "base64url")) && claims.iss === "4242" && claims.exp - claims.iat <= 120;
+      gh.jwts.push({ good, life: claims.exp - claims.iat });
+      return good;
+    };
+    const fake = createServer((req, res) => {
+      let body = "";
+      req.on("data", (d) => (body += d));
+      req.on("end", () => {
+        const send = (code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj || {})); };
+        if (req.method === "GET" && /^\/repos\/vanpelt\/sparky\/installation$/.test(req.url)) return jwtOK(req.headers.authorization) ? send(200, { id: 7 }) : send(401);
+        if (req.method === "POST" && req.url === "/app/installations/7/access_tokens") {
+          if (!jwtOK(req.headers.authorization)) return send(401);
+          gh.minted.push(JSON.parse(body));
+          return send(201, { token: "ghs_e2eTOKEN" + gh.minted.length, expires_at: new Date(Date.now() + 3600e3).toISOString(), permissions: JSON.parse(body).permissions });
+        }
+        if (req.method === "DELETE" && req.url === "/installation/token") { gh.revoked.push(req.headers.authorization); return send(204); }
+        send(404, { message: "Not Found" });
+      });
+    });
+    await new Promise((r) => fake.listen(0, "127.0.0.1", r));
+    const genv = { ...benv, PRFECT_TEST_GITHUB_API: `http://127.0.0.1:${fake.address().port}` };
+    const imp = execFileSync(BIN, ["github-app", "import", "--server", ORIGIN, "--app-id", "4242", "--key", pemFile, "--name", "e2e-app", "--slug", "e2e-app", "--owner", "vanpelt"], { encoding: "utf8", env: genv });
+    ok(/sealed the GitHub App .*e2e-app.* as #\d+/.test(imp), "`prfect github-app import` seals an App's key into the vault: " + imp.trim().split("\n")[0]);
+    await waitFor(`[...document.querySelectorAll('#blobs .icon')].some(i => i.textContent === '🐙')`, "App in the vault", 15000);
+    await openItem("GitHub App · e2e-app");
+    await waitFor(`document.querySelector('#preview').textContent.includes('app id 4242')`, "App preview");
+    ok(!(await js(`document.querySelector('#preview').textContent`)).includes("BEGIN"), "its preview shows the App, never its key");
+
+    const gbroker = spawn(BIN, ["rex", "serve", "--server", ORIGIN, "--browser=false", "--session", "e2e-app", "--socket", sock], { env: genv });
+    let gout = ""; gbroker.stdout.on("data", (d) => (gout += d)); gbroker.stderr.on("data", (d) => (gout += d));
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('Lend credentials to Rex session')`, "catalog request (App)");
+    ok((await modalText()).includes("a token per repository"), "the catalog lists the App as minting a token per repository");
+    await click("Share the list");
+    for (let i = 0; !(await import("node:fs")).existsSync(sock); i++) { if (i > 100) throw new Error("broker didn't start: " + gout); await sleep(100); }
+    ok(/export GH_TOKEN='ghs_prfect_placeholder_/.test(execFileSync(BIN, ["rex", "env"], { encoding: "utf8", env: genv })), "GH_TOKEN is the App's placeholder: it wins over the GitHub token");
+
+    const gwant = spawn(BIN, ["want", "github", "--repo", "vanpelt/sparky", "--perm", "contents:write,pull_requests:write", "--why", "open the e2e PR"], { env: genv });
+    let wout = ""; gwant.stdout.on("data", (d) => (wout += d)); gwant.stderr.on("data", (d) => (wout += d));
+    const wexit = new Promise((r) => gwant.on("exit", r));
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants GitHub for vanpelt/sparky')`, "App dialog");
+    const am = await modalText();
+    ok(am.includes("open the e2e PR") && am.includes("contents: write") && am.includes("pull requests: write") && !am.includes("issues"), "the dialog names the one repository and exactly the permissions asked for");
+    await shot("rex-app", "#modal");
+    await click("1 hour");
+    ok((await wexit) === 0 && wout.includes("approved for vanpelt/sparky"), "`prfect want` gets a token for vanpelt/sparky: " + wout.trim().split("\n").pop());
+    ok(gh.jwts.length === 2 && gh.jwts.every((j) => j.good && j.life <= 90), "GitHub got a JWT signed with the App's key, living 90 seconds at most");
+    ok(gh.minted.length === 1 && JSON.stringify(gh.minted[0].repositories) === '["sparky"]' && gh.minted[0].permissions.contents === "write" && !gh.minted[0].permissions.issues, "the token was minted for sparky alone, with the permissions you approved");
+    ok(await js(`[...document.querySelectorAll('#trace li')].some(l => l.textContent.includes("the App's key stays in this tab"))`), "the tab's trace says the key stayed put");
+    const gst = JSON.parse(execFileSync(BIN, ["rex", "status", "--json"], { encoding: "utf8", env: genv }));
+    ok(gst.leases.length === 1 && gst.leases[0].repo === "vanpelt/sparky" && !JSON.stringify(gst).includes("ghs_e2eTOKEN"), "the lease is for vanpelt/sparky, and the status holds no token");
+    // Not execFileSync: the stand-in for GitHub lives in this process and must answer the revoke.
+    await new Promise((r) => spawn(BIN, ["rex", "revoke", "--all"], { env: genv }).on("exit", r));
+    ok(gh.revoked.includes("token ghs_e2eTOKEN1"), "ending the lease revokes the token at GitHub");
+    gbroker.kill("SIGTERM");
+    await new Promise((r) => gbroker.on("exit", r));
+    fake.close();
   }
 
   const r6 = run(["run", "--server", ORIGIN, "--browser=false", "--cred", credId, "--", "sleep", "30"]);

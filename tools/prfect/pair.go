@@ -366,6 +366,14 @@ type pairMsg struct {
 	Purpose string         `json:"purpose,omitempty"` // info: why it's asking, in the requester's words
 	Rex     *rexInfo       `json:"rex,omitempty"`     // info: the Rex session and pane asking; the tab offers "for this session"
 	Catalog []catalogEntry `json:"catalog,omitempty"` // catalog reply: your credentials' names and hosts, never a secret
+
+	// GitHub Apps (github.go): "sign" asks for a JWT for these repositories
+	// and permissions; "jwt" is the answer. Lease names an approval the tab
+	// already gave, so a renewal doesn't ask again.
+	Repos []string          `json:"repos,omitempty"`
+	Perms map[string]string `json:"perms,omitempty"`
+	JWT   string            `json:"jwt,omitempty"`
+	Lease string            `json:"lease,omitempty"`
 }
 
 // tabLink is an approved, end-to-end encrypted channel to the open tab.
