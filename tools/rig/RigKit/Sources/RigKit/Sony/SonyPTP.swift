@@ -52,12 +52,23 @@ public enum SonyCode {
     public static let batteryLevel: UInt16 = 0xD20E
     public static let cardTime: UInt16 = 0xD24A
     public static let movieButton: UInt16 = 0xD2C8
+    /// The shutter button half pressed: autofocus in photo modes.
+    public static let halfPress: UInt16 = 0xD2C1
     public static let nearFar: UInt16 = 0xD2D1
+    public static let exposure: UInt16 = 0x5010
+    public static let focusArea: UInt16 = 0xD22C
+    /// What autofocus is doing; RemoteCam reads 5 as still hunting.
+    public static let focusState: UInt16 = 0xD213
+    /// A button: touch autofocus at the point sent with it (`SonyTouch.point`).
+    public static let touch: UInt16 = 0xD2E4
+    /// A button: drop the touch point.
+    public static let touchCancel: UInt16 = 0xD2E5
 
     public static let names: [UInt16: String] = [
         shutter: "Shutter", aperture: "Aperture", iso: "ISO", whiteBalance: "White balance", colorTemp: "Colour temp",
         focusMode: "Focus mode", movieFormat: "File format", recordSetting: "Record setting", frameRate: "Frame rate",
         mode: "Exposure mode", recording: "Recording", batteryPercent: "Battery", cardTime: "Card time left",
+        exposure: "Exposure compensation", focusArea: "Focus area",
     ]
 }
 
@@ -90,12 +101,85 @@ public enum SonyValues {
         case SonyCode.colorTemp: return "\(value)K"
         case SonyCode.recording: return value == 1 ? "Yes" : "No"
         case SonyCode.batteryPercent: return (0...100).contains(value) ? "\(value)%" : "--"
-        case SonyCode.iso: return value == 0xFF_FFFF ? "Auto" : "\(value & 0xFF_FFFF)"
+        case SonyCode.iso: return value & 0xFF_FFFF == 0xFF_FFFF ? "Auto" : "\(value & 0xFF_FFFF)"
+        case SonyCode.shutter: return shutter(value)
+        case SonyCode.aperture: return fNumber(value)
+        case SonyCode.exposure: return value == 0 ? "±0" : String(format: "%+.1f", Double(value) / 1000)
+        case SonyCode.focusMode: return focusMode[value] ?? hex(value)
+        case SonyCode.focusArea: return focusArea[value] ?? hex(value)
+        case SonyCode.cardTime: return duration(value)
         default: return hex(value)
         }
     }
 
     static func hex(_ value: Int64) -> String { String(format: "0x%llX", value) }
+
+    // The rest are from RemoteCam's Format.swift.
+
+    /// Seconds as a fraction: 1/50, or 2" for a long one. The value packs numerator and denominator.
+    public static func shutter(_ value: Int64) -> String {
+        if value == 0 { return "Bulb" }
+        let num = (value >> 16) & 0xFFFF, den = value & 0xFFFF
+        if value == 0xFFFF_FFFF || den == 0 { return "--" }
+        if num == 1 { return "1/\(den)" }
+        if num % den == 0 { return "\(num / den)\"" }
+        return String(format: "%.1f\"", Double(num) / Double(den))
+    }
+
+    /// Hundredths of a stop: 400 is f/4, 560 f/5.6.
+    public static func fNumber(_ value: Int64) -> String {
+        if value == 0 || value == 0xFFFE || value == 0xFFFF { return "--" }
+        if value == 0xFFFD { return "Closed" }
+        return value % 100 == 0 ? "f/\(value / 100)" : String(format: "f/%g", Double(value) / 100)
+    }
+
+    public static func duration(_ seconds: Int64) -> String {
+        if seconds < 0 || seconds >= 0xFFFF_FFFF { return "--" }
+        let hours = seconds / 3600, minutes = seconds / 60 % 60
+        return hours > 0 ? String(format: "%lldh %02lldm", hours, minutes) : String(format: "%lldm", minutes)
+    }
+
+    public static let focusMode: [Int64: String] = [1: "MF", 2: "AF-S", 0x8004: "AF-C", 0x8005: "AF-A", 0x8006: "DMF"]
+    public static let manualFocus: Int64 = 1
+    public static let continuousFocus: Int64 = 0x8004
+
+    public static let focusArea: [Int64: String] = [
+        0x1: "Wide", 0x2: "Zone", 0x3: "Center", 0x107: "Spot XL", 0x103: "Spot L", 0x102: "Spot M", 0x101: "Spot S",
+        0x104: "Expand spot", 0x201: "Tracking wide", 0x202: "Tracking zone", 0x203: "Tracking center", 0x20A: "Tracking XL",
+        0x206: "Tracking L", 0x205: "Tracking M", 0x204: "Tracking S", 0x207: "Tracking expand",
+    ]
+
+    /// The low 16 bits of the exposure mode; the camera adds a group number above them.
+    /// Movie modes are 0x8050 and up, except two photo ones.
+    public static func isMovieMode(_ value: Int64) -> Bool {
+        let mode = value & 0xFFFF
+        return !(mode < 0x8050 || mode == 0x8070 || mode == 0x8089)
+    }
+}
+
+/// Touch autofocus: the camera takes a point on a 640 × 480 grid over the picture, whatever the
+/// picture's shape, as x in the high 16 bits and y in the low.
+public enum SonyTouch {
+    /// `x` and `y` from 0 to 1, from the picture's top left.
+    public static func point(x: Double, y: Double) -> UInt32 {
+        let x = min(max(x, 0), 1), y = min(max(y, 0), 1)
+        return UInt32((x * 639).rounded()) << 16 | UInt32((y * 479).rounded())
+    }
+}
+
+/// One live view object (0xFFFFC002): Sony's header, then a JPEG. The header starts with the
+/// JPEG's offset and size; if that doesn't hold up, look for the JPEG's start marker.
+public enum SonyLiveView {
+    public static func jpeg(_ data: [UInt8]) -> ArraySlice<UInt8>? {
+        if data.count >= 8 {
+            let offset = Int(Bytes.u32(data, 0)), size = Int(Bytes.u32(data, 4))
+            if offset >= 8, size > 2, offset + size <= data.count, data[offset] == 0xFF, data[offset + 1] == 0xD8 {
+                return data[offset..<(offset + size)]
+            }
+        }
+        guard let start = data.indices.dropLast().first(where: { data[$0] == 0xFF && data[$0 + 1] == 0xD8 }) else { return nil }
+        return data[start...]
+    }
 }
 
 public enum SonyPTP {
@@ -121,6 +205,7 @@ public enum SonyPTP {
         static let getDeviceInfo: UInt16 = 0x1001
         static let openSession: UInt16 = 0x1002
         static let closeSession: UInt16 = 0x1003
+        static let getObjectInfo: UInt16 = 0x1008
         static let getObject: UInt16 = 0x1009
         static let sdioConnect: UInt16 = 0x9201
         static let sdioGetExtDeviceInfo: UInt16 = 0x9202
@@ -284,13 +369,37 @@ public final class SonyPTPSession {
         try press(SonyCode.movieButton, down: false)
     }
 
+    /// Readies live view: RemoteCam asks for the object's info once before the first frame.
+    public func startLiveView() throws {
+        _ = try operation(SonyPTP.Op.getObjectInfo, [SonyPTP.liveViewHandle])
+    }
+
     /// One JPEG frame of live view, or nil if the camera had none ready.
-    public func liveViewFrame() throws -> [UInt8]? {
+    public func liveViewFrame() throws -> ArraySlice<UInt8>? {
         let (rc, data) = try operation(SonyPTP.Op.getObject, [SonyPTP.liveViewHandle])
         guard rc == SonyPTP.ok else { return nil }
-        // The JPEG starts after Sony's own header; find its start marker.
-        guard let start = (0..<max(0, data.count - 1)).first(where: { data[$0] == 0xFF && data[$0 + 1] == 0xD8 }) else { return nil }
-        return Array(data[start...])
+        return SonyLiveView.jpeg(data)
+    }
+
+    /// Touch autofocus at a point in the picture, `x` and `y` from 0 to 1 from its top left.
+    @discardableResult
+    public func touchFocus(x: Double, y: Double) throws -> UInt16 {
+        let rc = try send(SonyPTP.Op.controlDeviceB, SonyCode.touch, Bytes.u32(SonyTouch.point(x: x, y: y)))
+        log(String(format: "Touch focus at %.2f, %.2f: %04X", x, y, rc))
+        return rc
+    }
+
+    /// Drops the touch point, so focus goes back to the focus area.
+    public func releaseTouch() throws {
+        try press(SonyCode.touchCancel, down: true)
+        try press(SonyCode.touchCancel, down: false)
+    }
+
+    /// Moves manual focus: negative is nearer, positive further; ±7 is the biggest step.
+    @discardableResult
+    public func focusStep(_ step: Int) throws -> UInt16 {
+        let step = Int16(min(max(step, -7), 7))
+        return try send(SonyPTP.Op.controlDeviceB, SonyCode.nearFar, Bytes.u16(UInt16(bitPattern: step)))
     }
 
     /// Drains the event channel and answers keep-alive probes. Returns the number of events seen.

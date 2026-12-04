@@ -1,15 +1,29 @@
 import RigKit
 import SwiftUI
 
-/// The rig at a glance: the mark is the record button, the two cameras sit under it, then what
-/// they disagree on, then zoom.
+/// The rig at a glance: the a7 V's picture, the record button, the two cameras, then what they
+/// disagree on, then zoom. Turned sideways, the picture fills the screen.
 struct RigView: View {
     @ObservedObject var rig: Rig
     @ObservedObject var wifi: SonyWiFi
     @ObservedObject var pocketWiFi: PocketWiFi
     @State private var finding = false
+    @Environment(\.verticalSizeClass) private var verticalSize
 
     var body: some View {
+        ZStack {
+            portrait
+            if verticalSize == .compact {
+                LandscapeMonitor(rig: rig, wifi: wifi, pocketWiFi: pocketWiFi)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: verticalSize)
+        .sensoryFeedback(trigger: rig.rolling) { _, rolling in rolling ? .start : .stop }
+        .sensoryFeedback(trigger: rig.driftIDs) { old, new in new.count > old.count ? .warning : nil }
+    }
+
+    private var portrait: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 28) {
@@ -17,7 +31,14 @@ struct RigView: View {
                         AlertBanner(text: alert) { withAnimation { rig.dismissAlert() } }
                             .transition(.move(edge: .top).combined(with: .opacity))
                     }
-                    RollControl(rig: rig, pocketWiFi: pocketWiFi)
+                    VStack(spacing: 14) {
+                        Monitor(rig: rig, wifi: wifi, feed: wifi.feed, pocketWiFi: pocketWiFi)
+                            .aspectRatio(16 / 9, contentMode: .fit)
+                        if wifi.connected { ExposureStrip(wifi: wifi) }
+                        RollBar(rig: rig)
+                    }
+                    .padding(.top, 8)
+                    .animation(.smooth, value: wifi.connected)
                     GlassEffectContainer(spacing: 12) {
                         HStack(alignment: .top, spacing: 12) {
                             NavigationLink { SonySettingsView(wifi: wifi) } label: {
@@ -60,8 +81,6 @@ struct RigView: View {
                     .presentationDetents([.medium, .large])
             }
         }
-        .sensoryFeedback(trigger: rig.rolling) { _, rolling in rolling ? .start : .stop }
-        .sensoryFeedback(trigger: rig.driftIDs) { old, new in new.count > old.count ? .warning : nil }
     }
 
     @ViewBuilder private var sonyMenu: some View {
@@ -106,50 +125,35 @@ struct RigView: View {
 
 // MARK: - Roll
 
-/// The mark, the take clock and what tapping does.
-struct RollControl: View {
+/// The take clock and what the record button will do, beside the button.
+struct RollBar: View {
     @ObservedObject var rig: Rig
-    @ObservedObject var pocketWiFi: PocketWiFi
 
     var body: some View {
-        VStack(spacing: 14) {
-            Button { rig.roll() } label: {
-                RigMark(sony: sonyLamp, pocket: pocketLamp)
-                    .frame(width: 236)
-                    .padding(.vertical, 8)
-                    .contentShape(Rectangle())
+        HStack(alignment: .center, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                clock
+                caption
             }
-            .buttonStyle(MarkPressStyle())
-            .disabled(!rig.canRoll)
-            .accessibilityLabel(rig.rolling ? "Cut" : "Roll")
-            .accessibilityHint(rig.sonyReady ? "Records on the a7 V; the Pocket follows." : "")
-
-            clock
-            caption
+            Spacer(minLength: 0)
+            RecordButton(rolling: rig.rolling, enabled: rig.canRoll) { rig.roll() }
+                .accessibilityHint(rig.sonyReady ? "Records on the a7 V; the Pocket follows." : "")
         }
-        .padding(.top, 12)
-    }
-
-    private var sonyLamp: RigMark.Lamp {
-        rig.sonyRecording == true ? .rolling : (rig.sonyReady || rig.wifi.connected) ? .standby : .off
-    }
-
-    private var pocketLamp: RigMark.Lamp {
-        rig.pocketRecording == true ? .rolling : (pocketWiFi.isConnected || rig.pocketConnected) ? .standby : .off
+        .padding(.horizontal, 6)
     }
 
     @ViewBuilder private var clock: some View {
         if let started = rig.rollStarted {
             TimelineView(.periodic(from: started, by: 1)) { context in
                 Text(Self.clock(context.date.timeIntervalSince(started)))
-                    .font(.readout(40))
+                    .font(.readout(34))
                     .foregroundStyle(Color.tally)
                     .contentTransition(.numericText())
             }
             .accessibilityLabel("Rolling")
         } else {
             Text("00:00:00")
-                .font(.readout(40))
+                .font(.readout(34))
                 .foregroundStyle(.quaternary)
                 .accessibilityHidden(true)
         }
@@ -163,9 +167,9 @@ struct RollControl: View {
                 Text(rig.sonyRecording == true ? "Only the a7 V is rolling" : "Only the Pocket is rolling")
                     .foregroundStyle(Color.drift)
             } else if rig.rolling {
-                Text("Tap to cut")
+                Text("Rolling")
             } else {
-                Text(rig.sonyReady && rig.relayOn ? "Tap to roll both" : "Tap to roll")
+                Text(rig.sonyReady && rig.relayOn ? "Rolls the a7 V and the Pocket" : "Ready")
             }
         }
         .font(.subheadline)
@@ -175,15 +179,6 @@ struct RollControl: View {
     static func clock(_ seconds: TimeInterval) -> String {
         let s = max(0, Int(seconds))
         return String(format: "%02d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
-    }
-}
-
-/// Presses in a little, like a real button, without dimming the lamps.
-private struct MarkPressStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.95 : 1)
-            .animation(.spring(response: 0.25, dampingFraction: 0.6), value: configuration.isPressed)
     }
 }
 
