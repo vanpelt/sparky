@@ -171,8 +171,31 @@ final class Rig: ObservableObject {
         case "wifi": connectPocketWiFi()
         case "wifi-record" where words.count > 1: pocketRecord(words[1] == "start")
         case "keepalive": hub.pocket.mimoKeepAlive = words.count < 2 || words[1] != "off"
+        // Live view and focus, for testing from the Mac with the phone on the desk.
+        case "live": wifi.watch(words.count < 2 || words[1] != "off")
+        case "snap": snapLiveView()
+        case "focus" where words.count > 2:
+            wifi.focus(x: Double(words[1]) ?? 0.5, y: Double(words[2]) ?? 0.5)
+        case "unfocus": wifi.releaseFocus()
+        case "focus-step" where words.count > 1: wifi.focusStep(Int(words[1]) ?? 0)
+        case "set" where words.count > 2:
+            if let code = UInt16(words[1], radix: 16), let value = Int64(words[2], radix: 16) { wifi.set(code, value) }
+        case "props":
+            for (code, property) in wifi.properties.sorted(by: { $0.key < $1.key }) {
+                log(String(format: "%04X kind %X value %llX (%@) choices %@", code, property.kind, property.value,
+                           SonyValues.describe(code, property.value),
+                           property.choices.map { String(format: "%llX", $0) }.joined(separator: " ")))
+            }
         default: log("Unknown command \(verb)")
         }
+    }
+
+    /// Saves the last live view frame to Documents/liveview.jpg, for `rig-command.sh snap`.
+    private func snapLiveView() {
+        guard let jpeg = wifi.feed.jpeg else { return log("Snap: no live view frame") }
+        let url = Self.logURL.deletingLastPathComponent().appendingPathComponent("liveview.jpg")
+        try? jpeg.write(to: url)
+        log("Snap: saved \(jpeg.count / 1024) KB to liveview.jpg")
     }
 
     /// Over Bluetooth (pairing, battery, station-mode setup).
@@ -302,6 +325,12 @@ final class Rig: ObservableObject {
         if wifi.wantsConnection, !wifi.connected, !wifi.busy, now.timeIntervalSince(lastSonyWiFiTry) > 30 {
             reconnectSonyWiFi()
         }
+    }
+
+    /// Connect asked for by hand: where the camera was last time, else a sweep.
+    func connectSonyWiFi() {
+        lastSonyWiFiTry = Date()
+        wifi.connect(host: UserDefaults.standard.string(forKey: "rig.sony.host") ?? "")
     }
 
     private func reconnectSonyWiFi() {
