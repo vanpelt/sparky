@@ -432,6 +432,65 @@ console.log("3b. trusted device: prfect login, then prfect download through this
       const s1 = ds.sessions.find((s) => s.key === "e2e-d1"), s2 = ds.sessions.find((s) => s.key === "e2e-d2");
       ok(s1?.leases.length === 1 && s2?.leases.length === 0 && !JSON.stringify(ds).includes(SECRET),
         "prfectd's status: the first session's lease, nothing for the second, no secret");
+
+      // The Mac app's vault (docs/VAULT-APP.md), played here with software keys: the tab seals each
+      // credential to them, prfectd holds requests for the app, and the app answers with the secret.
+      {
+        const { MlKem768 } = await import("./web/vendor/hpke.js");
+        const subtle = crypto.subtle;
+        const x = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+        const pkX = new Uint8Array(await subtle.exportKey("raw", x.publicKey));
+        const [pkM, skM] = await new MlKem768().generateKeyPair();
+        const cat = (...a) => { const o = new Uint8Array(a.reduce((n, b) => n + b.length, 0)); let i = 0; for (const b of a) { o.set(b, i); i += b.length; } return o; };
+        const pub = cat(new Uint8Array([1]), pkX, pkM);
+        const b64 = (u) => Buffer.from(u).toString("base64url");
+        const openBox = async (box, id) => {
+          const label = new TextEncoder().encode("prfect/v1/device-box");
+          const ephX = box.slice(1, 66), ctM = box.slice(66, 66 + 1088), rest = box.slice(66 + 1088);
+          const eph = await subtle.importKey("raw", ephX, { name: "ECDH", namedCurve: "P-256" }, false, []);
+          const ssX = new Uint8Array(await subtle.deriveBits({ name: "ECDH", public: eph }, x.privateKey, 256));
+          const ssM = await new MlKem768().decap(ctM, skM);
+          const salt = new Uint8Array(await subtle.digest("SHA-256", cat(label, ephX, ctM, pkX, pkM)));
+          const hk = await subtle.importKey("raw", cat(ssM, ssX), "HKDF", false, ["deriveKey"]);
+          const k = await subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt, info: label }, hk, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+          return new Uint8Array(await subtle.decrypt({ name: "AES-GCM", iv: rest.slice(0, 12), additionalData: new TextEncoder().encode(`prfect/v1/credential/${id}`) }, k, rest.slice(12)));
+        };
+        const refresh = drun(["daemon", "vault", "refresh"]);
+        refresh.proc.stdin.end(JSON.stringify({ pub: b64(pub) }));
+        await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('Keep your credentials in the prfect app')`, "the vault's refresh dialog");
+        const fp = [...new Uint8Array(await subtle.digest("SHA-256", pub)).slice(0, 6)].map((b) => b.toString(16).padStart(2, "0")).join(":");
+        ok((await modalText()).includes(fp), "the tab asks before sealing every credential to a Mac's enclave keys, and shows their fingerprint");
+        await shot("vault-refresh", "#modal");
+        await click("Seal ");
+        ok((await refresh.exited) === 0, "the refresh returns the boxes: " + refresh.stderr.trim());
+        const { boxes } = JSON.parse(refresh.stdout);
+        const gh = boxes.find((b) => b.name === "GitHub (e2e)");
+        ok(gh && !refresh.stdout.includes(SECRET), "prfectd carries them sealed: no secret in what it hands the app");
+        const plain = await openBox(Buffer.from(gh.box, "base64url"), gh.id);
+        const opened = JSON.parse(new TextDecoder().decode(plain));
+        ok(opened.kind === "credential" && Buffer.from(opened.content, "base64url").toString().includes(SECRET), "the Mac's keys open its box: the credential as the tab would lend it");
+        let other = true;
+        try { await openBox(Buffer.from(gh.box, "base64url"), gh.id + 1); } catch { other = false; }
+        ok(!other, "a box opens only as its own credential");
+
+        const reg = drun(["daemon", "vault", "register"]);
+        reg.proc.stdin.end(JSON.stringify({ pub: b64(pub), ids: boxes.map((b) => b.id) }));
+        ok((await reg.exited) === 0, "the app tells prfectd which credentials it holds");
+        const w3 = drun(["want", "github", "--why", "vault session"], { PRFECT_SESSION: "e2e-d3" });
+        let held;
+        for (let i = 0; i < 100 && !held; i++) {
+          held = dstatus().sessions.find((s) => s.key === "e2e-d3")?.waiting.find((w) => w.vault);
+          if (!held) await sleep(100);
+        }
+        ok(held && !(await js(`document.querySelector('#modal').open`)), "a request for a credential the app holds waits for the app, and the tab isn't asked");
+        const ans = spawnSync(BIN, ["daemon", "answer", "--secret-stdin", "e2e-d3", held.key, "1h"], { env: denv, input: Buffer.from(plain) });
+        plain.fill(0);
+        ok(ans.status === 0, "the app answers with what the box opened to, on stdin: " + ans.stderr);
+        ok((await w3.exited) === 0, "and the session's `prfect want` returns, lent by the Mac's vault");
+        const leave = drun(["daemon", "vault", "leave"]);
+        ok((await leave.exited) === 0, "the app steps aside when it quits: the tab answers again");
+      }
+
       daemon.proc.kill("SIGTERM");
       await daemon.exited;
       ok(!(await import("node:fs")).existsSync(dsock), "stopping prfectd ends every lease and removes its socket");

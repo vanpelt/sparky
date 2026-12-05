@@ -138,11 +138,30 @@ The server verifies native assertions with the same WebAuthn code. Things to che
 - `Grants`: unlocking a session or the device for a time; "always ask".
 - `Vault`: replace (a refresh's output), catalog, unlock, open, lock, sweep (30 days), forget.
 
-The tests cover tampering, swapped boxes, both halves being needed, a real round trip through this Mac's Secure Enclave, and the unlock rules (one prompt, then none for that session; others still asked; always-ask; expiry; locking). Not built yet: where a refresh's plaintexts come from (the tab or a native passkey), prfectd asking the app, and the app's UI.
+The tests cover tampering, swapped boxes, both halves being needed, a real round trip through this Mac's Secure Enclave, and the unlock rules (one prompt, then none for that session; others still asked; always-ask; expiry; locking).
+
+### Working end to end: the tab refreshes, prfectd asks the app
+
+```
+app ──vault refresh {pub}──▶ prfectd ──pairing "vault"──▶ tab: dialog (key fingerprint), then
+                                                           sealDeviceBox(pub, credential) for each
+app ◀──────── boxes ──────── prfectd ◀──── boxes ──────── tab
+app ──vault register {pub, ids}──▶ prfectd   (every minute; lapses after 150 s)
+agent asks for #7 ──▶ prfectd holds it for the app (waiting, vault: true) ──▶ app:
+    unlock covers the session? open at once : Touch ID unlocks the session for the period chosen
+app ──answer --secret-stdin (what the box opened to)──▶ prfectd ──▶ lease
+```
+
+- **The tab seals** (`web/crypto.js` `sealDeviceBox`, ML-KEM from the vendored `mlkem` package). The Mac never sees the AMK, an account key or a plaintext on the way in; prfectd only carries boxes. Only credentials are sealed; GitHub Apps still mint through the tab.
+- **One format, three implementations, one vector.** `testdata/device-box.json` holds fixed keys and a box the tab sealed. Go opens it independently (`vault_test.go`, `crypto/mlkem`), and so does Swift (`VaultTests.testStoresTheTabsBoxes`). The e2e run (`e2e.mjs` 3b4d) does the whole round trip in headless Chrome against a real prfectd.
+- **prfectd** (`vault.go`): `POST/DELETE /v1/vault`, `POST /v1/vault/refresh`, and `/v1/answer` with `secret` for a request held for the app. Hidden CLI: `prfect daemon vault register|refresh|leave` (JSON on stdin) and `prfect daemon answer --secret-stdin`, so a secret is never in argv.
+- **The app** (`VaultService.swift`): the menu's "Keep Credentials on This Mac…" / "Refresh from Your Tab", registration every minute, approvals from the menu, window or notification routed to the vault, auto-answers for unlocked sessions (no notification), "Lock Now", and locking on screen lock and sleep. Approving "for 1 hour" unlocks that session for an hour; "for this session" for 12 hours.
+
+**Known gap: who's on the socket.** prfectd trusts any process of yours on its socket to register a vault and answer held requests, as it does the pane's answers. A same-user process could register its own keys (and then a refresh dialog in your tab, with a fingerprint you'd have to notice, would seal to them) or answer a held request with a secret of its choosing. Next: prfectd checks the caller's code signature (team QCUUU7QVF7, `sh.cvp.prfect`) via the peer's audit token before taking a registration or a `secret`, and the app's public keys get vouched for by the device key, so the tab can tell its Mac's enclave from any other.
 
 ## Suggested order
 
 1. Locked memory for lent secrets in prfectd. Worth it on its own.
-2. The `Vault/` module with enclave keys and boxes, refreshed by the tab (no native passkey yet). This proves the boxes, the keychain access group and the provisioning profile.
+2. The `Vault/` module with enclave keys and boxes, refreshed by the tab (no native passkey yet). This proves the boxes, the keychain access group and the provisioning profile. **Done** (above), with prfectd asking the app (step 4) for credentials the vault holds.
 3. Native passkey refresh: the associated domain, the Dolores Labs dev certificate, PRF.
 4. prfectd asks the app for this Mac's approvals; the tab is the fallback.

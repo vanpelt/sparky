@@ -7,8 +7,8 @@ import XCTest
 /// enclave itself.
 @available(macOS 26.0, *)
 struct SoftwareRecipient: BoxRecipient {
-    let p256 = P256.KeyAgreement.PrivateKey()
-    let mlkem = try! MLKEM768.PrivateKey()
+    var p256 = P256.KeyAgreement.PrivateKey()
+    var mlkem = try! MLKEM768.PrivateKey()
     var publicKeys: BoxPublicKeys { BoxPublicKeys(p256: p256.publicKey, mlkem: mlkem.publicKey) }
     func agree(with eph: P256.KeyAgreement.PublicKey) throws -> SharedSecret { try p256.sharedSecretFromKeyAgreement(with: eph) }
     func decapsulate(_ ct: Data) throws -> SymmetricKey { try mlkem.decapsulate(ct) }
@@ -204,6 +204,39 @@ final class VaultTests: XCTestCase {
         XCTAssertTrue(vault.activeGrants.isEmpty)
     }
 
+    /// What a refresh does: boxes your tab sealed (here, the frozen one in
+    /// testdata, made by web/crypto.js sealDeviceBox), stored as they are.
+    /// Each opens as its own credential and no other; always-ask carries over.
+    func testStoresTheTabsBoxes() async throws {
+        let r = try SoftwareRecipient.tabVector()
+        let keys: [KeyTier: SoftwareRecipient] = [.catalog: SoftwareRecipient(), .secrets: r.recipient]
+        let v = Vault(directory: dir, authenticator: touch, now: { [unowned self] in clock }) { tier, _ in keys[tier]! }
+        XCTAssertEqual(try v.publicKeys(.secrets).rawRepresentation, r.pub)
+        try v.store([(CatalogItem(id: 7, name: "GitHub", hosts: ["api.github.com"]), r.box),
+                     (CatalogItem(id: 2, name: "Prod DB", hosts: ["db.example.com"]), r.box)])
+        try v.setAlwaysAsk(2, true)
+        try v.store([(CatalogItem(id: 7, name: "GitHub", hosts: ["api.github.com"]), r.box),
+                     (CatalogItem(id: 2, name: "Prod DB", hosts: ["db.example.com"]), r.box)])
+        XCTAssertEqual(try v.catalog().map(\.alwaysAsk), [false, true], "always-ask is this Mac's, kept across a refresh")
+        let opened = try await v.open(7, session: "a", reason: "r")
+        XCTAssertEqual(string(opened), r.plaintext)
+        do {
+            _ = try await v.open(2, session: "a", reason: "r")
+            XCTFail("credential 7's box opened as credential 2")
+        } catch {}
+        XCTAssertThrowsError(try v.store([(CatalogItem(id: 3, name: "x", hosts: []), Data([1, 2, 3]))]))
+    }
+
+    func testCovering() async throws {
+        XCTAssertNil(vault.covering(1, session: "a"))
+        try await vault.unlock(.session("a"), for: 3600, reason: "r")
+        XCTAssertNotNil(vault.covering(1, session: "a"))
+        XCTAssertNil(vault.covering(1, session: "b"))
+        XCTAssertNil(vault.covering(2, session: "a"), "Prod DB always asks")
+        clock += 3601
+        XCTAssertNil(vault.covering(1, session: "a"))
+    }
+
     func testRefreshDropsRemovedAndSweepDropsUnused() async throws {
         try vault.replace([(CatalogItem(id: 1, name: "OpenAI", hosts: ["api.openai.com"]), try secret("sk-new"))])
         XCTAssertEqual(try vault.catalog().map(\.id), [1])
@@ -218,5 +251,33 @@ final class VaultTests: XCTestCase {
         XCTAssertEqual(vault.sweep(), [1], "unused for over 30 days")
         try vault.forget()
         XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path))
+    }
+}
+
+/// testdata/device-box.json (vault_test.go): fixed keys, and a box the tab's
+/// sealDeviceBox made for them, so the Swift and JS sides can't drift apart.
+@available(macOS 26.0, *)
+struct TabVector {
+    let recipient: SoftwareRecipient
+    let pub: Data
+    let box: Data
+    let plaintext: String
+}
+
+@available(macOS 26.0, *)
+extension SoftwareRecipient {
+    static func tabVector() throws -> TabVector {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("testdata/device-box.json")
+        let v = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: url))
+        func hex(_ k: String) -> Data {
+            let s = Array(v[k]!.utf8)
+            return Data(stride(from: 0, to: s.count, by: 2).map { UInt8(String(decoding: s[$0 ..< $0 + 2], as: UTF8.self), radix: 16)! })
+        }
+        var r = SoftwareRecipient()
+        r.p256 = try P256.KeyAgreement.PrivateKey(rawRepresentation: hex("p256_priv"))
+        r.mlkem = try MLKEM768.PrivateKey(seedRepresentation: hex("mlkem_seed"), publicKey: nil)
+        return TabVector(recipient: r, pub: hex("pub"), box: hex("box"), plaintext: v["plaintext"]!)
     }
 }

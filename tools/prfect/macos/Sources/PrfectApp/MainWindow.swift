@@ -174,7 +174,7 @@ struct RequestCard: View {
     var primary = false
 
     var body: some View {
-        let canApprove = (session.approver ?? daemon.snapshot?.approver) != nil
+        let canApprove = request.vault == true || (session.approver ?? daemon.snapshot?.approver) != nil
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -237,7 +237,9 @@ struct RequestCard: View {
                 }
             }
             if canApprove {
-                Label("Approving asks for Touch ID. Your tab checks the signature, so a click alone can't approve.",
+                Label(request.vault == true
+                      ? "This Mac's vault answers it. One Touch ID unlocks this session for the time you choose."
+                      : "Approving asks for Touch ID. Your tab checks the signature, so a click alone can't approve.",
                       systemImage: "touchid")
                     .font(.caption).foregroundStyle(.secondary)
             }

@@ -18,6 +18,9 @@ final class Daemon {
     /// Called with each request that stops waiting.
     var onRequestGone: ((String) -> Void)?
 
+    /// The vault on this Mac: requests prfectd holds for it are answered there.
+    var vault: VaultService?
+
     private var seen = Set<String>()
     private var process: Process?
 
@@ -89,6 +92,13 @@ final class Daemon {
     /// ttl: seconds, -1 for the session, 0 to deny. Approving asks for
     /// Touch ID (prfectd's approver key needs it to sign).
     func answer(session: String, request: String, ttl: Int) async {
+        if let v = vault, let (s, r) = snapshot?.requests.first(where: { $0.0.key == session && $0.1.key == request }), r.vault == true {
+            busy = ttl == 0 ? "Denying…" : "Touch ID…"
+            if ttl == 0 { await v.deny(s, r) } else { await v.approve(s, r, ttl: ttl) }
+            busy = nil
+            flash = v.problem
+            return
+        }
         let how = ttl == 0 ? "deny" : ttl < 0 ? "session" : "\(ttl)s"
         _ = await act(ttl == 0 ? "Denying…" : "Touch ID…", ["daemon", "answer", session, request, how])
     }

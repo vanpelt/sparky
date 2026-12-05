@@ -34,6 +34,7 @@ import (
 	"bytes"
 	"cmp"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -92,6 +93,8 @@ type daemon struct {
 	localID       approverIdentity
 	allowed       map[string]bool
 	refused       map[string]bool
+
+	vault *macVault // the Mac app's vault, while it's registered (vault.go)
 }
 
 type dsession struct {
@@ -444,6 +447,7 @@ func (d *daemon) register(key string) (*dsession, error) {
 		info.Session = cmp.Or(label, info.Session)
 	}
 	b := newSessionBroker(info, d.ask, d.proxy, pass)
+	b.vault = d.vaultHas
 	b.daemon, b.strict = true, d.strict
 	b.addr, b.caFile, b.bundle, b.sock = d.addr, d.caFile, d.bundle, d.sock
 	b.now = d.now
@@ -724,6 +728,7 @@ type waitSnap struct {
 	Since    time.Time         `json:"since"`
 	Expires  time.Time         `json:"expires"`
 	Touch    string            `json:"touch,omitempty"`
+	Vault    bool              `json:"vault,omitempty"` // the Mac app's vault answers it, with the secret (vault.go)
 }
 
 type leaseSnap struct {
@@ -772,7 +777,7 @@ func (b *broker) snap(key string, events int) sessionSnap {
 	for k, p := range b.pending {
 		w := waitSnap{Key: k, ID: p.k.ID, Name: p.k.Name, Label: p.k.label(p.req.Repo), Kind: p.k.Kind, Hosts: p.k.Hosts,
 			Repo: p.req.Repo, Perms: p.req.Perms, Command: p.req.Command, Why: p.req.Why, Who: describeRequester(p.req),
-			AskedFor: int64(p.req.TTL / time.Second), Since: p.since, Expires: p.since.Add(askTimeout), Touch: p.touch}
+			AskedFor: int64(p.req.TTL / time.Second), Since: p.since, Expires: p.since.Add(askTimeout), Touch: p.touch, Vault: p.vault}
 		if p.req.Pane != nil {
 			pane := *p.req.Pane
 			pane.TTY = ""
@@ -860,6 +865,7 @@ func (d *daemon) control() http.Handler {
 	fail := func(w http.ResponseWriter, code int, err error) {
 		http.Error(w, err.Error(), code)
 	}
+	d.vaultRoutes(mux)
 	// The session API, as a session broker serves it (broker.go).
 	mux.HandleFunc("GET /v1/env", func(w http.ResponseWriter, r *http.Request) {
 		s, err := d.register(sessionOf(r))
@@ -974,7 +980,8 @@ func (d *daemon) control() http.Handler {
 	mux.HandleFunc("POST /v1/answer", func(w http.ResponseWriter, r *http.Request) {
 		var q struct {
 			Session, Key string
-			TTL          int64 // seconds; -1: the session; 0: deny
+			TTL          int64  // seconds; -1: the session; 0: deny
+			Secret       string // for a request the app's vault answers: what its box opened to (vault.go), base64url
 		}
 		json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&q)
 		s := d.session(q.Session)
@@ -992,6 +999,27 @@ func (d *daemon) control() http.Handler {
 		ttl := time.Duration(q.TTL) * time.Second
 		if q.TTL < 0 {
 			ttl = -1
+		}
+		if p.vault {
+			// The app's vault answers it: the secret, or a deny.
+			a := vaultAnswer{ttl: ttl}
+			switch plain, err := base64.RawURLEncoding.DecodeString(q.Secret); {
+			case q.TTL == 0:
+				a.err = errDenied{"in the prfect app"}
+			case err != nil || len(plain) == 0:
+				fail(w, http.StatusBadRequest, errors.New("this request waits for the prfect app's vault: answer with the secret, or deny"))
+				return
+			default:
+				a.plain = plain
+			}
+			select {
+			case p.supply <- a:
+			default:
+				fail(w, http.StatusConflict, errors.New("already answered"))
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]string{})
+			return
 		}
 		// A deny goes as is; an approval needs Touch ID here, and the tab
 		// checks its signature (approve.go): a call to this socket alone
@@ -1194,7 +1222,7 @@ Restarting it ends every lease, as closing a prfect pane does.`,
 		log.Print("stopping: every lease ends")
 	}
 	c.AddCommand(daemonInstallCommand(), daemonUninstallCommand(), daemonStatusCommand(), daemonEventsCommand(),
-		daemonAnswerCommand(), daemonRevokeCommand(), daemonConnectCommand(), daemonEndCommand(), daemonConfigCommand())
+		daemonAnswerCommand(), daemonRevokeCommand(), daemonConnectCommand(), daemonEndCommand(), daemonConfigCommand(), daemonVaultCommand())
 	return c
 }
 
@@ -1302,7 +1330,8 @@ func answerTTL(s string) (int64, error) {
 }
 
 func daemonAnswerCommand() *cobra.Command {
-	return &cobra.Command{
+	var secretStdin bool
+	c := &cobra.Command{
 		Use:   "answer <session> <request> <15m|1h|session|deny>",
 		Short: "Answer a waiting request (an approval asks for Touch ID)",
 		Args:  cobra.ExactArgs(3),
@@ -1311,7 +1340,18 @@ func daemonAnswerCommand() *cobra.Command {
 			if err != nil {
 				log.Fatal(err)
 			}
-			out, err := daemonCall("POST", "/v1/answer", map[string]any{"session": args[0], "key": args[1], "ttl": ttl})
+			body := map[string]any{"session": args[0], "key": args[1], "ttl": ttl}
+			if secretStdin {
+				// The prfect app's vault answers with what a box opened
+				// to (vault.go): on stdin, never in argv.
+				plain, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+				if err != nil {
+					log.Fatal(err)
+				}
+				body["secret"] = b64u(plain)
+				clear(plain)
+			}
+			out, err := daemonCall("POST", "/v1/answer", body)
 			if err != nil {
 				log.Fatal(err)
 			}
@@ -1322,6 +1362,9 @@ func daemonAnswerCommand() *cobra.Command {
 			}
 		},
 	}
+	c.Flags().BoolVar(&secretStdin, "secret-stdin", false, "answer for the prfect app's vault: the opened box on stdin")
+	c.Flags().MarkHidden("secret-stdin")
+	return c
 }
 
 func daemonRevokeCommand() *cobra.Command {

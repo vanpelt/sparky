@@ -68,6 +68,8 @@ struct Request: Decodable, Equatable, Identifiable {
     var since: Date
     var expires: Date
     var touch: String?
+    /// The vault on this Mac answers it (VaultService), not your tab.
+    var vault: Bool?
 }
 
 struct Pane: Decodable, Equatable {

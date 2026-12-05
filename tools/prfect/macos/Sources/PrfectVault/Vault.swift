@@ -94,18 +94,44 @@ public final class Vault: @unchecked Sendable {
     /// Boxes of credentials no longer listed are deleted. Sealing needs no
     /// Touch ID: only the public keys.
     public func replace(_ items: [(CatalogItem, SecureBuffer)]) throws {
+        let to = try publicKeys(.secrets)
+        try store(try items.map { item, secret in (item, try Box.seal(secret, to: to, aad: Self.aad(item.id))) })
+    }
+
+    /// Replaces the vault's contents with boxes already sealed to this
+    /// Mac's secrets keys: what your tab sends on a refresh (it seals each
+    /// credential itself, web/crypto.js sealDeviceBox, so its plaintext never
+    /// passes through prfectd or this process). Which credentials always ask
+    /// is this Mac's setting, so it carries over.
+    public func store(_ sealed: [(CatalogItem, Data)]) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: boxes, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let to = try publicKeys(.secrets)
-        for (item, secret) in items {
-            try write(try Box.seal(secret, to: to, aad: Self.aad(item.id)), to: boxURL(item.id))
+        let asking = Set(((try? catalog()) ?? []).filter(\.alwaysAsk).map(\.id))
+        for (item, box) in sealed {
+            guard box.first == Box.version, box.count > 1 + Box.ephLength + Box.ctLength + 28 else {
+                throw VaultError.box("credential \(item.id): not a device box")
+            }
+            try write(box, to: boxURL(item.id))
         }
-        let keep = Set(items.map { "\($0.0.id).box" })
+        let keep = Set(sealed.map { "\($0.0.id).box" })
         for f in (try? fm.contentsOfDirectory(atPath: boxes.path)) ?? [] where !keep.contains(f) {
             try? fm.removeItem(at: boxes.appendingPathComponent(f))
         }
-        let list = try SecureBuffer(copying: try JSONEncoder().encode(items.map(\.0)))
+        try writeCatalog(sealed.map { item, _ in
+            var i = item
+            i.alwaysAsk = i.alwaysAsk || asking.contains(i.id)
+            return i
+        })
+    }
+
+    private func writeCatalog(_ items: [CatalogItem]) throws {
+        let list = try SecureBuffer(copying: try JSONEncoder().encode(items))
         try write(try Box.seal(list, to: try publicKeys(.catalog), aad: Self.catalogAAD), to: catalogURL)
+    }
+
+    /// Marks a credential to ask with Touch ID every time, unlocked or not.
+    public func setAlwaysAsk(_ id: Int64, _ on: Bool) throws {
+        try writeCatalog(try catalog().map { var i = $0; if i.id == id { i.alwaysAsk = on }; return i })
     }
 
     private func write(_ d: Data, to u: URL) throws {
@@ -137,6 +163,17 @@ public final class Vault: @unchecked Sendable {
     }
 
     public var activeGrants: [Grant] { lock.withLock { grants.active(now: now()) } }
+
+    /// The grant that would open credential id for session without asking,
+    /// if there is one: the app answers such a request by itself.
+    public func covering(_ id: Int64, session: String) -> Grant? {
+        let ask = ((try? catalog()) ?? []).first { $0.id == id }?.alwaysAsk ?? false
+        return lock.withLock {
+            settle()
+            if case .open(let g) = grants.decide(session: session, alwaysAsk: ask, now: now()) { return g }
+            return nil
+        }
+    }
 
     public func revoke(_ scope: GrantScope) {
         lock.withLock {

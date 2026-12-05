@@ -384,6 +384,7 @@ type pairMsg struct {
 	Purpose string         `json:"purpose,omitempty"` // info: why it's asking, in the requester's words
 	Rex     *rexInfo       `json:"rex,omitempty"`     // info: the Rex session and pane asking; the tab offers "for this session"
 	Catalog []catalogEntry `json:"catalog,omitempty"` // catalog reply: your credentials' names and hosts, never a secret
+	Boxes   []vaultBox     `json:"boxes,omitempty"`   // vault reply: each credential sealed to the Mac app's vault keys (vault.go)
 
 	// GitHub Apps (github.go): "sign" asks for a JWT for these repositories
 	// and permissions; "jwt" is the answer. Lease names an approval the tab
@@ -421,11 +422,11 @@ func startPairing(srv, cmd string, ids []int64, browser bool) (*tabLink, error) 
 }
 
 type pairOpts struct {
-	browser bool          // open prfect in the browser if no tab is listening
-	wait    time.Duration // for the tab's hello
-	online  bool          // only if a tab is already listening (else errNoTab)
-	purpose string        // shown in the dialog (rex.go)
-	rex     *rexInfo      // the Rex session and pane asking (rex.go)
+	browser bool                 // open prfect in the browser if no tab is listening
+	wait    time.Duration        // for the tab's hello
+	online  bool                 // only if a tab is already listening (else errNoTab)
+	purpose string               // shown in the dialog (rex.go)
+	rex     *rexInfo             // the Rex session and pane asking (rex.go)
 	onHello func(browser string) // the tab answered (its browser), before anything is asked of it
 }
 

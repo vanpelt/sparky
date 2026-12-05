@@ -2105,6 +2105,7 @@ async function accept(x) {
       else if (m.type === "catalog") run(() => pairCatalog(pair));
       else if (m.type === "sign") run(() => pairSign(pair, m));
       else if (m.type === "approver") run(() => pairApprover(pair));
+      else if (m.type === "vault") run(() => pairVault(pair, m));
     }
     await busy;
   } finally { await endPairing(pair); }
@@ -2465,6 +2466,55 @@ async function approverVouched(pair) {
   return (await P.verifyApproverCert(state.macKey, record, b64u.decode(rex.approver), b64u.decode(rex.approverCert))) ? record : null;
 }
 const approverName = (pair, record) => pair.info?.rex?.approverLabel || record?.label || "that Mac";
+
+/**
+ * The prfect app on a Mac asks to keep your credentials (docs/VAULT-APP.md):
+ * each one is sealed here, in this tab, to that Mac's Secure Enclave keys
+ * (sealDeviceBox), so its secret leaves this tab only in a box that Mac's
+ * enclave alone can open, after Touch ID there. Always asks: it's a copy of
+ * every secret, kept on that Mac until it's refreshed or unused for 30 days.
+ */
+async function pairVault(pair, m) {
+  const deny = (reason) => { trace(`Didn't seal credentials for the prfect app on “${pair.device.label}”: ${reason}`, "bad"); return pair.send({ type: "deny", reason }); };
+  if (!state.priv) return deny("the tab is locked");
+  let pub;
+  try { pub = b64u.decode(m.pub || ""); } catch {}
+  if (!pub || pub.length !== 1 + 65 + 1184 || pub[0] !== 1) return deny("that isn't a Mac vault's public keys");
+  const items = [];
+  for (const c of await vaultCredentials(null, ["credential"])) {
+    const o = await openForRequest(c.id);
+    if (o.error || o.meta.kind !== "credential") continue;
+    let cred;
+    try { cred = JSON.parse(dec.decode(o.content)); } catch { continue; }
+    items.push({ c, o, cred });
+  }
+  if (!items.length) return deny("there are no credentials in the vault yet");
+  const fp = [...new Uint8Array(await crypto.subtle.digest("SHA-256", pub)).slice(0, 6)].map((b) => b.toString(16).padStart(2, "0")).join(":");
+  const ok = await modal({
+    tone: "warn",
+    title: `Keep your credentials in the prfect app on ${pair.device.label}?`,
+    body: [
+      h("p", {}, `The prfect app on ${pair.device.label} wants a copy of your credentials, sealed in this tab to its Secure Enclave. It can then lend them to agents with Touch ID on that Mac, without this tab open.`),
+      h("ul", { class: "credlist" }, ...items.map(({ c, cred }) => h("li", {}, h("strong", {}, `🔑 ${c.title}`), h("span", { class: "muted" }, ` → ${(cred.hosts || []).join(", ")}${cred.env ? ` · $${cred.env}` : ""}`, c.from ? ` · team “${c.from}”` : "")))),
+      facts([
+        ["Mac", h("strong", {}, pair.device.label), [pair.device.info.host, pair.device.info.os].filter(Boolean).join(" · ")],
+        ["Enclave keys", h("code", {}, fp), "P-256 + ML-KEM-768"],
+        ["Kept", "until the next refresh, or 30 days unused; removing the Mac from Trusted devices makes them useless"],
+      ]),
+    ],
+    actions: [{ label: "Don't allow", value: false }, { label: `Seal ${items.length} credential${items.length === 1 ? "" : "s"}`, value: true, kind: "", focus: true }],
+  });
+  if (!ok) return deny("you said no");
+  const boxes = [];
+  for (const { c, o, cred } of items) {
+    const plain = new TextEncoder().encode(JSON.stringify({ name: o.meta.name || c.title, kind: o.meta.kind, content: b64u.encode(o.content) }));
+    const box = await C.sealDeviceBox(pub, plain, C.deviceBoxAAD(c.id));
+    plain.fill(0);
+    boxes.push({ id: c.id, name: c.title, hosts: cred.hosts || [], env: cred.env || "", box: b64u.encode(box) });
+  }
+  await pair.send({ type: "vault", boxes });
+  trace(`Sealed ${boxes.length} credential${boxes.length === 1 ? "" : "s"} to the prfect app's Secure Enclave keys on “${pair.device.label}” (${fp})`, "key");
+}
 
 /** A broker found a new approver (prfect rex approve on another Mac): may it approve? */
 async function pairApprover(pair) {
