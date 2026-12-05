@@ -310,8 +310,14 @@ Touch ID on this Mac may approve for it.`,
 			args = append(args, "-S", *host)
 		}
 		args = append(args, "forward", "new")
-		if *session != "" {
-			args = append(args, "-s", *session)
+		// The socket is the server's (every session's broker finds it), but
+		// its tunnel block lives in a session, and rex won't guess one.
+		sess := *session
+		if sess == "" {
+			sess = forwardSession(*host)
+		}
+		if sess != "" {
+			args = append(args, "-s", sess)
 		}
 		args = append(args, "-R", "~/.prfect-approver.sock:"+local)
 		fwd := exec.Command("rex", args...)
@@ -319,12 +325,22 @@ Touch ID on this Mac may approve for it.`,
 		if err := fwd.Start(); err != nil {
 			log.Fatalf("rex forward: %v", err)
 		}
-		where := cmp.Or(*host, "the Rex server")
-		okf("Touch ID on %s now approves prfect requests from %s", boldStyle.Render(id.Label), where)
-		notef("  A session's prfect pane uses it from its next request; your prfect tab asks once whether it may.")
-		notef("  Leave this running. Ctrl-C stops it.")
 		done := make(chan error, 1)
 		go func() { done <- fwd.Wait() }()
+		// rex forward prints nothing once it's up: give it a moment to fail.
+		select {
+		case err := <-done:
+			log.Fatalf("rex forward ended before it started: %v", err)
+		case <-sig:
+			fwd.Process.Signal(os.Interrupt)
+			return
+		case <-time.After(2 * time.Second):
+		}
+		where := cmp.Or(*host, "the Rex server")
+		okf("Touch ID on %s now approves prfect requests from %s", boldStyle.Render(id.Label), where)
+		notef("  Every session there can use it (the tunnel's block is in %q). A session's prfect pane", sess)
+		notef("  switches to it within seconds; your prfect tab asks once whether it may.")
+		notef("  Leave this running. Ctrl-C stops it.")
 		select {
 		case <-sig:
 			fwd.Process.Signal(os.Interrupt)
@@ -438,4 +454,42 @@ func (b *broker) setApprover(k approverKey, id approverIdentity) {
 	b.session.setApprover(id)
 	b.mu.Unlock()
 	b.poke()
+}
+
+// forwardSession picks a session on the Rex host to keep the approver's
+// tunnel in: the only one, else one with a prfect pane, else the first.
+func forwardSession(host string) string {
+	rex := func(args ...string) []byte {
+		if host != "" {
+			args = append([]string{"-S", host}, args...)
+		}
+		out, _ := exec.Command("rex", args...).Output()
+		return out
+	}
+	var ls struct {
+		Sessions []struct {
+			ID    string `json:"session_id"`
+			Label string `json:"label"`
+		} `json:"sessions"`
+	}
+	if json.Unmarshal(rex("session", "ls", "--json"), &ls) != nil || len(ls.Sessions) == 0 {
+		return ""
+	}
+	if len(ls.Sessions) > 1 {
+		for _, s := range ls.Sessions {
+			var bl struct {
+				Blocks []struct {
+					Label string `json:"label"`
+				} `json:"blocks"`
+			}
+			if json.Unmarshal(rex("block", "ls", "-s", s.ID, "--json"), &bl) == nil {
+				for _, b := range bl.Blocks {
+					if b.Label == "prfect" {
+						return s.ID
+					}
+				}
+			}
+		}
+	}
+	return ls.Sessions[0].ID
 }
