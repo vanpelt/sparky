@@ -1,6 +1,32 @@
-# prfectd and the prfect app: plan
+# prfectd and the prfect app
 
-Status: plan, not built. It follows the prototype in [REX.md](REX.md): a broker per Rex session, in a prfect pane.
+Status (Dec 2026): phases 1–4 are built; phase 5 isn't. It follows the prototype in [REX.md](REX.md): a broker per Rex session, in a prfect pane, which still works when prfectd isn't running.
+
+## Using it
+
+```
+prfect daemon install          # prfectd at login (launchd, or a systemd user unit)
+prfect daemon connect          # your tab shares the credential list (once a trusted device: silently)
+eval "$(prfect rex hook zsh)"  # in ~/.zshrc: Rex panes pick prfectd up at their next prompt
+prfect rex hook claude --install
+prfect daemon status           # every session, what it holds, what waits
+prfect rex up --pane           # optional: this session's prfect pane, as prfectd's client
+```
+
+Or build the app, which runs prfectd itself (it registers its LaunchAgent the first time it opens):
+
+```
+tools/prfect/macos/build.sh    # build/prfect.app, ad-hoc signed; PRFECT_SIGN_ID / PRFECT_NOTARY_PROFILE to ship it
+```
+
+| Code | What |
+| --- | --- |
+| `daemon.go` | prfectd: sessions, the shared proxy and CA, the catalog, the approver, the control socket, the `prfect daemon` commands |
+| `daemon_install.go` | `prfect daemon install` / `uninstall` |
+| `pane.go` | `prfect rex pane`: the TUI (tui.go) drawn from `/v1/events`, a mirror of the session, its keys sent to `/v1/answer` and `/v1/revoke` |
+| `peercred_*.go` | the control socket's uid check |
+| `macos/` | the SwiftUI menu-bar app, which drives the bundled `prfect` (`daemon events`, `daemon answer`, …) |
+| `daemon_test.go`, `e2e.mjs` 3b4d | session isolation, refresh, reaping, events; the real tab approving through prfectd |
 
 ## Why
 
@@ -32,12 +58,12 @@ The rule from REX.md still holds: **the broker runs where the agents run, and th
 
 ## prfectd
 
-**Process.** `prfect daemon` runs one proxy, one control socket and one catalog per vault server. `prfect daemon install` makes it a launchd LaunchAgent (`~/Library/LaunchAgents/…prfectd.plist`, KeepAlive) on macOS, or a systemd user unit on Linux. On macOS, the app registers it instead, with `SMAppService`.
+**Process.** `prfect daemon` runs one proxy, one control socket and one catalog, for one vault server (`--server`, or `prfect daemon config --server`, which the app's LaunchAgent relies on). A second prfectd exits cleanly, so launchd doesn't restart it. `prfect daemon install` makes it a launchd LaunchAgent (`~/Library/LaunchAgents/…prfectd.plist`, KeepAlive) on macOS, or a systemd user unit on Linux. On macOS, the app registers it instead, with `SMAppService`.
 
 **Sessions.** A session is the unit leases belong to, as today.
 
 - A Rex session is keyed by its session id. It ends when Rex says the session is gone: the daemon polls `rex session ls`, or subscribes to Rex's events if it can.
-- A plain terminal or a Claude Code session outside Rex is keyed by an id the hook makes. It ends after an idle timeout, or when its process tree exits.
+- A plain terminal or a Claude Code session outside Rex is keyed by a name: `$PRFECT_SESSION`. The Claude hook uses `claude:<its session id>`. It ends after `--idle` (8 hours) without a request; its password is kept, so a shell that still has its variables starts it again.
 - Each session gets its own proxy password. The proxy's Basic-auth user and password are already how the broker tells requesters apart (`Proxy-Authorization`), so a session's variables can only use that session's leases. A leaked `HTTPS_PROXY` reaches one session, not the machine.
 
 **What moves from `broker.go`.**
@@ -47,14 +73,15 @@ The rule from REX.md still holds: **the broker runs where the agents run, and th
 - `gated` looks up the session from the proxy credentials, then runs as it does today.
 - Pane lookup (process → tty → Rex block) is unchanged.
 
-**Control socket.** `configDir()/prfectd.sock`, mode 0600, JSON over HTTP like today's broker control API. The endpoints:
+**Control socket.** `configDir()/prfectd.sock` (`$PRFECT_DAEMON_SOCK` to move it), mode 0600, and it checks the peer's uid. JSON over HTTP like the session broker's control API, which it reuses per session: `?session=`, or `"session"` in the body, says which.
 
-- `/v1/env?session=…`: the variables. Registers the session on first use.
-- `/v1/want`
-- `/v1/status`
-- `/v1/revoke`
-- `/v1/events`: a stream, for the app and the pane.
-- `/v1/answer`: an approval from the app or pane, signed like today's pane approvals.
+- `/v1/env?session=…`: the variables, with `PRFECT_SESSION`. Registers the session on first use; 503 while there's no catalog, so the hooks export nothing.
+- `/v1/want`, `/v1/status`, `/v1/revoke`: as the session broker's. `/v1/status` without a session is the whole snapshot; `/v1/revoke` also takes a lease `key`, or `all`.
+- `/v1/events`: newline-delimited JSON snapshots (`daemonSnapshot`), on each change and every 15 s, for the app and the pane.
+- `/v1/answer`: `{session, key, ttl}`. A deny goes as is; an approval is signed by prfectd's approver after Touch ID, exactly as a pane keypress is. A call to the socket alone can't approve.
+- `/v1/connect`: fetch the catalog again (`online`: only from an open tab). `/v1/end`: end a session.
+
+`<socket>.gen` exists only while prfectd has a catalog, and changes when the variables would (a restart, a credential added or changed). The shell hooks look for prfectd's socket first, then the session's own broker.
 
 **Hooks stay almost the same.**
 
@@ -62,28 +89,30 @@ The rule from REX.md still holds: **the broker runs where the agents run, and th
 - `prfect rex up` becomes "make sure the daemon runs; open a pane if asked".
 - `--start` and background windows go away.
 
-**The catalog is fetched once per daemon start, then on demand.** The tab already shares it silently with a trusted device. A credential added in the tab or with `prfect add` triggers a refresh: the tab sends a message over the pairing, or `prfect add` tells the daemon.
+**The catalog is fetched once per daemon start, then on demand.** At start, and every minute until it has one, prfectd asks only a tab that's already open; the tab shares it silently with a trusted device. `prfect daemon connect` (or the app's button, or `prfect rex up`) may open the tab. `prfect add` tells prfectd to fetch again. A refresh keeps the placeholders and leases of credentials that didn't change, ends the leases of ones that changed or are gone, and adds a CA if there are new hosts: a host's leaf comes from the oldest CA that covers it, so programs that trusted only the old CA keep working. (Not built: the tab telling prfectd when you add a credential there. Run `prfect daemon connect`.)
 
 ## Approvals
 
 A request that needs a secret is held, as today, and offered to every surface at once. The first answer wins, as the pane and the tab race today.
 
-1. **The app:** a notification with Approve 15 min / 1 hour / session / Deny. Approving asks for Touch ID, then the app's Secure Enclave key signs the approval message (`approvalMsg`, unchanged).
+1. **The app:** a notification with Approve 15 min / 1 hour / session / Deny, and the same in the menu and a detail window. Approving asks for Touch ID, then the Secure Enclave approver key signs the approval message (`approvalMsg`, unchanged). As built, prfectd holds that key (the same `rex-approver.json` a pane uses, through the bundled `prfect-se`), so the app, the pane and `prfect daemon answer` all go through `/v1/answer`, and the tab already trusts it for this Mac. Moving the key into the app would let the app check what it signs itself; it isn't needed for the trust model.
 2. **The pane,** if one is open: the same keys and the same Touch ID path as today, as a daemon client.
 3. **The tab dialog.**
 
-**The tab still releases the secret.** Only the tab can decrypt the vault, so the approval is checked and the secret is sent through the tab, exactly as pane approvals work now. The tab trusts the app's approver key like any approver: it's vouched for by the device key, and you allow it once per Mac. Moving decryption out of the tab is phase 5.
+**The tab still releases the secret.** Only the tab can decrypt the vault, so the approval is checked and the secret is sent through the tab, exactly as pane approvals work now. The tab trusts the approver key like any approver: it's vouched for by the device key, and you allow it once per Mac. prfectd offers it with the catalog, and the tab echoes it back if you already allowed it. Moving decryption out of the tab is phase 5.
 
 ## The macOS app
 
-A SwiftUI menu-bar app (`MenuBarExtra`) that bundles the `prfect` binary and registers prfectd.
+A SwiftUI menu-bar app (`MenuBarExtra`, macOS 14+) that bundles the `prfect` binary and registers prfectd. It speaks to prfectd only through that binary (`prfect daemon events` for the state, `daemon answer`, `revoke`, `end`, `connect`, `add`, `audit --json`), so the protocol lives in one place.
 
-- **Menu:** each session with its live leases and time left, revoke buttons, and waiting requests at the top.
+- **Menu:** a native status-item menu. Waiting requests first, each a submenu with its answers; then each session with its leases, to revoke; then the window.
+- **Window:** a sidebar app, like Tailscale's: Requests, Sessions, Credentials (with New Credential, ⌘N), Audit, Remote Hosts and Activity. The app is in the Dock only while it's open.
+- **Your tab:** where the tab has to answer (sharing the list, or an approval without Touch ID), the app brings the tab forward: the browser it answered from, through Apple Events, or the vault's address if no tab is found.
 - **Approval:** a notification, with actions, for the quick case. A window for the detail: the request, the agent's reason, the repository and what pinning covers. Touch ID via `LAContext` before the Enclave key signs. The key's access control requires biometry, so a click alone can't approve.
 - **Add a credential:** the `prfect add` presets as a form, sealed by the bundled binary.
-- **Audit:** `prfect audit --json`, shown as a checklist with a Move button per finding. Moving starts as running the suggested command after you confirm.
+- **Audit:** `prfect audit --json`, shown as a checklist with a Move button per finding. Moving runs the suggested command in your login shell after you confirm.
 - **Remote hosts:** a list of Rex hosts to approve for. The app keeps `rex forward` running for each, replacing `prfect rex approve` in a terminal.
-- **Settings:** strict mode, default lease length, launch at login.
+- **Settings:** the vault server and strict mode (`prfect daemon config`), prfectd at login (`SMAppService`; left alone if `prfect daemon install` made one), restart, and the Claude hook and agent skill. Not built: a default lease length.
 
 Distribution needs a Developer ID-signed, notarized app, which `SMAppService`, notifications and the Keychain all want. Homebrew cask, or a download from the vault server.
 
@@ -93,10 +122,13 @@ Distribution needs a Developer ID-signed, notarized app, which `SMAppService`, n
 
 - **The daemon runs as you,** like the per-session brokers. It holds lent secrets in memory while leases are live. A same-user process could read its memory on Linux with `ptrace_scope=0`, and on macOS only with debugging rights. That's no worse than today.
 - **One process, many sessions.** A bug in session routing could lend one session's lease to another. Tests must cover that session A's credentials never get session B's lease, and that a request with no valid session password gets nothing.
-- **The control socket is 0600** and checks the peer's uid. Anything running as you can still call it, as with today's per-session socket. Approvals still need Touch ID or the tab.
+- **The control socket is 0600** and checks the peer's uid. Anything running as you can still call it, as with today's per-session socket: including asking for another session's variables (`/v1/env?session=…`), and so its password. Per-session passwords keep a session's variables, leaked or mixed up, from reaching another session's leases; they don't stand against a hostile process running as you, which could always read another pane's environment. Approvals still need Touch ID or the tab.
+- **Which pane asked** is the proxy user name (`rex-<block>`), as today: a session can claim another session's pane label. It changes what the dialog says, never whose leases a request uses.
 - **Restarting the daemon drops every lease,** as closing the pane does today. That's the safe default.
 
 ## Phases
+
+Phases 1–4 are built, with the notes above; phase 5 isn't.
 
 1. **prfectd core.**
    - Extract per-session state from `broker`, and share the proxy and catalog.
@@ -118,9 +150,11 @@ Distribution needs a Developer ID-signed, notarized app, which `SMAppService`, n
    - Passkey sign-in with the PRF extension through `ASAuthorization` (macOS 15+). The app then decrypts and releases secrets itself, and the tab becomes optional.
    - This is the big trust change: the app holds the account key while unlocked. It needs its own review.
 
-## Open questions
+## Decisions, and what's still open
 
-- **Sessions outside Rex.** How should a plain terminal or an IDE terminal be keyed and ended? Options are the process tree, or an idle timeout. Possibly they shouldn't be supported in phase 1 at all.
-- **More than one vault server per machine.** One daemon per server, or one daemon with several catalogs?
-- **The tab during phases 1–4.** It must stay open and unlocked for secrets. Should the app say so, and open it, when it's needed?
-- **Where approval policy lives.** Defaults like "always 1 hour for this repository" could live in the daemon, the app or the tab. The tab is the only place that can't be changed by something running as you.
+- **Sessions outside Rex:** a name (`PRFECT_SESSION`) and an idle timeout. The Claude hook names its session; a plain terminal sets the variable itself. The shell hooks stay Rex-only.
+- **One vault server per prfectd.** Several would be several catalogs in one daemon; nobody needs it yet.
+- **The rex serve pane stays.** Without prfectd, `prfect rex up` opens it as before; with prfectd, `rex up` uses prfectd and `--pane` opens the client pane.
+- **Still open: the tab during phases 1–4.** It must stay open and unlocked for secrets. The app says when prfectd has no catalog, and offers to open the tab; it doesn't yet say when a request is waiting on a closed tab.
+- **Still open: where approval policy lives.** Defaults like "always 1 hour for this repository" could live in the daemon, the app or the tab. The tab is the only place that can't be changed by something running as you.
+- **Not built:** the app in the release workflow (it needs the Developer ID secrets: `build.sh` takes `PRFECT_SIGN_ID` and `PRFECT_NOTARY_PROFILE`), and notifications from a Linux prfectd.

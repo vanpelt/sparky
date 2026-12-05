@@ -1,0 +1,107 @@
+import Foundation
+import Observation
+
+/// Rex hosts this Mac approves for: for each, the app keeps
+/// `prfect rex approve --host <host>` running, which forwards this Mac's
+/// Touch ID approver into that host (approver.go), where its prfectd (or a
+/// session's pane) uses it.
+@MainActor @Observable
+final class Remotes {
+    struct Host: Identifiable, Codable, Equatable {
+        var name: String
+        var enabled: Bool
+        var id: String { name }
+    }
+
+    var hosts: [Host] = [] { didSet { save() } }
+    var state: [String: String] = [:] // host -> what its forward is doing
+    private var procs: [String: Process] = [:]
+    private let key = "remoteHosts"
+
+    init() {
+        if let d = UserDefaults.standard.data(forKey: key), let h = try? JSONDecoder().decode([Host].self, from: d) {
+            hosts = h
+        }
+    }
+
+    private func save() {
+        UserDefaults.standard.set(try? JSONEncoder().encode(hosts), forKey: key)
+    }
+
+    func startEnabled() {
+        for h in hosts where h.enabled { start(h.name) }
+    }
+
+    func add(_ name: String) {
+        let n = name.trimmingCharacters(in: .whitespaces)
+        guard !n.isEmpty, !hosts.contains(where: { $0.name == n }) else { return }
+        hosts.append(Host(name: n, enabled: true))
+        start(n)
+    }
+
+    func remove(_ name: String) {
+        stop(name)
+        hosts.removeAll { $0.name == name }
+    }
+
+    func set(_ name: String, enabled: Bool) {
+        if let i = hosts.firstIndex(where: { $0.name == name }) { hosts[i].enabled = enabled }
+        enabled ? start(name) : stop(name)
+    }
+
+    func start(_ name: String) {
+        guard procs[name] == nil else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: CLI.path)
+        p.arguments = ["rex", "approve", "--host", name]
+        var env = ProcessInfo.processInfo.environment
+        env["NO_COLOR"] = "1"
+        p.environment = env
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = out
+        p.terminationHandler = { [weak self] proc in
+            Task { @MainActor in
+                guard let self else { return }
+                self.procs[name] = nil
+                // A failure keeps its last line (the error) as the state.
+                if proc.terminationStatus == 0 || proc.terminationReason == .uncaughtSignal || (self.state[name] ?? "").isEmpty {
+                    self.state[name] = "stopped"
+                }
+                // Keep it running while it's enabled: Rex may have been away.
+                if self.hosts.first(where: { $0.name == name })?.enabled == true {
+                    try? await Task.sleep(for: .seconds(10))
+                    if self.hosts.first(where: { $0.name == name })?.enabled == true { self.start(name) }
+                }
+            }
+        }
+        do { try p.run() } catch {
+            state[name] = error.localizedDescription
+            return
+        }
+        procs[name] = p
+        state[name] = "connecting…"
+        let h = out.fileHandleForReading
+        Task.detached { [weak self] in
+            do {
+                for try await line in h.bytes.lines {
+                    let l = line.trimmingCharacters(in: .whitespaces)
+                    guard !l.isEmpty else { continue }
+                    await self?.note(name, l)
+                }
+            } catch {}
+        }
+    }
+
+    private func note(_ name: String, _ line: String) { state[name] = line }
+
+    func stop(_ name: String) {
+        procs[name]?.interrupt()
+        procs[name] = nil
+        state[name] = "off"
+    }
+
+    func stopAll() {
+        for (_, p) in procs { p.interrupt() }
+    }
+}
