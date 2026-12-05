@@ -40,6 +40,9 @@ type rexInfo struct {
 	App       string `json:"app,omitempty"`       // the program in it, as it reports itself: claude-code, codex…
 	Doing     string `json:"doing,omitempty"`     // what that program last said it was doing (its status message)
 	Host      string `json:"host,omitempty"`      // the Rex server's tailnet name, if it has one
+	// Approver is the pane's Touch ID key (approve.go), base64url: the tab
+	// accepts approvals signed by it if you allowed that for this device.
+	Approver string `json:"approver,omitempty"`
 }
 
 // rexCLI runs `rex` with a short timeout. Tests replace it.

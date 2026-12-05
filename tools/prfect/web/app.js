@@ -2060,16 +2060,22 @@ async function accept(x) {
   state.pairs.set(pair.id, pair);
   trace(`“${x.device.label}” connected: its signature checked out, and only your account keys (P-256 and post-quantum) could answer it`, "key");
   renderDevices();
+  // Requests run one at a time, in order; reading goes on meanwhile, so the
+  // prfect pane's answer ("decide") can reach a dialog that's still open.
+  let busy = Promise.resolve();
+  const run = (f) => { busy = busy.then(f).catch((e) => trace(`“${pair.device.label}”: ${e.message}`, "bad")); };
   try {
     for await (const m of pair.messages()) {
-      if (m.type === "info") { pair.info = m; renderConnections(); }
-      else if (m.type === "open") await pairOpen(pair, m.id, m.ttl);
-      else if (m.type === "pqkey") await pairPQKey(pair);
-      else if (m.type === "pin") await pairPin(pair);
-      else if (m.type === "catalog") await pairCatalog(pair);
-      else if (m.type === "sign") await pairSign(pair, m);
+      if (m.type === "decide") pair.onDecide?.(m);
       else if (m.type === "bye") break;
+      else if (m.type === "info") run(() => { pair.info = m; renderConnections(); });
+      else if (m.type === "open") run(() => pairOpen(pair, m.id, m.ttl, m.nonce));
+      else if (m.type === "pqkey") run(() => pairPQKey(pair));
+      else if (m.type === "pin") run(() => pairPin(pair));
+      else if (m.type === "catalog") run(() => pairCatalog(pair));
+      else if (m.type === "sign") run(() => pairSign(pair, m));
     }
+    await busy;
   } finally { await endPairing(pair); }
 }
 
@@ -2095,7 +2101,7 @@ async function openForRequest(id) {
   } catch (e) { return { error: e.message }; }
 }
 
-async function pairOpen(pair, id, ttl) {
+async function pairOpen(pair, id, ttl, nonce) {
   const deny = (reason) => { trace(`Denied #${id} to “${pair.device.label}”: ${reason}`, "bad"); return pair.send({ type: "deny", id, reason }); };
   if (!state.priv) return deny("the tab is locked");
   const { box, meta, content, key, secret: shared, from, vault, error } = await openForRequest(id);
@@ -2128,7 +2134,7 @@ async function pairOpen(pair, id, ttl) {
   // long: 15 minutes, an hour, or the session. Auto-approve doesn't apply.
   const rex = !!pair.info?.rex && meta.kind === "credential";
   if (rex) {
-    ok = await askForRex(pair, req, ttl);
+    ok = await askForRex(pair, req, ttl, nonce);
   } else if (pair.approvedViaSet?.has(id) && meta.kind === "credential") {
     ok = true;
     trace(`Gave #${id} to “${pair.device.label}” as part of a set you approved`);
@@ -2235,6 +2241,9 @@ async function pairCatalog(pair) {
   }
   if (!list.length) return deny("there are no credentials in the vault yet");
   const rex = pair.info?.rex || {};
+  // The pane can approve with Touch ID if you allow its key (approve.go): on by default the first time, then as you left it.
+  const known = approvers()[approverSlot(pair)];
+  const touch = rex.approver && h("input", { type: "checkbox", checked: known ? known === rex.approver : true });
   const ok = await modal({
     title: `Lend credentials to Rex session “${rex.session || "?"}”?`,
     body: [
@@ -2245,6 +2254,8 @@ async function pairCatalog(pair) {
         ["Device", [pair.device.info.host, pair.device.info.os].filter(Boolean).join(" · ")],
         ["Network", h("span", {}, h("code", {}, pair.ip), " ", netChip(pair.sameIP))],
       ]),
+      touch && h("label", { class: "optin" }, touch, h("span", {}, "Let me approve from the session's prfect pane with ", h("strong", {}, "Touch ID"),
+        h("span", { class: "muted" }, ` (a Secure Enclave key on ${pair.device.label}, ${rex.approver.slice(0, 8)}…; a keypress alone never approves, so agents can't)`))),
       h("p", { class: "muted" }, "Only names, hosts and variable names. Each secret still needs its own approval, for as long as you choose, and closing the session's prfect pane ends them all."),
     ],
     actions: [{ label: "Don't share", value: false }, { label: "Share the list", value: true, kind: "", focus: true }],
@@ -2252,14 +2263,17 @@ async function pairCatalog(pair) {
   });
   if (!ok) return deny("you said no");
   offerNotifications(); // agents will ask later, likely while you're in the terminal
-  await pair.send({ type: "catalog", catalog: list });
+  if (touch) trustApprover(pair, touch.checked ? rex.approver : null);
+  const paneOK = !!touch?.checked;
+  await pair.send({ type: "catalog", catalog: list, ...(paneOK ? { rex: { approver: rex.approver } } : {}) });
+  if (paneOK) trace(`Let the prfect pane on “${pair.device.label}” approve with Touch ID (key ${rex.approver.slice(0, 8)}…)`, "key");
   trace(`Shared the names and hosts of ${list.length} credential${list.length === 1 ? "" : "s"} (no secrets) with Rex session “${rex.session}” on “${pair.device.label}”`, "key");
 }
 
 /** The dialog for a Rex pane that needs a credential. Resolves to a lease in seconds (-1: the session), or false. */
-function askForRex(pair, req, ttl) {
+function askForRex(pair, req, ttl, nonce) {
   const rex = pair.info.rex, c = req.creds[0];
-  return modal({
+  return withPane(pair, req, req.id, "", nonce, (paneRow) => modal({
     tone: "warn",
     title: `${rex.app || "A program"} wants ${c.name}`,
     body: [
@@ -2270,6 +2284,7 @@ function askForRex(pair, req, ttl) {
         ["Sent only to", h("strong", {}, c.hosts.join(", "))],
         ttl > 0 && ["Asked for", usableFor(ttl)],
         ["Device", h("span", {}, [pair.device.info.host, pair.device.info.os].filter(Boolean).join(" · "), " ", storageChip(pair.device.storage))],
+        paneRow,
       ]),
       h("p", { class: "muted" }, `The pane only has a placeholder. prfect on ${pair.device.label} adds the secret to HTTPS requests to these hosts until the time you pick, or until the session's prfect pane closes.`),
     ],
@@ -2280,8 +2295,8 @@ function askForRex(pair, req, ttl) {
       { label: "This session", value: -1, kind: "", focus: true, title: "Until the Rex session, or its prfect pane, ends" },
     ],
     onOpen: (dlg) => { req.dismiss = dlg.dismiss; },
-    skip: () => pair.closed,
-  });
+    skip: () => pair.closed || pair.decided,
+  }));
 }
 
 // ---- GitHub Apps: a token per repository, signed for here (github.go, github.js) ----
@@ -2322,7 +2337,7 @@ async function pairSign(pair, m) {
     const req = { id: m.id, name: `🐙 ${o.meta.name}`, status: "asking" };
     pair.reqs.push(req);
     renderConnections();
-    ttl = await askForApp(pair, req, app, repo, perms, m.ttl);
+    ttl = await askForApp(pair, req, app, repo, perms, m.ttl, m.nonce);
     req.status = ttl ? "allowed" : "denied";
     renderConnections();
     if (!ttl || !state.priv) return deny("denied in the browser");
@@ -2336,9 +2351,9 @@ async function pairSign(pair, m) {
   trace(`Signed a 60-second request for a ${repo} token (${G.permsText(perms)}) for ${rexWho(pair.info?.rex || {}) || pair.device.label}; the App's key stays in this tab`, "key");
 }
 
-function askForApp(pair, req, app, repo, perms, ttl) {
+function askForApp(pair, req, app, repo, perms, ttl, nonce) {
   const rex = pair.info?.rex || {};
-  return modal({
+  return withPane(pair, req, req.id, repo, nonce, (paneRow) => modal({
     tone: "warn",
     title: `${rex.app || pair.device.label} wants GitHub for ${repo}`,
     body: [
@@ -2350,6 +2365,7 @@ function askForApp(pair, req, app, repo, perms, ttl) {
         ["Request", h("code", {}, pair.info?.cmd || "")],
         ttl > 0 && ["Asked for", usableFor(ttl)],
         ["App", `${app.name} · app ${app.app_id}`],
+        paneRow,
       ]),
       h("p", { class: "muted" }, `This tab signs a one-minute request with the App's key, which never leaves it. prfect on ${pair.device.label} trades it for a token that GitHub limits to ${repo} and these permissions, renewed hourly until the time you pick.`),
     ],
@@ -2360,8 +2376,63 @@ function askForApp(pair, req, app, repo, perms, ttl) {
       { label: "This session", value: -1, kind: "", focus: true, title: "Until the Rex session, or its prfect pane, ends (renewals stop if this tab closes)" },
     ],
     onOpen: (dlg) => { req.dismiss = dlg.dismiss; },
-    skip: () => pair.closed,
+    skip: () => pair.closed || pair.decided,
+  }));
+}
+
+// ---- approving from the prfect pane, with Touch ID (approve.go) ----
+// An agent can type into the pane, so a keypress alone never approves: the
+// pane's Secure Enclave key signs, with Touch ID, this request's one-time
+// nonce, and this tab checks the signature against the key you allowed for
+// that device when you shared the catalog. A deny needs no signature.
+
+const APPROVERS = "prfect.approvers"; // {"user:device id": approver key (base64url)}
+const approverSlot = (pair) => `${state.me?.user}:${pair.device.id}`;
+function approvers() { try { return JSON.parse(localStorage.getItem(APPROVERS) || "{}"); } catch { return {}; } }
+function trustApprover(pair, key) {
+  const a = approvers();
+  if (key) a[approverSlot(pair)] = key; else delete a[approverSlot(pair)];
+  localStorage.setItem(APPROVERS, JSON.stringify(a));
+}
+/** The pane's Touch ID key, if you allowed it for this device and the pairing names it. */
+function trustedApprover(pair) {
+  const key = pair.info?.rex?.approver;
+  return key && approvers()[approverSlot(pair)] === key ? key : null;
+}
+const approvalMsg = (pairID, nonce, item, repo, ttl) => `prfect rex approval v1\npair ${pairID}\nnonce ${nonce}\nitem ${item}\nrepo ${repo}\nttl ${ttl}`;
+
+async function approvalValid(key, msg, sig) {
+  try {
+    const pub = await crypto.subtle.importKey("raw", b64u.decode(key), { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+    return await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, pub, b64u.decode(sig), new TextEncoder().encode(msg));
+  } catch { return false; }
+}
+
+/**
+ * Shows a request's dialog and, for a Rex pairing, also takes the answer from
+ * the prfect pane: whichever comes first. dialog(row) makes the modal, with
+ * row a fact line about the pane's keys (or nothing).
+ */
+function withPane(pair, req, item, repo, nonce, dialog) {
+  if (!nonce) return dialog(null);
+  const key = trustedApprover(pair);
+  const row = key ? ["Or", h("span", {}, "press ", h("kbd", {}, "f"), " ", h("kbd", {}, "h"), " or ", h("kbd", {}, "s"), " in the session's prfect pane, then Touch ID")] : null;
+  const fromPane = new Promise((resolve) => {
+    pair.onDecide = async (d) => {
+      if (d.nonce !== nonce || d.id !== item) return trace(`Ignored an answer from “${pair.device.label}”'s pane for another request`, "bad");
+      if (!d.ttl) {
+        trace(`Denied in the prfect pane on “${pair.device.label}”`);
+        return resolve(false);
+      }
+      if (!key) return trace(`Ignored an approval from “${pair.device.label}”'s pane: you haven't allowed Touch ID approvals from it`, "bad");
+      if (![900, 3600, -1].includes(d.ttl) || !(await approvalValid(key, approvalMsg(pair.id, nonce, item, repo, d.ttl), d.sig || ""))) {
+        return trace(`Ignored an approval from “${pair.device.label}”'s pane: its Touch ID signature didn't check out`, "bad");
+      }
+      trace(`Approved in the prfect pane on “${pair.device.label}”, with Touch ID: its Secure Enclave key signed this one request`, "key");
+      resolve(d.ttl);
+    };
   });
+  return Promise.race([dialog(row), fromPane.then((v) => { pair.decided = true; req.dismiss?.(); return v; })]);
 }
 
 function openGithubApp(b, content, title) {

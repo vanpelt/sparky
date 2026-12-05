@@ -98,6 +98,37 @@ What it costs:
 - **For its 60 seconds, the JWT can mint tokens for every installation of the App.** That's the price of keeping GitHub's API out of the tab's CSP. Minting in the tab instead would mean `connect-src https://api.github.com`, and then an injected script could write stolen data to GitHub with an attacker's own token. The scoping is GitHub's, but the device asks for it. A modified `prfect` could ask for more during those 60 seconds, within what the App can do. That's the same trust `prfect run` puts in a device holding a secret.
 - **A non-extractable key protects against the page reading it back,** not against a compromised browser. Unwrapping it from the vault means decrypting the PKCS #8 bytes in JavaScript once per unlock.
 
+## Approving from the pane, with Touch ID
+
+The prfect pane shows what's waiting and the keys that answer it:
+
+```
+ WAITING FOR YOU
+  ◆ GitHub App prfect-agents · vanpelt/sparky   claude-code in “shell” · 4s
+    [f] 15 min  [h] 1 hour  [s] this session  with Touch ID  ·  [d] deny  ·  or answer in your prfect tab
+```
+
+You can answer there or in the tab; whichever answer arrives first wins, and the other side's prompt closes.
+
+**A keypress alone can't approve.** An agent in the session can type into the pane (`rex send`), so a keypress there carries no weight on its own. Approving takes a signature from the pane's **approver key**:
+
+- **The key is made once per Mac.** It's a Secure Enclave key that needs Touch ID for every signature (`.userPresence`), kept in `rex-approver.json` in prfect's config folder. Only the Enclave can use it.
+- **Each request gets a one-time nonce.** It comes over the pairing's encrypted channel and is never shown or logged. The key signs `prfect rex approval v1`, followed by the pairing, the nonce, the item, the repository and how long. The Touch ID prompt names the request: "approve GitHub App prfect-agents · vanpelt/sparky for 1 hour (claude-code in “shell”)".
+- **The tab trusts the key only if you allow it.** The catalog dialog has a box: "Let me approve from the session's prfect pane with Touch ID". It's ticked the first time; after that it remembers your choice for that device (in this browser's storage). A device that turns up with a different key starts unticked. The tab checks every approval's signature against the key you allowed, so a forged or replayed one is ignored and logged.
+- **Denying needs no signature.** An agent that denies its own request gains nothing.
+
+Without a Secure Enclave, or with `--touchid=false`, the pane offers deny only, and approvals stay in the tab.
+
+What's left:
+- **The tab can't see that the key requires Touch ID.** It trusts the device that made the key, as it trusts a device's report of where its key is stored.
+- **An agent can't approve, even with the pane's own keys.** It can trigger a Touch ID prompt, but the prompt shows the real request, so touching it approves exactly what it says.
+
+## Only the tokens prfect lends (strict)
+
+A broker is strict by default. A request to a lent credential's hosts gets prfect's placeholder, or no credential at all; a request carrying some other token is refused. That covers gh's keychain login (`gh auth token`, `gh auth switch`), a git credential helper's PAT, and anything an agent finds lying around. The refusal is an agent-readable 403 that names `$GH_TOKEN` and says not to switch accounts. Otherwise a broad token in the keychain would be a way around everything here.
+
+The agent's own API (`ANTHROPIC_*`, `CLAUDE_*`) is exempt: `rex env` leaves that key alone, so the agent calls with it, as it should. `prfect rex serve --strict=false` turns strict mode off.
+
 ## Teaching agents
 
 `prfect rex skill` prints a SKILL.md. Its rules:

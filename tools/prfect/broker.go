@@ -28,6 +28,7 @@ package main
 // keys, passes straight through.
 
 import (
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -151,6 +152,8 @@ type grantRequest struct {
 	TTL       time.Duration     // what it asked for (0: no preference)
 	Repo      string            // github-app: the one repository (owner/name)
 	Perms     map[string]string // github-app: the permissions (nil: leasePerms)
+
+	decide <-chan paneChoice // the pane's keypresses for this request (approve.go)
 }
 
 // asker is your prfect tab, as the broker sees it. Tests swap in a fake.
@@ -193,6 +196,9 @@ type pendingGrant struct {
 	req   grantRequest
 	since time.Time
 	from  map[string]bool // requesters waiting on it
+
+	decide chan paneChoice // the pane's keypress, to the tab (approve.go)
+	touch  string          // what the pane is doing about it: "Touch ID…", or why that failed
 }
 
 type brokerEvent struct {
@@ -224,6 +230,11 @@ type broker struct {
 	events  []brokerEvent
 	changed chan struct{}
 	now     func() time.Time
+
+	// strict: a credential's hosts get prfect's placeholder or nothing; a
+	// request carrying some other token (gh's keychain login, say) is
+	// refused, so a session's access to them goes through you.
+	strict bool
 }
 
 func newBroker(session rexInfo, ask asker, entries []catalogEntry) (*broker, error) {
@@ -362,7 +373,8 @@ func (b *broker) acquire(ctx context.Context, k *known, req grantRequest) (*cred
 	}
 	p := b.pending[key]
 	if p == nil {
-		p = &pendingGrant{k: k, done: make(chan struct{}), req: req, since: b.now(), from: map[string]bool{}}
+		p = &pendingGrant{k: k, done: make(chan struct{}), req: req, since: b.now(), from: map[string]bool{}, decide: make(chan paneChoice, 1)}
+		p.req.decide = p.decide
 		b.pending[key] = p
 		go b.resolve(k, key, p)
 	}
@@ -577,7 +589,22 @@ func (b *broker) gated(target, hostport, requester string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, _ := splitHostPort(hostport)
 		var creds []*credential
-		for _, k := range b.knownFor(hostport) {
+		ks := b.knownFor(hostport)
+		if b.strict {
+			// Not for the agent's own API (ANTHROPIC_*, CLAUDE_*): rex env
+			// leaves its key alone, so it calls with that key, as it should.
+			var lent []*known
+			for _, k := range ks {
+				if !agentOwned(k.Env) {
+					lent = append(lent, k)
+				}
+			}
+			if h := foreignAuth(r, lent); h != "" {
+				b.refuseForeign(w, lent, h, host)
+				return
+			}
+		}
+		for _, k := range ks {
 			if !k.needs(r) {
 				continue
 			}
@@ -601,6 +628,57 @@ func (b *broker) gated(target, hostport, requester string) http.Handler {
 		}
 		b.proxy.reverse("https", target, creds).ServeHTTP(w, r)
 	})
+}
+
+// foreignAuth names a header that carries a credential prfect didn't lend:
+// Authorization, or a credential's own header, holding no placeholder.
+func foreignAuth(r *http.Request, ks []*known) string {
+	names := []string{"Authorization"}
+	for _, k := range ks {
+		if k.Header != "" {
+			name, _, _ := strings.Cut(k.Header, ":")
+			names = append(names, http.CanonicalHeaderKey(strings.TrimSpace(name)))
+		}
+	}
+	for _, name := range names {
+		v := r.Header.Get(name)
+		if v == "" {
+			continue
+		}
+		ours := false
+		for _, k := range ks {
+			if k.needs(r) && (strings.Contains(v, k.placeholder()) || name == "Authorization" && basicHolds(v, k.placeholder())) {
+				ours = true
+			}
+		}
+		if !ours {
+			return name
+		}
+	}
+	return ""
+}
+
+func basicHolds(v, ph string) bool {
+	u, pw, ok := parseBasic(v)
+	return ok && strings.Contains(u+":"+pw, ph)
+}
+
+func (b *broker) refuseForeign(w http.ResponseWriter, ks []*known, header, host string) {
+	b.logf(false, "refused a request to %s with a token prfect didn't lend (%s)", host, header)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("X-Prfect", "foreign-credential")
+	w.WriteHeader(http.StatusForbidden)
+	env := ""
+	for _, k := range ks {
+		if k.Env != "" {
+			env = "$" + k.Env
+			break
+		}
+	}
+	fmt.Fprintf(w, "prfect: this request to %s carries a credential prfect didn't lend (in its %s header).\n"+
+		"In this session, access to %s goes through prfect, with the user's approval each time. Use %s, which prfect fills in;\n"+
+		"don't switch to another account or token (no `gh auth token`, `gh auth switch`, or keychain logins).\n"+
+		"  prfect want %q --why \"<what you're doing>\"\n", host, header, host, cmp.Or(env, "the placeholder from `prfect rex env`"), ks[0].Name)
 }
 
 // refuse answers in words an agent can act on.
@@ -918,8 +996,9 @@ func (b *broker) close() {
 
 // tabAsker is the real thing: a pairing with your tab per question.
 type tabAsker struct {
-	srv     string
-	browser bool // open prfect in the browser when no tab is listening
+	srv      string
+	browser  bool        // open prfect in the browser when no tab is listening
+	approver approverKey // the pane's Touch ID key, if this Mac has one (approve.go)
 }
 
 func (t tabAsker) catalog(info *rexInfo) ([]catalogEntry, error) {
@@ -942,6 +1021,10 @@ func (t tabAsker) catalog(info *rexInfo) ([]catalogEntry, error) {
 	}
 	switch reply.Type {
 	case "catalog":
+		// The tab echoes the approver key if you let the pane approve with it.
+		if reply.Rex == nil || reply.Rex.Approver != info.Approver {
+			info.Approver = ""
+		}
 		return reply.Catalog, nil
 	case "deny":
 		return nil, errDenied{reply.Reason}
@@ -960,7 +1043,12 @@ func (t tabAsker) grant(k *known, req grantRequest, info *rexInfo) (*credential,
 		return nil, 0, err
 	}
 	defer link.close()
-	meta, content, reply, err := link.openReply(k.ID, req.TTL)
+	nonce, stop := newNonce(), make(chan struct{})
+	defer close(stop) // before link.close: deferred calls run last-first
+	if req.decide != nil {
+		go relayDecisions(link, t.approver, req.decide, stop, k.ID, "", nonce)
+	}
+	meta, content, reply, err := link.openReply(k.ID, req.TTL, nonce)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -988,7 +1076,12 @@ func (t tabAsker) sign(k *known, req grantRequest, info *rexInfo, renew string) 
 		return "", 0, "", err
 	}
 	defer link.close()
-	if err := link.send(pairMsg{Type: "sign", ID: k.ID, TTL: int64(req.TTL / time.Second), Repos: []string{req.Repo}, Perms: req.Perms, Lease: renew}); err != nil {
+	nonce, stop := newNonce(), make(chan struct{})
+	defer close(stop)
+	if req.decide != nil && renew == "" {
+		go relayDecisions(link, t.approver, req.decide, stop, k.ID, req.Repo, nonce)
+	}
+	if err := link.send(pairMsg{Type: "sign", ID: k.ID, TTL: int64(req.TTL / time.Second), Repos: []string{req.Repo}, Perms: req.Perms, Lease: renew, Nonce: nonce}); err != nil {
 		return "", 0, "", err
 	}
 	w, err := link.c.next(time.Now().Add(askTimeout))
@@ -1038,7 +1131,26 @@ func (b *broker) draw(w io.Writer) {
 			since, _ := time.Parse(time.RFC3339, l.Since)
 			s.WriteString(fmt.Sprintf("  %s %s %s\n", warnStyle.Render("◆"), boldStyle.Render(l.Name), dimStyle.Render(fmt.Sprintf("%s · %s", l.For, shortDur(now.Sub(since).Round(time.Second))))))
 		}
-		s.WriteString("    " + warnStyle.Render("approve or deny it in your prfect tab") + "\n\n")
+		b.mu.Lock()
+		var first *pendingGrant
+		for _, q := range b.pending {
+			if first == nil || q.since.Before(first.since) {
+				first = q
+			}
+		}
+		touch := ""
+		if first != nil {
+			touch = first.touch
+		}
+		b.mu.Unlock()
+		if len(st.Waiting) > 1 && first != nil {
+			s.WriteString("    " + dimStyle.Render("keys answer the oldest: "+first.k.label(first.req.Repo)) + "\n")
+		}
+		s.WriteString("    " + warnStyle.Render(b.paneHelp()) + "\n")
+		if touch != "" {
+			s.WriteString("    " + dimStyle.Render(touch) + "\n")
+		}
+		s.WriteString("\n")
 	}
 	section("LIVE")
 	if len(st.Leases) == 0 {
@@ -1234,6 +1346,8 @@ func rexServeCommand() *cobra.Command {
 	session := c.Flags().String("session", "", "the Rex session's ID, or any name outside Rex")
 	browser := c.Flags().Bool("browser", true, "open prfect in your browser if no tab is open")
 	socket := c.Flags().String("socket", "", "listen for prfect want/env/status here (default: one per session in the cache folder)")
+	strict := c.Flags().Bool("strict", true, "refuse requests to a lent credential's hosts that carry some other token (a keychain login, say)")
+	touchID := c.Flags().Bool("touchid", true, "approve requests from this pane with Touch ID (Secure Enclave Macs; your tab must allow it)")
 	c.Run = func(*cobra.Command, []string) {
 		info := rexInfo{SessionID: *session}
 		if *session == "" {
@@ -1264,6 +1378,14 @@ func rexServeCommand() *cobra.Command {
 		}
 		fmt.Print(statusSeq("", "blocked", "auth", "prfect", "Share your credential list in your prfect tab"))
 		ask := tabAsker{srv: strings.TrimRight(*server, "/"), browser: *browser}
+		interactive := isTerminal(os.Stdin) || os.Getenv("PRFECT_TEST_APPROVER") != ""
+		if *touchID && interactive {
+			if k, err := loadApprover(); err == nil {
+				ask.approver, info.Approver = k, b64u(k.Public())
+			} else {
+				fmt.Fprintln(stderr, dimStyle.Render("no Touch ID approvals in this pane ("+err.Error()+"); answer in your prfect tab"))
+			}
+		}
 		entries, err := ask.catalog(&info)
 		if err != nil {
 			serveFailed(err)
@@ -1276,7 +1398,30 @@ func rexServeCommand() *cobra.Command {
 			serveFailed(err)
 		}
 		defer b.close()
+		b.strict = *strict
 		b.logf(true, "your tab shared %d credential%s; none are live yet", len(b.known), pluralS(len(b.known)))
+		if info.Approver != "" {
+			b.logf(true, "your tab lets this pane approve with Touch ID")
+		} else if ask.approver != nil {
+			b.logf(false, "your tab didn't allow approving from this pane: answer in the tab")
+		}
+		if interactive {
+			restore, err := cbreak(int(os.Stdin.Fd()))
+			if err == nil {
+				defer restore()
+			}
+			if err == nil || os.Getenv("PRFECT_TEST_APPROVER") != "" {
+				go func() {
+					buf := make([]byte, 1)
+					for {
+						if n, err := os.Stdin.Read(buf); err != nil || n == 0 {
+							return
+						}
+						b.paneKey(buf[0])
+					}
+				}()
+			}
+		}
 
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)

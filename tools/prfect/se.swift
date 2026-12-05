@@ -7,7 +7,7 @@
 // machine gets an attacker nothing.
 //
 //   prfect-se create [--touchid]   -> {"pub": b64, "key": b64}   (pub: x9.63, 65 bytes)
-//   prfect-se sign  < {"key": b64, "msg": b64}  -> {"sig": b64} (raw r||s, ECDSA P-256 / SHA-256)
+//   prfect-se sign  < {"key": b64, "msg": b64[, "reason": text]}  -> {"sig": b64} (raw r||s, ECDSA P-256 / SHA-256)
 //   prfect-se check                 -> exit 0 if this Mac has a Secure Enclave
 import CryptoKit
 import Foundation
@@ -52,7 +52,8 @@ case "sign":
         let msg = Data(base64Encoded: obj["msg"] ?? "") else { fail("sign: bad input") }
   do {
     let ctx = LAContext()
-    ctx.localizedReason = "sign in to prfect"
+    // reason: what the Touch ID prompt says ("approve GitHub for 1 hour…").
+    ctx.localizedReason = obj["reason"] ?? "sign in to prfect"
     let key = try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: keyData, authenticationContext: ctx)
     let sig = try key.signature(for: msg)
     emit(["sig": sig.rawRepresentation.base64EncodedString()])

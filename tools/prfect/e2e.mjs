@@ -448,6 +448,40 @@ console.log("3b. trusted device: prfect login, then prfect download through this
     ok(gh.revoked.includes("token ghs_e2eTOKEN1"), "ending the lease revokes the token at GitHub");
     gbroker.kill("SIGTERM");
     await new Promise((r) => gbroker.on("exit", r));
+
+    console.log("3b6. approving in the prfect pane: a keypress, signed by the pane's key (Touch ID on a Mac), checked by the tab");
+    const pbroker = spawn(BIN, ["rex", "serve", "--server", ORIGIN, "--browser=false", "--session", "e2e-pane", "--socket", sock], { env: { ...genv, PRFECT_TEST_APPROVER: "1" } });
+    let pout = ""; pbroker.stdout.on("data", (d) => (pout += d)); pbroker.stderr.on("data", (d) => (pout += d));
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('Lend credentials to Rex session')`, "catalog request (pane)");
+    ok((await modalText()).includes("Touch ID") && await js(`document.querySelector('#modal label.optin input').checked`), "the catalog offers approving from the pane with Touch ID, ticked the first time");
+    await shot("rex-pane-optin", "#modal");
+    await click("Share the list");
+    for (let i = 0; !pout.includes("lets this pane approve"); i++) { if (i > 100) throw new Error("no pane approvals: " + pout); await sleep(100); }
+    ok(true, "the broker hears that the tab trusts its key");
+
+    const pwant = spawn(BIN, ["want", "github", "--repo", "vanpelt/sparky", "--why", "approve me from the pane"], { env: genv });
+    let pw = ""; pwant.stdout.on("data", (d) => (pw += d)); pwant.stderr.on("data", (d) => (pw += d));
+    const pexit = new Promise((r) => pwant.on("exit", r));
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants GitHub for vanpelt/sparky')`, "App dialog (pane)");
+    ok((await modalText()).includes("in the session's prfect pane"), "the dialog says the pane can answer too");
+    for (let i = 0; !pout.includes("[h] 1 hour"); i++) { if (i > 50) throw new Error("the pane shows no keys: " + pout.slice(-500)); await sleep(100); }
+    ok(true, "the pane shows its keys under the waiting request");
+    pbroker.stdin.write("h");
+    ok((await pexit) === 0 && pw.includes("approved for vanpelt/sparky"), "pressing h in the pane approves it: " + pw.trim().split("\n").pop());
+    await waitFor(`!document.querySelector('#modal').open`, "the dialog to close itself");
+    ok(await js(`[...document.querySelectorAll('#trace li')].some(l => l.textContent.includes("Approved in the prfect pane") && l.textContent.includes("Touch ID"))`), "the tab checked the pane's signature, closed its dialog, and says so");
+    ok(gh.minted.length === 2 && JSON.stringify(gh.minted[1].repositories) === '["sparky"]', "and GitHub minted the token for sparky");
+
+    const dwant = spawn(BIN, ["want", "github", "--repo", "vanpelt/other", "--why", "deny me from the pane"], { env: genv });
+    let dw = ""; dwant.stdout.on("data", (d) => (dw += d)); dwant.stderr.on("data", (d) => (dw += d));
+    const dexit = new Promise((r) => dwant.on("exit", r));
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants GitHub for vanpelt/other')`, "second App dialog (pane)");
+    pbroker.stdin.write("d");
+    ok((await dexit) !== 0 && gh.minted.length === 2, "pressing d denies it, no signature needed: " + dw.trim().split("\n").pop());
+    await waitFor(`!document.querySelector('#modal').open`, "the dialog to close itself (deny)");
+    ok(await js(`[...document.querySelectorAll('#trace li')].some(l => l.textContent.includes("Denied in the prfect pane"))`), "the tab records the pane's denial");
+    pbroker.kill("SIGTERM");
+    await new Promise((r) => pbroker.on("exit", r));
     fake.close();
   }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -348,5 +349,47 @@ func TestRexLive(t *testing.T) {
 	flagPane(p, "clear", "", "", "")
 	if !strings.Contains(string(out), `"id":"prfect"`) || !strings.Contains(string(out), `"kind":"auth"`) {
 		t.Fatalf("Rex didn't record the status: %s", out)
+	}
+}
+
+func TestBrokerStrictRefusesTokensItDidntLend(t *testing.T) {
+	r := newBrokerRig(t, githubCatalog)
+	r.b.strict = true
+	c := r.client("rex-01a2")
+	// gh's keychain login, or any other token: refused, with words for the agent.
+	code, body := r.get(t, c, "api.example.test", "/user", map[string]string{"Authorization": "token gho_realBroadToken"})
+	if code != 403 || !strings.Contains(body, "didn't lend") || !strings.Contains(body, "$GH_TOKEN") || strings.Contains(body, "gho_realBroadToken") || r.tab.asks.Load() != 0 {
+		t.Fatalf("a foreign token got %d %q after %d asks", code, body, r.tab.asks.Load())
+	}
+	// In Basic auth too (git over HTTPS).
+	if code, _ := r.get(t, c, "api.example.test", "/repo.git/info/refs", map[string]string{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:gho_realBroadToken"))}); code != 403 {
+		t.Fatalf("a foreign Basic token got %d", code)
+	}
+	// The placeholder, in a header or in Basic auth: lent as usual.
+	if code, body := r.get(t, c, "api.example.test", "/user", map[string]string{"Authorization": "token " + r.ph(7)}); code != 200 || !strings.Contains(body, testSecret) {
+		t.Fatalf("the placeholder got %d %s", code, body)
+	}
+	if code, _ := r.get(t, c, "api.example.test", "/r.git/info/refs", map[string]string{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+r.ph(7)))}); code != 200 {
+		t.Fatalf("the placeholder in Basic auth got %d", code)
+	}
+	// No credential at all: still not ours to gate.
+	if code, _ := r.get(t, c, "api.example.test", "/zen", nil); code != 200 {
+		t.Fatalf("an unauthenticated request got %d", code)
+	}
+	// The agent's own model API key: its own business, strict or not.
+	if code, body := r.get(t, c, "llm.example.test", "/v1/messages", map[string]string{"X-Api-Key": "sk-ant-agents-own"}); code != 200 || !strings.Contains(body, "sk-ant-agents-own") {
+		t.Fatalf("the agent's own key got %d %s", code, body)
+	}
+}
+
+func TestApprovalMessageMatchesTheTab(t *testing.T) {
+	// web/app.js approvalMsg builds the same bytes to check the signature.
+	got := string(approvalMsg("PAIR", "NONCE", 7, "o/r", -1))
+	if got != "prfect rex approval v1\npair PAIR\nnonce NONCE\nitem 7\nrepo o/r\nttl -1" {
+		t.Fatalf("approval message %q", got)
+	}
+	js, _ := os.ReadFile("web/app.js")
+	if !strings.Contains(string(js), "`prfect rex approval v1\\npair ${pairID}\\nnonce ${nonce}\\nitem ${item}\\nrepo ${repo}\\nttl ${ttl}`") {
+		t.Fatal("web/app.js builds the approval message differently")
 	}
 }

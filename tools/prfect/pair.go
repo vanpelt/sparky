@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -391,11 +392,17 @@ type pairMsg struct {
 	Perms map[string]string `json:"perms,omitempty"`
 	JWT   string            `json:"jwt,omitempty"`
 	Lease string            `json:"lease,omitempty"`
+	// Pane approvals (approve.go): "open" and "sign" carry a one-time Nonce;
+	// "decide" answers it from the prfect pane: TTL seconds (-1: the
+	// session; 0: deny), with Sig, the approver key's Touch ID signature.
+	Nonce string `json:"nonce,omitempty"`
+	Sig   string `json:"sig,omitempty"`
 }
 
 // tabLink is an approved, end-to-end encrypted channel to the open tab.
 // `prfect download` and `prfect run` both use one.
 type tabLink struct {
+	sendMu  sync.Mutex // the pane's decision is sent while a reply is awaited
 	c       *pairClient
 	in, out *pairCipher
 	dev     *deviceConfig // who we signed in as (run reports seal to its pinned account key)
@@ -609,6 +616,8 @@ func (s *tabLink) confirmPin(srv string, moved *errPinMoved) error {
 func mustB64(s string) []byte { b, _ := unb64u(s); return b }
 
 func (s *tabLink) send(m pairMsg) error {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
 	return s.c.do("POST", "/api/pair/"+s.c.id+"/cli", s.out.seal(m), nil)
 }
 
@@ -642,9 +651,13 @@ func (s *tabLink) openFrom(id int64, ttl time.Duration) (SealMeta, []byte, strin
 
 // openReply is openFrom with the tab's whole answer: for the Rex broker, its
 // TTL is how long you allowed (0: as asked; -1: for the Rex session).
-func (s *tabLink) openReply(id int64, ttl time.Duration) (SealMeta, []byte, pairMsg, error) {
+func (s *tabLink) openReply(id int64, ttl time.Duration, nonce ...string) (SealMeta, []byte, pairMsg, error) {
 	fail := func(err error) (SealMeta, []byte, pairMsg, error) { return SealMeta{}, nil, pairMsg{}, err }
-	if err := s.send(pairMsg{Type: "open", ID: id, TTL: int64(ttl / time.Second)}); err != nil {
+	m := pairMsg{Type: "open", ID: id, TTL: int64(ttl / time.Second)}
+	if len(nonce) > 0 {
+		m.Nonce = nonce[0]
+	}
+	if err := s.send(m); err != nil {
 		return fail(err)
 	}
 	w, err := s.c.next(time.Now().Add(10 * time.Minute))

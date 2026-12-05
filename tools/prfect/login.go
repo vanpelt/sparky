@@ -146,8 +146,15 @@ type seKey struct {
 
 func (k *seKey) Public() []byte  { return k.pub }
 func (k *seKey) Storage() string { return "secure-enclave" }
-func (k *seKey) Sign(msg []byte) ([]byte, error) {
-	r, err := runSE(k.bin, map[string]string{"key": k.blob, "msg": base64.StdEncoding.EncodeToString(msg)}, "sign")
+func (k *seKey) Sign(msg []byte) ([]byte, error) { return k.SignFor(msg, "") }
+
+// SignFor signs with reason as the Touch ID prompt's text, for a key that asks.
+func (k *seKey) SignFor(msg []byte, reason string) ([]byte, error) {
+	in := map[string]string{"key": k.blob, "msg": base64.StdEncoding.EncodeToString(msg)}
+	if reason != "" {
+		in["reason"] = reason
+	}
+	r, err := runSE(k.bin, in, "sign")
 	if err != nil {
 		return nil, err
 	}
