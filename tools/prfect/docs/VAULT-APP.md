@@ -49,7 +49,7 @@ What it holds while unlocked: one authenticated `LAContext`, a handle the enclav
 
 The approver signature changes with it: today each approval is a Touch ID signature on one request (approvalMsg). An unlock is one signature on the grant (scope, deadline) instead, which prfectd checks and then honours for that scope's requests until the deadline.
 
-To verify on hardware (a test needs your finger): that the enclave keeps honouring an authenticated `LAContext` for `.userPresence` keys for hours, not only minutes. If it doesn't, the fallback is a secrets tier without `.userPresence`, with the unlock enforced by the app's own Touch ID check: weaker (enforced by our code, not the enclave), so it's worth knowing first.
+Checked on hardware (Dec 2026, macOS 27.2): after one Touch ID, the enclave used `.userPresence` keys (P-256 and ML-KEM-768) with that `LAContext`, with prompting forbidden, at 0 s, 1 min and 6 min: past the 5-minute reuse limit, which applies to unlocking the device, not to an authenticated context. So the unlock is enforced by the enclave itself, not only by our code.
 
 ### Refreshing the boxes
 
@@ -134,7 +134,7 @@ The server verifies native assertions with the same WebAuthn code. Things to che
 
 - `SecureBuffer`: secrets in `mmap`'d, `mlock`ed pages with guard pages, zeroed with `memset_s`, not inherited by children. `Hardening.apply()` turns off core dumps.
 - `Box`: the hybrid box (P-256 + ML-KEM-768, HKDF over the transcript, AES-256-GCM, the credential's id as AAD).
-- `EnclaveRecipient` and `FileKeyStore`: the two tiers' enclave keys. The handles are in files for now (0600); the keychain access group comes with the provisioning profile.
+- `EnclaveRecipient` and `KeychainKeyStore`: the two tiers' enclave keys, their handles in prfect's keychain group. `macos/build.sh` embeds the provisioning profile that grants it (the release one is in `macos/Resources`; a dev one, which lists your Mac, is gitignored). `PrfectApp --vault-selftest` checks, in the signed app, that the keys go into the group and a box sealed to them opens; an unsigned process gets `errSecMissingEntitlement` (-34018) for that group.
 - `Grants`: unlocking a session or the device for a time; "always ask".
 - `Vault`: replace (a refresh's output), catalog, unlock, open, lock, sweep (30 days), forget.
 

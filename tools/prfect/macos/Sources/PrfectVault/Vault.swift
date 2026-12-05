@@ -56,9 +56,11 @@ public final class Vault: @unchecked Sendable {
     private var grants = Grants()
     private var unlocked: LAContext?   // authenticated once, for the grants in force
 
-    /// The vault in dir, with keys in this Mac's Secure Enclave.
+    /// The vault in dir, with keys in this Mac's Secure Enclave and their
+    /// handles in prfect's keychain group (which needs the app signed with
+    /// its provisioning profile: macos/build.sh).
     public convenience init(directory: URL, authenticator: Authenticator = TouchID(), now: @escaping () -> Date = Date.init) {
-        let keys = FileKeyStore(dir: directory.appendingPathComponent("keys"))
+        let keys = KeychainKeyStore()
         self.init(directory: directory, authenticator: authenticator, now: now) { tier, ctx in
             try keys.recipient(tier, context: ctx)
         }

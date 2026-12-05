@@ -1,2 +1,4 @@
 build/
 .build/
+# Lists this Mac's provisioning UDID: kept out of git (build.sh uses it if it's here).
+prfect-dev.provisionprofile

@@ -1,8 +1,18 @@
+import PrfectVault
 import SwiftUI
 
 @main
 struct PrfectApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+
+    init() {
+        Hardening.apply()
+        // The vault's checks that need the signed app (docs/VAULT-APP.md).
+        if CommandLine.arguments.contains("--vault-selftest") {
+            if #available(macOS 26.0, *) { exit(VaultSelfTest.run() ? 0 : 1) }
+            print("FAIL: the vault needs macOS 26"); exit(1)
+        }
+    }
 
     var body: some Scene {
         // The menu bar: a native menu, like any other status item.

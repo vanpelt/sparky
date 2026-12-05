@@ -67,13 +67,11 @@ struct EnclaveRecipient: BoxRecipient {
 
 /// Where the enclave key handles are kept.
 ///
-/// PROTOTYPE: files (0600) in the vault's folder. A handle in a file works
-/// for any process of yours that reads it (the enclave still asks for your
-/// finger for the secrets tier, but in that process's name). The design
-/// keeps them in the data protection keychain under prfect's access group
-/// (`QCUUU7QVF7.sh.cvp.prfect`), which only apps signed by our team with
-/// that entitlement can use; that needs a provisioning profile, so it comes
-/// with native sign-in (docs/VAULT-APP.md, "Signing in natively").
+/// KeychainKeyStore (below) is the real one: prfect's keychain group, which
+/// only the signed app can use. FileKeyStore keeps handles in files (0600),
+/// which any process of yours could read and use (the enclave would still
+/// ask for your finger for the secrets tier, but in that process's name):
+/// for tests and unsigned builds only.
 protocol KeyStore {
     func read(_ name: String) throws -> Data?
     func write(_ name: String, _ data: Data) throws
@@ -130,5 +128,50 @@ public enum VaultError: Error, CustomStringConvertible {
         case .denied(let s): return s
         case .missing(let s): return s
         }
+    }
+}
+
+/// The enclave key handles in the data protection keychain, under prfect's
+/// access group: only apps signed by our team with that group (granted by
+/// the provisioning profile) can read them, so another process of yours
+/// can't use them, nor show a Touch ID prompt in prfect's name.
+public struct KeychainKeyStore: KeyStore {
+    public static let accessGroup = "QCUUU7QVF7.sh.cvp.prfect"
+    let service: String
+
+    public init(service: String = "sh.cvp.prfect.vault") { self.service = service }
+
+    private func query(_ name: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service,
+         kSecAttrAccount as String: name,
+         kSecAttrAccessGroup as String: Self.accessGroup,
+         kSecUseDataProtectionKeychain as String: true]
+    }
+
+    func read(_ name: String) throws -> Data? {
+        var q = query(name)
+        q[kSecReturnData as String] = true
+        var out: CFTypeRef?
+        switch SecItemCopyMatching(q as CFDictionary, &out) {
+        case errSecSuccess: return out as? Data
+        case errSecItemNotFound: return nil
+        case let s: throw VaultError.enclave("keychain read \(name): \(s)")
+        }
+    }
+
+    func write(_ name: String, _ data: Data) throws {
+        SecItemDelete(query(name) as CFDictionary)
+        var q = query(name)
+        q[kSecValueData as String] = data
+        q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let s = SecItemAdd(q as CFDictionary, nil)
+        guard s == errSecSuccess else { throw VaultError.enclave("keychain write \(name): \(s)") }
+    }
+
+    func removeAll() throws {
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+                                kSecAttrAccessGroup as String: Self.accessGroup, kSecUseDataProtectionKeychain as String: true]
+        SecItemDelete(q as CFDictionary)
     }
 }

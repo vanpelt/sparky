@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- The vault on this Mac (docs/VAULT-APP.md). Restricted: build.sh adds
+	     these only when it embeds a provisioning profile that grants them
+	     (Resources/prfect-release.provisionprofile, or the gitignored
+	     prfect-dev.provisionprofile); an app claiming them without one is
+	     killed at launch. -->
+	<key>com.apple.application-identifier</key>
+	<string>QCUUU7QVF7.sh.cvp.prfect.app</string>
+	<key>com.apple.developer.team-identifier</key>
+	<string>QCUUU7QVF7</string>
+	<!-- The enclave keys, in the keychain only prfect can use. -->
+	<key>keychain-access-groups</key>
+	<array>
+		<string>QCUUU7QVF7.sh.cvp.prfect</string>
+	</array>
+	<!-- Native sign-in with prfect.cvp.sh's passkeys (apple-app-site-association). -->
+	<key>com.apple.developer.associated-domains</key>
+	<array>
+		<string>webcredentials:prfect.cvp.sh</string>
+	</array>
+</dict>
+</plist>

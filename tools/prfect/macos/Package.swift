@@ -10,7 +10,7 @@ let package = Package(
     name: "PrfectApp",
     platforms: [.macOS(.v14)],
     targets: [
-        .executableTarget(name: "PrfectApp", path: "Sources/PrfectApp"),
+        .executableTarget(name: "PrfectApp", dependencies: ["PrfectVault"], path: "Sources/PrfectApp"),
         .target(name: "PrfectVault", path: "Sources/PrfectVault"),
         .testTarget(name: "PrfectVaultTests", dependencies: ["PrfectVault"], path: "Tests/PrfectVaultTests"),
     ]
