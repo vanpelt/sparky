@@ -398,6 +398,12 @@ prfect login --touchid`,
 			log.Fatalf("%v\nNothing was saved. Remove the new device under Trusted devices in your vault.", err)
 		}
 
+		// On a Mac that has never run prfect, this is the first thing that
+		// needs the config folder (a prfect-se shipped beside the binary
+		// means nothing was compiled into it).
+		if err := os.MkdirAll(configDir(), 0o700); err != nil {
+			log.Fatal(err)
+		}
 		keyPath := filepath.Join(configDir(), "device-"+st.DeviceID[:12]+".key")
 		b, _ := json.Marshal(kf)
 		if err := os.WriteFile(keyPath, b, 0o600); err != nil {
