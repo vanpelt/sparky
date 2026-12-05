@@ -382,6 +382,15 @@ console.log("3b. trusted device: prfect login, then prfect download through this
     broker.proc.kill("SIGTERM");
     await broker.exited;
     ok(!(await import("node:fs")).existsSync(sock) && broker.stdout.includes("every credential this session held is gone"), "closing the broker's pane ends everything it lent");
+
+    // "Don't ask again" was ticked by default: this device's next session gets the list without a dialog.
+    const again = brun(["rex", "serve", "--server", ORIGIN, "--browser=false", "--session", "e2e-again", "--socket", sock]);
+    for (let i = 0; !(await import("node:fs")).existsSync(sock); i++) { if (i > 100) throw new Error("the second broker didn't start: " + again.stdout + again.stderr); await sleep(100); }
+    ok(!(await js(`document.querySelector('#modal').open`)) && (await trace()).includes("“e2e-again” on") && (await trace()).includes("without asking"),
+      "a device you said not to ask about gets the credential list without a dialog, and the trace says so");
+    ok(await js(`[...document.querySelectorAll('#devices button')].some(b => b.textContent.includes('shares credential list'))`), "Trusted devices shows it, with a way to undo it");
+    again.proc.kill("SIGTERM");
+    await again.exited;
     console.log("3b5. a GitHub App: a token per repository, signed for by the tab, the App's key never leaving it");
     const { generateKeyPairSync, createVerify } = await import("node:crypto");
     const { createServer } = await import("node:http");
@@ -422,6 +431,8 @@ console.log("3b. trusted device: prfect login, then prfect download through this
     await waitFor(`document.querySelector('#preview').textContent.includes('app id 4242')`, "App preview");
     ok(!(await js(`document.querySelector('#preview').textContent`)).includes("BEGIN"), "its preview shows the App, never its key");
 
+    await js(`[...document.querySelectorAll('#devices button')].find(b => b.textContent.includes('shares credential list')).click()`);
+    ok(!(await js(`[...document.querySelectorAll('#devices button')].some(b => b.textContent.includes('shares credential list'))`)), "undoing it in Trusted devices means the next session asks again");
     const gbroker = spawn(BIN, ["rex", "serve", "--server", ORIGIN, "--browser=false", "--session", "e2e-app", "--socket", sock], { env: genv });
     let gout = ""; gbroker.stdout.on("data", (d) => (gout += d)); gbroker.stderr.on("data", (d) => (gout += d));
     await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('Lend credentials to Rex session')`, "catalog request (App)");

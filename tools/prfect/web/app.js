@@ -1896,6 +1896,10 @@ async function reviewEnrollment() {
 
 const trustKey = (id) => `prfect.trust.${id}`;
 const trustedUntil = (id) => Number(localStorage.getItem(trustKey(id)) || 0);
+// A device whose Rex brokers get the credential list (names and hosts, no
+// secrets) without a dialog: you ticked "don't ask again" for it.
+const catalogKey = (id) => `prfect.catalog.${state.me?.user}.${id}`;
+const sharesList = (id) => localStorage.getItem(catalogKey(id)) === "1";
 
 function renderDevices() {
   const devs = state.me?.devices || [];
@@ -1916,9 +1920,15 @@ function deviceRow(d) {
     `${d.storage === "secure-enclave" ? "Secure Enclave" : "software key ⚠"} · ${d.info.os || "?"} · ${live ? "connected" : `seen ${d.lastSeen ? ago(d.lastSeen) : "never"}`} · added ${ago(d.createdAt)}`,
     until > Date.now() && h("button", { class: "small ghost", title: "Stop auto-approving", onclick: () => { localStorage.removeItem(trustKey(d.id)); renderDevices(); } },
       `auto-approving until ${new Date(until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} ✕`),
+    sharesList(d.id) && h("button", { class: "small ghost", title: "Ask before sharing the credential list with its Rex sessions again", onclick: () => {
+      localStorage.removeItem(catalogKey(d.id));
+      trace(`Will ask again before sharing the credential list with “${d.label}”`);
+      renderDevices();
+    } }, "shares credential list ✕"),
     iconButton("trash", "Remove device (click twice)", { class: "del danger", onclick: (e) => confirmThen(e.currentTarget, async () => {
       await send("DELETE", `/api/devices/${d.id}`);
       localStorage.removeItem(trustKey(d.id));
+      localStorage.removeItem(catalogKey(d.id));
       trace(`Removed trusted device “${d.label}”: its key no longer signs in`);
       refresh();
     }) }));
@@ -2250,9 +2260,21 @@ async function pairCatalog(pair) {
   if (!list.length) return deny("there are no credentials in the vault yet");
   const rex = pair.info?.rex || {};
   // The pane can approve with Touch ID if you allow its key (approve.go): on by default the first time, then as you left it.
+  // known: the approver key you allowed for this machine, or "-" + one you
+  // said no to.
   const known = approvers()[approverSlot(pair)];
   const vouched = await approverVouched(pair);
+  // Don't ask again: share without a dialog, unless there's a Touch ID key
+  // you haven't decided about (that's a trust decision, not a list).
+  const decided = !vouched || known === rex.approver || known === "-" + rex.approver;
+  if (sharesList(pair.device.id) && decided) {
+    const paneOK = !!vouched && known === rex.approver;
+    await pair.send({ type: "catalog", catalog: list, ...(paneOK ? { rex: { approver: rex.approver } } : {}) });
+    trace(`Shared the names and hosts of ${list.length} credential${list.length === 1 ? "" : "s"} with Rex session “${rex.session}” on “${pair.device.label}” without asking: you said not to ask for this device (Trusted devices undoes it)`, "key");
+    return;
+  }
   const touch = vouched && h("input", { type: "checkbox", checked: known ? known === rex.approver : true });
+  const again = h("input", { type: "checkbox", checked: true });
   const ok = await modal({
     title: `Lend credentials to Rex session “${rex.session || "?"}”?`,
     body: [
@@ -2266,13 +2288,16 @@ async function pairCatalog(pair) {
       touch && h("label", { class: "optin" }, touch, h("span", {}, "Let me approve from the session's prfect pane with ", h("strong", {}, `Touch ID on ${approverName(pair, vouched)}`),
         h("span", { class: "muted" }, ` (a Secure Enclave key, ${rex.approver.slice(0, 8)}…, vouched for by that device; a keypress alone never approves, so agents can't)`))),
       h("p", { class: "muted" }, "Only names, hosts and variable names. Each secret still needs its own approval, for as long as you choose, and closing the session's prfect pane ends them all."),
+      h("label", { class: "optin" }, again, h("span", {}, `Share the list with ${pair.device.label}'s Rex sessions from now on without asking`,
+        h("span", { class: "muted" }, " (this browser remembers; Trusted devices undoes it)"))),
     ],
     actions: [{ label: "Don't share", value: false }, { label: "Share the list", value: true, kind: "", focus: true }],
     skip: () => pair.closed,
   });
   if (!ok) return deny("you said no");
   offerNotifications(); // agents will ask later, likely while you're in the terminal
-  if (touch) trustApprover(pair, touch.checked ? rex.approver : null);
+  if (touch) trustApprover(pair, touch.checked ? rex.approver : "-" + rex.approver);
+  if (again.checked) { localStorage.setItem(catalogKey(pair.device.id), "1"); renderDevices(); }
   const paneOK = !!touch?.checked;
   await pair.send({ type: "catalog", catalog: list, ...(paneOK ? { rex: { approver: rex.approver } } : {}) });
   if (paneOK) trace(`Let Touch ID on ${approverName(pair, vouched)} approve this session's requests (key ${rex.approver.slice(0, 8)}…)`, "key");
