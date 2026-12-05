@@ -70,6 +70,7 @@ const state = {
   runs: [],          // `prfect run`s reported by trusted devices (runreg.go), decrypted
   enroll: null,      // a pending `prfect login` approval from the URL
   listening: false,  // long-polling /api/pair/incoming
+  outdated: false,   // the server serves a newer web build than this page
   autofill: null,    // AbortController for the passkey-autofill request
   teams: [],         // team vaults this account is in, each with its opened ring (teams section)
   items: new Map(),  // team and shared items by id, as last listed: pairing needs to know how to open one
@@ -1796,7 +1797,13 @@ function modal({ tone = "", title, body, actions, cancel = false, onOpen, skip }
     if (skip?.()) return resolve(cancel); // e.g. the CLI left while an earlier prompt was up
     const dlg = $("#modal");
     dlg.className = tone;
-    const done = (v) => { dlg.close(); resolve(v); };
+    // Flag the tab while it waits for you: a CLI or agent may have opened this dialog in a background tab.
+    const tabTitle = document.title.replace(/^● /, "");
+    document.title = "● " + tabTitle;
+    const note = notifyDialog(typeof title === "string" ? title : "A request is waiting in this tab");
+    // Unflag here, not on the dialog's "close" event: that event comes a task
+    // later, after the next queued modal has opened and listened for it too.
+    const done = (v) => { document.title = tabTitle; note?.close(); dlg.close(); resolve(v); };
     dlg.replaceChildren(
       h("h2", { class: "m-title" }, title),
       h("div", { class: "m-body" }, body),
@@ -1808,11 +1815,6 @@ function modal({ tone = "", title, body, actions, cancel = false, onOpen, skip }
           try { done(await a.run()); } catch (err) { e.target.disabled = false; toast(err.name === "NotAllowedError" ? "Passkey prompt cancelled" : err.message, true); }
         },
       }, a.label))));
-    // Flag the tab while it waits for you: a CLI or agent may have opened this dialog in a background tab.
-    const tabTitle = document.title.replace(/^● /, "");
-    document.title = "● " + tabTitle;
-    const note = notifyDialog(typeof title === "string" ? title : "A request is waiting in this tab");
-    dlg.addEventListener("close", () => { if (!dlg.open) document.title = tabTitle; note?.close(); }, { once: true });
     dlg.oncancel = (e) => { e.preventDefault(); done(cancel); };
     dlg.dismiss = () => done(cancel);
     dlg.showModal();
@@ -2025,15 +2027,30 @@ function offerNotifications() {
   if ("Notification" in window && Notification.permission === "default") Notification.requestPermission().catch(() => {});
 }
 
+// The web build this page runs: what the server said when it first listened.
+// After a deploy the server names a new one, and this page steps aside: its
+// code may not know what a newer CLI asks (relay.go, tabPresence.current).
+let webBuild = "";
+function outdated() {
+  if (state.outdated) return;
+  state.outdated = true;
+  document.title = "↻ " + document.title.replace(/^[●↻] /, "");
+  toast("prfect was updated: reload this tab to answer your devices (you'll unlock again)", true);
+  renderConnections();
+}
+
 /** While unlocked, listen for CLIs; trusted ones connect without a click. */
 async function listen() {
   if (state.listening) return;
   state.listening = true;
   const seen = new Set();
   try {
-    while (state.priv && state.me) {
-      const r = await fetch(`/api/pair/incoming?tab=${TAB_ID}&focus=${lastFocus}`).catch(() => null);
+    while (state.priv && state.me && !state.outdated) {
+      const r = await fetch(`/api/pair/incoming?tab=${TAB_ID}&focus=${lastFocus}&build=${webBuild}`).catch(() => null);
       if (!r?.ok) { await sleep(3000); continue; }
+      const b = r.headers.get("X-Prfect-Build") || "";
+      if (!webBuild && b) { webBuild = b; continue; } // the first answer only names the build: ask again with it
+      if (b && b !== webBuild) { outdated(); break; }
       for (const raw of await r.json()) {
         if (seen.has(raw.id)) continue;
         seen.add(raw.id);
@@ -2088,6 +2105,7 @@ async function accept(x) {
       else if (m.type === "catalog") run(() => pairCatalog(pair));
       else if (m.type === "sign") run(() => pairSign(pair, m));
       else if (m.type === "approver") run(() => pairApprover(pair));
+      else if (m.type === "vault") run(() => pairVault(pair, m));
     }
     await busy;
   } finally { await endPairing(pair); }
@@ -2449,6 +2467,55 @@ async function approverVouched(pair) {
 }
 const approverName = (pair, record) => pair.info?.rex?.approverLabel || record?.label || "that Mac";
 
+/**
+ * The prfect app on a Mac asks to keep your credentials (docs/VAULT-APP.md):
+ * each one is sealed here, in this tab, to that Mac's Secure Enclave keys
+ * (sealDeviceBox), so its secret leaves this tab only in a box that Mac's
+ * enclave alone can open, after Touch ID there. Always asks: it's a copy of
+ * every secret, kept on that Mac until it's refreshed or unused for 30 days.
+ */
+async function pairVault(pair, m) {
+  const deny = (reason) => { trace(`Didn't seal credentials for the prfect app on “${pair.device.label}”: ${reason}`, "bad"); return pair.send({ type: "deny", reason }); };
+  if (!state.priv) return deny("the tab is locked");
+  let pub;
+  try { pub = b64u.decode(m.pub || ""); } catch {}
+  if (!pub || pub.length !== 1 + 65 + 1184 || pub[0] !== 1) return deny("that isn't a Mac vault's public keys");
+  const items = [];
+  for (const c of await vaultCredentials(null, ["credential"])) {
+    const o = await openForRequest(c.id);
+    if (o.error || o.meta.kind !== "credential") continue;
+    let cred;
+    try { cred = JSON.parse(dec.decode(o.content)); } catch { continue; }
+    items.push({ c, o, cred });
+  }
+  if (!items.length) return deny("there are no credentials in the vault yet");
+  const fp = [...new Uint8Array(await crypto.subtle.digest("SHA-256", pub)).slice(0, 6)].map((b) => b.toString(16).padStart(2, "0")).join(":");
+  const ok = await modal({
+    tone: "warn",
+    title: `Keep your credentials in the prfect app on ${pair.device.label}?`,
+    body: [
+      h("p", {}, `The prfect app on ${pair.device.label} wants a copy of your credentials, sealed in this tab to its Secure Enclave. It can then lend them to agents with Touch ID on that Mac, without this tab open.`),
+      h("ul", { class: "credlist" }, ...items.map(({ c, cred }) => h("li", {}, h("strong", {}, `🔑 ${c.title}`), h("span", { class: "muted" }, ` → ${(cred.hosts || []).join(", ")}${cred.env ? ` · $${cred.env}` : ""}`, c.from ? ` · team “${c.from}”` : "")))),
+      facts([
+        ["Mac", h("strong", {}, pair.device.label), [pair.device.info.host, pair.device.info.os].filter(Boolean).join(" · ")],
+        ["Enclave keys", h("code", {}, fp), "P-256 + ML-KEM-768"],
+        ["Kept", "until the next refresh, or 30 days unused; removing the Mac from Trusted devices makes them useless"],
+      ]),
+    ],
+    actions: [{ label: "Don't allow", value: false }, { label: `Seal ${items.length} credential${items.length === 1 ? "" : "s"}`, value: true, kind: "", focus: true }],
+  });
+  if (!ok) return deny("you said no");
+  const boxes = [];
+  for (const { c, o, cred } of items) {
+    const plain = new TextEncoder().encode(JSON.stringify({ name: o.meta.name || c.title, kind: o.meta.kind, content: b64u.encode(o.content) }));
+    const box = await C.sealDeviceBox(pub, plain, C.deviceBoxAAD(c.id));
+    plain.fill(0);
+    boxes.push({ id: c.id, name: c.title, hosts: cred.hosts || [], env: cred.env || "", box: b64u.encode(box) });
+  }
+  await pair.send({ type: "vault", boxes });
+  trace(`Sealed ${boxes.length} credential${boxes.length === 1 ? "" : "s"} to the prfect app's Secure Enclave keys on “${pair.device.label}” (${fp})`, "key");
+}
+
 /** A broker found a new approver (prfect rex approve on another Mac): may it approve? */
 async function pairApprover(pair) {
   const rex = pair.info?.rex || {};
@@ -2539,8 +2606,14 @@ async function endPairing(pair, reason) {
 
 function renderConnections() {
   const card = $("#pair-card");
-  card.hidden = !state.pairs.size;
-  card.replaceChildren(...[...state.pairs.values()].map((pair) => h("div", { class: "conn" },
+  card.hidden = !state.pairs.size && !state.outdated;
+  card.replaceChildren(
+    ...[state.outdated && h("div", { class: "conn" }, h("div", { class: "row" },
+      h("span", { class: "dot" }),
+      h("strong", {}, "This tab is out of date"),
+      h("span", { class: "muted" }, "prfect was updated since it loaded, so your devices ask another tab, or open a fresh one."),
+      h("button", { class: "small", style: "margin-left:auto", onclick: () => location.reload() }, "Reload")))].filter(Boolean),
+    ...[...state.pairs.values()].map((pair) => h("div", { class: "conn" },
     h("div", { class: "row" },
       h("span", { class: "dot ok" }),
       h("strong", {}, pair.device.label),

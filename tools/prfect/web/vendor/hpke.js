@@ -1,5 +1,5 @@
 // @hpke/core 1.10.1, @hpke/hybridkem-x-wing 0.7.1 (mlkem 2.7.2), MIT, https://github.com/dajiaji/hpke-js
-// Unmodified bundle of hpke-build/entry.js: CipherSuite, DhkemP256HkdfSha256, HkdfSha256, Aes256Gcm from @hpke/core; XWing from @hpke/hybridkem-x-wing
+// Unmodified bundle of hpke-build/entry.js: CipherSuite, DhkemP256HkdfSha256, HkdfSha256, Aes256Gcm from @hpke/core; XWing from @hpke/hybridkem-x-wing; MlKem768 from mlkem
 // Rebuild: see tools/prfect/hpke-build/ (pnpm install --frozen-lockfile && pnpm run build)
 var __create = Object.create;
 var __defProp = Object.defineProperty;
@@ -4225,5 +4225,6 @@ export {
   CipherSuite,
   DhkemP256HkdfSha256,
   HkdfSha256,
+  MlKem768,
   XWing
 };

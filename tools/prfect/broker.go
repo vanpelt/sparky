@@ -225,6 +225,10 @@ type pendingGrant struct {
 
 	decide chan paneChoice // the pane's keypress, to the tab (approve.go)
 	touch  string          // what the pane is doing about it: "Touch ID…", or why that failed
+
+	// The Mac app's vault holds it (vault.go): the app answers, not the tab.
+	vault  bool
+	supply chan vaultAnswer
 }
 
 type brokerEvent struct {
@@ -243,10 +247,11 @@ type broker struct {
 	ask     asker
 	known   atomic.Pointer[[]*known] // the catalog: catalog() reads it; prfectd swaps it on a refresh
 	proxy   *credProxy
-	pass    string // the proxy's password for this session (prfectd: one per session)
-	addr    string // the proxy's 127.0.0.1:port
-	dir     string // CA files; removed at the end
-	sock    string // the control socket
+	pass    string              // the proxy's password for this session (prfectd: one per session)
+	vault   func(id int64) bool // prfectd: whether the Mac app's vault holds a credential (vault.go)
+	addr    string              // the proxy's 127.0.0.1:port
+	dir     string              // CA files; removed at the end
+	sock    string              // the control socket
 	caFile  string
 	bundle  string
 
@@ -437,6 +442,9 @@ func (b *broker) acquire(ctx context.Context, k *known, req grantRequest) (*cred
 	if p == nil {
 		p = &pendingGrant{k: k, done: make(chan struct{}), req: req, since: b.now(), from: map[string]bool{}, decide: make(chan paneChoice, 1)}
 		p.req.decide, p.req.approver = p.decide, b.approver
+		if !k.isApp() && b.vault != nil && b.vault(k.ID) {
+			p.vault, p.supply = true, make(chan vaultAnswer, 1)
+		}
 		b.pending[key] = p
 		go b.resolve(k, key, p)
 	}
@@ -504,9 +512,27 @@ func (b *broker) resolve(k *known, key string, p *pendingGrant) {
 	var c *credential
 	var ttl time.Duration
 	var err error
-	if k.isApp() {
+	switch {
+	case k.isApp():
 		c, ttl, err = b.mintLease(k, l, &info, "")
-	} else {
+	case p.vault:
+		// The prfect app opens its box for it, after Touch ID or under an
+		// unlock you gave this session (vault.go).
+		t := time.NewTimer(askTimeout)
+		select {
+		case a := <-p.supply:
+			if err = a.err; err == nil {
+				c, err = vaultCredential(k.ID, a.plain)
+				ttl = a.ttl
+			}
+		case <-t.C:
+			err = errAskTimeout
+		}
+		t.Stop()
+		if err == nil && !sameHosts(c.Hosts, k.Hosts) {
+			err = fmt.Errorf("%s changed since this session started (its hosts differ): restart the broker", k.Name)
+		}
+	default:
 		c, ttl, err = b.ask.grant(k, p.req, &info)
 		if err == nil && !sameHosts(c.Hosts, k.Hosts) {
 			err = fmt.Errorf("%s changed since this session started (its hosts differ): restart the broker", k.Name)

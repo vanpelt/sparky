@@ -15,7 +15,17 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 VERSION="${VERSION:-$(git describe --tags --match 'prfect-v*' --always --dirty 2>/dev/null | sed 's/^prfect-v//' || echo dev)}"
-SIGN_ID="${PRFECT_SIGN_ID:--}"
+# With no PRFECT_SIGN_ID, an "Apple Development" certificate in your keychain
+# signs it if there is one (else ad hoc). A certificate keeps the signature's
+# identity the same across rebuilds, so the login item, and macOS's OK to
+# script your browser, survive a rebuild; an ad-hoc one changes every time.
+# By hash: two certificates can share a name (a second Mac, a renewal).
+DEV_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development:/ {print $2; exit}')"
+SIGN_ID="${PRFECT_SIGN_ID:-${DEV_ID:--}}"
+# What kind of identity it is: ad hoc, Apple Development, or Developer ID.
+KIND=release
+[ "$SIGN_ID" = - ] && KIND=adhoc
+[[ -n "$DEV_ID" && "$SIGN_ID" = "$DEV_ID" || "$SIGN_ID" == "Apple Development"* ]] && KIND=dev
 APP=build/prfect.app
 C="$APP/Contents"
 
@@ -45,13 +55,39 @@ sed "s/VERSION/$VERSION/g" Resources/Info.plist > "$C/Info.plist"
 cp Resources/sh.cvp.prfect.app.daemon.plist "$C/Library/LaunchAgents/"
 plutil -lint "$C/Info.plist" "$C/Library/LaunchAgents/"*.plist >/dev/null
 
-echo "· signing ($([ "$SIGN_ID" = - ] && echo ad-hoc || echo "$SIGN_ID"))"
+# The provisioning profile, which grants the vault's entitlements (keychain
+# group, associated domain): Developer ID builds embed the one in Resources;
+# Apple Development builds the gitignored prfect-dev.provisionprofile, if
+# it's here. PRFECT_PROFILE names another. Without one the app still works,
+# without the vault.
+PROFILE="${PRFECT_PROFILE:-}"
+if [ -z "$PROFILE" ]; then
+  case "$KIND" in
+    dev) [ -f prfect-dev.provisionprofile ] && PROFILE=prfect-dev.provisionprofile ;;
+    release) PROFILE=Resources/prfect-release.provisionprofile ;;
+  esac
+fi
+ENT=build/entitlements.plist
+cp Resources/prfect.entitlements "$ENT"
+if [ -n "$PROFILE" ]; then
+  cp "$PROFILE" "$C/embedded.provisionprofile"
+  # Merge the vault's entitlements in.
+  /usr/libexec/PlistBuddy -c "Merge Resources/prfect-vault.entitlements" "$ENT" >/dev/null
+fi
+
+echo "· signing ($KIND${PROFILE:+, with $PROFILE})"
 opts=(--force --sign "$SIGN_ID")
-[ "$SIGN_ID" != - ] && opts+=(--options runtime --timestamp)
+# The hardened runtime for any real identity, dev builds too: a build that
+# can hold vault keys should be as hard to read as a release. A timestamp
+# is what notarizing needs (Developer ID).
+if [ "$SIGN_ID" != - ]; then
+  opts+=(--options runtime)
+  [ "$KIND" = release ] && opts+=(--timestamp)
+fi
 [ -n "${PRFECT_SIGN_KEYCHAIN:-}" ] && opts+=(--keychain "$PRFECT_SIGN_KEYCHAIN")
 codesign "${opts[@]}" --identifier sh.cvp.prfect.se "$C/Resources/prfect-se"
 codesign "${opts[@]}" --identifier sh.cvp.prfect "$C/Resources/prfect"
-codesign "${opts[@]}" --entitlements Resources/prfect.entitlements "$APP"
+codesign "${opts[@]}" --entitlements "$ENT" "$APP"
 codesign --verify --strict "$APP"
 
 if [ -n "${PRFECT_NOTARY_PROFILE:-}" ] || [ -n "${NOTARY_KEY:-}" ]; then

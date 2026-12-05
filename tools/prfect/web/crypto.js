@@ -7,7 +7,7 @@
 //
 // Info strings are versioned so any of these can be rotated later.
 
-import { Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256, XWing } from "./vendor/hpke.js";
+import { Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256, MlKem768, XWing } from "./vendor/hpke.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -622,3 +622,38 @@ export function teamRotationStatement(team, kid, oldSuite, oldPub, newSuite, new
 export function shareBody(blob, owner, item, label) {
   return { v: 1, blob, owner, item: { suite: item.suite, secret: b64(item.secret) }, ...(label && { label: { suite: label.suite, secret: b64(label.secret) } }) };
 }
+
+// ---- device boxes: the Mac app's vault (docs/VAULT-APP.md) ----
+
+const DEVICE_BOX_LABEL = enc.encode("prfect/v1/device-box");
+
+/**
+ * Seals plaintext to a Mac's Secure Enclave keys, as the app's Box.seal
+ * does (macos/Sources/PrfectVault/Box.swift), so only that Mac's enclave
+ * can open it: a P-256 key agreement and an ML-KEM-768 encapsulation,
+ * combined with HKDF-SHA256 over a transcript of both keys and both
+ * ciphertexts, then AES-256-GCM.
+ *
+ * pub: 0x01 ‖ P-256 (65, uncompressed) ‖ ML-KEM-768 encapsulation key (1184).
+ * Returns 0x01 ‖ ephemeral P-256 (65) ‖ ML-KEM ciphertext (1088) ‖ nonce ‖ ciphertext ‖ tag.
+ */
+export async function sealDeviceBox(pub, plaintext, aad) {
+  if (pub.length !== 1 + 65 + 1184 || pub[0] !== 1) throw new Error("not a Mac vault's public keys");
+  const pkX = pub.slice(1, 66), pkM = pub.slice(66);
+  const eph = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+  const ephX = new Uint8Array(await subtle.exportKey("raw", eph.publicKey));
+  const peer = await subtle.importKey("raw", pkX, { name: "ECDH", namedCurve: "P-256" }, false, []);
+  const ssX = new Uint8Array(await subtle.deriveBits({ name: "ECDH", public: peer }, eph.privateKey, 256));
+  const [ctM, ssM] = await new MlKem768().encap(pkM);
+  const salt = new Uint8Array(await subtle.digest("SHA-256", concat(DEVICE_BOX_LABEL, ephX, ctM, pkX, pkM)));
+  const ikm = concat(ssM, ssX);
+  const hk = await subtle.importKey("raw", ikm, "HKDF", false, ["deriveKey"]);
+  ikm.fill(0); ssX.fill(0); ssM.fill(0);
+  const key = await subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt, info: DEVICE_BOX_LABEL }, hk, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv: nonce, additionalData: aad }, key, plaintext));
+  return concat(new Uint8Array([1]), ephX, ctM, nonce, ct);
+}
+
+/** What a credential's device box is bound to: its id. */
+export const deviceBoxAAD = (id) => enc.encode(`prfect/v1/credential/${id}`);

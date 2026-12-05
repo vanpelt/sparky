@@ -1,8 +1,18 @@
+import PrfectVault
 import SwiftUI
 
 @main
 struct PrfectApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+
+    init() {
+        Hardening.apply()
+        // The vault's checks that need the signed app (docs/VAULT-APP.md).
+        if CommandLine.arguments.contains("--vault-selftest") {
+            if #available(macOS 26.0, *) { exit(VaultSelfTest.run() ? 0 : 1) }
+            print("FAIL: the vault needs macOS 26"); exit(1)
+        }
+    }
 
     var body: some Scene {
         // The menu bar: a native menu, like any other status item.
@@ -10,6 +20,7 @@ struct PrfectApp: App {
             StatusMenu()
                 .environment(delegate.daemon)
                 .environment(delegate.router)
+                .environment(delegate.vault)
         } label: {
             MenuBarIcon()
                 .environment(delegate.daemon)
@@ -86,6 +97,7 @@ struct AppCommands: Commands {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let daemon = Daemon()
+    let vault = VaultService()
     let remotes = Remotes()
     let router = Router()
     lazy var notifier = Notifier(daemon: daemon)
@@ -102,9 +114,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         notifier.show = { [weak self] session, request in
             self?.router.show(session: session, request: request)
         }
-        daemon.onNewRequest = { [weak self] s, r in self?.notifier.post(s, r) }
+        daemon.vault = vault
+        daemon.onNewRequest = { [weak self] s, r in
+            // A session you unlocked is answered at once: nothing to notify.
+            if self?.vault.offer(s, r) == true { return }
+            self?.notifier.post(s, r)
+        }
         daemon.onRequestGone = { [weak self] id in self?.notifier.remove(id) }
         daemon.start()
+        vault.start()
         remotes.startEnabled()
         // prfectd should be running but isn't reachable (a rebuilt app's
         // agent can fail to spawn): register its agent again, at most every
@@ -126,6 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        vault.leave()
         remotes.stopAll()
     }
 }

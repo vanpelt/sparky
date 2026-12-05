@@ -5,6 +5,7 @@ import SwiftUI
 struct StatusMenu: View {
     @Environment(Daemon.self) private var daemon
     @Environment(Router.self) private var router
+    @Environment(VaultService.self) private var vault
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -26,7 +27,7 @@ struct StatusMenu: View {
                             Text(r.why.map { "“\($0)”" } ?? r.command)
                             Text("in \(session.title)")
                             Divider()
-                            if (session.approver ?? s.approver) != nil {
+                            if r.vault == true || (session.approver ?? s.approver) != nil {
                                 Button("Approve for 15 Minutes") { answer(session, r, 900) }
                                 Button("Approve for 1 Hour") { answer(session, r, 3600) }
                                 Button("Approve for This Session") { answer(session, r, -1) }
@@ -41,6 +42,26 @@ struct StatusMenu: View {
                             }
                         }
                     }
+                }
+            }
+            if VaultService.supported && s.ready {
+                Divider()
+                Section("This Mac's Vault") {
+                    if vault.refreshing {
+                        Button("Approve in Your prfect Tab…") { daemon.showTab() }
+                        if let fp = vault.fingerprint { Text("Your tab should show \(fp)") }
+                    } else {
+                        Button(vault.count == 0 ? "Keep Credentials on This Mac…" : "Refresh from Your Tab (\(vault.count) kept)") {
+                            Task { await vault.refresh() }
+                        }
+                    }
+                    ForEach(vault.grants) { g in
+                        Text("Unlocked for \(g.scope), \(shortLeft(g.until)) left")
+                    }
+                    if !vault.grants.isEmpty {
+                        Button("Lock Now") { vault.lockAll() }
+                    }
+                    if let p = vault.problem { Text(p).foregroundStyle(.secondary) }
                 }
             }
             let held = s.sessions.filter { !$0.leases.isEmpty }
