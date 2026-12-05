@@ -50,7 +50,54 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-codesign --force --sign - "$app/Contents/MacOS/dailies-cli" >/dev/null 2>&1 || true
-codesign --force --sign - "$app" >/dev/null 2>&1 || true
+plutil -lint "$app/Contents/Info.plist" "$app/Contents/Library/LaunchAgents/"*.plist >/dev/null
+
+# Signing, as prfect's macos/build.sh does it:
+#   default                         an "Apple Development" certificate from your keychain (by hash: two can
+#                                   share a name), else ad hoc. A certificate keeps the app's identity the
+#                                   same across rebuilds, so "Mount at login" and macOS's privacy OKs survive.
+#   DAILIES_SIGN_ID="Developer ID Application: …"   signed for distribution (hardened runtime, timestamp)
+#   DAILIES_NOTARY_PROFILE=dailies  …and notarized + stapled (xcrun notarytool store-credentials dailies)
+#   NOTARY_KEY, NOTARY_KEY_ID, NOTARY_ISSUER        notarize with an App Store Connect API key instead
+dev_id="$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development:/ {print $2; exit}')"
+sign_id="${DAILIES_SIGN_ID:-${dev_id:--}}"
+kind=release
+[[ "$sign_id" == - ]] && kind=adhoc
+[[ -n "$dev_id" && "$sign_id" == "$dev_id" || "$sign_id" == "Apple Development"* ]] && kind=dev
+opts=(--force --sign "$sign_id")
+if [[ "$sign_id" != - ]]; then
+  opts+=(--options runtime)              # hardened runtime for any real identity
+  [[ $kind == release ]] && opts+=(--timestamp)
+fi
+[[ -n "${DAILIES_SIGN_KEYCHAIN:-}" ]] && opts+=(--keychain "$DAILIES_SIGN_KEYCHAIN")
+echo "signing ($kind)"
+codesign "${opts[@]}" --identifier dev.sparky.dailies.cli "$app/Contents/MacOS/dailies-cli"
+codesign "${opts[@]}" "$app"
+codesign --verify --strict --deep "$app"
+
+if [[ -n "${DAILIES_NOTARY_PROFILE:-}" || -n "${NOTARY_KEY:-}" ]]; then
+  if [[ $kind != release ]]; then
+    echo "notarizing needs a Developer ID Application certificate (DAILIES_SIGN_ID); this build is $kind" >&2
+    exit 1
+  fi
+  echo "notarizing"
+  zip=.build/Dailies-notarize.zip
+  rm -f "$zip"
+  ditto -c -k --keepParent "$app" "$zip"
+  if [[ -n "${NOTARY_KEY:-}" ]]; then
+    ../prfect/release/notarize.sh "$zip"
+  else
+    out=$(xcrun notarytool submit "$zip" --keychain-profile "$DAILIES_NOTARY_PROFILE" --wait --timeout 30m --output-format json)
+    echo "$out"
+    if [[ "$(echo "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')" != Accepted ]]; then
+      xcrun notarytool log "$(echo "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')" \
+        --keychain-profile "$DAILIES_NOTARY_PROFILE"
+      exit 1
+    fi
+  fi
+  xcrun stapler staple "$app"          # opens offline, no first-launch lookup
+  rm -f "$zip"
+  spctl -a -vv -t exec "$app"
+fi
 echo "built $app"
 [[ "${1:-}" == "--no-open" ]] || open "$app"
