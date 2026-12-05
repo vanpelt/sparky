@@ -651,11 +651,17 @@ func (s *tabLink) openFrom(id int64, ttl time.Duration) (SealMeta, []byte, strin
 
 // openReply is openFrom with the tab's whole answer: for the Rex broker, its
 // TTL is how long you allowed (0: as asked; -1: for the Rex session).
-func (s *tabLink) openReply(id int64, ttl time.Duration, nonce ...string) (SealMeta, []byte, pairMsg, error) {
+//
+// extra: the approval nonce, then the one repository a GitHub token is lent
+// for (the tab shows it, and the pane's signature covers it).
+func (s *tabLink) openReply(id int64, ttl time.Duration, extra ...string) (SealMeta, []byte, pairMsg, error) {
 	fail := func(err error) (SealMeta, []byte, pairMsg, error) { return SealMeta{}, nil, pairMsg{}, err }
 	m := pairMsg{Type: "open", ID: id, TTL: int64(ttl / time.Second)}
-	if len(nonce) > 0 {
-		m.Nonce = nonce[0]
+	if len(extra) > 0 {
+		m.Nonce = extra[0]
+	}
+	if len(extra) > 1 && extra[1] != "" {
+		m.Repos = []string{extra[1]}
 	}
 	if err := s.send(m); err != nil {
 		return fail(err)

@@ -422,3 +422,42 @@ func TestStatusRecord(t *testing.T) {
 		t.Fatalf("a long key makes an id the protocol refuses: %q", got)
 	}
 }
+
+// TestBrokerPinsGitHubTokenToRepo: your own GitHub token (gh's login) is
+// lent one repository at a time. A request whose path names another
+// repository asks again; GraphQL rides the lease, counted as not pinned.
+func TestBrokerPinsGitHubTokenToRepo(t *testing.T) {
+	r := newBrokerRig(t, func(port string) []catalogEntry {
+		return []catalogEntry{{ID: 7, Name: "GitHub", Hosts: []string{"api.github.com:" + port, "github.com:" + port}, Env: "GH_TOKEN", Prefix: "gho_"}}
+	})
+	c := r.client("rex-01a2")
+	auth := map[string]string{"Authorization": "token " + r.ph(7)}
+	if code, body := r.get(t, c, "api.github.com", "/repos/vanpelt/sparky/pulls", auth); code != 200 || !strings.Contains(body, testSecret) {
+		t.Fatalf("first request: %d %s", code, body)
+	}
+	if got := r.tab.last.Repo; got != "vanpelt/sparky" {
+		t.Fatalf("the tab was asked for %q, not the repository in the path", got)
+	}
+	// Same repository, REST or git: no new question.
+	r.get(t, c, "api.github.com", "/repos/vanpelt/sparky/issues", auth)
+	r.get(t, c, "github.com", "/vanpelt/sparky.git/info/refs", auth)
+	if n := r.tab.asks.Load(); n != 1 {
+		t.Fatalf("asked %d times for one repository", n)
+	}
+	// GraphQL names no repository: it rides the lease, and counts.
+	r.get(t, c, "api.github.com", "/graphql", auth)
+	if n := r.tab.asks.Load(); n != 1 {
+		t.Fatal("GraphQL asked again instead of riding the repository's lease")
+	}
+	r.b.mu.Lock()
+	l := r.b.leases["7:vanpelt/sparky"]
+	r.b.mu.Unlock()
+	if l == nil || l.unpinned != 1 {
+		t.Fatalf("the lease didn't count GraphQL as not pinned: %+v", l)
+	}
+	// Another repository is another approval.
+	r.get(t, c, "api.github.com", "/repos/someone/else", auth)
+	if n := r.tab.asks.Load(); n != 2 || r.tab.last.Repo != "someone/else" {
+		t.Fatalf("another repository didn't ask again (asks %d, last %q)", n, r.tab.last.Repo)
+	}
+}

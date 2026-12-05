@@ -80,6 +80,25 @@ func (k *known) placeholder() string { return k.shape.placeholder }
 
 func (k *known) isApp() bool { return k.Kind == githubAppKind }
 
+// isGitHubToken is a plain GitHub token (yours: gh's login, a PAT): lent one
+// repository at a time, with the proxy, not GitHub, holding it to that
+// repository (perRepo).
+func (k *known) isGitHubToken() bool {
+	if k.isApp() {
+		return false
+	}
+	for _, h := range k.Hosts {
+		if h, _ := splitHostPort(h); h == "api.github.com" || h == "github.com" {
+			return true
+		}
+	}
+	return false
+}
+
+// perRepo says whether a lease is for one repository: an App's token, or
+// a GitHub token the proxy pins. Each repository is its own approval.
+func (k *known) perRepo() bool { return k.isApp() || k.isGitHubToken() }
+
 // needs says whether a request would carry this credential's secret: it
 // holds the placeholder, or the credential adds a header it doesn't have.
 func (k *known) needs(r *http.Request) bool {
@@ -150,7 +169,8 @@ type grantRequest struct {
 	Command   string            // what's asking: "GET api.github.com/user" or "prfect want github"
 	Why       string            // the requester's reason, if it gave one
 	TTL       time.Duration     // what it asked for (0: no preference)
-	Repo      string            // github-app: the one repository (owner/name)
+	Repo      string            // github-app, GitHub token: the one repository (owner/name)
+	Unpinned  bool              // a GitHub token's request the repository can't be told from (GraphQL)
 	Perms     map[string]string // github-app: the permissions (nil: leasePerms)
 
 	decide   <-chan paneChoice // the pane's keypresses for this request (approve.go)
@@ -184,6 +204,7 @@ type lease struct {
 	// github-app leases: a token for one repository, renewed before GitHub
 	// expires it, revoked when the lease ends.
 	repo     string
+	unpinned int // GitHub token: requests that named no repository (GraphQL, /user)
 	perms    map[string]string
 	tokenExp time.Time
 	renewID  string
@@ -364,7 +385,7 @@ var errDeniedRecently = errors.New("denied")
 // acquire returns the credential's live lease, or asks your tab for one and
 // waits. Requests for the same credential share one question.
 func (b *broker) acquire(ctx context.Context, k *known, req grantRequest) (*credential, error) {
-	if k.isApp() && req.Repo == "" {
+	if k.perRepo() && req.Repo == "" {
 		return nil, errNoRepo
 	}
 	key := leaseKey(k, req.Repo)
@@ -372,6 +393,9 @@ func (b *broker) acquire(ctx context.Context, k *known, req grantRequest) (*cred
 	if l := b.leases[key]; l != nil {
 		if l.live(b.now()) {
 			l.panes[req.Requester]++
+			if req.Unpinned {
+				l.unpinned++
+			}
 			c := l.cred
 			b.mu.Unlock()
 			return c, nil
@@ -422,14 +446,14 @@ var (
 
 // leaseKey: one lease per credential, or per credential and repository.
 func leaseKey(k *known, repo string) string {
-	if k.isApp() {
+	if k.perRepo() {
 		return fmt.Sprintf("%d:%s", k.ID, repo)
 	}
 	return strconv.FormatInt(k.ID, 10)
 }
 
 func (k *known) label(repo string) string {
-	if k.isApp() && repo != "" {
+	if k.perRepo() && repo != "" {
 		return k.Name + " · " + repo
 	}
 	return k.Name
@@ -449,6 +473,9 @@ func (b *broker) resolve(k *known, key string, p *pendingGrant) {
 		info.Pane, info.App, info.Doing = p.req.Pane.Label, p.req.Pane.App, p.req.Pane.Doing
 	}
 	l := &lease{key: key, known: k, grantedAt: b.now(), for_: who, panes: map[string]int{}, repo: p.req.Repo, req: p.req}
+	if p.req.Unpinned {
+		l.unpinned = 1
+	}
 	var c *credential
 	var ttl time.Duration
 	var err error
@@ -634,8 +661,11 @@ func (b *broker) gated(target, hostport, requester string) http.Handler {
 				path = path[:60] + "…"
 			}
 			req := grantRequest{Requester: requester, Pane: pane, Command: r.Method + " " + host + path}
-			if k.isApp() {
+			if k.perRepo() {
 				req.Repo = b.repoFor(k, hostport, r.URL.Path, pane)
+				// GraphQL, /user, search: the path names no repository, so
+				// a plain token's lease can't hold them to one.
+				req.Unpinned = k.isGitHubToken() && repoOfRequest(hostport, r.URL.Path) == ""
 			}
 			c, err := b.acquire(r.Context(), k, req)
 			if err != nil {
@@ -706,7 +736,7 @@ func (b *broker) refuse(w http.ResponseWriter, k *known, err error) {
 	w.WriteHeader(http.StatusForbidden)
 	switch {
 	case errors.Is(err, errNoRepo):
-		fmt.Fprintf(w, "prfect: %q mints a token for one repository, and this request doesn't say which.\n"+
+		fmt.Fprintf(w, "prfect: %q is lent for one repository at a time, and this request doesn't say which.\n"+
 			"Run it from the repository's folder, or ask for the repository first:\n"+
 			"  prfect want %q --repo owner/name --why \"<what you're doing>\"\n", k.Name, k.Name)
 	case errors.Is(err, errAskTimeout):
@@ -768,7 +798,7 @@ func (b *broker) control() http.Handler {
 		}
 		pane := rexPane(q.Block)
 		req := grantRequest{Requester: userForBlock(q.Block), Pane: pane, Command: "prfect want " + k.Name, Why: q.Why, TTL: time.Duration(q.For) * time.Second}
-		if k.isApp() {
+		if k.perRepo() {
 			req.Repo = normRepo(q.Repo)
 			if req.Repo == "" && pane != nil {
 				req.Repo = repoOfDir(pane.Cwd)
@@ -777,13 +807,15 @@ func (b *broker) control() http.Handler {
 				reply(wantReply{Name: k.Name, Error: "which repository? Run it in the repository's folder, or pass --repo owner/name"})
 				return
 			}
+			req.Command = "prfect want " + k.Name + " --repo " + req.Repo
+		}
+		if k.isApp() {
 			perms, err := parsePerms(q.Perms)
 			if err != nil {
 				reply(wantReply{Name: k.Name, Error: err.Error()})
 				return
 			}
 			req.Perms = perms
-			req.Command = "prfect want " + k.Name + " --repo " + req.Repo
 		}
 		b.mu.Lock()
 		l := b.leases[leaseKey(k, req.Repo)]
@@ -1067,9 +1099,9 @@ func (t tabAsker) grant(k *known, req grantRequest, info *rexInfo) (*credential,
 	nonce, stop := newNonce(), make(chan struct{})
 	defer close(stop) // before link.close: deferred calls run last-first
 	if req.decide != nil {
-		go relayDecisions(link, req.approver, req.decide, stop, k.ID, "", nonce)
+		go relayDecisions(link, req.approver, req.decide, stop, k.ID, req.Repo, nonce)
 	}
-	meta, content, reply, err := link.openReply(k.ID, req.TTL, nonce)
+	meta, content, reply, err := link.openReply(k.ID, req.TTL, nonce, req.Repo)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1862,8 +1894,10 @@ prfect want api.openai.com --why "run the eval suite" --for 1h`,
 			fmt.Fprintln(stderr, errStyle.Render("✗")+" "+r.Error)
 			os.Exit(1)
 		}
-		if r.Repo != "" {
+		if r.Repo != "" && r.Perms != "" {
 			okf("%s is approved for %s until %s (%s): GitHub enforces that scope", boldStyle.Render(r.Name), boldStyle.Render(r.Repo), r.Until, r.Perms)
+		} else if r.Repo != "" {
+			okf("%s is approved for %s until %s: prfect holds REST and git requests to it; GraphQL isn't pinned", boldStyle.Render(r.Name), boldStyle.Render(r.Repo), r.Until)
 		} else {
 			okf("%s is approved until %s: requests to %s get it", boldStyle.Render(r.Name), r.Until, strings.Join(r.Hosts, ", "))
 		}

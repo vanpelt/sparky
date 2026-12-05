@@ -552,6 +552,9 @@ const CRED_PRESETS = {
   GitHub: { hosts: "api.github.com, github.com, uploads.github.com", env: "GH_TOKEN", header: "Authorization: Bearer {secret}" },
   OpenAI: { hosts: "api.openai.com", env: "OPENAI_API_KEY", header: "Authorization: Bearer {secret}" },
   Anthropic: { hosts: "api.anthropic.com", env: "ANTHROPIC_API_KEY", header: "x-api-key: {secret}" },
+  Cloudflare: { hosts: "api.cloudflare.com", env: "CLOUDFLARE_API_TOKEN", header: "Authorization: Bearer {secret}" },
+  "Hugging Face": { hosts: "huggingface.co", env: "HF_TOKEN", header: "Authorization: Bearer {secret}" },
+  npm: { hosts: "registry.npmjs.org", env: "NPM_TOKEN", header: "Authorization: Bearer {secret}" },
 };
 
 /** The same checks as parseCredential in run.go, so mistakes show up here. */
@@ -2069,7 +2072,7 @@ async function accept(x) {
       if (m.type === "decide") pair.onDecide?.(m);
       else if (m.type === "bye") break;
       else if (m.type === "info") run(() => { pair.info = m; renderConnections(); });
-      else if (m.type === "open") run(() => pairOpen(pair, m.id, m.ttl, m.nonce));
+      else if (m.type === "open") run(() => pairOpen(pair, m.id, m.ttl, m.nonce, m.repos));
       else if (m.type === "pqkey") run(() => pairPQKey(pair));
       else if (m.type === "pin") run(() => pairPin(pair));
       else if (m.type === "catalog") run(() => pairCatalog(pair));
@@ -2102,7 +2105,7 @@ async function openForRequest(id) {
   } catch (e) { return { error: e.message }; }
 }
 
-async function pairOpen(pair, id, ttl, nonce) {
+async function pairOpen(pair, id, ttl, nonce, repos) {
   const deny = (reason) => { trace(`Denied #${id} to “${pair.device.label}”: ${reason}`, "bad"); return pair.send({ type: "deny", id, reason }); };
   if (!state.priv) return deny("the tab is locked");
   const { box, meta, content, key, secret: shared, from, vault, error } = await openForRequest(id);
@@ -2134,8 +2137,12 @@ async function pairOpen(pair, id, ttl, nonce) {
   // A Rex session's broker (broker.go) asks per credential, and you pick how
   // long: 15 minutes, an hour, or the session. Auto-approve doesn't apply.
   const rex = !!pair.info?.rex && meta.kind === "credential";
+  // A GitHub token is lent for one repository: the broker holds REST and
+  // git requests to it (broker.go perRepo).
+  const repo = repos?.[0] || "";
+  if (repo && (repos.length !== 1 || !/^[a-z0-9-]{1,39}\/[a-z0-9._-]{1,100}$/.test(repo))) return deny("a GitHub token is lent for exactly one repository");
   if (rex) {
-    ok = await askForRex(pair, req, ttl, nonce);
+    ok = await askForRex(pair, req, ttl, nonce, repo);
   } else if (pair.approvedViaSet?.has(id) && meta.kind === "credential") {
     ok = true;
     trace(`Gave #${id} to “${pair.device.label}” as part of a set you approved`);
@@ -2273,17 +2280,18 @@ async function pairCatalog(pair) {
 }
 
 /** The dialog for a Rex pane that needs a credential. Resolves to a lease in seconds (-1: the session), or false. */
-function askForRex(pair, req, ttl, nonce) {
+function askForRex(pair, req, ttl, nonce, repo = "") {
   const rex = pair.info.rex, c = req.creds[0];
-  return withPane(pair, req, req.id, "", nonce, (paneRow) => modal({
+  return withPane(pair, req, req.id, repo, nonce, (paneRow) => modal({
     tone: "warn",
-    title: `${rex.app || "A program"} wants ${c.name}`,
+    title: repo ? `${rex.app || "A program"} wants ${c.name} for ${repo}` : `${rex.app || "A program"} wants ${c.name}`,
     body: [
       pair.info.purpose && h("blockquote", { class: "why" }, pair.info.purpose),
       facts([
         ["Asking", h("strong", {}, rexWho(rex) || pair.device.label)],
         ["Request", h("code", {}, pair.info.cmd || "")],
         ["Sent only to", h("strong", {}, c.hosts.join(", "))],
+        repo && ["Repository", h("strong", {}, repo), "REST and git requests to other repositories ask again. GraphQL (which gh uses for PRs) and account-wide calls aren't pinned: they can reach anything your token can."],
         ttl > 0 && ["Asked for", usableFor(ttl)],
         ["Device", h("span", {}, [pair.device.info.host, pair.device.info.os].filter(Boolean).join(" · "), " ", storageChip(pair.device.storage))],
         paneRow,

@@ -462,6 +462,9 @@ func (m *tuiModel) detail(r *tuiRow, w int) string {
 			}
 			kv("repo", p.req.Repo+dimStyle.Render(" only"))
 			kv("can", permsText(perms))
+		} else if p.k.isGitHubToken() {
+			kv("repo", p.req.Repo+dimStyle.Render(" (REST and git; GraphQL isn't pinned)"))
+			kv("token", "yours, so it can do what you can")
 		} else {
 			kv("sent to", strings.Join(p.k.Hosts, ", "))
 		}
@@ -479,7 +482,12 @@ func (m *tuiModel) detail(r *tuiRow, w int) string {
 		} else {
 			kv("until", l.until.Format("15:04")+dimStyle.Render(" ("+shortDur(l.until.Sub(m.b.now()).Round(time.Minute))+" left)"))
 		}
-		if l.repo != "" {
+		if l.repo != "" && l.known.isGitHubToken() {
+			kv("repo", l.repo+dimStyle.Render(" (REST and git)"))
+			if l.unpinned > 0 {
+				kv("not pinned", fmt.Sprintf("%d request%s that named no repository (GraphQL, /user)", l.unpinned, pluralS(l.unpinned)))
+			}
+		} else if l.repo != "" {
 			kv("repo", l.repo)
 			kv("can", permsText(l.perms))
 			if !l.tokenExp.IsZero() {

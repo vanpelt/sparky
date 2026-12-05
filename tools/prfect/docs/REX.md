@@ -77,9 +77,25 @@ That's all. Every pane in the session, including ones already open, picks up the
 6. **Your answer is the lease.** The tab sends the credential's HPKE secret over the pairing, as for `prfect run`, plus the length you picked. The broker decrypts the item, checks that its hosts still match the catalog, and serves it until the lease ends.
 7. **A refusal is written for the agent.** A denied or unanswered request gets `403` with a plain-text body: what was refused, *don't retry*, explain to the user why you need it, or `prfect want … --why`. A denial cools down for 90 seconds, so a looping agent can't nag.
 
-## GitHub: a token per repository
+## GitHub: your own login, a repository at a time
 
-A user token (`gh auth`'s `gho_…`, or a classic PAT) can do everything you can, and GitHub has no API to narrow one. A **GitHub App** can be narrowed: with its private key, `POST /app/installations/{id}/access_tokens` mints a `ghs_…` token for the repositories and permissions you name, and it expires within an hour. So prfect keeps an App instead of your token:
+The simplest setup moves your `gh` login into the vault, so agents never hold it:
+
+```sh
+prfect add github --from-gh --logout-gh
+```
+
+- **It seals `gh auth token`'s token** into the vault, checked with GitHub first. With `--logout-gh` it then runs `gh auth logout --no-revoke`, which removes gh's own copy from this machine. Without that copy in your keychain, an agent here can't fetch it with `gh auth token`. Recent gh versions *revoke* the token on a plain logout, which would kill the vault's copy too. prfect passes `--no-revoke`, and refuses to log out with a gh that might revoke and has no such flag.
+- **Work is yours.** PRs, comments and pushes are you, with no bot and no app badge.
+- **Leases are per repository.** A request whose path names a repository must match an approved one: `/repos/owner/name/…` on the API, `owner/name.git` for git. A request for another repository is another question in your tab. Requests that name none, such as GraphQL, `/user` and search, ride the lease for the pane's folder's repository. The lease counts them, and the pane shows "not pinned: N requests".
+- **The pinning is prfect's, not GitHub's.** GraphQL can reach any repository your token can, and `gh pr create` uses GraphQL. So this keeps the broad token out of the agent's environment and holds REST and git to one repository. It doesn't stop a determined agent from using GraphQL to reach another repository during a live lease. Strict mode still refuses any token prfect didn't lend.
+- **Your own `gh` changes too.** Once gh is logged out, gh in your own terminal works where a broker runs (the shell hook) and nowhere else. Run `gh auth login` again if you'd rather keep a local copy, and accept that agents running as you can read it.
+
+`prfect add` takes other services too: `openai`, `anthropic`, `cloudflare`, `huggingface`, `npm`, or `custom --hosts … --env … --header …`. The secret comes from `--from-env VAR` or a hidden prompt. These are the same presets as the tab's "new credential" form.
+
+## GitHub: a token per repository, from an App
+
+For GitHub's own scoping instead of prfect's, use a GitHub App. A user token (`gh auth`'s `gho_…`, or a classic PAT) can do everything you can, and GitHub has no API to narrow one. A **GitHub App** can be narrowed: with its private key, `POST /app/installations/{id}/access_tokens` mints a `ghs_…` token for the repositories and permissions you name, and it expires within an hour. So prfect keeps an App instead of your token:
 
 ```sh
 prfect github-app create     # one click on GitHub; the key is sealed into the vault from here

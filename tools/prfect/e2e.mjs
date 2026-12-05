@@ -367,9 +367,10 @@ console.log("3b. trusted device: prfect login, then prfect download through this
       "the dialog quotes the agent's reason and offers 15 min, 1 hour or the session");
     await shot("rex-want", "#modal");
     await click("This session");
-    ok((await want.exited) === 0 && want.stdout.includes("approved until the end of this session"), "`prfect want` returns once approved: " + want.stdout.trim());
+    ok(wm.includes("for vanpelt/sparky") && wm.includes("GraphQL") && wm.includes("aren't pinned"), "a GitHub token is asked for one repository, and the dialog says what pinning covers");
+    ok((await want.exited) === 0 && want.stdout.includes("approved for vanpelt/sparky until the end of this session"), "`prfect want` returns once approved: " + want.stdout.trim());
     const st = JSON.parse(execFileSync(BIN, ["rex", "status", "--json"], { encoding: "utf8", env: benv }));
-    ok(st.leases.length === 1 && st.leases[0].name === "GitHub (e2e)" && st.leases[0].until === "session" && !JSON.stringify(st).includes(SECRET), "the lease is live for the session; the status holds no secret");
+    ok(st.leases.length === 1 && st.leases[0].name === "GitHub (e2e) · vanpelt/sparky" && st.leases[0].repo === "vanpelt/sparky" && st.leases[0].until === "session" && !JSON.stringify(st).includes(SECRET), "the lease is live for the session; the status holds no secret");
     ok(await js(`[...document.querySelectorAll('#trace li')].some(l => l.textContent.includes('for the Rex session'))`), "the tab's trace records who got what, and for how long");
 
     const want2 = brun(["want", "anthropic", "--why", "summarize the diff"]);
