@@ -29,6 +29,9 @@ import (
 // While the Mac app's vault holds a credential, its requests wait for the
 // app, which answers with the secret; the tab isn't asked.
 func TestDaemonVaultAnswers(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("the Mac app's vault is macOS-only (its callers are checked by audit token)")
+	}
 	r := newDaemonRig(t)
 	r.tab.allow = "nobody" // the tab would deny: only the vault can lend
 	asApp(t)
@@ -268,7 +271,7 @@ func TestDaemonVaultRefusesOtherProcesses(t *testing.T) {
 	if r.d.vaultHas(7) {
 		t.Fatal("registered anyway")
 	}
-	if len(asked) == 0 || len(asked[0]) != 32 {
+	if runtime.GOOS == "darwin" && (len(asked) == 0 || len(asked[0]) != 32) {
 		t.Fatalf("the check wasn't given an audit token: %x", asked)
 	}
 
