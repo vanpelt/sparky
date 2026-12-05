@@ -220,6 +220,10 @@ The same limits as `prfect run` apply (RUN.md, "Limits"), plus these:
 - **"This session" is as long as the broker pane lives.** A session you leave running for a week keeps its leases for a week. Pick an hour if you might.
 - **Writing status into a pane** means writing an escape sequence to that pane's terminal device. Only panes on the broker's own machine can be flagged.
 
+## Next: one broker per machine, and an app
+
+[DAEMON.md](DAEMON.md) plans what replaces the per-session pane. prfectd is one broker per machine that every session talks to. A macOS menu-bar app handles approvals with Touch ID, leases, adding credentials and the audit. The pane becomes an optional view.
+
 ## Next: other hosts, and the tailnet
 
 Rex reaches other hosts (`rex -S devbox`) over SSH or its own built-in Tailscale node, `<host>-rex.<tailnet>.ts.net`. Two ways to bring the broker along, in order:
