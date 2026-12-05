@@ -513,6 +513,111 @@ final class Storage {
     }
 
 
+    // MARK: Shoots, hot and cold
+    //
+    // What moves between hot and cold is a shoot: its clips' originals and camera proxies, wherever their folders
+    // are. `tiers --files-from` gives each file's state; a verb runs on exactly a shoot's files.
+
+    struct FileTier: Decodable, Equatable {
+        var state: String
+        var size: Int64
+    }
+
+    /// Where a shoot's files are.
+    struct ShootTier: Equatable {
+        var hotOnly = 0, both = 0, coldOnly = 0, missing = 0
+        var hotOnlyBytes: Int64 = 0, bothBytes: Int64 = 0, coldOnlyBytes: Int64 = 0
+        var files: Int { hotOnly + both + coldOnly + missing }
+        /// Bytes in R2 (what it costs to keep hot).
+        var hotBytes: Int64 { hotOnlyBytes + bothBytes }
+        var totalBytes: Int64 { hotOnlyBytes + bothBytes + coldOnlyBytes }
+
+        enum State { case hot, cold, mixed, unknown }
+        var state: State {
+            if hotOnly + both + coldOnly == 0 { return .unknown }
+            if coldOnly == 0 { return .hot }
+            if hotOnly + both == 0 { return .cold }
+            return .mixed
+        }
+        /// Some of it is only in R2: not backed up to Drive.
+        var atRisk: Bool { hotOnly > 0 }
+    }
+
+    /// By key (path in the R2 drive), for every file the catalog knows.
+    private(set) var fileTiers: [String: FileTier] = [:]
+    private(set) var fileTiersChecking = false
+    private(set) var fileTiersError: String?
+    /// The shoot day a tier job is working on.
+    private(set) var shootMoving: String?
+    @ObservationIgnored private var fileTiersAgain: [Clip]?
+
+    static func keys(_ clips: [Clip]) -> [String] {
+        clips.flatMap { [$0.path, $0.cameraProxyPath].compactMap { $0.flatMap(Footage.key) } }
+    }
+
+    func shootTier(_ clips: [Clip]) -> ShootTier? {
+        guard !fileTiers.isEmpty else { return nil }
+        var t = ShootTier()
+        for k in Self.keys(clips) {
+            guard let f = fileTiers[k] else { t.missing += 1; continue }
+            switch f.state {
+            case "hot_only": t.hotOnly += 1; t.hotOnlyBytes += f.size
+            case "both", "differs": t.both += 1; t.bothBytes += f.size
+            case "cold_only": t.coldOnly += 1; t.coldOnlyBytes += f.size
+            default: t.missing += 1
+            }
+        }
+        return t
+    }
+
+    /// One `tiers --files-from` over every catalogued clip (a listing of R2 and the Drive homes, a second or two).
+    func refreshFileTiers(_ clips: [Clip]) {
+        guard driveConnected, !clips.isEmpty else { return }
+        guard !fileTiersChecking else { fileTiersAgain = clips; return }
+        fileTiersChecking = true
+        let list = FileManager.default.temporaryDirectory.appendingPathComponent("dailies-tiers-\(UUID().uuidString).txt")
+        let args = ["run", "--quiet", "dailies-cloud", "tiers", "--files-from", list.path] + tierArguments
+        Task {
+            defer {
+                try? FileManager.default.removeItem(at: list)
+                fileTiersChecking = false
+                if let again = fileTiersAgain { fileTiersAgain = nil; refreshFileTiers(again) }
+            }
+            do {
+                try Self.keys(clips).joined(separator: "\n").write(to: list, atomically: true, encoding: .utf8)
+                let out = try await ResolveScript.uv(args, in: "dailies/cloud", reporter: Reporter(), echo: "dailies-cloud tiers --files-from")
+                guard let start = out.firstIndex(of: "{") else { throw DailiesError("no JSON from dailies-cloud tiers") }
+                struct Doc: Decodable { var files: [String: FileTier] }
+                fileTiers = try JSONDecoder().decode(Doc.self, from: Data(out[start...].utf8)).files
+                fileTiersError = nil
+            } catch {
+                fileTiersError = "\(error)"
+            }
+        }
+    }
+
+    /// `dailies-cloud hot|archive|cold --files-from` over a shoot's files, as a job.
+    func tierShoot(_ verb: TierVerb, day: String, clips: [Clip], all: [Clip], jobs: Jobs) {
+        let list = FileManager.default.temporaryDirectory.appendingPathComponent("dailies-shoot-\(UUID().uuidString).txt")
+        guard (try? Self.keys(clips).joined(separator: "\n").write(to: list, atomically: true, encoding: .utf8)) != nil else { return }
+        shootMoving = day
+        let title: String = switch verb {
+        case .hot: "Making \(day) hot"
+        case .archive: "Archiving \(day) to Drive"
+        case .cold: "Making \(day) cold"
+        }
+        let args = ["run", "--quiet", "dailies-cloud", verb.rawValue, "--files-from", list.path] + tierArguments
+        jobs.run(title) { r in
+            _ = try await ResolveScript.uv(args, in: "dailies/cloud", reporter: r,
+                                           echo: "dailies-cloud \(verb.rawValue) --files-from <\(day)>")
+        } done: { _ in
+            try? FileManager.default.removeItem(at: list)
+            self.shootMoving = nil
+            self.refreshFileTiers(all)
+            self.refreshTiers()
+        }
+    }
+
     /// `dailies-cloud report` over the results folder, written next to them and opened.
     func openReport(jobs: Jobs) {
         guard let dir = resultsURL else { return }

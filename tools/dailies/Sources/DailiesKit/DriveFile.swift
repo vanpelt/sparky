@@ -20,6 +20,12 @@ public enum DriveFile {
         return root.appendingPathComponent(drive).appendingPathComponent("My Drive")
     }
 
+    /// The path is on the Drive for desktop mount (so download/evict apply).
+    public static func isOnDrive(_ path: String) -> Bool {
+        guard let drive = try? myDrive().path else { return false }
+        return path.hasPrefix(drive + "/")
+    }
+
     /// Drive's own id for the file, from the xattr Drive for desktop sets on every item.
     public static func itemID(_ path: String) -> String? {
         let name = "com.google.drivefs.item-id#S"

@@ -38,7 +38,9 @@ public enum Workflow {
     /// clips when the task is cancelled.
     public static func makeProxies(_ shoot: Shoot, only: Camera? = nil, force: Bool = false,
                                    reporter r: Reporter = Reporter()) async throws -> ProxyReport {
-        func source(_ c: Clip) -> String? { c.camera == .iphone ? c.path : c.cameraProxyPath }
+        // Read through Drive for desktop when Drive has the file (fast whole-file download, evicted afterwards);
+        // otherwise through the R2 drive, whose cache keeps what it read within its cap.
+        func source(_ c: Clip) -> String? { (c.camera == .iphone ? c.path : c.cameraProxyPath).map(Footage.fastPath) }
         let todo = proxyTodo(shoot, only: only, force: force)
         var report = ProxyReport()
         if todo.isEmpty { r.log("all proxies already made"); return report }
@@ -48,21 +50,23 @@ public enum Workflow {
             r.progress(Double(k) / Double(todo.count), "\(c.name) (\(k + 1) of \(todo.count))")
             guard let src = source(c) else { r.log("  \(c.name): no camera proxy to work from, skipped"); continue }
             let dst = URL(fileURLWithPath: Shoot.proxyPath(c))
-            let wasCached = DriveFile.isFullyCached(src)
+            let viaDrive = DriveFile.isOnDrive(src)
+            let wasCached = !viaDrive || DriveFile.isFullyCached(src)
             let tDown = Date()
-            let before = DriveFile.cached(src)
-            try DriveFile.download(src)
+            let before = viaDrive ? DriveFile.cached(src) : DriveFile.size(src)
+            if viaDrive { try DriveFile.download(src) }
             let got = max(0, DriveFile.size(src) - before)
             report.downloaded += got
             let down = Date().timeIntervalSince(tDown)
-            if k + 1 < todo.count, let next = source(todo[k + 1]) { try? DriveFile.requestDownload(next) }
+            if k + 1 < todo.count, let next = source(todo[k + 1]), DriveFile.isOnDrive(next) { try? DriveFile.requestDownload(next) }
             let tMake = Date()
             do {
                 switch c.camera {
                 case .iphone:
                     try await Proxy.transcodeAppleLog(source: URL(fileURLWithPath: src), to: dst)
                 case .dji, .sony:
-                    let tc = try await Timecode.read(AVURLAsset(url: URL(fileURLWithPath: c.path))) ?? Timecode.readMP4(c.path)
+                    let orig = Footage.fastPath(c.path)
+                    let tc = try await Timecode.read(AVURLAsset(url: URL(fileURLWithPath: orig))) ?? Timecode.readMP4(orig)
                     if tc == nil { r.log("    no timecode in \(c.name); Resolve may refuse the proxy") }
                     try await Proxy.retime(source: URL(fileURLWithPath: src), to: dst, frameRate: c.frameRate,
                                            frames: c.frames, timecode: tc)
@@ -146,7 +150,7 @@ public enum Workflow {
     public static func evict(_ shoot: Shoot, reporter r: Reporter = Reporter()) -> Int64 {
         var freed: Int64 = 0
         for c in shoot.clips {
-            for path in [c.path, c.cameraProxyPath].compactMap({ $0 }) {
+            for path in [c.path, c.cameraProxyPath].compactMap({ $0.flatMap(Footage.onDrive) }) {
                 let before = DriveFile.cached(path)
                 do { try DriveFile.evict(path); freed += before - DriveFile.cached(path) } catch { r.log("  \(error)") }
             }

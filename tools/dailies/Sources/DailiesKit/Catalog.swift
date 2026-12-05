@@ -71,7 +71,10 @@ public struct Source: Sendable {
             }
             model = m.metadata["com.apple.quicktime.model"]
         }
-        return Clip(id: DriveFile.itemID(path) ?? path, camera: camera, name: name, path: path,
+        // Drive's item id if Drive has the file (what clips catalogued before the R2 drive were keyed by), else
+        // the path in the R2 drive, which doesn't change when the file moves between R2 and Drive.
+        let id = Footage.onDrive(path).flatMap(DriveFile.itemID) ?? Footage.key(path) ?? path
+        return Clip(id: id, camera: camera, name: name, path: path,
                     cameraProxyPath: cameraProxy, size: DriveFile.size(path), modified: Source.modified(path),
                     start: start, utcOffset: offset, duration: m.duration, frameRate: m.frameRate, frames: m.frames,
                     width: m.width, height: m.height, rotation: m.rotation, codec: m.codec, log: log,
@@ -99,7 +102,9 @@ public struct Catalog: Codable {
 
     /// `~/Library/Application Support/Dailies`
     public static var supportDirectory: URL {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        // $DAILIES_SUPPORT_DIR: a scratch catalog, to try a build without touching the real one
+        let dir = ProcessInfo.processInfo.environment["DAILIES_SUPPORT_DIR"].map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Dailies")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
@@ -111,7 +116,26 @@ public struct Catalog: Codable {
         guard let data = try? Data(contentsOf: url) else { return Catalog() }
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .iso8601
-        return (try? dec.decode(Catalog.self, from: data)) ?? Catalog()
+        var c = (try? dec.decode(Catalog.self, from: data)) ?? Catalog()
+        if c.moveToR2Drive() > 0 { try? c.save() }
+        return c
+    }
+
+    /// Clips catalogued through Drive for desktop (`…/My Drive/<key>`) now live at `<R2 drive>/<key>`: the R2 drive
+    /// shows the same folders at the same paths. Ids stay as they are (selects and analyses refer to them).
+    /// Returns how many clips moved.
+    @discardableResult
+    public mutating func moveToR2Drive() -> Int {
+        guard let drive = try? DriveFile.myDrive().path else { return 0 }
+        var moved = 0
+        for (id, var c) in clips {
+            guard let p = Footage.fromDrive(c.path, drive: drive) else { continue }
+            c.path = p
+            c.cameraProxyPath = Footage.fromDrive(c.cameraProxyPath, drive: drive) ?? c.cameraProxyPath
+            clips[id] = c
+            moved += 1
+        }
+        return moved
     }
 
     public func save() throws {
@@ -127,23 +151,28 @@ public struct Catalog: Codable {
     /// size and modification date) are not read again.
     public mutating func scan(sources: [Source] = Source.defaults, day: String? = nil,
                               log: (String) -> Void = { _ in }) async throws -> ScanReport {
-        let drive = try DriveFile.myDrive()
+        let drive = try Footage.scanRoot()
         var byPath: [String: Clip] = [:]
         for c in clips.values { byPath[c.path] = c }
         var report = ScanReport()
         for source in sources {
             for (path, proxy) in source.files(in: drive, day: day) {
-                if var known = byPath[path], known.size == DriveFile.size(path), abs(known.modified.timeIntervalSince(Source.modified(path))) < 1 {
+                // Camera originals don't change in place; the merged drive's modification times can change when a
+                // file moves between R2 and Drive, so the size alone says it is the clip already probed.
+                if var known = byPath[path], known.size == DriveFile.size(path) {
                     known.cameraProxyPath = proxy
                     clips[known.id] = known
                     report.reused += 1
                     continue
                 }
-                let before = DriveFile.cached(path)
+                // Probe through Drive for desktop when Drive has the file: a few MB of ranged reads, where the R2
+                // drive's read-ahead would fetch hundreds.
+                let read = Footage.fastPath(path)
+                let before = DriveFile.cached(read)
                 do {
-                    let media = try await Probe.media(URL(fileURLWithPath: path))
+                    let media = try await Probe.media(URL(fileURLWithPath: read))
                     var clip = try source.clip(path: path, cameraProxy: proxy, media: media)
-                    clip.probeBytes = max(0, DriveFile.cached(path) - before)
+                    clip.probeBytes = max(0, DriveFile.cached(read) - before)
                     report.probeBytes += clip.probeBytes!
                     clips[clip.id] = clip
                     report.probed += 1

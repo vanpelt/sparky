@@ -157,6 +157,7 @@ struct Sidebar: View {
             }
         }
         .listStyle(.sidebar)
+        .task { library.storage.refreshFileTiers(Array(library.catalog.clips.values)) }
         .task {
             // The drive's row: mount state only (the pane polls rclone itself while it's open).
             while !Task.isCancelled {
@@ -184,6 +185,7 @@ struct Sidebar: View {
 }
 
 struct DayRow: View {
+    @Environment(Library.self) private var library
     var day: DaySummary
 
     var body: some View {
@@ -193,6 +195,9 @@ struct DayRow: View {
                 Spacer()
                 if day.hasSelects {
                     Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow).help("Has selects")
+                }
+                if let t = library.storage.shootTier(library.catalog.clips(on: day.day)) {
+                    TierLabel(tier: t, compact: true).font(.caption2)
                 }
             }
             HStack(spacing: 6) {

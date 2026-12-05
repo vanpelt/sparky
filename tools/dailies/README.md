@@ -99,6 +99,31 @@ A search (`--query`) keeps every moment that scores at least 40% of the best mat
 Camera folders (relative to My Drive) are `DJI Device/OsmoPocket4JP` and `IPhone ProRes`; the
 Drive mount is found under `~/Library/CloudStorage`, or set `DAILIES_DRIVE`.
 
+## Where footage lives: the R2 drive, shoots hot or cold
+
+Dailies reads footage through the **R2 drive** (`~/r2`, mounted from the app's R2 Drive pane or
+`dailies-cloud mount`), which shows the Drive inbox folders, the Drive cold folder (`Dailies Cold`) and
+Cloudflare R2 merged at one set of paths. A clip's path there never changes when it moves between hot
+(R2) and cold (Drive), so the catalog, manifests and new Resolve projects link to it. Scanning needs the
+drive mounted. Clips catalogued through Drive for desktop are moved to `~/r2/<same path>` the first time
+the app loads the catalog (their ids, and so selects, stay the same); probing and proxy-making still
+read a file through Drive for desktop when Drive has it, which is faster than the R2 drive's read-ahead.
+
+**A shoot is what goes hot or cold.** The shoot header shows 🔥 hot, ❄️ cold or ◐ partly hot (orange ⚠
+if some of it is only in R2, not backed up), and its menu runs Make Hot (copy to R2), Archive to Drive
+(copy what is only in R2, keep R2) and Make Cold (archive, prove every file by MD5, delete the R2
+copies) on exactly that shoot's originals and camera proxies, whatever folders they sit in. Nothing
+deletes from Drive. The sidebar shows the same mark per day. The R2 Drive pane's "Where footage lives"
+tile still works per folder, for files outside any shoot.
+
+**Bring footage in** (R2 Drive pane): drop a card, a folder or clips; each file goes to the path its
+camera's own uploads use, to R2 + Drive (default), R2 or Drive, and the receipt says "safe to format"
+only when every copy is proven against the card's MD5. See `dailies-cloud ingest` in
+[cloud/README.md](cloud/README.md).
+
+`DAILIES_SUPPORT_DIR` points the app at another catalog folder, to try a build without touching the
+real one.
+
 ## Keep originals in Drive
 
 - Leave Resolve on **Prefer Proxies**. New Resolve projects default to camera originals, and in
