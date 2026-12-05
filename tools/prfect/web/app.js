@@ -70,6 +70,7 @@ const state = {
   runs: [],          // `prfect run`s reported by trusted devices (runreg.go), decrypted
   enroll: null,      // a pending `prfect login` approval from the URL
   listening: false,  // long-polling /api/pair/incoming
+  outdated: false,   // the server serves a newer web build than this page
   autofill: null,    // AbortController for the passkey-autofill request
   teams: [],         // team vaults this account is in, each with its opened ring (teams section)
   items: new Map(),  // team and shared items by id, as last listed: pairing needs to know how to open one
@@ -2026,15 +2027,30 @@ function offerNotifications() {
   if ("Notification" in window && Notification.permission === "default") Notification.requestPermission().catch(() => {});
 }
 
+// The web build this page runs: what the server said when it first listened.
+// After a deploy the server names a new one, and this page steps aside: its
+// code may not know what a newer CLI asks (relay.go, tabPresence.current).
+let webBuild = "";
+function outdated() {
+  if (state.outdated) return;
+  state.outdated = true;
+  document.title = "↻ " + document.title.replace(/^[●↻] /, "");
+  toast("prfect was updated: reload this tab to answer your devices (you'll unlock again)", true);
+  renderConnections();
+}
+
 /** While unlocked, listen for CLIs; trusted ones connect without a click. */
 async function listen() {
   if (state.listening) return;
   state.listening = true;
   const seen = new Set();
   try {
-    while (state.priv && state.me) {
-      const r = await fetch(`/api/pair/incoming?tab=${TAB_ID}&focus=${lastFocus}`).catch(() => null);
+    while (state.priv && state.me && !state.outdated) {
+      const r = await fetch(`/api/pair/incoming?tab=${TAB_ID}&focus=${lastFocus}&build=${webBuild}`).catch(() => null);
       if (!r?.ok) { await sleep(3000); continue; }
+      const b = r.headers.get("X-Prfect-Build") || "";
+      if (!webBuild && b) { webBuild = b; continue; } // the first answer only names the build: ask again with it
+      if (b && b !== webBuild) { outdated(); break; }
       for (const raw of await r.json()) {
         if (seen.has(raw.id)) continue;
         seen.add(raw.id);
@@ -2540,8 +2556,14 @@ async function endPairing(pair, reason) {
 
 function renderConnections() {
   const card = $("#pair-card");
-  card.hidden = !state.pairs.size;
-  card.replaceChildren(...[...state.pairs.values()].map((pair) => h("div", { class: "conn" },
+  card.hidden = !state.pairs.size && !state.outdated;
+  card.replaceChildren(
+    ...[state.outdated && h("div", { class: "conn" }, h("div", { class: "row" },
+      h("span", { class: "dot" }),
+      h("strong", {}, "This tab is out of date"),
+      h("span", { class: "muted" }, "prfect was updated since it loaded, so your devices ask another tab, or open a fresh one."),
+      h("button", { class: "small", style: "margin-left:auto", onclick: () => location.reload() }, "Reload")))].filter(Boolean),
+    ...[...state.pairs.values()].map((pair) => h("div", { class: "conn" },
     h("div", { class: "row" },
       h("span", { class: "dot ok" }),
       h("strong", {}, pair.device.label),

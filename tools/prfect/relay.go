@@ -80,7 +80,13 @@ type pairHub struct {
 type tabPresence struct {
 	focus int64
 	seen  time.Time
+	build string // the web build the tab is running (webBuild when current)
 }
+
+// current says the tab runs this server's web build. A tab loaded before a
+// deploy may not know a request's message, and would take it and say
+// nothing; it neither leads, nor claims, nor counts as a tab being open.
+func (t *tabPresence) current() bool { return t != nil && t.build == webBuild }
 
 func newPairHub() *pairHub {
 	return &pairHub{sessions: map[string]*pairSession{}, incoming: map[int64]chan struct{}{}, tabSeen: map[int64]time.Time{},
@@ -88,7 +94,7 @@ func newPairHub() *pairHub {
 }
 
 // present records a tab's report. Callers hold mu.
-func (h *pairHub) present(userID int64, tab string, focus int64) {
+func (h *pairHub) present(userID int64, tab string, focus int64, build string) {
 	if tab == "" || len(tab) > 64 {
 		return
 	}
@@ -108,14 +114,17 @@ func (h *pairHub) present(userID int64, tab string, focus int64) {
 	if now := time.Now().UnixMilli(); focus > now {
 		focus = now
 	}
-	m[tab] = &tabPresence{focus: focus, seen: time.Now()}
+	if build == "" && m[tab] != nil { // a focus report: the build is the one it last listened with
+		build = m[tab].build
+	}
+	m[tab] = &tabPresence{focus: focus, seen: time.Now(), build: build}
 }
 
 // leader is the listening tab focused most recently. Callers hold mu.
 func (h *pairHub) leader(userID int64) string {
 	best, at := "", int64(-1)
 	for id, t := range h.tabs[userID] {
-		if time.Since(t.seen) <= pairPoll+5*time.Second && t.focus > at {
+		if t.current() && time.Since(t.seen) <= pairPoll+5*time.Second && t.focus > at {
 			best, at = id, t.focus
 		}
 	}
@@ -125,7 +134,7 @@ func (h *pairHub) leader(userID int64) string {
 func (h *pairHub) presence(userID int64, tab string, focus int64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.present(userID, tab, focus)
+	h.present(userID, tab, focus, "")
 }
 
 // wakeUser tells a user's listening tabs to look again. Callers hold mu.
@@ -171,9 +180,12 @@ func (h *pairHub) pending(r *http.Request, userID int64) []*pairSession {
 	defer timer.Stop()
 	for {
 		h.mu.Lock()
-		h.tabSeen[userID] = time.Now()
-		focus, _ := strconv.ParseInt(r.URL.Query().Get("focus"), 10, 64)
-		h.present(userID, r.URL.Query().Get("tab"), focus)
+		q := r.URL.Query()
+		if q.Get("build") == webBuild {
+			h.tabSeen[userID] = time.Now()
+		}
+		focus, _ := strconv.ParseInt(q.Get("focus"), 10, 64)
+		h.present(userID, q.Get("tab"), focus, q.Get("build"))
 		var out []*pairSession
 		for _, p := range h.sessions {
 			if p.userID == userID && !p.claimed && !p.closed && time.Since(p.seen) < pairTTL {
@@ -183,6 +195,13 @@ func (h *pairHub) pending(r *http.Request, userID int64) []*pairSession {
 		if len(out) > 0 {
 			h.mu.Unlock()
 			return out
+		}
+		// A tab that names another build (or none yet: "build=") only needs
+		// the current one, from the header: don't keep it waiting. A page from
+		// before builds sends no build at all, and waits as before.
+		if q.Has("build") && q.Get("build") != webBuild {
+			h.mu.Unlock()
+			return nil
 		}
 		ch, ok := h.incoming[userID]
 		if !ok {
@@ -208,6 +227,9 @@ func (h *pairHub) claim(p *pairSession, tab string) error {
 	if p.claimed || p.closed {
 		return errClaimed
 	}
+	if !h.tabs[p.userID][tab].current() {
+		return errStaleTab
+	}
 	if lead := h.leader(p.userID); lead != "" && tab != lead && time.Since(p.created) < pairLeaderGrace {
 		return errNotLeader
 	}
@@ -216,6 +238,8 @@ func (h *pairHub) claim(p *pairSession, tab string) error {
 }
 
 var errClaimed = errors.New("another tab already answered")
+
+var errStaleTab = errors.New("prfect was updated since this tab loaded: reload it to answer")
 
 // endDevice closes every pairing of a removed device.
 func (h *pairHub) endDevice(deviceID string) {
@@ -438,6 +462,9 @@ func (s *Server) pairPresence(w http.ResponseWriter, r *http.Request, u *User) {
 // pairIncoming is what an unlocked tab listens on. Each entry carries the
 // device record (with its MAC, which the tab checks) and what the server saw.
 func (s *Server) pairIncoming(w http.ResponseWriter, r *http.Request, u *User) {
+	// The tab compares this with the build it first heard: a change means
+	// it's out of date (tabPresence.current).
+	w.Header().Set("X-Prfect-Build", webBuild)
 	out := []map[string]any{}
 	for _, p := range s.pairs.pending(r, u.ID) {
 		dev, err := s.store.DeviceByID(p.deviceID)

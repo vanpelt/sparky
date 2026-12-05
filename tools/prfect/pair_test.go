@@ -467,7 +467,7 @@ func TestPairRelay(t *testing.T) {
 	base := "/api/pair/" + p.ID
 
 	var incoming []map[string]any
-	s.do("GET", "/api/pair/incoming", "alice", nil, &incoming)
+	s.do("GET", "/api/pair/incoming?tab=t1&build="+webBuild, "alice", nil, &incoming)
 	if len(incoming) != 1 || incoming[0]["id"] != p.ID || incoming[0]["sig"] != b64u(sig) || incoming[0]["cliPQEnc"] != offer["pqEnc"] {
 		t.Fatalf("incoming: %v", incoming)
 	}
@@ -480,10 +480,10 @@ func TestPairRelay(t *testing.T) {
 	if code := s.do("POST", base+"/tab", "alice", map[string]string{"t": "hello"}, nil); code != 409 {
 		t.Fatalf("tab sent before claiming: %d", code)
 	}
-	if code := s.do("POST", base+"/claim", "alice", nil, nil); code != 200 {
+	if code := s.do("POST", base+"/claim?tab=t1", "alice", nil, nil); code != 200 {
 		t.Fatalf("claim: %d", code)
 	}
-	if code := s.do("POST", base+"/claim", "alice", nil, nil); code != 409 {
+	if code := s.do("POST", base+"/claim?tab=t1", "alice", nil, nil); code != 409 {
 		t.Fatalf("claimed twice: %d", code)
 	}
 	if code := s.do("POST", base+"/tab", "alice", []byte("not json"), nil); code != 400 {
@@ -565,9 +565,9 @@ func TestSecureEnclaveKey(t *testing.T) {
 func TestPairLeaderClaimsFirst(t *testing.T) {
 	h := newPairHub()
 	now := time.Now().UnixMilli()
-	h.presence(1, "safari", now-60_000) // left a minute ago
-	h.presence(1, "chrome", now-1_000)  // you just clicked it
-	h.presence(2, "other", now+10_000)  // someone else's tab: never counts for user 1
+	listening(h, 1, "safari", now-60_000) // left a minute ago
+	listening(h, 1, "chrome", now-1_000)  // you just clicked it
+	listening(h, 2, "other", now+10_000)  // someone else's tab: never counts for user 1
 	p, err := h.create(1, func(*pairSession) {})
 	must(t, err)
 	if err := h.claim(p, "safari"); err != errNotLeader {
@@ -598,13 +598,40 @@ func TestPairLeaderClaimsFirst(t *testing.T) {
 		t.Fatalf("a closed leader still blocked the claim: %v", err)
 	}
 	s, _ := h.create(1, func(*pairSession) {})
-	if err := h.claim(s, ""); err != errNotLeader { // a page from before tab ids defers like any other
-		t.Fatalf("a tab without an id claimed during the grace: %v", err)
+	if err := h.claim(s, ""); err != errStaleTab { // a page from before tab ids: older than any build
+		t.Fatalf("a tab without an id claimed: %v", err)
 	}
+}
+
+// listening is a tab's long poll of /api/pair/incoming, running this
+// server's web build.
+func listening(h *pairHub, user int64, tab string, focus int64) {
 	h.mu.Lock()
-	delete(h.tabs, 1) // no tab reports focus: first come, as before
+	defer h.mu.Unlock()
+	h.present(user, tab, focus, webBuild)
+}
+
+// A tab loaded before a deploy runs code that may not know a request (it
+// would take it and say nothing): it can't lead or claim, and doesn't count
+// as an open tab, so the CLI opens a fresh one; focusing it changes nothing.
+func TestPairStaleTabStepsAside(t *testing.T) {
+	h := newPairHub()
+	now := time.Now().UnixMilli()
+	h.mu.Lock()
+	h.present(1, "old", now, "0ldbu1ld0000") // focused just now, but out of date
 	h.mu.Unlock()
-	if err := h.claim(s, ""); err != nil {
-		t.Fatalf("with no leader, a tab couldn't claim: %v", err)
+	h.presence(1, "old", now+1) // a focus report keeps the build it listened with
+	if h.tabOnline(1) {
+		t.Fatal("an out-of-date tab counted as online")
+	}
+	p, _ := h.create(1, func(*pairSession) {})
+	p.created = time.Now().Add(-pairLeaderGrace - time.Second)
+	if err := h.claim(p, "old"); err != errStaleTab {
+		t.Fatalf("an out-of-date tab claimed: %v", err)
+	}
+	listening(h, 1, "fresh", now-60_000) // focused long ago, but current
+	q, _ := h.create(1, func(*pairSession) {})
+	if err := h.claim(q, "fresh"); err != nil {
+		t.Fatalf("the current tab couldn't claim past a stale leader: %v", err)
 	}
 }

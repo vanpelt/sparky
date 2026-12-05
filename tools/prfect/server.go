@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"embed"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +28,21 @@ import (
 
 //go:embed web
 var webFS embed.FS
+
+// webBuild names the web app this server serves: a hash of its files, so it
+// changes with every deploy that changes the page (relay.go, tab freshness).
+var webBuild = func() string {
+	h := sha256.New()
+	fs.WalkDir(webFS, "web", func(path string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			b, _ := webFS.ReadFile(path)
+			fmt.Fprintf(h, "%s %d\n", path, len(b))
+			h.Write(b)
+		}
+		return nil
+	})
+	return hex.EncodeToString(h.Sum(nil))[:12]
+}()
 
 // installScript is served at /install (curl -fsSL https://prfect.cvp.sh/install | sh).
 // On Cloudflare the Worker serves the same file itself (cloud/worker.ts).
