@@ -113,16 +113,18 @@ read a file through Drive for desktop when Drive has it, which is faster than th
 if some of it is only in R2, not backed up), and its menu runs Make Hot (copy to R2), Archive to Drive
 (copy what is only in R2, keep R2) and Make Cold (archive, prove every file by MD5, delete the R2
 copies) on exactly that shoot's originals and camera proxies, whatever folders they sit in. Nothing
-deletes from Drive. The sidebar shows the same mark per day. The R2 Drive pane's "Where footage lives"
-tile still works per folder, for files outside any shoot.
+deletes from Drive. The sidebar shows the same mark per day. The R2 Drive pane's **Projects and shoots**
+tile lists every Resolve project and shoot with its state, what it keeps in R2, and the same buttons
+(wholly cold shoots are folded away); its **By folder** tile works per folder, for files outside any
+shoot or project.
 
 **Bring footage in** (R2 Drive pane): drop a card, a folder or clips; each file goes to the path its
 camera's own uploads use, to R2 + Drive (default), R2 or Drive, and the receipt says "safe to format"
 only when every copy is proven against the card's MD5. See `dailies-cloud ingest` in
 [cloud/README.md](cloud/README.md).
 
-**Resolve projects.** Open a project in Resolve, then click **+** next to "Resolve projects" in the sidebar:
-Dailies reads (never switches or changes) which files the project's timelines use and which spans of
+**Resolve projects.** Open a project in Resolve and switch back to Dailies (it reads the open project on
+its own, at most every two minutes, skipping empty ones), or click **+** next to "Resolve projects": Dailies reads (never switches or changes) which files the project's timelines use and which spans of
 each (`resolve.py media --json`), and keeps a snapshot. The project's page shows where those files live
 and runs Make Hot / Archive / Make Cold over exactly them (optionally the media pool's other files too),
 and **Prefetch** per timeline reads just the spans each cut uses (±3 s, plus each file's header and

@@ -1,3 +1,4 @@
+import AppKit
 import DailiesKit
 import Foundation
 import Observation
@@ -75,6 +76,21 @@ final class Projects {
     func project(_ name: String) -> ResolveProject? { all.first { $0.project == name } }
 
     /// Read the project open in Resolve (never switches project or timeline) and keep it. Returns its name.
+    /// Read the open project when Dailies comes forward and Resolve is running (at most every two minutes;
+    /// quiet: a failure isn't shown). So a project shows up here once it has been open while you used Dailies.
+    func readOpenQuietly(then: @escaping @MainActor (String?) -> Void = { _ in }) {
+        guard !reading, Date().timeIntervalSince(lastQuietRead) > 120,
+              !NSRunningApplication.runningApplications(withBundleIdentifier: Library.resolveBundleID).isEmpty
+        else { return }
+        lastQuietRead = Date()
+        let shown = error
+        readOpen { name in
+            if name == nil { self.error = shown }
+            then(name)
+        }
+    }
+    @ObservationIgnored private var lastQuietRead = Date.distantPast
+
     func readOpen(then: @escaping @MainActor (String?) -> Void = { _ in }) {
         guard !reading else { return }
         reading = true
@@ -87,6 +103,10 @@ final class Projects {
                 let dec = JSONDecoder()
                 dec.keyDecodingStrategy = .convertFromSnakeCase
                 let p = try dec.decode(ResolveProject.self, from: json)
+                // An empty project (Resolve's "Untitled Project") has nothing to move: don't keep it.
+                guard p.timelines.contains(where: { !$0.uses.isEmpty }) || !p.unusedInPool.isEmpty else {
+                    throw DailiesError("“\(p.project)” has no media yet")
+                }
                 let safe = p.project.replacingOccurrences(of: "/", with: "-")
                 try json.write(to: Self.directory.appendingPathComponent("\(safe).json"), options: .atomic)
                 error = nil

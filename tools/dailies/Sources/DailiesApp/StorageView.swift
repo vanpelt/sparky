@@ -13,6 +13,7 @@ struct StorageView: View {
             VStack(alignment: .leading, spacing: 16) {
                 StorageHeader()
                 DropZoneTile()
+                WorkTile()
                 if let n = storage.notice {
                     Notice(ok: n.ok, text: n.text) { storage.notice = nil }
                 }
@@ -162,7 +163,7 @@ private struct StatusPill: View {
     }
 }
 
-private struct Tile<Content: View>: View {
+struct Tile<Content: View>: View {
     var title: String
     var systemImage: String
     @ViewBuilder var content: Content
@@ -444,7 +445,7 @@ private struct FootageTile: View {
 
     var body: some View {
         @Bindable var storage = library.storage
-        Tile(title: "Where footage lives", systemImage: "square.stack.3d.up") {
+        Tile(title: "By folder", systemImage: "folder") {
             Text("Google Drive is home: cameras upload to the inbox folders, and “\(storage.settings.coldFolder ?? CloudSettings.defaultColdFolder)” holds everything else. R2 is a fast copy for editing (about $15 per TB a month). A folder keeps its path in \(abbreviate(storage.settings.mountURL.path)) wherever it lives, so Resolve links keep working. Nothing here deletes from Drive.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             driveWarnings
