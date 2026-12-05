@@ -63,6 +63,8 @@ final class Library {
         refreshDays()
         selectedDay = days.first?.day
         openDay()
+        // `Dailies --storage`: open on the R2 drive pane.
+        if CommandLine.arguments.contains("--storage") { selectedDay = Self.storageTag }
     }
 
     // MARK: Catalogue

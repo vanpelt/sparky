@@ -26,8 +26,7 @@ struct StorageView: View {
                     TransfersTile()
                 }
                 SettingsTile()
-                InboxTile()
-                TiersTile()
+                FootageTile()
                 ToolsTile()
             }
             .padding(20)
@@ -432,80 +431,196 @@ private struct PathField: View {
 
 /// Google Drive folders cameras upload to: shown in the mount next to R2, and moved to R2 by
 /// `dailies-cloud migrate` at the same paths, so links made through the mount survive the move.
-private struct InboxTile: View {
+/// Where footage lives: Google Drive is home (the inbox folders cameras upload to, and the cold folder for the
+/// rest); R2 is a fast copy for editing. Per folder: what is only in R2 (not backed up), in both, only in Drive,
+/// and the three moves. Nothing here deletes from Drive.
+private struct FootageTile: View {
     @Environment(Library.self) private var library
     @State private var newFolder = ""
+    @State private var confirmCold: Storage.TierFolder?
+    @State private var showFolders = false
     private var storage: Storage { library.storage }
 
     var body: some View {
         @Bindable var storage = library.storage
-        Tile(title: "Google Drive inbox", systemImage: "tray.and.arrow.down") {
-            Text("Cameras and phones keep uploading to these My Drive folders. The mount shows them next to R2 at the same paths, and Migrate moves the originals to R2, so links in Resolve keep working.")
+        Tile(title: "Where footage lives", systemImage: "square.stack.3d.up") {
+            Text("Google Drive is home: cameras upload to the inbox folders, and “\(storage.settings.coldFolder ?? CloudSettings.defaultColdFolder)” holds everything else. R2 is a fast copy for editing (about $15 per TB a month). A folder keeps its path in \(abbreviate(storage.settings.mountURL.path)) wherever it lives, so Resolve links keep working. Nothing here deletes from Drive.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if !storage.driveConnected {
-                HStack(spacing: 8) {
+            driveWarnings
+            if storage.driveConnected && !storage.mountShowsDrive {
+                HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
-                    Text("Google Drive isn't connected. In a terminal, run:")
-                    Text(storage.driveSignInCommand).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                    Button("Copy") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(storage.driveSignInCommand, forType: .string)
-                    }
+                    Text("Remount first, so the drive shows these Drive folders; until then, making a folder cold would hide it from \(abbreviate(storage.settings.mountURL.path)).")
                 }
+                .font(.caption)
             }
-            Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 6) {
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
                 GridRow {
-                    Text("Folder")
-                    Text("Only in Drive")
-                    Text("In both")
-                    Text("In R2")
-                    Text("")
+                    Text("Folder"); Text("Only in R2"); Text("Both"); Text("Only in Drive"); Text("")
                 }
                 .font(.caption).foregroundStyle(.secondary)
-                ForEach(storage.settings.inboxes, id: \.self) { name in
-                    let f = storage.inbox.first { $0.folder == name }
+                ForEach(rows) { f in
                     GridRow {
-                        Label(name, systemImage: "folder").lineLimit(1)
-                        cell(f.map { ($0.toCopyFiles, $0.toCopyBytes) }, highlight: (f?.toCopyFiles ?? 0) > 0)
-                        cell(f.map { ($0.inBothFiles, $0.inBothBytes) })
-                        cell(f.map { ($0.r2Files, $0.r2Bytes) })
-                        Button { remove(name) } label: { Image(systemName: "minus.circle") }
-                            .buttonStyle(.borderless).help("Stop treating this folder as an inbox")
+                        HStack(spacing: 4) {
+                            Label(f.path, systemImage: f.inbox ? "tray.and.arrow.down" : "folder").lineLimit(1)
+                            if f.differsFiles > 0 {
+                                Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                                    .help("\(f.differsFiles) files differ in size between R2 and Drive; left alone")
+                            }
+                        }
+                        .help(f.inbox ? "Camera inbox: its Drive copy is the inbox folder itself" : "")
+                        cell(f.hotOnlyFiles, f.hotOnlyBytes, warn: true)
+                            .help(f.hotOnlyFiles > 0 ? "Only in R2: not backed up to Drive. Archive to keep a copy." : "")
+                        cell(f.bothFiles, f.bothBytes)
+                        cell(f.coldOnlyFiles, f.coldOnlyBytes)
+                        actions(f)
                     }
                 }
-                GridRow {
-                    TextField("", text: $newFolder, prompt: Text("Add a My Drive folder, e.g. a7v"))
-                        .frame(width: 220).onSubmit(add)
-                    Button("Add", action: add).disabled(newFolder.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
             }
-            Toggle("After a verified copy, move the Drive original to Drive's Trash (recoverable for 30 days)",
-                   isOn: Binding(get: { storage.settings.trashMigrated ?? false }, set: { storage.settings.trashMigrated = $0 }))
             HStack(spacing: 10) {
-                Button(storage.inboxChecking ? "Checking…" : "Check Drive") { storage.refreshInbox() }
-                    .disabled(storage.inboxChecking || !storage.driveConnected || storage.settings.inboxes.isEmpty)
-                Button((storage.settings.trashMigrated ?? false) ? "Migrate to R2" : "Copy to R2") { storage.migrate(jobs: library.jobs) }
-                    .disabled(!storage.driveConnected || storage.settings.inboxes.isEmpty || library.jobs.isRunning)
-                if let t = storage.inboxCheckedAt {
-                    Text("Checked \(t.formatted(date: .omitted, time: .shortened))").font(.caption).foregroundStyle(.secondary)
+                Button(storage.tiersChecking ? "Checking…" : "Check") { storage.refreshTiers() }
+                    .disabled(storage.tiersChecking || !storage.driveConnected)
+                if let usd = storage.tiersHotUSD {
+                    let hot = storage.tiers.reduce(Int64(0)) { $0 + $1.hotBytes }
+                    let risk = storage.tiers.reduce(Int64(0)) { $0 + $1.hotOnlyBytes }
+                    Text("R2 \(decimalBytes(hot)) ≈ \(usd, format: .currency(code: "USD"))/month")
+                        .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                    if risk > 0 {
+                        Text("· \(decimalBytes(risk)) only in R2").font(.caption).foregroundStyle(.orange).monospacedDigit()
+                    }
                 }
-                if let e = storage.inboxError {
+                if let t = storage.tiersCheckedAt {
+                    Text("· checked \(t.formatted(date: .omitted, time: .shortened))").font(.caption).foregroundStyle(.secondary)
+                }
+                if let e = storage.tiersError {
                     Text(e).font(.caption).foregroundStyle(.red).lineLimit(2)
                 }
             }
-            Text("Files changed in the last hour are left for the next run, in case a camera is still uploading. Each copy is checked by MD5 before anything leaves Drive.")
+            DisclosureGroup("Drive folders", isExpanded: $showFolders) { folderSettings }
+                .font(.callout)
+            Text("Every copy is checked by MD5 against the bytes actually stored before anything is removed from R2. Make hot skips files changed in the last 15 minutes, in case a camera is still uploading. Drive accepts up to 750 GB of uploads a day.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
-        .task { storage.refreshInbox() }
+        .task(id: storage.tierArguments) { storage.refreshTiers() }
+        .confirmationDialog("Make \(confirmCold?.path ?? "") cold?", isPresented: Binding(get: { confirmCold != nil }, set: { if !$0 { confirmCold = nil } }),
+                            presenting: confirmCold) { f in
+            Button("Make cold") { storage.tier(.cold, f.path, jobs: library.jobs) }
+            Button("Cancel", role: .cancel) {}
+        } message: { f in
+            Text(coldMessage(f))
+        }
     }
 
-    @ViewBuilder private func cell(_ v: (Int, Int64)?, highlight: Bool = false) -> some View {
-        if let v {
-            Text(v.0 == 0 ? "—" : "\(v.0) · \(binaryBytes(v.1))")
-                .monospacedDigit().foregroundStyle(highlight ? Color.orange : Color.primary)
-        } else {
-            Text(storage.inboxChecking ? "…" : "?").foregroundStyle(.secondary)
+    /// Inbox folders with nothing in them yet still get a row, so the list matches the settings.
+    private var rows: [Storage.TierFolder] {
+        let seen = Set(storage.tiers.map(\.path))
+        let empty = storage.settings.inboxes.filter { !seen.contains($0) }.map {
+            Storage.TierFolder(path: $0, inbox: true, hotOnlyFiles: 0, hotOnlyBytes: 0, bothFiles: 0, bothBytes: 0,
+                               coldOnlyFiles: 0, coldOnlyBytes: 0, differsFiles: 0, hotBytes: 0, driveBytes: 0)
         }
+        return (storage.tiers + empty).sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+    }
+
+    private var busy: Bool { library.jobs.isRunning || storage.tierMoving != nil || !storage.driveConnected }
+
+    @ViewBuilder private func actions(_ f: Storage.TierFolder) -> some View {
+        HStack(spacing: 6) {
+            if storage.tierMoving == f.path {
+                ProgressView().controlSize(.small)
+            }
+            if f.coldOnlyFiles > 0 {
+                Button("Make hot") { storage.tier(.hot, f.path, jobs: library.jobs) }
+                    .disabled(busy)
+                    .help("Copy \(f.coldOnlyFiles) files (\(decimalBytes(f.coldOnlyBytes))) to R2 for fast editing. Drive keeps its copy.")
+            }
+            if f.hotOnlyFiles > 0 {
+                Button("Archive") { storage.tier(.archive, f.path, jobs: library.jobs) }
+                    .disabled(busy)
+                    .help("Copy \(f.hotOnlyFiles) files only in R2 (\(decimalBytes(f.hotOnlyBytes))) to Drive. R2 keeps its copy.")
+            }
+            if f.hotOnlyFiles + f.bothFiles > 0 {
+                Button("Make cold") { confirmCold = f }
+                    .disabled(busy || !storage.mountShowsDrive)
+                    .help("Free \(decimalBytes(f.hotBytes)) of R2: make sure Drive has every file, then delete the R2 copies.")
+            }
+        }
+    }
+
+    private func coldMessage(_ f: Storage.TierFolder) -> String {
+        let home = f.inbox ? "the “\(f.path)” inbox in your Drive" : "“\(storage.settings.coldFolder ?? "")/\(f.path)” in your Drive"
+        var s = ""
+        if f.hotOnlyFiles > 0 {
+            s += "\(f.hotOnlyFiles) files (\(decimalBytes(f.hotOnlyBytes))) are only in R2: they are copied to \(home) first. "
+        }
+        s += "Every file is read back from R2 and checked against Drive's MD5, then the R2 copies (\(decimalBytes(f.hotBytes))) are deleted. R2 has no trash, but Drive keeps every file. "
+        s += "The path in the drive stays the same; clips open more slowly until you make the folder hot again."
+        return s
+    }
+
+    @ViewBuilder private func cell(_ n: Int, _ b: Int64, warn: Bool = false) -> some View {
+        if storage.tiersCheckedAt == nil && storage.tiers.isEmpty {
+            Text(storage.tiersChecking ? "…" : "?").foregroundStyle(.secondary)
+        } else {
+            Text(n == 0 ? "—" : "\(n) · \(decimalBytes(b))").monospacedDigit()
+                .foregroundStyle(warn && n > 0 ? Color.orange : Color.primary)
+        }
+    }
+
+    @ViewBuilder private var driveWarnings: some View {
+        if !storage.driveConnected {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                Text("Google Drive isn't connected.")
+                if let steps = storage.googleClientSteps {
+                    Button("Steps") { NSWorkspace.shared.open(steps) }
+                }
+                Button("Sign in") { storage.driveSignIn(jobs: library.jobs) }
+                    .disabled(!storage.googleClientSaved || library.jobs.isRunning)
+                    .help(storage.googleClientSaved ? "Opens Google sign-in in your browser"
+                                                    : "Save the client JSON as ~/Library/Application Support/Dailies/cloud/google-client.json first")
+            }
+            .font(.caption)
+        } else if storage.driveUsesSharedClient {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                Text("Drive is signed in with rclone's shared Google client, which is being retired. Make your own, then sign in again.")
+                    .fixedSize(horizontal: false, vertical: true)
+                if let steps = storage.googleClientSteps {
+                    Button("Steps") { NSWorkspace.shared.open(steps) }
+                }
+                Button("Sign in with my client") { storage.driveSignIn(jobs: library.jobs) }
+                    .disabled(!storage.googleClientSaved || library.jobs.isRunning)
+            }
+            .font(.caption)
+        }
+    }
+
+    @ViewBuilder private var folderSettings: some View {
+        @Bindable var storage = library.storage
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Inbox folders: top-level My Drive folders your cameras and phones upload to.")
+                .font(.caption).foregroundStyle(.secondary)
+            ForEach(storage.settings.inboxes, id: \.self) { name in
+                HStack {
+                    Label(name, systemImage: "tray.and.arrow.down")
+                    Button { remove(name) } label: { Image(systemName: "minus.circle") }
+                        .buttonStyle(.borderless).help("Stop treating this folder as an inbox")
+                }
+            }
+            HStack {
+                TextField("", text: $newFolder, prompt: Text("Add a My Drive folder, e.g. a7v"))
+                    .frame(width: 220).onSubmit(add)
+                Button("Add", action: add).disabled(newFolder.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            HStack(spacing: 6) {
+                Text("Home for everything else:")
+                TextField("", text: Binding(get: { storage.settings.coldTier ?? CloudSettings.defaultColdFolder },
+                                            set: { storage.settings.coldTier = $0 }))
+                    .frame(width: 160)
+                Text("in My Drive").foregroundStyle(.secondary)
+            }
+        }
+        .padding(.top, 4)
     }
 
     private func add() {
@@ -513,114 +628,10 @@ private struct InboxTile: View {
         guard !n.isEmpty, !n.contains("/"), !storage.settings.inboxes.contains(n) else { return }
         storage.settings.driveInboxes = storage.settings.inboxes + [n]
         newFolder = ""
-        storage.refreshInbox()
     }
 
     private func remove(_ name: String) {
         storage.settings.driveInboxes = storage.settings.inboxes.filter { $0 != name }
-    }
-}
-
-private struct TiersTile: View {
-    @Environment(Library.self) private var library
-    @State private var confirmCold: Storage.TierFolder?
-    private var storage: Storage { library.storage }
-
-    var body: some View {
-        @Bindable var storage = library.storage
-        Tile(title: "Hot and cold", systemImage: "thermometer.medium") {
-            Text("R2 is the hot tier: fast to scrub, about $15 per TB a month. A My Drive folder is the cold tier: space your Google plan already pays for, slower to open. A shoot keeps its path in the drive in either tier, so Resolve links keep working.")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if storage.driveConnected && storage.driveUsesSharedClient {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
-                    Text("Drive is signed in with rclone's shared Google client, which is being retired. Make your own, then sign in again.")
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let steps = storage.googleClientSteps {
-                        Button("Steps") { NSWorkspace.shared.open(steps) }
-                    }
-                    Button("Sign in with my client") { storage.driveSignIn(jobs: library.jobs) }
-                        .disabled(!storage.googleClientSaved || library.jobs.isRunning)
-                        .help(storage.googleClientSaved ? "Opens Google sign-in in your browser"
-                                                        : "Save the client JSON as ~/Library/Application Support/Dailies/cloud/google-client.json first")
-                }
-                .font(.caption)
-            }
-            Toggle(isOn: Binding(get: { storage.settings.coldFolder != nil },
-                                 set: { storage.settings.coldTier = $0 ? (storage.settings.coldTier.flatMap { $0.isEmpty ? nil : $0 } ?? CloudSettings.defaultColdFolder) : "" })) {
-                HStack(spacing: 6) {
-                    Text("Cold tier in the My Drive folder")
-                    TextField("", text: Binding(get: { storage.settings.coldTier ?? CloudSettings.defaultColdFolder },
-                                                set: { storage.settings.coldTier = $0 }))
-                        .frame(width: 160).disabled(storage.settings.coldFolder == nil)
-                }
-            }
-            .disabled(!storage.driveConnected)
-            if storage.settings.coldFolder != nil {
-                if !storage.mountShowsCold {
-                    HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
-                        Text("Remount first, so the drive shows the cold folder; until then, moving a shoot to cold would hide it from \(abbreviate(storage.settings.mountURL.path)).")
-                    }
-                    .font(.caption)
-                }
-                Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 6) {
-                    GridRow {
-                        Text("Folder"); Text("Hot (R2)"); Text("Cold (Drive)"); Text("")
-                    }
-                    .font(.caption).foregroundStyle(.secondary)
-                    ForEach(storage.tiers) { f in
-                        GridRow {
-                            Label(f.path, systemImage: "folder").lineLimit(1)
-                            cell(f.hotFiles, f.hotBytes)
-                            cell(f.coldFiles, f.coldBytes)
-                            HStack(spacing: 6) {
-                                if storage.tierMoving == f.path {
-                                    ProgressView().controlSize(.small)
-                                }
-                                if f.hotFiles > 0 {
-                                    Button("Move to cold") { confirmCold = f }
-                                        .disabled(busy || !storage.mountShowsCold)
-                                }
-                                if f.coldFiles > 0 {
-                                    Button("Move to hot") { storage.moveTier(f.path, toCold: false, jobs: library.jobs) }
-                                        .disabled(busy)
-                                }
-                            }
-                        }
-                    }
-                }
-                HStack(spacing: 10) {
-                    Button(storage.tiersChecking ? "Checking…" : "Check tiers") { storage.refreshTiers() }
-                        .disabled(storage.tiersChecking || !storage.driveConnected)
-                    if let usd = storage.tiersHotUSD {
-                        let hot = storage.tiers.reduce(Int64(0)) { $0 + $1.hotBytes }
-                        let cold = storage.tiers.reduce(Int64(0)) { $0 + $1.coldBytes }
-                        Text("Hot \(binaryBytes(hot)) ≈ \(usd, format: .currency(code: "USD"))/month · cold \(cold == 0 ? "empty" : binaryBytes(cold))")
-                            .font(.caption).foregroundStyle(.secondary).monospacedDigit()
-                    }
-                    if let e = storage.tiersError {
-                        Text(e).font(.caption).foregroundStyle(.red).lineLimit(2)
-                    }
-                }
-                Text("Every file is copied and checked by MD5 against the stored bytes before its original is removed. Drive accepts up to 750 GB of uploads a day, so a big move may finish over more than one day.")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .task(id: storage.settings.coldFolder) { storage.refreshTiers() }
-        .confirmationDialog("Move \(confirmCold?.path ?? "") to cold?", isPresented: Binding(get: { confirmCold != nil }, set: { if !$0 { confirmCold = nil } }),
-                            presenting: confirmCold) { f in
-            Button("Move to cold") { storage.moveTier(f.path, toCold: true, jobs: library.jobs) }
-            Button("Cancel", role: .cancel) {}
-        } message: { f in
-            Text("\(f.hotFiles) files (\(binaryBytes(f.hotBytes))) are copied to “\(storage.settings.coldFolder ?? "")” in your Drive and checked file by file, then deleted from R2 (R2 has no trash). The path in the drive stays the same; clips open more slowly until you move them back.")
-        }
-    }
-
-    private var busy: Bool { library.jobs.isRunning || storage.tierMoving != nil }
-
-    @ViewBuilder private func cell(_ n: Int, _ b: Int64) -> some View {
-        Text(n == 0 ? "—" : "\(n) · \(binaryBytes(b))").monospacedDigit()
     }
 }
 

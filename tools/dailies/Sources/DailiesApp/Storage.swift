@@ -375,26 +375,7 @@ final class Storage {
         }
     }
 
-    // MARK: Google Drive inbox
-
-    /// `dailies-cloud inbox --json`: one folder's progress from Drive to R2.
-    struct InboxFolder: Decodable, Identifiable, Equatable {
-        var id: String { folder }
-        var folder: String
-        var driveFiles: Int
-        var driveBytes: Int64
-        var toCopyFiles: Int
-        var toCopyBytes: Int64
-        var inBothFiles: Int
-        var inBothBytes: Int64
-        var r2Files: Int
-        var r2Bytes: Int64
-    }
-
-    private(set) var inbox: [InboxFolder] = []
-    private(set) var inboxError: String?
-    private(set) var inboxChecking = false
-    private(set) var inboxCheckedAt: Date?
+    // MARK: Google Drive
 
     /// Signed in to Drive for the tool (rclone wrote gdrive.conf).
     var driveConnected: Bool {
@@ -431,89 +412,72 @@ final class Storage {
                                            in: "dailies/cloud", reporter: r, echo: "dailies-cloud drive-signin")
         } done: { ok in
             self.driveSignInGeneration += 1
-            if ok { self.refreshInbox(); self.refreshTiers() }
+            if ok { self.refreshTiers() }
         }
     }
 
     /// Bumped after a sign-in so views re-read the Drive state.
     private(set) var driveSignInGeneration = 0
 
-    /// Folders changed during a check: check again when it ends.
-    @ObservationIgnored private var inboxRecheck = false
+    // MARK: Hot and cold
+    //
+    // Drive is home: the inbox folders cameras upload to, and the cold folder for everything else. R2 is a fast
+    // copy for editing. `dailies-cloud hot|archive|cold` move between them; none deletes from Drive.
 
-    func refreshInbox() {
-        guard !settings.inboxes.isEmpty, driveConnected else { return }
-        guard !inboxChecking else { inboxRecheck = true; return }
-        inboxChecking = true
-        Task {
-            defer {
-                inboxChecking = false
-                if inboxRecheck { inboxRecheck = false; refreshInbox() }
-            }
-            do {
-                let out = try await ResolveScript.uv(["run", "--quiet", "dailies-cloud", "inbox", "--json"] + settings.inboxes,
-                                                     in: "dailies/cloud", reporter: Reporter(), echo: "dailies-cloud inbox --json")
-                guard let start = out.firstIndex(of: "{") else { throw DailiesError("no JSON from dailies-cloud inbox") }
-                struct Doc: Decodable { var folders: [InboxFolder] }
-                let dec = JSONDecoder()
-                dec.keyDecodingStrategy = .convertFromSnakeCase
-                inbox = try dec.decode(Doc.self, from: Data(out[start...].utf8)).folders
-                inboxError = nil
-                inboxCheckedAt = Date()
-            } catch {
-                inboxError = "\(error)"
-            }
-        }
-    }
-
-    /// `dailies-cloud migrate FOLDERS [--delete]`, as a job: copy to R2, verify by MD5, and (if set)
-    /// move the verified Drive copies to Drive's trash.
-    func migrate(jobs: Jobs) {
-        let folders = settings.inboxes
-        guard !folders.isEmpty else { return }
-        let trash = settings.trashMigrated ?? false
-        let args = ["run", "--quiet", "dailies-cloud", "migrate"] + folders + (trash ? ["--delete"] : [])
-        jobs.run(trash ? "Moving Drive inbox to R2" : "Copying Drive inbox to R2") { r in
-            _ = try await ResolveScript.uv(args, in: "dailies/cloud", reporter: r,
-                                           echo: "dailies-cloud migrate " + folders.map { $0.contains(" ") ? "\"\($0)\"" : $0 }.joined(separator: " ") + (trash ? " --delete" : ""))
-        } done: { _ in
-            self.refreshInbox()
-        }
-    }
-
-    // MARK: Hot and cold tiers
-
-    /// `dailies-cloud tiers --json`: one bucket folder's bytes in R2 (hot) and in the Drive cold folder.
+    /// `dailies-cloud tiers --json`: one bucket folder, by where its files are.
     struct TierFolder: Decodable, Identifiable, Equatable {
         var id: String { path }
         var path: String
-        var hotFiles: Int
+        /// A Drive inbox folder (cameras upload here): its Drive copy is the inbox itself.
+        var inbox: Bool
+        var hotOnlyFiles: Int
+        var hotOnlyBytes: Int64
+        var bothFiles: Int
+        var bothBytes: Int64
+        var coldOnlyFiles: Int
+        var coldOnlyBytes: Int64
+        var differsFiles: Int
+        /// What R2 holds (and bills) for this folder.
         var hotBytes: Int64
-        var coldFiles: Int
-        var coldBytes: Int64
+        var driveBytes: Int64
+    }
+
+    enum TierVerb: String {
+        case hot, archive, cold
     }
 
     private(set) var tiers: [TierFolder] = []
     private(set) var tiersHotUSD: Double?
     private(set) var tiersError: String?
     private(set) var tiersChecking = false
-    /// Paths being moved right now (one job at a time, but shown on its row).
+    private(set) var tiersCheckedAt: Date?
+    /// The folder a job is working on right now (one job at a time, but shown on its row).
     private(set) var tierMoving: String?
+    @ObservationIgnored private var tiersRecheck = false
 
-    /// The live mount shows the cold folder the settings name (or nothing is mounted). Moving a shoot
-    /// to cold while the mount can't see the cold folder would make it vanish from the drive.
-    var mountShowsCold: Bool {
+    /// The live mount shows the Drive folders the settings name (or nothing is mounted). Making a shoot cold
+    /// while the mount can't see its Drive home would make it vanish from the drive.
+    var mountShowsDrive: Bool {
         guard state == .mounted, let e = entry else { return true }
-        return e.coldTier == settings.coldFolder
+        return e.coldTier == settings.coldFolder && Set(e.driveInboxes ?? []) == Set(settings.inboxes)
+    }
+
+    /// `--drive-inbox` and `--cold-tier` for the tier commands.
+    var tierArguments: [String] {
+        settings.inboxes.flatMap { ["--drive-inbox", $0] } + ["--cold-tier", settings.coldFolder ?? CloudSettings.defaultColdFolder]
     }
 
     func refreshTiers() {
-        guard let cold = settings.coldFolder, driveConnected, !tiersChecking else { return }
+        guard driveConnected else { return }
+        guard !tiersChecking else { tiersRecheck = true; return }
         tiersChecking = true
         Task {
-            defer { tiersChecking = false }
+            defer {
+                tiersChecking = false
+                if tiersRecheck { tiersRecheck = false; refreshTiers() }
+            }
             do {
-                let out = try await ResolveScript.uv(["run", "--quiet", "dailies-cloud", "tiers", "--json", "--cold-tier", cold],
+                let out = try await ResolveScript.uv(["run", "--quiet", "dailies-cloud", "tiers", "--json"] + tierArguments,
                                                      in: "dailies/cloud", reporter: Reporter(), echo: "dailies-cloud tiers --json")
                 guard let start = out.firstIndex(of: "{") else { throw DailiesError("no JSON from dailies-cloud tiers") }
                 struct Doc: Decodable { var folders: [TierFolder]; var hotUsdMonth: Double? }
@@ -523,26 +487,31 @@ final class Storage {
                 tiers = doc.folders.filter { !$0.path.isEmpty }
                 tiersHotUSD = doc.hotUsdMonth
                 tiersError = nil
+                tiersCheckedAt = Date()
             } catch {
                 tiersError = "\(error)"
             }
         }
     }
 
-    /// `dailies-cloud to-cold|to-hot PATH`, as a job. To cold: copy to Drive, verify, delete from R2.
-    /// To hot: copy to R2, verify, Drive copy to Drive's trash.
-    func moveTier(_ path: String, toCold: Bool, jobs: Jobs) {
-        guard let cold = settings.coldFolder else { return }
-        let cmd = toCold ? "to-cold" : "to-hot"
+    /// `dailies-cloud hot|archive|cold PATH`, as a job.
+    func tier(_ verb: TierVerb, _ path: String, jobs: Jobs) {
         tierMoving = path
-        jobs.run(toCold ? "Moving \(path) to cold (Drive)" : "Moving \(path) to hot (R2)") { r in
-            _ = try await ResolveScript.uv(["run", "--quiet", "dailies-cloud", cmd, path, "--cold-tier", cold],
-                                           in: "dailies/cloud", reporter: r, echo: "dailies-cloud \(cmd) \"\(path)\"")
+        let title: String = switch verb {
+        case .hot: "Copying \(path) to R2"
+        case .archive: "Archiving \(path) to Drive"
+        case .cold: "Making \(path) cold"
+        }
+        let args = ["run", "--quiet", "dailies-cloud", verb.rawValue, path] + tierArguments
+        jobs.run(title) { r in
+            _ = try await ResolveScript.uv(args, in: "dailies/cloud", reporter: r,
+                                           echo: "dailies-cloud \(verb.rawValue) \"\(path)\"")
         } done: { _ in
             self.tierMoving = nil
             self.refreshTiers()
         }
     }
+
 
     /// `dailies-cloud report` over the results folder, written next to them and opened.
     func openReport(jobs: Jobs) {
@@ -555,6 +524,14 @@ final class Storage {
             if ok { NSWorkspace.shared.open(out) }
         }
     }
+}
+
+/// Bytes the way Finder and the R2 bill count them (1 GB = 10^9).
+func decimalBytes(_ n: Int64) -> String {
+    let f = ByteCountFormatter()
+    f.countStyle = .decimal
+    f.allowedUnits = [.useMB, .useGB, .useTB]
+    return f.string(fromByteCount: n)
 }
 
 /// Bytes the way rclone counts them (1G = 2^30), which is what the settings take.

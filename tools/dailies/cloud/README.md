@@ -195,66 +195,50 @@ Things to keep in mind:
   on a pre-warmed pool and the median decides saturation.
 - An HTTPS proxy (`HTTPS_PROXY`) in the path changes every number. Results record when one was in use.
 
-## Google Drive inbox
+## Where footage lives: Drive is home, R2 is hot
 
-Cameras and phones upload to Google Drive. Instead of keeping two homes for the footage, Drive is treated as
-an **inbox**: the mount shows chosen top-level My Drive folders merged with R2, and `migrate` moves their
-originals to R2 **at the same path** (`a7v/a7V_0126.MP4` in Drive becomes the R2 key `a7v/a7V_0126.MP4`).
-A clip linked in Resolve through the mount (`~/r2/a7v/a7V_0126.MP4`) keeps working before, during and
-after its move.
+Cameras and phones upload to Google Drive. **Drive is footage's home**, on space the Google plan already pays
+for; **R2 is a fast copy** for editing ($0.015/GB-month, ≈ $15/TB). Every bucket path has one Drive home:
+
+- under a **Drive inbox folder** (a top-level My Drive folder a camera uploads to, `--drive-inbox`): that folder
+  itself, so `IPhone ProRes/IMG_1048.MOV` is My Drive's `IPhone ProRes/IMG_1048.MOV`;
+- anything else (renders, drop-zone uploads, shoots made cold): the **cold folder** (`--cold-tier`, default
+  `Dailies Cold`), so `moab/x.MP4` is `Dailies Cold/moab/x.MP4`.
+
+The mount shows R2 and both Drive homes merged, so a file keeps its path (`~/r2/moab/x.MP4`) wherever it is, and
+Resolve links survive every move.
 
 ```sh
 # once: make your own Google client (GOOGLE_CLIENT.md), save its JSON as
-# ~/Library/Application Support/Dailies/cloud/google-client.json (chmod 600), then sign in (opens Google's consent page):
+# ~/Library/Application Support/Dailies/cloud/google-client.json (chmod 600), then sign in:
 uv run dailies-cloud drive-signin
 
-uv run dailies-cloud mount ~/r2 --profile tuned --mode nfsmount --drive-inbox "DJI Device" --drive-inbox a7v
-uv run dailies-cloud inbox "DJI Device" a7v              # only in Drive / in both / in R2, per folder
-uv run dailies-cloud migrate "DJI Device" a7v            # copy + verify; Drive untouched
-uv run dailies-cloud migrate "DJI Device" a7v --delete   # ... then move verified Drive copies to Drive's trash
+T="--drive-inbox 'DJI Device' --drive-inbox 'IPhone ProRes' --drive-inbox a7v --cold-tier 'Dailies Cold'"
+uv run dailies-cloud mount ~/r2 --profile tuned --mode nfsmount $T
+uv run dailies-cloud tiers $T                  # per folder: only in R2 / both / only in Drive, and R2's cost
+uv run dailies-cloud hot  "IPhone ProRes" $T   # Drive -> R2; Drive keeps its copy
+uv run dailies-cloud archive moab $T           # files only in R2 -> Drive; R2 keeps its copy
+uv run dailies-cloud cold moab $T              # archive, prove, then delete the R2 copies
 ```
 
-- The mount is rclone remotes `gdrive` (Drive), `inbox` (a `combine` of only the inbox folders, so the rest
-  of My Drive stays out of view) and `footage` (a `union` of the whole bucket and `inbox`). New files are only
-  ever created in R2 (`inbox::nc`).
-- `migrate` copies with `rclone copy` (skipping files changed within `--min-age`, default 1h, in case a
-  camera is still uploading), then compares every file's Drive MD5 with R2's. With `--delete` it reads the
-  R2 copies back and hashes the stored bytes (the md5 on a multipart R2 object is the one rclone carried
-  over from Drive, not one R2 computed), and only files that match go to Drive's trash, recoverable for
-  30 days. Results go to `results/*-migrate-*.json`.
-- A path in both Drive and R2 is served by whichever answers first; that only happens between the copy and
-  the cleanup, when both hold the same verified bytes.
-- rclone's shared Google Drive client ID is being retired, and Google rate-limits it heavily (we saw 35 s
-  for one folder listing). `drive-signin` signs in with your own client instead ([GOOGLE_CLIENT.md](GOOGLE_CLIENT.md));
-  the secret goes from the JSON into the 0600 config, never onto a command line. An unpublished ("Testing")
-  client's sign-in lasts 7 days; publish it (no verification needed) for one that lasts.
-
-## Hot and cold tiers
-
-R2 Standard is the **hot** tier: fast to scrub, $0.015/GB-month (≈ $15/TB). A My Drive folder (default
-`Dailies Cold`) is the **cold** tier: space the Google plan already pays for, slower to open (a few seconds
-per clip, and Drive limits uploads to 750 GB a day). A folder of the bucket keeps its path in the mount in
-either tier: `moab/x.MP4` in R2 moves to `Dailies Cold/moab/x.MP4` in Drive and is still `~/r2/moab/x.MP4`.
-
-```sh
-uv run dailies-cloud mount ~/r2 --profile tuned --mode nfsmount --cold-tier "Dailies Cold" [--drive-inbox a7v ...]
-uv run dailies-cloud tiers                     # per top-level folder: files and bytes hot / cold, R2 cost
-uv run dailies-cloud to-cold moab              # copy to Drive, verify, delete from R2
-uv run dailies-cloud to-hot moab               # copy to R2, verify, Drive copies to Drive's trash
-uv run dailies-cloud to-cold moab --keep       # copy and verify only
-```
-
-- Proof before removal, both ways: Drive's MD5 (computed by Drive over the bytes it received) must equal the
-  MD5 of the R2 object read back in full (no egress fees). Anything missing, a different size, without a
-  Drive hash or not matching keeps its original, and the command exits non-zero. Results go to
-  `results/*-tier-*.json`.
-- `to-cold` deletes from R2 for good (R2 has no trash), but only after that proof. `to-hot` puts the Drive
-  copies in Drive's trash (30 days).
-- The cold folder is `cold`, an rclone `alias` of `gdrive:Dailies Cold`, added to the union as `cold::nc`.
-  Mount with `--cold-tier` before moving anything to cold, or the moved folders vanish from the mount (the
-  Dailies app won't move to cold until the mount shows the cold folder).
-- R2's own Infrequent Access class ($0.010/GB-month, $0.01/GB to read, 30-day minimum) is not used: Drive is
-  free up to the plan's size, and IA objects can't go back to Standard by lifecycle rule.
+- **Nothing deletes from Drive.** `cold` is the only verb that deletes anything, and only R2 copies that are
+  proven to be in Drive: Drive's MD5 (computed by Drive over the bytes it received) must equal the MD5 of the R2
+  object read back in full (R2 has no egress fees; the md5 on a multipart R2 object is just the one rclone
+  carried over, so it proves nothing on its own). Anything unproven stays in R2 and the command exits non-zero.
+- A file whose R2 and Drive copies differ in size is reported and left alone: Drive is never overwritten.
+- `hot` skips Drive files changed in the last 15 minutes (`--min-age`), in case a camera is still uploading.
+- Drive accepts 750 GB of uploads a day; a bigger `archive`/`cold` stops there and finishes on a later run.
+- Results go to `results/*-tier-*.json`.
+- Mount with the same `--drive-inbox`/`--cold-tier` before making anything cold, or it vanishes from the mount
+  (the app won't make a folder cold until the mount shows its Drive folders).
+- rclone remotes in the mount: `gdrive` (Drive), `inbox` (a `combine` of only the inbox folders, so the rest of My
+  Drive stays out of view), `cold` (an `alias` of the cold folder) and `footage` (a `union` of the bucket,
+  `inbox::nc` and `cold::nc`, so a new file is only ever created in R2).
+- rclone's shared Google Drive client ID is being retired and is heavily rate-limited; `drive-signin` uses your
+  own ([GOOGLE_CLIENT.md](GOOGLE_CLIENT.md)). An unpublished ("Testing") client's sign-in lasts 7 days; publish
+  it (no verification needed) for one that lasts.
+- R2's Infrequent Access class ($0.010/GB-month, $0.01/GB to read, 30-day minimum) is not used: Drive is free up
+  to the plan's size.
 
 ## Tests
 

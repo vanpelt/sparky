@@ -3,8 +3,6 @@
 import configparser
 import datetime as dt
 import json
-import os
-from pathlib import Path
 
 import pytest
 
@@ -79,21 +77,6 @@ def test_inbox_names_trimmed_and_unique():
     assert dc.check_inbox_names([" a7v/ ", "DJI Device"]) == ["a7v", "DJI Device"]
     with pytest.raises(dc.Fail, match="repeat"):
         dc.check_inbox_names(["a7v", "a7v/"])
-
-
-def test_compare_only_md5_matches_are_verified():
-    drive = {"a.MP4": {"size": 10, "md5": "AA"}, "b.MP4": {"size": 10, "md5": "bb"},
-             "c.MP4": {"size": 10, "md5": "cc"}, "d.MP4": {"size": 10, "md5": "dd"},
-             "e.MP4": {"size": 10, "md5": None}}
-    r2 = {"a.MP4": {"size": 10, "md5": "aa"},  # case-insensitive match
-          "b.MP4": {"size": 10, "md5": "XX"},  # same size, different bytes
-          "c.MP4": {"size": 9, "md5": "cc"},   # truncated
-          "e.MP4": {"size": 10, "md5": "ee"}}  # Drive has no hash
-    c = dc.compare_inbox(drive, r2)
-    assert c["verified"] == ["a.MP4"]
-    assert sorted(c["unverified"]) == ["b.MP4", "e.MP4"]
-    assert c["size_differs"] == ["c.MP4"]
-    assert c["only_drive"] == ["d.MP4"]
 
 
 def test_min_age():

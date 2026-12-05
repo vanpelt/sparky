@@ -16,19 +16,16 @@ public struct CloudSettings: Codable, Equatable, Sendable {
     public var cacheDir = ""
     /// Where `dailies-cloud bench`/`warm` wrote results. Empty: tools/dailies/cloud/results.
     public var resultsDir = ""
-    /// Top-level My Drive folders cameras upload to. The mount shows them merged with R2 at the same
-    /// paths (`--drive-inbox`), and `dailies-cloud migrate` moves them to R2. Optional so settings
-    /// saved before this existed still decode.
+    /// Top-level My Drive folders cameras upload to. Each is the Drive home of its own paths: the mount shows
+    /// it merged with R2 at the same paths (`--drive-inbox`). Optional so older settings still decode.
     public var driveInboxes: [String]?
-    /// Migrate: also move Drive copies whose R2 copy matches by MD5 to Drive's trash.
-    public var trashMigrated: Bool?
-    /// The cold tier: a My Drive folder holding shoots moved out of R2 (`dailies-cloud to-cold`), shown in
-    /// the mount at their usual paths. Nil or empty: no cold tier.
+    /// The My Drive folder that is home to every other path (shoots made cold, renders archived), shown in
+    /// the mount at their usual paths. Nil: "Dailies Cold".
     public var coldTier: String?
 
     public var inboxes: [String] { driveInboxes ?? [] }
     public var coldFolder: String? {
-        let t = (coldTier ?? "").trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let t = (coldTier ?? Self.defaultColdFolder).trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         return t.isEmpty ? nil : t
     }
     public static let defaultColdFolder = "Dailies Cold"
