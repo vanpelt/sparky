@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // The Go half of remote open (key schedule from a bare shared secret) must
@@ -556,4 +557,54 @@ func TestSecureEnclaveKey(t *testing.T) {
 		t.Fatal("reloaded Secure Enclave key didn't verify")
 	}
 	t.Logf("Secure Enclave key ok: handle %d bytes, fingerprint %s", len(kf.Key), fingerprint(key.Public()))
+}
+
+// With tabs open in two browsers, the one focused last claims a new pairing;
+// another may only once the grace is over, so a leader that went quiet costs
+// seconds, not the pairing.
+func TestPairLeaderClaimsFirst(t *testing.T) {
+	h := newPairHub()
+	now := time.Now().UnixMilli()
+	h.presence(1, "safari", now-60_000) // left a minute ago
+	h.presence(1, "chrome", now-1_000)  // you just clicked it
+	h.presence(2, "other", now+10_000)  // someone else's tab: never counts for user 1
+	p, err := h.create(1, func(*pairSession) {})
+	must(t, err)
+	if err := h.claim(p, "safari"); err != errNotLeader {
+		t.Fatalf("a tab used earlier claimed during the grace: %v", err)
+	}
+	if err := h.claim(p, "chrome"); err != nil {
+		t.Fatalf("the tab used last couldn't claim: %v", err)
+	}
+	if err := h.claim(p, "chrome"); err != errClaimed {
+		t.Fatalf("claimed twice: %v", err)
+	}
+
+	q, _ := h.create(1, func(*pairSession) {})
+	q.created = time.Now().Add(-pairLeaderGrace - time.Second)
+	if err := h.claim(q, "safari"); err != nil {
+		t.Fatalf("after the grace any tab may claim: %v", err)
+	}
+
+	h.presence(1, "safari", now+5_000) // you went back to Safari (a clock ahead is clamped to now)
+	r, _ := h.create(1, func(*pairSession) {})
+	if err := h.claim(r, "chrome"); err != errNotLeader {
+		t.Fatalf("focus moved to Safari, but Chrome claimed: %v", err)
+	}
+	h.mu.Lock()
+	h.tabs[1]["safari"].seen = time.Now().Add(-time.Minute) // Safari was closed
+	h.mu.Unlock()
+	if err := h.claim(r, "chrome"); err != nil {
+		t.Fatalf("a closed leader still blocked the claim: %v", err)
+	}
+	s, _ := h.create(1, func(*pairSession) {})
+	if err := h.claim(s, ""); err != errNotLeader { // a page from before tab ids defers like any other
+		t.Fatalf("a tab without an id claimed during the grace: %v", err)
+	}
+	h.mu.Lock()
+	delete(h.tabs, 1) // no tab reports focus: first come, as before
+	h.mu.Unlock()
+	if err := h.claim(s, ""); err != nil {
+		t.Fatalf("with no leader, a tab couldn't claim: %v", err)
+	}
 }

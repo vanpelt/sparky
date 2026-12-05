@@ -28,6 +28,7 @@ package main
 // keys, passes straight through.
 
 import (
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -64,6 +65,8 @@ type catalogEntry struct {
 	BaseURLEnv string   `json:"base_url_env,omitempty"`
 	Prefix     string   `json:"prefix,omitempty"` // the secret's well-known prefix (ghp_, sk-ant-…), for the placeholder
 	From       string   `json:"from,omitempty"`   // "" for your own vault, else e.g. team “infra”
+	Kind       string   `json:"kind,omitempty"`   // "" for a credential; "github-app": a lease mints a token for one repository (github.go)
+	AppID      int64    `json:"app_id,omitempty"` // github-app
 }
 
 // known is a catalog entry the broker can ask for: validated like a real
@@ -74,6 +77,27 @@ type known struct {
 }
 
 func (k *known) placeholder() string { return k.shape.placeholder }
+
+func (k *known) isApp() bool { return k.Kind == githubAppKind }
+
+// isGitHubToken is a plain GitHub token (yours: gh's login, a PAT): lent one
+// repository at a time, with the proxy, not GitHub, holding it to that
+// repository (perRepo).
+func (k *known) isGitHubToken() bool {
+	if k.isApp() {
+		return false
+	}
+	for _, h := range k.Hosts {
+		if h, _ := splitHostPort(h); h == "api.github.com" || h == "github.com" {
+			return true
+		}
+	}
+	return false
+}
+
+// perRepo says whether a lease is for one repository: an App's token, or
+// a GitHub token the proxy pins. Each repository is its own approval.
+func (k *known) perRepo() bool { return k.isApp() || k.isGitHubToken() }
 
 // needs says whether a request would carry this credential's secret: it
 // holds the placeholder, or the credential adds a header it doesn't have.
@@ -111,6 +135,17 @@ func validCatalog(entries []catalogEntry) ([]*known, error) {
 			continue
 		}
 		seen[e.ID] = true
+		switch e.Kind {
+		case "":
+		case githubAppKind:
+			// Its token only ever goes to GitHub, whatever the entry says.
+			e.Hosts, e.Header, e.BaseURL, e.BaseURLEnv, e.Prefix = githubAppHosts, "", "", "", "ghs_"
+			if e.Env == "" {
+				e.Env = "GH_TOKEN"
+			}
+		default:
+			continue // a kind this prfect doesn't know
+		}
 		body, _ := json.Marshal(map[string]any{"v": 1, "secret": "catalog", "hosts": e.Hosts, "env": e.Env, "header": e.Header, "base_url": e.BaseURL, "base_url_env": e.BaseURLEnv})
 		c, err := parseCredential(e.ID, SealMeta{Kind: credentialKind, Name: e.Name}, body)
 		if err != nil {
@@ -129,11 +164,17 @@ func validCatalog(entries []catalogEntry) ([]*known, error) {
 
 // grantRequest is one ask for a credential.
 type grantRequest struct {
-	Requester string        // the proxy user: rex-<block uuid>, or "prfect" outside Rex
-	Pane      *paneInfo     // Rex's view of that pane (nil outside Rex)
-	Command   string        // what's asking: "GET api.github.com/user" or "prfect want github"
-	Why       string        // the requester's reason, if it gave one
-	TTL       time.Duration // what it asked for (0: no preference)
+	Requester string            // the proxy user: rex-<block uuid>, or "prfect" outside Rex
+	Pane      *paneInfo         // Rex's view of that pane (nil outside Rex)
+	Command   string            // what's asking: "GET api.github.com/user" or "prfect want github"
+	Why       string            // the requester's reason, if it gave one
+	TTL       time.Duration     // what it asked for (0: no preference)
+	Repo      string            // github-app, GitHub token: the one repository (owner/name)
+	Unpinned  bool              // a GitHub token's request the repository can't be told from (GraphQL)
+	Perms     map[string]string // github-app: the permissions (nil: leasePerms)
+
+	decide   <-chan paneChoice // the pane's keypresses for this request (approve.go)
+	approver approverKey       // who signs the pane's approvals for it, if anyone
 }
 
 // asker is your prfect tab, as the broker sees it. Tests swap in a fake.
@@ -142,25 +183,47 @@ type asker interface {
 	// grant returns the credential and how long you allowed it: 0 for the
 	// rest of the session.
 	grant(k *known, req grantRequest, info *rexInfo) (*credential, time.Duration, error)
+	// sign asks for a GitHub App JWT for req's repository and permissions.
+	// renew names a lease the tab approved already, so it signs without
+	// asking; it returns the lease's id (to renew with) and its length.
+	sign(k *known, req grantRequest, info *rexInfo, renew string) (jwt string, ttl time.Duration, lease string, err error)
+	// allowApprover asks whether info's approver (approver.go) may approve
+	// this session's requests: one turned up after the catalog.
+	allowApprover(info *rexInfo) error
 }
 
 type lease struct {
+	key       string
+	known     *known
 	cred      *credential
 	until     time.Time // zero: until the session ends
 	grantedAt time.Time
 	for_      string         // who it was granted to first
 	panes     map[string]int // requester -> requests it went into
+
+	// github-app leases: a token for one repository, renewed before GitHub
+	// expires it, revoked when the lease ends.
+	repo     string
+	unpinned int // GitHub token: requests that named no repository (GraphQL, /user)
+	perms    map[string]string
+	tokenExp time.Time
+	renewID  string
+	req      grantRequest
 }
 
 func (l *lease) live(now time.Time) bool { return l.until.IsZero() || now.Before(l.until) }
 
 type pendingGrant struct {
+	k     *known
 	done  chan struct{}
 	cred  *credential
 	err   error
 	req   grantRequest
 	since time.Time
 	from  map[string]bool // requesters waiting on it
+
+	decide chan paneChoice // the pane's keypress, to the tab (approve.go)
+	touch  string          // what the pane is doing about it: "Touch ID…", or why that failed
 }
 
 type brokerEvent struct {
@@ -186,12 +249,25 @@ type broker struct {
 	bundle  string
 
 	mu      sync.Mutex
-	leases  map[int64]*lease
-	pending map[int64]*pendingGrant
-	denied  map[int64]time.Time
+	leases  map[string]*lease // leaseKey
+	pending map[string]*pendingGrant
+	denied  map[string]time.Time
 	events  []brokerEvent
 	changed chan struct{}
 	now     func() time.Time
+
+	// strict: a credential's hosts get prfect's placeholder or nothing; a
+	// request carrying some other token (gh's keychain login, say) is
+	// refused, so a session's access to them goes through you.
+	strict bool
+
+	// The approver (approver.go): who signs the pane's approvals now, and
+	// which approver keys the tab has allowed or refused.
+	approver      approverKey
+	localApprover approverKey
+	localID       approverIdentity
+	allowed       map[string]bool
+	refused       map[string]bool
 }
 
 func newBroker(session rexInfo, ask asker, entries []catalogEntry) (*broker, error) {
@@ -217,8 +293,9 @@ func newBroker(session rexInfo, ask asker, entries []catalogEntry) (*broker, err
 	}
 	return &broker{
 		session: session, ask: ask, known: ks, proxy: p,
-		leases: map[int64]*lease{}, pending: map[int64]*pendingGrant{}, denied: map[int64]time.Time{},
+		leases: map[string]*lease{}, pending: map[string]*pendingGrant{}, denied: map[string]time.Time{},
 		changed: make(chan struct{}, 1), now: time.Now,
+		allowed: map[string]bool{}, refused: map[string]bool{},
 	}, nil
 }
 
@@ -232,8 +309,8 @@ func (b *broker) poke() {
 func (b *broker) logf(ok bool, format string, a ...any) {
 	b.mu.Lock()
 	b.events = append(b.events, brokerEvent{b.now(), ok, fmt.Sprintf(format, a...)})
-	if len(b.events) > 50 {
-		b.events = b.events[len(b.events)-50:]
+	if len(b.events) > 500 {
+		b.events = b.events[len(b.events)-500:]
 	}
 	b.mu.Unlock()
 	b.poke()
@@ -262,17 +339,29 @@ func (b *broker) find(q string) (*known, error) {
 		}
 	}
 	lq := strings.ToLower(q)
-	var prefix []*known
+	var exact, prefix []*known
 	for _, k := range b.known {
 		n := strings.ToLower(k.Name)
 		if n == lq {
-			return k, nil
+			exact = append(exact, k)
 		}
-		if strings.HasPrefix(n, lq) || strings.Contains(n, lq) {
+		if strings.Contains(n, lq) {
 			prefix = append(prefix, k)
 		}
 	}
-	if len(prefix) == 1 {
+	// "github" with both a token and an App: the App, whose tokens are narrower.
+	var apps []*known
+	for _, k := range prefix {
+		if k.isApp() {
+			apps = append(apps, k)
+		}
+	}
+	switch {
+	case len(apps) == 1:
+		return apps[0], nil
+	case len(exact) == 1:
+		return exact[0], nil
+	case len(prefix) == 1:
 		return prefix[0], nil
 	}
 	if host := strings.TrimPrefix(strings.TrimPrefix(lq, "https://"), "http://"); host != "" {
@@ -296,27 +385,35 @@ var errDeniedRecently = errors.New("denied")
 // acquire returns the credential's live lease, or asks your tab for one and
 // waits. Requests for the same credential share one question.
 func (b *broker) acquire(ctx context.Context, k *known, req grantRequest) (*credential, error) {
+	if k.perRepo() && req.Repo == "" {
+		return nil, errNoRepo
+	}
+	key := leaseKey(k, req.Repo)
 	b.mu.Lock()
-	if l := b.leases[k.ID]; l != nil {
+	if l := b.leases[key]; l != nil {
 		if l.live(b.now()) {
 			l.panes[req.Requester]++
+			if req.Unpinned {
+				l.unpinned++
+			}
+			c := l.cred
 			b.mu.Unlock()
-			return l.cred, nil
+			return c, nil
 		}
-		delete(b.leases, k.ID)
 		b.mu.Unlock()
-		b.logf(false, "%s expired", k.Name)
+		b.endLease(l, "expired")
 		b.mu.Lock()
 	}
-	if t, ok := b.denied[k.ID]; ok && b.now().Sub(t) < denyCooldown {
+	if t, ok := b.denied[key]; ok && b.now().Sub(t) < denyCooldown {
 		b.mu.Unlock()
 		return nil, errDeniedRecently
 	}
-	p := b.pending[k.ID]
+	p := b.pending[key]
 	if p == nil {
-		p = &pendingGrant{done: make(chan struct{}), req: req, since: b.now(), from: map[string]bool{}}
-		b.pending[k.ID] = p
-		go b.resolve(k, p)
+		p = &pendingGrant{k: k, done: make(chan struct{}), req: req, since: b.now(), from: map[string]bool{}, decide: make(chan paneChoice, 1)}
+		p.req.decide, p.req.approver = p.decide, b.approver
+		b.pending[key] = p
+		go b.resolve(k, key, p)
 	}
 	p.from[req.Requester] = true
 	b.mu.Unlock()
@@ -330,7 +427,7 @@ func (b *broker) acquire(ctx context.Context, k *known, req grantRequest) (*cred
 			return nil, p.err
 		}
 		b.mu.Lock()
-		if l := b.leases[k.ID]; l != nil {
+		if l := b.leases[key]; l != nil {
 			l.panes[req.Requester]++
 		}
 		b.mu.Unlock()
@@ -342,47 +439,89 @@ func (b *broker) acquire(ctx context.Context, k *known, req grantRequest) (*cred
 	}
 }
 
-var errAskTimeout = errors.New("no answer in prfect yet")
+var (
+	errAskTimeout = errors.New("no answer in prfect yet")
+	errNoRepo     = errors.New("which repository? A GitHub App token is for one repository")
+)
+
+// leaseKey: one lease per credential, or per credential and repository.
+func leaseKey(k *known, repo string) string {
+	if k.perRepo() {
+		return fmt.Sprintf("%d:%s", k.ID, repo)
+	}
+	return strconv.FormatInt(k.ID, 10)
+}
+
+func (k *known) label(repo string) string {
+	if k.perRepo() && repo != "" {
+		return k.Name + " · " + repo
+	}
+	return k.Name
+}
 
 // resolve asks the tab, while the waiting pane shows it's blocked on you.
-func (b *broker) resolve(k *known, p *pendingGrant) {
+func (b *broker) resolve(k *known, key string, p *pendingGrant) {
 	who := describeRequester(p.req)
-	flagPane(p.req.Pane, "blocked", "auth", "prfect: "+k.Name, fmt.Sprintf("Approve %s in prfect: %s", k.Name, p.req.Command))
-	b.logf(false, "asking for %s ← %s", k.Name, who)
+	name := k.label(p.req.Repo)
+	flagPane(p.req.Pane, key, "blocked", "auth", "prfect: "+name, fmt.Sprintf("Approve %s in prfect: %s", name, p.req.Command))
+	b.logf(false, "asking for %s ← %s", name, who)
 
+	b.mu.Lock()
 	info := b.session
+	b.mu.Unlock()
 	if p.req.Pane != nil {
 		info.Pane, info.App, info.Doing = p.req.Pane.Label, p.req.Pane.App, p.req.Pane.Doing
 	}
-	c, ttl, err := b.ask.grant(k, p.req, &info)
-	if err == nil && !sameHosts(c.Hosts, k.Hosts) {
-		err = fmt.Errorf("%s changed since this session started (its hosts differ): restart the broker", k.Name)
+	l := &lease{key: key, known: k, grantedAt: b.now(), for_: who, panes: map[string]int{}, repo: p.req.Repo, req: p.req}
+	if p.req.Unpinned {
+		l.unpinned = 1
+	}
+	var c *credential
+	var ttl time.Duration
+	var err error
+	if k.isApp() {
+		c, ttl, err = b.mintLease(k, l, &info, "")
+	} else {
+		c, ttl, err = b.ask.grant(k, p.req, &info)
+		if err == nil && !sameHosts(c.Hosts, k.Hosts) {
+			err = fmt.Errorf("%s changed since this session started (its hosts differ): restart the broker", k.Name)
+		}
 	}
 	b.mu.Lock()
-	delete(b.pending, k.ID)
+	delete(b.pending, key)
 	if err != nil {
-		b.denied[k.ID] = b.now()
+		b.denied[key] = b.now()
 	} else {
 		c.placeholder = k.placeholder()
-		l := &lease{cred: c, grantedAt: b.now(), for_: who, panes: map[string]int{}}
+		l.cred = c
 		if ttl > 0 {
 			l.until = b.now().Add(ttl)
 		}
-		b.leases[k.ID] = l
-		delete(b.denied, k.ID)
+		b.leases[key] = l
+		delete(b.denied, key)
 	}
 	p.cred, p.err = c, err
 	close(p.done)
 	b.mu.Unlock()
 
 	if err != nil {
-		flagPane(p.req.Pane, "error", "", "prfect: "+k.Name, k.Name+" was not approved")
-		b.logf(false, "%s not approved (%v) ← %s", k.Name, err, who)
+		// error lasts until you've seen it (Rex decides when): the agent
+		// was refused, and may say why in its own words.
+		flagPane(p.req.Pane, key, "error", "", "prfect: "+name, name+" was not approved")
+		b.logf(false, "%s not approved (%v) ← %s", name, err, who)
 	} else {
-		flagPane(p.req.Pane, "done", "", "prfect: "+k.Name, k.Name+" approved "+untilText(ttl))
-		b.logf(true, "%s approved %s ← %s", k.Name, untilText(ttl), who)
+		// Approved: nothing left to show; the program carries on and
+		// reports its own status.
+		flagPane(p.req.Pane, key, "clear", "", "", "")
+		extra := ""
+		if k.isApp() {
+			extra = " (" + permsText(l.perms) + ")"
+		}
+		b.logf(true, "%s approved %s%s ← %s", name, untilText(ttl), extra, who)
+		if k.isApp() {
+			go b.renewLoop(l)
+		}
 	}
-	go func() { time.Sleep(10 * time.Second); flagPane(p.req.Pane, "clear", "", "", "") }()
 }
 
 func sameHosts(a, b []string) bool {
@@ -416,14 +555,19 @@ func describeRequester(r grantRequest) string {
 // revoke ends leases: one credential, or all of them (k nil).
 func (b *broker) revoke(k *known) int {
 	b.mu.Lock()
-	n := 0
-	for id := range b.leases {
-		if k == nil || id == k.ID {
-			delete(b.leases, id)
-			n++
+	var ended []*lease
+	for _, l := range b.leases {
+		if k == nil || l.known.ID == k.ID {
+			ended = append(ended, l)
 		}
 	}
 	b.mu.Unlock()
+	n := 0
+	for _, l := range ended {
+		if b.dropLease(l) {
+			n++
+		}
+	}
 	if n > 0 {
 		what := "every credential"
 		if k != nil {
@@ -490,7 +634,22 @@ func (b *broker) gated(target, hostport, requester string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, _ := splitHostPort(hostport)
 		var creds []*credential
-		for _, k := range b.knownFor(hostport) {
+		ks := b.knownFor(hostport)
+		if b.strict {
+			// Not for the agent's own API (ANTHROPIC_*, CLAUDE_*): rex env
+			// leaves its key alone, so it calls with that key, as it should.
+			var lent []*known
+			for _, k := range ks {
+				if !agentOwned(k.Env) {
+					lent = append(lent, k)
+				}
+			}
+			if h := foreignAuth(r, lent); h != "" {
+				b.refuseForeign(w, lent, h, host)
+				return
+			}
+		}
+		for _, k := range ks {
 			if !k.needs(r) {
 				continue
 			}
@@ -501,7 +660,14 @@ func (b *broker) gated(target, hostport, requester string) http.Handler {
 			if len(path) > 60 {
 				path = path[:60] + "…"
 			}
-			c, err := b.acquire(r.Context(), k, grantRequest{Requester: requester, Pane: pane, Command: r.Method + " " + host + path})
+			req := grantRequest{Requester: requester, Pane: pane, Command: r.Method + " " + host + path}
+			if k.perRepo() {
+				req.Repo = b.repoFor(k, hostport, r.URL.Path, pane)
+				// GraphQL, /user, search: the path names no repository, so
+				// a plain token's lease can't hold them to one.
+				req.Unpinned = k.isGitHubToken() && repoOfRequest(hostport, r.URL.Path) == ""
+			}
+			c, err := b.acquire(r.Context(), k, req)
 			if err != nil {
 				b.refuse(w, k, err)
 				return
@@ -512,12 +678,67 @@ func (b *broker) gated(target, hostport, requester string) http.Handler {
 	})
 }
 
+// foreignAuth names a header that carries a credential prfect didn't lend:
+// Authorization, or a credential's own header, holding no placeholder.
+func foreignAuth(r *http.Request, ks []*known) string {
+	names := []string{"Authorization"}
+	for _, k := range ks {
+		if k.Header != "" {
+			name, _, _ := strings.Cut(k.Header, ":")
+			names = append(names, http.CanonicalHeaderKey(strings.TrimSpace(name)))
+		}
+	}
+	for _, name := range names {
+		v := r.Header.Get(name)
+		if v == "" {
+			continue
+		}
+		ours := false
+		for _, k := range ks {
+			if k.needs(r) && (strings.Contains(v, k.placeholder()) || name == "Authorization" && basicHolds(v, k.placeholder())) {
+				ours = true
+			}
+		}
+		if !ours {
+			return name
+		}
+	}
+	return ""
+}
+
+func basicHolds(v, ph string) bool {
+	u, pw, ok := parseBasic(v)
+	return ok && strings.Contains(u+":"+pw, ph)
+}
+
+func (b *broker) refuseForeign(w http.ResponseWriter, ks []*known, header, host string) {
+	b.logf(false, "refused a request to %s with a token prfect didn't lend (%s)", host, header)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("X-Prfect", "foreign-credential")
+	w.WriteHeader(http.StatusForbidden)
+	env := ""
+	for _, k := range ks {
+		if k.Env != "" {
+			env = "$" + k.Env
+			break
+		}
+	}
+	fmt.Fprintf(w, "prfect: this request to %s carries a credential prfect didn't lend (in its %s header).\n"+
+		"In this session, access to %s goes through prfect, with the user's approval each time. Use %s, which prfect fills in;\n"+
+		"don't switch to another account or token (no `gh auth token`, `gh auth switch`, or keychain logins).\n"+
+		"  prfect want %q --why \"<what you're doing>\"\n", host, header, host, cmp.Or(env, "the placeholder from `prfect rex env`"), ks[0].Name)
+}
+
 // refuse answers in words an agent can act on.
 func (b *broker) refuse(w http.ResponseWriter, k *known, err error) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-Prfect", "not-approved")
 	w.WriteHeader(http.StatusForbidden)
 	switch {
+	case errors.Is(err, errNoRepo):
+		fmt.Fprintf(w, "prfect: %q is lent for one repository at a time, and this request doesn't say which.\n"+
+			"Run it from the repository's folder, or ask for the repository first:\n"+
+			"  prfect want %q --repo owner/name --why \"<what you're doing>\"\n", k.Name, k.Name)
 	case errors.Is(err, errAskTimeout):
 		fmt.Fprintf(w, "prfect: this request needs the user's approval to use the credential %q (%s), and they haven't answered yet.\n"+
 			"Tell the user you're waiting for them to approve %q in prfect, then retry. Or ask ahead, with a reason:\n"+
@@ -547,6 +768,8 @@ type wantReply struct {
 	Until   string   `json:"until,omitempty"`
 	Error   string   `json:"error,omitempty"`
 	Already bool     `json:"already,omitempty"`
+	Repo    string   `json:"repo,omitempty"`
+	Perms   string   `json:"perms,omitempty"`
 }
 
 func (b *broker) control() http.Handler {
@@ -563,8 +786,8 @@ func (b *broker) control() http.Handler {
 	})
 	mux.HandleFunc("POST /v1/want", func(w http.ResponseWriter, r *http.Request) {
 		var q struct {
-			Query, Why, Block string
-			For               int64
+			Query, Why, Block, Repo, Perms string
+			For                            int64
 		}
 		json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&q)
 		reply := func(v wantReply) { json.NewEncoder(w).Encode(v) }
@@ -573,12 +796,31 @@ func (b *broker) control() http.Handler {
 			reply(wantReply{Error: err.Error()})
 			return
 		}
-		b.mu.Lock()
-		l := b.leases[k.ID]
-		already := l != nil && l.live(b.now())
-		b.mu.Unlock()
 		pane := rexPane(q.Block)
 		req := grantRequest{Requester: userForBlock(q.Block), Pane: pane, Command: "prfect want " + k.Name, Why: q.Why, TTL: time.Duration(q.For) * time.Second}
+		if k.perRepo() {
+			req.Repo = normRepo(q.Repo)
+			if req.Repo == "" && pane != nil {
+				req.Repo = repoOfDir(pane.Cwd)
+			}
+			if !repoRe.MatchString(req.Repo) {
+				reply(wantReply{Name: k.Name, Error: "which repository? Run it in the repository's folder, or pass --repo owner/name"})
+				return
+			}
+			req.Command = "prfect want " + k.Name + " --repo " + req.Repo
+		}
+		if k.isApp() {
+			perms, err := parsePerms(q.Perms)
+			if err != nil {
+				reply(wantReply{Name: k.Name, Error: err.Error()})
+				return
+			}
+			req.Perms = perms
+		}
+		b.mu.Lock()
+		l := b.leases[leaseKey(k, req.Repo)]
+		already := l != nil && l.live(b.now())
+		b.mu.Unlock()
 		if pane != nil && q.Why == "" {
 			req.Why = pane.Doing
 		}
@@ -591,12 +833,17 @@ func (b *broker) control() http.Handler {
 			return
 		}
 		b.mu.Lock()
-		until := "the end of this session"
-		if l := b.leases[k.ID]; l != nil && !l.until.IsZero() {
-			until = l.until.Format("15:04")
+		until, perms := "the end of this session", ""
+		if l := b.leases[leaseKey(k, req.Repo)]; l != nil {
+			if !l.until.IsZero() {
+				until = l.until.Format("15:04")
+			}
+			if l.perms != nil {
+				perms = permsText(l.perms)
+			}
 		}
 		b.mu.Unlock()
-		reply(wantReply{OK: true, Name: k.Name, Hosts: k.Hosts, Env: k.Env, Until: until, Already: already})
+		reply(wantReply{OK: true, Name: k.Name, Hosts: k.Hosts, Env: k.Env, Until: until, Already: already, Repo: req.Repo, Perms: perms})
 	})
 	mux.HandleFunc("POST /v1/revoke", func(w http.ResponseWriter, r *http.Request) {
 		var q struct{ Query string }
@@ -629,9 +876,22 @@ func (b *broker) env(block string, all bool) []string {
 		"NODE_EXTRA_CA_CERTS=" + b.caFile, "NODE_USE_ENV_PROXY=1",
 		"PRFECT_RUN_BASE=" + base, "PRFECT_RUN_CA=" + b.caFile, "PRFECT_BROKER=" + b.sock,
 	}
+	// Two credentials for one variable (a GitHub token and a GitHub App):
+	// the App wins, since its tokens are the narrower ones.
+	owner := map[string]*known{}
 	for _, k := range b.known {
-		if k.Env != "" && (all || !agentOwned(k.Env)) {
+		if o := owner[k.Env]; k.Env != "" && (o == nil || k.isApp() && !o.isApp()) {
+			owner[k.Env] = k
+		}
+	}
+	for _, k := range b.known {
+		if k.Env != "" && owner[k.Env] == k && (all || !agentOwned(k.Env)) {
 			env = append(env, k.Env+"="+k.placeholder())
+			if k.isApp() && k.Env == "GH_TOKEN" {
+				// gh checks its own releases (cli/cli) in the background:
+				// with an App that would ask you for a cli/cli token.
+				env = append(env, "GH_NO_UPDATE_NOTIFIER=1")
+			}
 		}
 		if k.BaseURLEnv != "" && (all || !agentOwned(k.BaseURLEnv)) {
 			u, _ := url.Parse(k.BaseURL)
@@ -661,6 +921,9 @@ type leaseStatus struct {
 	Requests int      `json:"requests,omitempty"`
 	For      string   `json:"for,omitempty"`
 	Since    string   `json:"since,omitempty"`
+	Repo     string   `json:"repo,omitempty"`
+	Perms    string   `json:"perms,omitempty"`
+	Kind     string   `json:"kind,omitempty"`
 }
 
 func (b *broker) status() brokerStatus {
@@ -668,23 +931,39 @@ func (b *broker) status() brokerStatus {
 	defer b.mu.Unlock()
 	now := b.now()
 	st := brokerStatus{Session: b.session.Session}
+	busy := map[int64]bool{}
+	keys := make([]string, 0, len(b.leases))
+	for key := range b.leases {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		l := b.leases[key]
+		if !l.live(now) {
+			continue
+		}
+		ls := leaseStatus{ID: l.known.ID, Name: l.known.label(l.repo), Hosts: l.known.Hosts, Env: l.known.Env, Repo: l.repo, Until: "session", For: l.for_}
+		if !l.until.IsZero() {
+			ls.Until = l.until.Format(time.RFC3339)
+		}
+		if l.perms != nil {
+			ls.Perms = permsText(l.perms)
+		}
+		for _, n := range l.panes {
+			ls.Requests += n
+		}
+		st.Leases = append(st.Leases, ls)
+		busy[l.known.ID] = true
+	}
+	for _, p := range b.pending {
+		k := p.k
+		st.Waiting = append(st.Waiting, leaseStatus{ID: k.ID, Name: k.label(p.req.Repo), Hosts: k.Hosts, Repo: p.req.Repo,
+			For: describeRequester(p.req) + " · " + p.req.Command, Since: p.since.Format(time.RFC3339)})
+		busy[k.ID] = true
+	}
 	for _, k := range b.known {
-		ls := leaseStatus{ID: k.ID, Name: k.Name, Hosts: k.Hosts, Env: k.Env}
-		switch l, p := b.leases[k.ID], b.pending[k.ID]; {
-		case l != nil && l.live(now):
-			ls.Until, ls.For = "session", l.for_
-			if !l.until.IsZero() {
-				ls.Until = l.until.Format(time.RFC3339)
-			}
-			for _, n := range l.panes {
-				ls.Requests += n
-			}
-			st.Leases = append(st.Leases, ls)
-		case p != nil:
-			ls.For, ls.Since = describeRequester(p.req)+" · "+p.req.Command, p.since.Format(time.RFC3339)
-			st.Waiting = append(st.Waiting, ls)
-		default:
-			st.Known = append(st.Known, ls)
+		if !busy[k.ID] || k.isApp() { // an App can always lend to another repository
+			st.Known = append(st.Known, leaseStatus{ID: k.ID, Name: k.Name, Hosts: k.Hosts, Env: k.Env, Kind: k.Kind})
 		}
 	}
 	return st
@@ -750,7 +1029,11 @@ func (b *broker) start(sock string) error {
 	}
 	os.Chmod(sock, 0o600)
 	b.sock = sock
+	// Which broker this is, for the shell hooks: a pane whose environment
+	// came from an earlier broker of the session reloads it.
+	os.WriteFile(sock+".gen", []byte(newNonce()+"\n"), 0o600)
 	go (&http.Server{Handler: b.control(), ErrorLog: log.New(io.Discard, "", 0)}).Serve(cl)
+	go b.janitor()
 	return nil
 }
 
@@ -758,6 +1041,7 @@ func (b *broker) close() {
 	b.revoke(nil)
 	if b.sock != "" {
 		os.Remove(b.sock)
+		os.Remove(b.sock + ".gen")
 	}
 	if b.dir != "" {
 		os.RemoveAll(b.dir)
@@ -790,6 +1074,10 @@ func (t tabAsker) catalog(info *rexInfo) ([]catalogEntry, error) {
 	}
 	switch reply.Type {
 	case "catalog":
+		// The tab echoes the approver key if you let the pane approve with it.
+		if reply.Rex == nil || reply.Rex.Approver != info.Approver {
+			info.Approver = ""
+		}
 		return reply.Catalog, nil
 	case "deny":
 		return nil, errDenied{reply.Reason}
@@ -808,7 +1096,12 @@ func (t tabAsker) grant(k *known, req grantRequest, info *rexInfo) (*credential,
 		return nil, 0, err
 	}
 	defer link.close()
-	meta, content, reply, err := link.openReply(k.ID, req.TTL)
+	nonce, stop := newNonce(), make(chan struct{})
+	defer close(stop) // before link.close: deferred calls run last-first
+	if req.decide != nil {
+		go relayDecisions(link, req.approver, req.decide, stop, k.ID, req.Repo, nonce)
+	}
+	meta, content, reply, err := link.openReply(k.ID, req.TTL, nonce, req.Repo)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -824,6 +1117,73 @@ func (t tabAsker) grant(k *known, req grantRequest, info *rexInfo) (*credential,
 		ttl = req.TTL
 	}
 	return c, ttl, nil
+}
+
+func (t tabAsker) allowApprover(info *rexInfo) error {
+	link, err := startPairingWith(t.srv, "prfect rex approve", nil, pairOpts{browser: t.browser, wait: askTimeout, rex: info,
+		purpose: "Let Touch ID on " + info.ApproverLabel + " approve this Rex session's requests from its prfect pane."})
+	if err != nil {
+		return err
+	}
+	defer link.close()
+	if err := link.send(pairMsg{Type: "approver"}); err != nil {
+		return err
+	}
+	w, err := link.c.next(time.Now().Add(askTimeout))
+	if err != nil {
+		return err
+	}
+	var reply pairMsg
+	if err := link.in.open(w, &reply); err != nil {
+		return err
+	}
+	switch reply.Type {
+	case "approver":
+		return nil
+	case "deny":
+		return errDenied{reply.Reason}
+	default:
+		return fmt.Errorf("your prfect tab doesn't know this request (%q): reload it", reply.Type)
+	}
+}
+
+func (t tabAsker) sign(k *known, req grantRequest, info *rexInfo, renew string) (string, time.Duration, string, error) {
+	purpose := req.Why
+	if purpose == "" && req.Pane != nil && req.Pane.Doing != "" {
+		purpose = req.Pane.Doing
+	}
+	link, err := startPairingWith(t.srv, req.Command, []int64{k.ID}, pairOpts{browser: t.browser && renew == "", wait: askTimeout, purpose: purpose, rex: info})
+	if err != nil {
+		return "", 0, "", err
+	}
+	defer link.close()
+	nonce, stop := newNonce(), make(chan struct{})
+	defer close(stop)
+	if req.decide != nil && renew == "" {
+		go relayDecisions(link, req.approver, req.decide, stop, k.ID, req.Repo, nonce)
+	}
+	if err := link.send(pairMsg{Type: "sign", ID: k.ID, TTL: int64(req.TTL / time.Second), Repos: []string{req.Repo}, Perms: req.Perms, Lease: renew, Nonce: nonce}); err != nil {
+		return "", 0, "", err
+	}
+	w, err := link.c.next(time.Now().Add(askTimeout))
+	if err != nil {
+		return "", 0, "", err
+	}
+	var reply pairMsg
+	if err := link.in.open(w, &reply); err != nil {
+		return "", 0, "", err
+	}
+	switch {
+	case reply.Type == "deny":
+		return "", 0, "", errDenied{reply.Reason}
+	case reply.Type != "jwt" || reply.ID != k.ID || reply.JWT == "":
+		return "", 0, "", fmt.Errorf("your prfect tab doesn't know how to sign for a GitHub App (%q): reload it to get the newest version", reply.Type)
+	}
+	var ttl time.Duration
+	if reply.TTL > 0 {
+		ttl = time.Duration(reply.TTL) * time.Second
+	}
+	return reply.JWT, ttl, reply.Lease, nil
 }
 
 // ---- the pane ----
@@ -852,7 +1212,26 @@ func (b *broker) draw(w io.Writer) {
 			since, _ := time.Parse(time.RFC3339, l.Since)
 			s.WriteString(fmt.Sprintf("  %s %s %s\n", warnStyle.Render("◆"), boldStyle.Render(l.Name), dimStyle.Render(fmt.Sprintf("%s · %s", l.For, shortDur(now.Sub(since).Round(time.Second))))))
 		}
-		s.WriteString("    " + warnStyle.Render("approve or deny it in your prfect tab") + "\n\n")
+		b.mu.Lock()
+		var first *pendingGrant
+		for _, q := range b.pending {
+			if first == nil || q.since.Before(first.since) {
+				first = q
+			}
+		}
+		touch := ""
+		if first != nil {
+			touch = first.touch
+		}
+		b.mu.Unlock()
+		if len(st.Waiting) > 1 && first != nil {
+			s.WriteString("    " + dimStyle.Render("keys answer the oldest: "+first.k.label(first.req.Repo)) + "\n")
+		}
+		s.WriteString("    " + warnStyle.Render(b.paneHelp()) + "\n")
+		if touch != "" {
+			s.WriteString("    " + dimStyle.Render(touch) + "\n")
+		}
+		s.WriteString("\n")
 	}
 	section("LIVE")
 	if len(st.Leases) == 0 {
@@ -929,7 +1308,7 @@ an hour, or the rest of the session. Agents can ask ahead, with a reason:
 Closing the pane, or the session, ends every credential it lent.`,
 		GroupID: "vault",
 	}
-	c.AddCommand(rexUpCommand(), rexServeCommand(), rexEnvCommand(), wantCommand("want"), rexStatusCommand(), rexRevokeCommand(), rexSkillCommand(), rexHookCommand(), rexSockCommand())
+	c.AddCommand(rexUpCommand(), rexServeCommand(), rexEnvCommand(), wantCommand("want"), rexStatusCommand(), rexRevokeCommand(), rexSkillCommand(), rexHookCommand(), rexSockCommand(), rexApproveCommand())
 	return c
 }
 
@@ -998,7 +1377,7 @@ print the variables for this shell once it's ready:
 				Blocks []string `json:"block_ids"`
 			}
 			json.Unmarshal(out, &split)
-			notef("Opened the prfect pane. Approve sharing your credential list in your prfect tab…")
+			notef("Opened the prfect pane. Approve sharing your credential list in your prfect tab: the one you used last (the pane says which browser)…")
 			for i := 0; !brokerUp(sock); i++ {
 				if i > 600 {
 					log.Fatal("the broker didn't start: see the prfect pane")
@@ -1011,6 +1390,17 @@ print the variables for this shell once it's ready:
 				}
 				time.Sleep(500 * time.Millisecond)
 			}
+		}
+		// From a Claude Code session (its ! or Bash tool), exports would go
+		// nowhere: its commands pick the broker up through the Claude hook.
+		if os.Getenv("CLAUDECODE") != "" {
+			okf("the prfect pane is running for this session")
+			if claudeHookInstalled() {
+				notef("  Claude Code's commands use it from the next one (the Claude hook is installed).")
+			} else {
+				notef("  For Claude Code's commands to use it: %s, then restart Claude (claude --continue).", cmdStyle.Render("prfect rex hook claude --install"))
+			}
+			return
 		}
 		if fi, err := os.Stdout.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
 			// Run plainly, not under eval: say how panes pick it up.
@@ -1048,6 +1438,8 @@ func rexServeCommand() *cobra.Command {
 	session := c.Flags().String("session", "", "the Rex session's ID, or any name outside Rex")
 	browser := c.Flags().Bool("browser", true, "open prfect in your browser if no tab is open")
 	socket := c.Flags().String("socket", "", "listen for prfect want/env/status here (default: one per session in the cache folder)")
+	strict := c.Flags().Bool("strict", true, "refuse requests to a lent credential's hosts that carry some other token (a keychain login, say)")
+	touchID := c.Flags().Bool("touchid", true, "approve requests from this pane with Touch ID (Secure Enclave Macs; your tab must allow it)")
 	c.Run = func(*cobra.Command, []string) {
 		info := rexInfo{SessionID: *session}
 		if *session == "" {
@@ -1078,6 +1470,26 @@ func rexServeCommand() *cobra.Command {
 		}
 		fmt.Print(statusSeq("", "blocked", "auth", "prfect", "Share your credential list in your prfect tab"))
 		ask := tabAsker{srv: strings.TrimRight(*server, "/"), browser: *browser}
+		interactive := isTerminal(os.Stdin) || os.Getenv("PRFECT_TEST_APPROVER") != ""
+		// Who approves with Touch ID (approver.go): one forwarded from the Mac
+		// you're at, else this machine's own if it has a sensor, else none.
+		var first, local approverKey
+		var localID approverIdentity
+		if *touchID && interactive {
+			if k, id, err := localApprover(ask.srv); err == nil {
+				local, localID = k, id
+			}
+			if r := forwardedApprover(); r != nil {
+				first = r
+				info.setApprover(r.id)
+			} else if local != nil {
+				first = local
+				info.setApprover(localID)
+			} else {
+				fmt.Fprintln(stderr, dimStyle.Render("no Touch ID here and none forwarded (prfect rex approve on your Mac): answer in your prfect tab"))
+			}
+		}
+		offered := info.Approver
 		entries, err := ask.catalog(&info)
 		if err != nil {
 			serveFailed(err)
@@ -1090,10 +1502,57 @@ func rexServeCommand() *cobra.Command {
 			serveFailed(err)
 		}
 		defer b.close()
+		b.strict = *strict
+		b.localApprover, b.localID = local, localID
 		b.logf(true, "your tab shared %d credential%s; none are live yet", len(b.known), pluralS(len(b.known)))
-
+		if info.Approver != "" {
+			b.approver = first
+			b.allowed[info.Approver] = true
+			b.logf(true, "Touch ID on %s approves from this pane", info.ApproverLabel)
+		} else if offered != "" {
+			b.refused[offered] = true
+			b.logf(false, "your tab didn't allow Touch ID approvals: answer in the tab")
+		}
+		if *touchID && interactive {
+			if info.Approver == "" {
+				host := cmp.Or(info.Host, "<this Rex host>")
+				b.logf(false, "no Touch ID here; on the Mac you're at: prfect rex approve --host %s", host)
+			}
+			go b.watchApprover()
+		}
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+		if isTerminal(os.Stdin) && isTerminal(os.Stdout) && os.Getenv("PRFECT_PLAIN") == "" {
+			// The pane as a TUI (tui.go). Closing the pane (SIGHUP) or a
+			// signal ends it like q does.
+			stop := make(chan struct{})
+			go func() { <-sig; close(stop) }()
+			err := runTUI(b, stop)
+			fmt.Print(statusSeq("", "clear", "", "", ""))
+			if err != nil {
+				fmt.Fprintln(stderr, err)
+			}
+			fmt.Println("prfect: every credential this session held is gone.")
+			return
+		}
+		if interactive {
+			restore, err := cbreak(int(os.Stdin.Fd()))
+			if err == nil {
+				defer restore()
+			}
+			if err == nil || os.Getenv("PRFECT_TEST_APPROVER") != "" {
+				go func() {
+					buf := make([]byte, 1)
+					for {
+						if n, err := os.Stdin.Read(buf); err != nil || n == 0 {
+							return
+						}
+						b.paneKey(buf[0])
+					}
+				}()
+			}
+		}
+
 		tick := time.NewTicker(time.Second)
 		defer tick.Stop()
 		for {
@@ -1166,10 +1625,14 @@ _prfect_rex_precmd() {
     _prfect_rex_sock=$(%[1]s rex sock 2>/dev/null) || { _prfect_rex_sock=none; return; }
   fi
   if [[ -S $_prfect_rex_sock ]]; then
-    [[ -n $_prfect_rex_vars ]] && return
+    # .gen names the running broker: a new one (rex up again) means new settings.
+    local gen=""; [[ -r $_prfect_rex_sock.gen ]] && gen=$(<$_prfect_rex_sock.gen)
+    [[ -n $_prfect_rex_vars && $gen == $_prfect_rex_gen ]] && return
     local out; out=$(PRFECT_BROKER=$_prfect_rex_sock %[1]s rex env --quiet) || return
     [[ -n $out ]] || return
+    [[ -n $_prfect_rex_vars ]] && unset $_prfect_rex_vars
     eval "$out"
+    _prfect_rex_gen=$gen
     _prfect_rex_vars=(${(f)"$(print -r -- "$out" | sed -n 's/^export \([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p')"})
   elif [[ -n $_prfect_rex_vars ]]; then
     unset $_prfect_rex_vars; _prfect_rex_vars=()
@@ -1186,10 +1649,14 @@ _prfect_rex_prompt() {
     _prfect_rex_sock=$(%[1]s rex sock 2>/dev/null) || { _prfect_rex_sock=none; return; }
   fi
   if [ -S "$_prfect_rex_sock" ]; then
-    [ -n "$_prfect_rex_vars" ] && return
+    # .gen names the running broker: a new one (rex up again) means new settings.
+    local gen=""; [ -r "$_prfect_rex_sock.gen" ] && read -r gen < "$_prfect_rex_sock.gen"
+    [ -n "$_prfect_rex_vars" ] && [ "$gen" = "$_prfect_rex_gen" ] && return
     local out; out=$(PRFECT_BROKER=$_prfect_rex_sock %[1]s rex env --quiet) || return
     [ -n "$out" ] || return
+    [ -n "$_prfect_rex_vars" ] && unset $_prfect_rex_vars
     eval "$out"
+    _prfect_rex_gen=$gen
     _prfect_rex_vars=$(printf '%%s\n' "$out" | sed -n 's/^export \([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | tr '\n' ' ')
   elif [ -n "$_prfect_rex_vars" ]; then
     unset $_prfect_rex_vars; _prfect_rex_vars=
@@ -1387,7 +1854,14 @@ prfect want api.openai.com --why "run the eval suite" --for 1h`,
 	why := c.Flags().String("why", "", "what you'll use it for: shown in the approval dialog")
 	forFlag := c.Flags().String("for", "", "how long you need it (30m, 2h); you choose in the dialog")
 	asJSON := c.Flags().Bool("json", false, "print the answer as JSON")
+	repo := c.Flags().String("repo", "", "GitHub App: the repository, owner/name (default: this folder's GitHub remote)")
+	perms := c.Flags().String("perm", "", "GitHub App: permissions, e.g. contents:read,pull_requests:write (default: contents, pull requests and issues, write)")
 	c.Run = func(_ *cobra.Command, args []string) {
+		if *repo == "" {
+			if wd, err := os.Getwd(); err == nil {
+				*repo = repoOfDir(wd)
+			}
+		}
 		ttl, err := parseFor(*forFlag)
 		if err != nil {
 			log.Fatal(err)
@@ -1396,7 +1870,7 @@ prfect want api.openai.com --why "run the eval suite" --for 1h`,
 		if err != nil {
 			log.Fatal(err)
 		}
-		body, _ := json.Marshal(map[string]any{"query": args[0], "why": *why, "block": os.Getenv("REX_BLOCK"), "for": int64(ttl / time.Second)})
+		body, _ := json.Marshal(map[string]any{"query": args[0], "why": *why, "block": os.Getenv("REX_BLOCK"), "for": int64(ttl / time.Second), "repo": *repo, "perms": *perms})
 		if !*asJSON {
 			notef("%s", dimStyle.Render("prfect: asking for "+args[0]+"; waiting for approval in the prfect tab…"))
 		}
@@ -1420,7 +1894,13 @@ prfect want api.openai.com --why "run the eval suite" --for 1h`,
 			fmt.Fprintln(stderr, errStyle.Render("✗")+" "+r.Error)
 			os.Exit(1)
 		}
-		okf("%s is approved until %s: requests to %s get it", boldStyle.Render(r.Name), r.Until, strings.Join(r.Hosts, ", "))
+		if r.Repo != "" && r.Perms != "" {
+			okf("%s is approved for %s until %s (%s): GitHub enforces that scope", boldStyle.Render(r.Name), boldStyle.Render(r.Repo), r.Until, r.Perms)
+		} else if r.Repo != "" {
+			okf("%s is approved for %s until %s: prfect holds REST and git requests to it; GraphQL isn't pinned", boldStyle.Render(r.Name), boldStyle.Render(r.Repo), r.Until)
+		} else {
+			okf("%s is approved until %s: requests to %s get it", boldStyle.Render(r.Name), r.Until, strings.Join(r.Hosts, ", "))
+		}
 		if r.Env != "" {
 			if os.Getenv(r.Env) != "" {
 				notef("  $%s already holds its placeholder here, so just run the tool.", r.Env)
@@ -1573,4 +2053,15 @@ func pluralS(n int) string {
 		return ""
 	}
 	return "s"
+}
+
+// claudeHookInstalled says whether ~/.claude/settings.json has prfect's
+// SessionStart hook (installClaudeHook).
+func claudeHookInstalled() bool {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false
+	}
+	b, err := os.ReadFile(filepath.Join(home, ".claude", "settings.json"))
+	return err == nil && strings.Contains(string(b), "rex hook claude --session-start")
 }

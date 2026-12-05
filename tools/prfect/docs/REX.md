@@ -53,6 +53,8 @@ prfect rex up        # opens the prfect pane; approve sharing your credential li
 
 That's all. Every pane in the session, including ones already open, picks up the broker at its next prompt. A Claude Code session started before or after picks it up at its next Bash command. When an agent first needs a credential, its pane shows blocked and your tab asks. Close the prfect pane, or the session, and everything it lent is gone, and the panes drop the variables.
 
+**The pane walks you through it.** Until everything is in place, the prfect pane shows a SETUP checklist. It covers your tab sharing the list, whether Touch ID can approve, the Claude hook, the shell hook, the agent skill, and a first request. Anything missing comes with the exact command to run, and for Touch ID it says which machine to run it on: it reads `rex client ls` to see which Mac you're attached from. The list hides itself once nothing's left for you to do or a request is waiting, and `g` brings it back.
+
 **Without the hooks,** run `eval "$(prfect rex env)"` in a pane and start the agent from that pane. `eval "$(prfect rex up)"` does both steps in the pane you start in.
 
 | Command | What it does |
@@ -74,6 +76,106 @@ That's all. Every pane in the session, including ones already open, picks up the
 5. **The question carries context Rex already has.** The broker asks Rex which program is in the pane, the pane's label, and the program's own status message. Claude Code reports what it's doing ("Opening a PR for the broker branch"), and that becomes the dialog's reason when the agent didn't give one with `--why`.
 6. **Your answer is the lease.** The tab sends the credential's HPKE secret over the pairing, as for `prfect run`, plus the length you picked. The broker decrypts the item, checks that its hosts still match the catalog, and serves it until the lease ends.
 7. **A refusal is written for the agent.** A denied or unanswered request gets `403` with a plain-text body: what was refused, *don't retry*, explain to the user why you need it, or `prfect want … --why`. A denial cools down for 90 seconds, so a looping agent can't nag.
+
+## GitHub: your own login, a repository at a time
+
+The simplest setup moves your `gh` login into the vault, so agents never hold it:
+
+```sh
+prfect add github --from-gh --logout-gh
+```
+
+- **It seals `gh auth token`'s token** into the vault, checked with GitHub first. With `--logout-gh` it then runs `gh auth logout --no-revoke`, which removes gh's own copy from this machine. Without that copy in your keychain, an agent here can't fetch it with `gh auth token`. Recent gh versions *revoke* the token on a plain logout, which would kill the vault's copy too. prfect passes `--no-revoke`, and refuses to log out with a gh that might revoke and has no such flag.
+- **Work is yours.** PRs, comments and pushes are you, with no bot and no app badge.
+- **Leases are per repository.** A request whose path names a repository must match an approved one: `/repos/owner/name/…` on the API, `owner/name.git` for git. A request for another repository is another question in your tab. Requests that name none, such as GraphQL, `/user` and search, ride the lease for the pane's folder's repository. The lease counts them, and the pane shows "not pinned: N requests".
+- **The pinning is prfect's, not GitHub's.** GraphQL can reach any repository your token can, and `gh pr create` uses GraphQL. So this keeps the broad token out of the agent's environment and holds REST and git to one repository. It doesn't stop a determined agent from using GraphQL to reach another repository during a live lease. Strict mode still refuses any token prfect didn't lend.
+- **Your own `gh` changes too.** Once gh is logged out, gh in your own terminal works where a broker runs (the shell hook) and nowhere else. Run `gh auth login` again if you'd rather keep a local copy, and accept that agents running as you can read it.
+
+`prfect add` takes other services too: `openai`, `anthropic`, `cloudflare`, `huggingface`, `npm`, or `custom --hosts … --env … --header …`. The secret comes from `--from-env VAR` or a hidden prompt. These are the same presets as the tab's "new credential" form.
+
+## GitHub: a token per repository, from an App
+
+For GitHub's own scoping instead of prfect's, use a GitHub App. A user token (`gh auth`'s `gho_…`, or a classic PAT) can do everything you can, and GitHub has no API to narrow one. A **GitHub App** can be narrowed: with its private key, `POST /app/installations/{id}/access_tokens` mints a `ghs_…` token for the repositories and permissions you name, and it expires within an hour. So prfect keeps an App instead of your token:
+
+```sh
+prfect github-app create     # one click on GitHub; the key is sealed into the vault from here
+                             # then install the App on the repositories agents may use
+prfect github-app import --app-id 123 --key app.pem   # or bring an App you already have
+```
+
+- **Making the App takes one click.** `create` serves a page on 127.0.0.1 that posts a manifest to GitHub: a private App with contents, pull requests, issues and workflows (write), and actions, checks and statuses (read). GitHub shows it and you confirm. It redirects back to the CLI with a code, and the code converts into the App and its private key. The CLI turns the key into PKCS #8 and seals it to your account key. It drops the client secret and webhook secret unread. This machine can't open what it sealed.
+- **In a session, the App is one more catalog entry,** and its placeholder (`ghs_prfect_placeholder_…`) takes `GH_TOKEN` over a plain GitHub token's. Leases are per repository. The broker reads the repository from the request: `/repos/owner/name/…` for the API, `owner/name.git` for git. Requests that don't say, such as GraphQL and `/user`, use the pane's folder's `origin` remote, then the most recent lease. A second repository is a second question with a second token.
+- **The key never leaves the tab.** The tab imports it as a **non-extractable** WebCrypto key, which the browser won't hand back even to the page that imported it, and keeps it only while unlocked. For each approval it signs an App JWT that lives 60 seconds. The broker trades the JWT for the repository's token at GitHub and drops it. The tab's CSP still allows `connect-src 'self'` only, so the tab doesn't talk to GitHub at all.
+- **The dialog shows the scope:** the repository and each permission, with writes highlighted. `prfect want github --repo owner/name --perm contents:read` narrows it further. By default a lease asks for contents, pull requests and issues (write).
+- **Renewals happen without asking.** GitHub's tokens last an hour and a lease may last longer, so the broker asks the tab for a new JWT five minutes before each token expires. It names the approval it got, and the tab signs without a dialog while that approval lasts: your pick, or a day for "this session", for as long as the tab stays open. A refused renewal ends the lease.
+- **Ending a lease revokes its token** (`DELETE /installation/token`), so it doesn't live out its hour.
+
+What it costs:
+
+- **Work shows up as the App,** as `prfect-agents-…[bot]`, not as you. For agents that's a clearer record.
+- **For its 60 seconds, the JWT can mint tokens for every installation of the App.** That's the price of keeping GitHub's API out of the tab's CSP. Minting in the tab instead would mean `connect-src https://api.github.com`, and then an injected script could write stolen data to GitHub with an attacker's own token. The scoping is GitHub's, but the device asks for it. A modified `prfect` could ask for more during those 60 seconds, within what the App can do. That's the same trust `prfect run` puts in a device holding a secret.
+- **A non-extractable key protects against the page reading it back,** not against a compromised browser. Unwrapping it from the vault means decrypting the PKCS #8 bytes in JavaScript once per unlock.
+
+## Approving from the pane, with Touch ID
+
+The prfect pane shows what's waiting and the keys that answer it:
+
+```
+ WAITING FOR YOU
+  ◆ GitHub App prfect-agents · vanpelt/sparky   claude-code in “shell” · 4s
+    [f] 15 min  [h] 1 hour  [s] this session  with Touch ID  ·  [d] deny  ·  or answer in your prfect tab
+```
+
+You can answer there or in the tab; whichever answer arrives first wins, and the other side's prompt closes.
+
+**A keypress alone can't approve.** An agent in the session can type into the pane (`rex send`), so a keypress there carries no weight on its own. Approving takes a signature from the pane's **approver key**:
+
+- **The key is made once per Mac.** It's a Secure Enclave key that needs Touch ID for every signature (`.userPresence`), kept in `rex-approver.json` in prfect's config folder. Only the Enclave can use it.
+- **Each request gets a one-time nonce.** It comes over the pairing's encrypted channel and is never shown or logged. The key signs `prfect rex approval v1`, followed by the pairing, the nonce, the item, the repository and how long. The Touch ID prompt names the request: "approve GitHub App prfect-agents · vanpelt/sparky for 1 hour (claude-code in “shell”)".
+- **The tab trusts the key only if you allow it.** The catalog dialog has a box: "Let me approve from the session's prfect pane with Touch ID". It's ticked the first time; after that it remembers your choice for that device (in this browser's storage). A device that turns up with a different key starts unticked. The tab checks every approval's signature against the key you allowed, so a forged or replayed one is ignored and logged.
+- **Denying needs no signature.** An agent that denies its own request gains nothing.
+
+Without a Secure Enclave, or with `--touchid=false`, the pane offers deny only, and approvals stay in the tab.
+
+What's left:
+- **The tab can't see that the key requires Touch ID.** It trusts the device that made the key, as it trusts a device's report of where its key is stored.
+- **An agent can't approve, even with the pane's own keys.** It can trigger a Touch ID prompt, but the prompt shows the real request, so touching it approves exactly what it says.
+
+## Where Touch ID happens: local, remote Mac, Linux
+
+One rule covers every setup: **the broker runs where the agents run, and the approver runs where your finger is.**
+
+| The Rex server (where agents run) | You're at | Touch ID comes from |
+|---|---|---|
+| your Mac, with a Touch ID sensor | that Mac | the broker's own approver: nothing to set up |
+| a Mac mini, or a Mac without a sensor | your laptop | `prfect rex approve --host <server>` on the laptop |
+| a Linux box | your Mac | `prfect rex approve --host <server>` on the Mac |
+| anywhere | a machine without Touch ID | nobody: approve in your prfect tab |
+
+- **The approver forwards like ssh-agent.** `prfect rex approve` holds a Secure Enclave key that needs Touch ID for every signature. It has Rex forward its socket into the server (`rex forward new -R ~/.prfect-approver.sock:…`) and stays running until Ctrl-C.
+- **The broker picks an approver in order:**
+  1. a forwarded approver, which wins when present;
+  2. the server's own, only if that Mac can do Touch ID now. A Mac mini has a Secure Enclave but no sensor, so it would ask for the login password on its own screen, where nobody is looking. prfect checks first.
+  3. none, and you approve in the tab.
+
+  It checks every few seconds, so starting or stopping `prfect rex approve` mid-session works. The pane's header always names the approving Mac ("Touch ID on CW-LD4GQL399M-L") or says "approve in your tab".
+- **Trust lives in the tab, and is per Mac.** Each approver key carries a certificate: its Mac's enrolled prfect device key signs it. The tab checks that against your account's devices, so the approving Mac has to have run `prfect login`. You allow "Touch ID on X" once, in the catalog dialog or in a dialog when X first turns up mid-session. After that, X approves for any session it's forwarded to, on a Mac mini or a Linux box. The trust is stored in that browser.
+- **The approver signs approvals and nothing else.** It parses each request and refuses anything that isn't a prfect approval. It writes the Touch ID prompt's repository and duration from the signed message itself. The broker's description is shown, labeled as the broker's.
+- **The cost is the same as ssh-agent forwarding.** Anything on the server running as you can reach the forwarded socket. It can't get a signature without your finger. It can't make one useful without the request's nonce, which only the broker and the tab hold. On Linux, though, a process running as the same user can read the broker's memory unless `kernel.yama.ptrace_scope` is 1 or more. If that matters, run agents as another user or in a container.
+
+## Program status (OSC 7501)
+
+prfect follows Rex's [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status), revision 0.4. Charm's `x/ansi` encoder validates every report and cuts it to the protocol's limits.
+
+- **Its own pane:** the root record, set through Bubble Tea's `View.ProgramStatus`. It's `blocked`/`auth` while something waits, with `progress` showing how much of the 3-minute wait has passed. Otherwise it's `idle`, with a message like "2 lent". It's cleared on exit.
+- **The asking pane:** a child record per request, `prfect/<request>`, beside that program's own root record, never in place of it. Rex lists both: claude-code `working`, prfect `blocked`. Approval clears the record. Denial or timeout leaves it as `error` until you've seen it; Rex decides when that is. A blocked record goes away by itself if the program exits or the shell prompts again.
+- **Reading, not just writing:** the broker reads the asking pane's root record through Rex's API (`com.superlogical.terminal.program_status`). That's how the dialog shows "claude-code" and what it said it was doing.
+
+## Only the tokens prfect lends (strict)
+
+A broker is strict by default. A request to a lent credential's hosts gets prfect's placeholder, or no credential at all; a request carrying some other token is refused. That covers gh's keychain login (`gh auth token`, `gh auth switch`), a git credential helper's PAT, and anything an agent finds lying around. The refusal is an agent-readable 403 that names `$GH_TOKEN` and says not to switch accounts. Otherwise a broad token in the keychain would be a way around everything here.
+
+The agent's own API (`ANTHROPIC_*`, `CLAUDE_*`) is exempt: `rex env` leaves that key alone, so the agent calls with it, as it should. `prfect rex serve --strict=false` turns strict mode off.
 
 ## Teaching agents
 
@@ -103,9 +205,20 @@ Rex reaches other hosts (`rex -S devbox`) over SSH or its own built-in Tailscale
 1. **Ride Rex's connection, like `rex forward ssh-agent` does** (next to build). The broker stays on the Mac with the Secure Enclave device key. `rex -S devbox forward share` exposes its proxy port on the devbox's 127.0.0.1, and `rex forward new` carries the control socket. `prfect rex up --on devbox` would set that up, `rex cp` the CA bundle over, and print the devbox panes' variables. An agent on the devbox gets placeholders, and the secret never leaves your laptop. There's no second tailnet node to approve, and no new trust: Rex already authenticates that link.
 2. **Its own tailnet node, the way Rex runs one** (`tsnet`, `prfect-<host>.<tailnet>.ts.net`). This is for a broker that outlives a session: a team's custodian (TAILSCALE.md, step 3). `WhoIs` names the calling node and user, grants become policy, and a gateway in base-URL mode serves `https://prfect-<host>.ts.net/<host>/…` with a certificate everyone already trusts, so remote tools need no CA. It would sit behind a build tag, so the default CLI doesn't carry the Tailscale dependency. Both TAILSCALE.md rules still apply: tailnet identity decides who is connecting, never what gets decrypted, and anything Tailscale can approve on its own is switched on per item, where you can see it.
 
+### Cloud credentials: Google Cloud and friends
+
+Google Cloud fits the GitHub App's pattern: a key that signs short requests, traded for tokens limited by scope and lifetime.
+
+- **A service account key as a vault item.** The tab imports the RSA key non-extractable, as with an App, and signs a 60-second JWT assertion for the scopes you approve. The broker trades it at `oauth2.googleapis.com/token` for an access token that lasts an hour.
+- **Hand the tokens out as a metadata server.** Google's client libraries and `gcloud` look for `GCE_METADATA_HOST`. The broker can serve `/computeMetadata/v1/instance/service-accounts/default/token` itself, so `gcloud`, Terraform and the SDKs ask prfect, and you approve, with no key file on disk. For `gcloud` alone, `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` also works.
+- **Narrower still: Credential Access Boundaries.** STS can downscope a token to some buckets, or some object prefixes: the "one repository" of Cloud Storage. The dialog would show it like the repository.
+- **Your own login, impersonating.** With the refresh token from `gcloud auth login` sealed in the vault, the broker can call `iamcredentials.generateAccessToken` to impersonate a narrow service account for a few minutes, and nothing broad sits on disk. This is the cloud version of "a GitHub App instead of your token".
+- **Workload identity federation when the agent runs in the cloud.** There prfect issues nothing: the platform's own identity is the credential. prfect's job shrinks to approvals and the audit trail. AWS (`AssumeRole` with session policies, and the container credential endpoint through `AWS_CONTAINER_CREDENTIALS_FULL_URI`) and Azure (managed identity endpoints) map onto the same shape.
+
 ### More ideas
 
+- **The pane is a TUI** (`tui.go`, Bubble Tea, which speaks the Program Status Protocol itself). It lists what's waiting and what's lent, with details for the selected one. `f`, `h` and `s` approve with Touch ID, `d` denies, `x` revokes, and `q` asks before ending the session's credentials. When stdin isn't a terminal it falls back to plain output (`PRFECT_PLAIN=1` forces that).
 - **Approve from your phone.** The dialog is the vault's, so Rex for iPhone opening a "blocked: auth" pane could deep-link to the request.
-- **Scoped leases.** Hold GitHub to `GET` only, or to one repository's paths, with the scope shown in the dialog and enforced by the gate.
+- **More scoped leases.** Repository-scoped GitHub is built (above). The same could hold other APIs to `GET` only, or to some paths, with the scope shown in the dialog and enforced by the gate.
 - **A sealed audit trail.** Every lease, with its pane, reason and request count, sealed to the account key in the vault (TAILSCALE.md, step 2).
 - **A Lua companion.** An `init.lua` action bound to a key that opens the broker pane, and a `rex.on("terminal.program_status_changed")` hook that focuses it when a pane blocks on `auth`.

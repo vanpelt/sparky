@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -30,9 +31,23 @@ type fakeTab struct {
 	mu     sync.Mutex
 	last   grantRequest
 	info   *rexInfo
+	renew  string
 }
 
 func (f *fakeTab) catalog(*rexInfo) ([]catalogEntry, error) { return nil, nil }
+
+func (f *fakeTab) allowApprover(*rexInfo) error { return nil }
+
+func (f *fakeTab) sign(k *known, req grantRequest, info *rexInfo, renew string) (string, time.Duration, string, error) {
+	f.asks.Add(1)
+	f.mu.Lock()
+	f.last, f.info, f.renew = req, info, renew
+	f.mu.Unlock()
+	if f.deny {
+		return "", 0, "", errDenied{"denied in the browser"}
+	}
+	return "jwt-ok", f.ttl, "lease-1", nil
+}
 
 func (f *fakeTab) grant(k *known, req grantRequest, info *rexInfo) (*credential, time.Duration, error) {
 	f.asks.Add(1)
@@ -57,10 +72,18 @@ type brokerRig struct {
 }
 
 func newBrokerRig(t *testing.T, entries func(port string) []catalogEntry) *brokerRig {
+	return newBrokerRigWith(t, nil, entries)
+}
+
+// newBrokerRigWith: every host resolves to upstream (nil: the echo server).
+func newBrokerRigWith(t *testing.T, upstream *httptest.Server, entries func(port string) []catalogEntry) *brokerRig {
 	old := rexCLI
 	rexCLI = func(...string) ([]byte, error) { return nil, errors.New("no Rex in tests") }
 	t.Cleanup(func() { rexCLI = old })
-	up := echoUpstream(t)
+	up := upstream
+	if up == nil {
+		up = echoUpstream(t)
+	}
 	_, port, _ := net.SplitHostPort(up.Listener.Addr().String())
 	tab := &fakeTab{secret: testSecret}
 	b, err := newBroker(rexInfo{Session: "test"}, tab, entries(port))
@@ -298,12 +321,23 @@ func TestBrokerControlSocketWant(t *testing.T) {
 
 func TestStatusSeq(t *testing.T) {
 	got := statusSeq("prfect", "blocked", "auth", "prfect", "Approve GitHub")
-	want := "\x1b]7501;state=blocked:id=prfect:app=prfect:kind=auth:title=cHJmZWN0:msg=QXBwcm92ZSBHaXRIdWI=\x1b\\"
+	want := "\x1b]7501;state=blocked:id=prfect:kind=auth:app=prfect:title=cHJmZWN0:msg=QXBwcm92ZSBHaXRIdWI=\x07"
 	if got != want {
 		t.Fatalf("%q\n%q", got, want)
 	}
-	if statusSeq("prfect", "clear", "", "x", "y") != "\x1b]7501;state=clear:id=prfect\x1b\\" {
+	if statusSeq("prfect", "clear", "", "x", "y") != "\x1b]7501;state=clear:id=prfect\x07" {
 		t.Fatal("clear carries only the id")
+	}
+	// Revision 0.4: no control characters (C0 or C1) in title or msg, a
+	// kind only when blocked, and a bad id or state drops the report.
+	if s := statusSeq("prfect", "blocked", "auth", "a\u0085b", "line\none"); strings.Contains(s, "\n") || !strings.Contains(s, "kind=auth") {
+		t.Fatalf("control characters reached the report: %q", s)
+	}
+	if strings.Contains(statusSeq("", "working", "auth", "", "x"), "kind=") {
+		t.Fatal("a kind on a state that isn't blocked")
+	}
+	if statusSeq("bad id!", "blocked", "", "", "") != "" || statusSeq("", "sleeping", "", "", "") != "" {
+		t.Fatal("an invalid id or state should drop the report")
 	}
 }
 
@@ -323,10 +357,107 @@ func TestRexLive(t *testing.T) {
 	if p.TTY == "" {
 		t.Fatal("no tty for the pane")
 	}
-	flagPane(p, "blocked", "auth", "prfect: test", "Approve GitHub in prfect: GET api.github.com/user")
+	flagPane(p, "7", "blocked", "auth", "prfect: test", "Approve GitHub in prfect: GET api.github.com/user")
 	out, _ := rexCLI("api", "call", "-s", w.BlockID, "com.superlogical.terminal.program_status", `{"block_id":"`+w.BlockID+`","args":{}}`)
-	flagPane(p, "clear", "", "", "")
-	if !strings.Contains(string(out), `"id":"prfect"`) || !strings.Contains(string(out), `"kind":"auth"`) {
+	flagPane(p, "7", "clear", "", "", "")
+	if !strings.Contains(string(out), `"id":"prfect/7"`) || !strings.Contains(string(out), `"kind":"auth"`) {
 		t.Fatalf("Rex didn't record the status: %s", out)
+	}
+	// clear removed it, and left the program's own record alone.
+	after, _ := rexCLI("api", "call", "-s", w.BlockID, "com.superlogical.terminal.program_status", `{"block_id":"`+w.BlockID+`","args":{}}`)
+	if strings.Contains(string(after), "prfect/7") {
+		t.Fatalf("clear didn't remove the record: %s", after)
+	}
+}
+
+func TestBrokerStrictRefusesTokensItDidntLend(t *testing.T) {
+	r := newBrokerRig(t, githubCatalog)
+	r.b.strict = true
+	c := r.client("rex-01a2")
+	// gh's keychain login, or any other token: refused, with words for the agent.
+	code, body := r.get(t, c, "api.example.test", "/user", map[string]string{"Authorization": "token gho_realBroadToken"})
+	if code != 403 || !strings.Contains(body, "didn't lend") || !strings.Contains(body, "$GH_TOKEN") || strings.Contains(body, "gho_realBroadToken") || r.tab.asks.Load() != 0 {
+		t.Fatalf("a foreign token got %d %q after %d asks", code, body, r.tab.asks.Load())
+	}
+	// In Basic auth too (git over HTTPS).
+	if code, _ := r.get(t, c, "api.example.test", "/repo.git/info/refs", map[string]string{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:gho_realBroadToken"))}); code != 403 {
+		t.Fatalf("a foreign Basic token got %d", code)
+	}
+	// The placeholder, in a header or in Basic auth: lent as usual.
+	if code, body := r.get(t, c, "api.example.test", "/user", map[string]string{"Authorization": "token " + r.ph(7)}); code != 200 || !strings.Contains(body, testSecret) {
+		t.Fatalf("the placeholder got %d %s", code, body)
+	}
+	if code, _ := r.get(t, c, "api.example.test", "/r.git/info/refs", map[string]string{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+r.ph(7)))}); code != 200 {
+		t.Fatalf("the placeholder in Basic auth got %d", code)
+	}
+	// No credential at all: still not ours to gate.
+	if code, _ := r.get(t, c, "api.example.test", "/zen", nil); code != 200 {
+		t.Fatalf("an unauthenticated request got %d", code)
+	}
+	// The agent's own model API key: its own business, strict or not.
+	if code, body := r.get(t, c, "llm.example.test", "/v1/messages", map[string]string{"X-Api-Key": "sk-ant-agents-own"}); code != 200 || !strings.Contains(body, "sk-ant-agents-own") {
+		t.Fatalf("the agent's own key got %d %s", code, body)
+	}
+}
+
+func TestApprovalMessageMatchesTheTab(t *testing.T) {
+	// web/app.js approvalMsg builds the same bytes to check the signature.
+	got := string(approvalMsg("PAIR", "NONCE", 7, "o/r", -1))
+	if got != "prfect rex approval v1\npair PAIR\nnonce NONCE\nitem 7\nrepo o/r\nttl -1" {
+		t.Fatalf("approval message %q", got)
+	}
+	js, _ := os.ReadFile("web/app.js")
+	if !strings.Contains(string(js), "`prfect rex approval v1\\npair ${pairID}\\nnonce ${nonce}\\nitem ${item}\\nrepo ${repo}\\nttl ${ttl}`") {
+		t.Fatal("web/app.js builds the approval message differently")
+	}
+}
+
+func TestStatusRecord(t *testing.T) {
+	for in, want := range map[string]string{"7": "prfect/7", "12:vanpelt/sparky": "prfect/12.vanpelt.sparky", "": "prfect"} {
+		if got := statusRecord(in); got != want {
+			t.Errorf("statusRecord(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := statusRecord("99:" + strings.Repeat("a", 60)); len(got) != len("prfect/")+32 || statusSeq(got, "blocked", "auth", "", "") == "" {
+		t.Fatalf("a long key makes an id the protocol refuses: %q", got)
+	}
+}
+
+// TestBrokerPinsGitHubTokenToRepo: your own GitHub token (gh's login) is
+// lent one repository at a time. A request whose path names another
+// repository asks again; GraphQL rides the lease, counted as not pinned.
+func TestBrokerPinsGitHubTokenToRepo(t *testing.T) {
+	r := newBrokerRig(t, func(port string) []catalogEntry {
+		return []catalogEntry{{ID: 7, Name: "GitHub", Hosts: []string{"api.github.com:" + port, "github.com:" + port}, Env: "GH_TOKEN", Prefix: "gho_"}}
+	})
+	c := r.client("rex-01a2")
+	auth := map[string]string{"Authorization": "token " + r.ph(7)}
+	if code, body := r.get(t, c, "api.github.com", "/repos/vanpelt/sparky/pulls", auth); code != 200 || !strings.Contains(body, testSecret) {
+		t.Fatalf("first request: %d %s", code, body)
+	}
+	if got := r.tab.last.Repo; got != "vanpelt/sparky" {
+		t.Fatalf("the tab was asked for %q, not the repository in the path", got)
+	}
+	// Same repository, REST or git: no new question.
+	r.get(t, c, "api.github.com", "/repos/vanpelt/sparky/issues", auth)
+	r.get(t, c, "github.com", "/vanpelt/sparky.git/info/refs", auth)
+	if n := r.tab.asks.Load(); n != 1 {
+		t.Fatalf("asked %d times for one repository", n)
+	}
+	// GraphQL names no repository: it rides the lease, and counts.
+	r.get(t, c, "api.github.com", "/graphql", auth)
+	if n := r.tab.asks.Load(); n != 1 {
+		t.Fatal("GraphQL asked again instead of riding the repository's lease")
+	}
+	r.b.mu.Lock()
+	l := r.b.leases["7:vanpelt/sparky"]
+	r.b.mu.Unlock()
+	if l == nil || l.unpinned != 1 {
+		t.Fatalf("the lease didn't count GraphQL as not pinned: %+v", l)
+	}
+	// Another repository is another approval.
+	r.get(t, c, "api.github.com", "/repos/someone/else", auth)
+	if n := r.tab.asks.Load(); n != 2 || r.tab.last.Repo != "someone/else" {
+		t.Fatalf("another repository didn't ask again (asks %d, last %q)", n, r.tab.last.Repo)
 	}
 }
