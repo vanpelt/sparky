@@ -54,7 +54,8 @@ const waitFor = async (expr, what, ms = 8000) => {
   for (let t = 0; t < ms; t += 100) { if (await js(expr).catch(() => false)) return; await sleep(100); }
   const toast = await js(`document.querySelector('#toast').textContent`);
   const tail = await js(`[...document.querySelectorAll('#trace li')].slice(0, 6).map(l=>l.textContent).join(' | ')`).catch(() => "?");
-  throw new Error(`timeout waiting for ${what}; toast=${toast}; recent trace: ${tail}`);
+  const dlg = await js(`(() => { const d = document.querySelector("#modal"); return JSON.stringify({ open: d.open, cls: d.className, title: d.querySelector(".m-title")?.textContent, doc: document.title }); })()`).catch(() => "?");
+  throw new Error(`timeout waiting for ${what}; toast=${toast}; dialog=${dlg}; recent trace: ${tail}`);
 };
 const trace = () => js(`[...document.querySelectorAll('#trace li')].reverse().map(l=>l.textContent).join('\\n')`);
 const shot = async (name, selector) => { // E2E_SHOTS=dir saves screenshots of the key screens

@@ -1179,7 +1179,7 @@ print the variables for this shell once it's ready:
 				Blocks []string `json:"block_ids"`
 			}
 			json.Unmarshal(out, &split)
-			notef("Opened the prfect pane. Approve sharing your credential list in your prfect tab…")
+			notef("Opened the prfect pane. Approve sharing your credential list in your prfect tab at %s (its title starts with ● while it waits; with several tabs open, the dialog is in one of them)…", strings.TrimRight(*server, "/"))
 			for i := 0; !brokerUp(sock); i++ {
 				if i > 600 {
 					log.Fatal("the broker didn't start: see the prfect pane")

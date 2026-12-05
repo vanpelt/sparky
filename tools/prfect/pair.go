@@ -466,7 +466,7 @@ func startPairingWith(srv, cmd string, ids []int64, o pairOpts) (*tabLink, error
 	case o.online && !created.TabOnline:
 		return fail(errNoTab)
 	case created.TabOnline:
-		notef("Waiting for your prfect tab to answer…")
+		notef("Waiting for your prfect tab to answer: one is open and unlocked at %s", srv)
 	case o.browser && launchBrowser(srv+"/") == nil:
 		notef("Opened prfect in your browser: sign in or unlock it to answer.")
 	default:
@@ -515,6 +515,7 @@ func startPairingWith(srv, cmd string, ids []int64, o pairOpts) (*tabLink, error
 	}
 	s.out, s.in = newPairCipher(keys.cliToTab, keys.th), newPairCipher(keys.tabToCli, keys.th)
 	notef("%s", dimStyle.Render("connected to your browser over an end-to-end encrypted channel"))
+	notef("Answer in the prfect tab at %s: its title starts with ● while it waits for you", srv)
 	if err := s.send(pairMsg{Type: "info", Cmd: cmd, IDs: ids, Purpose: o.purpose, Rex: o.rex}); err != nil {
 		return fail(err)
 	}

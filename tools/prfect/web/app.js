@@ -1805,6 +1805,10 @@ function modal({ tone = "", title, body, actions, cancel = false, onOpen, skip }
           try { done(await a.run()); } catch (err) { e.target.disabled = false; toast(err.name === "NotAllowedError" ? "Passkey prompt cancelled" : err.message, true); }
         },
       }, a.label))));
+    // Flag the tab while it waits for you: a CLI or agent may have opened this dialog in a background tab.
+    const tabTitle = document.title.replace(/^● /, "");
+    document.title = "● " + tabTitle;
+    dlg.addEventListener("close", () => { if (!dlg.open) document.title = tabTitle; }, { once: true });
     dlg.oncancel = (e) => { e.preventDefault(); done(cancel); };
     dlg.dismiss = () => done(cancel);
     dlg.showModal();
