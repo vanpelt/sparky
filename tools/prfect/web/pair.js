@@ -54,6 +54,20 @@ export function parseEnrollLink(hash) {
 }
 
 /**
+ * An approver key (approver.go) is vouched for by its machine's device key:
+ * a signature over "prfect/v3/approver\0<device id>\0" and the key. The
+ * device record must carry this vault's MAC.
+ */
+export async function verifyApproverCert(macKey, record, approverPub, cert) {
+  const device = { ...record, pub: b64u.decode(record.pub), mac: b64u.decode(record.mac) };
+  if (!(await verifyDevice(macKey, device))) return false;
+  const p384 = device.pub.length === 97;
+  const key = await subtle.importKey("raw", device.pub, { name: "ECDSA", namedCurve: p384 ? "P-384" : "P-256" }, false, ["verify"]);
+  const msg = concat(enc.encode(`prfect/v3/approver\0${device.id}\0`), approverPub);
+  try { return await subtle.verify({ name: "ECDSA", hash: p384 ? "SHA-384" : "SHA-256" }, key, cert, msg); } catch { return false; }
+}
+
+/**
  * The CLI's ephemeral keys and its encapsulation must be signed by the
  * (MAC-checked) device key: P-256 with SHA-256 from the Secure Enclave, or
  * P-384 with SHA-384 from a software key file (devices.go).

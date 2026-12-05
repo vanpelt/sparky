@@ -13,7 +13,7 @@ import (
 
 func tuiRig(t *testing.T, w, h int) (*brokerRig, *tuiModel, *pendingGrant) {
 	r := newBrokerRig(t, githubCatalog)
-	r.b.strict, r.b.session.Approver, r.b.session.Session = true, "x", "sparky"
+	r.b.strict, r.b.session.Approver, r.b.session.ApproverLabel, r.b.session.Session = true, "x", "CW-Laptop", "sparky"
 	r.get(t, r.client("rex-01a2"), "api.example.test", "/user", map[string]string{"Authorization": "token " + r.ph(7)})
 	p := &pendingGrant{k: r.b.known[1], done: make(chan struct{}), since: time.Now().Add(-7 * time.Second), from: map[string]bool{}, decide: make(chan paneChoice, 1),
 		req: grantRequest{Command: "POST llm.example.test/v1/messages", Why: "summarize the diff", Pane: &paneInfo{Label: "shell", App: "claude-code"}}}
@@ -35,7 +35,7 @@ func TestTUI(t *testing.T) {
 	if os.Getenv("TUI_PREVIEW") != "" {
 		fmt.Println(screen)
 	}
-	for _, want := range []string{"WAITING FOR YOU (1)", "LIVE (1)", "claude-code in “shell” wants Anthropic", "“summarize the diff”", "h 1h", "strict · Touch ID"} {
+	for _, want := range []string{"WAITING FOR YOU (1)", "LIVE (1)", "claude-code in “shell” wants Anthropic", "“summarize the diff”", "h 1h", "strict · Touch ID on CW-Laptop"} {
 		if !strings.Contains(screen, want) {
 			t.Fatalf("the pane doesn't show %q:\n%s", want, screen)
 		}
@@ -59,7 +59,7 @@ func TestTUI(t *testing.T) {
 	}
 	// h approves for an hour, through Touch ID (relayDecisions signs it).
 	key(m, "h")
-	if ch := <-p.decide; ch.ttl != time.Hour || !strings.Contains(ch.what, "Anthropic for 1h") {
+	if ch := <-p.decide; ch.ttl != time.Hour || !strings.Contains(ch.what, "Anthropic for claude-code") {
 		t.Fatalf("h sent %+v", ch)
 	}
 

@@ -456,7 +456,7 @@ console.log("3b. trusted device: prfect login, then prfect download through this
     ok((await modalText()).includes("Touch ID") && await js(`document.querySelector('#modal label.optin input').checked`), "the catalog offers approving from the pane with Touch ID, ticked the first time");
     await shot("rex-pane-optin", "#modal");
     await click("Share the list");
-    for (let i = 0; !pout.includes("lets this pane approve"); i++) { if (i > 100) throw new Error("no pane approvals: " + pout); await sleep(100); }
+    for (let i = 0; !pout.includes("approves from this pane"); i++) { if (i > 100) throw new Error("no pane approvals: " + pout); await sleep(100); }
     ok(true, "the broker hears that the tab trusts its key");
 
     const pwant = spawn(BIN, ["want", "github", "--repo", "vanpelt/sparky", "--why", "approve me from the pane"], { env: genv });
@@ -482,6 +482,40 @@ console.log("3b. trusted device: prfect login, then prfect download through this
     ok(await js(`[...document.querySelectorAll('#trace li')].some(l => l.textContent.includes("Denied in the prfect pane"))`), "the tab records the pane's denial");
     pbroker.kill("SIGTERM");
     await new Promise((r) => pbroker.on("exit", r));
+
+    console.log("3b7. Touch ID where you are: an approver forwarded from another Mac (prfect rex approve) takes over");
+    const asock = join(tmp, "approver.sock");
+    const aenv = { ...genv, PRFECT_TEST_APPROVER: "1", PRFECT_APPROVER_SOCK: asock };
+    const rbroker = spawn(BIN, ["rex", "serve", "--server", ORIGIN, "--browser=false", "--session", "e2e-remote", "--socket", sock], { env: aenv });
+    let rout = ""; rbroker.stdout.on("data", (d) => (rout += d)); rbroker.stderr.on("data", (d) => (rout += d));
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('Lend credentials to Rex session')`, "catalog request (remote)");
+    ok((await modalText()).includes("vouched for by that device"), "the catalog offers this machine's own approver, vouched for by its device key");
+    await click("Share the list");
+    for (let i = 0; !(await import("node:fs")).existsSync(sock); i++) { if (i > 100) throw new Error("broker didn't start: " + rout); await sleep(100); }
+    // Now "the laptop" forwards its approver in: a different key, on the socket the broker watches.
+    const approver = spawn(BIN, ["rex", "approve", "--server", ORIGIN, "--socket", asock], { env: aenv });
+    let apout = ""; approver.stdout.on("data", (d) => (apout += d)); approver.stderr.on("data", (d) => (apout += d));
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('approve for Rex session “e2e-remote”')`, "the tab to ask about the new approver", 15000);
+    ok((await modalText()).includes("prfect rex approve"), "a new approver turning up mid-session is asked about once, in the tab");
+    await shot("rex-approver", "#modal");
+    await click("Allow");
+    for (let i = 0; !rout.includes("approves from this pane") || (rout.match(/approves from this pane/g) || []).length < 2; i++) { if (i > 80) throw new Error("the broker didn't switch: " + rout.slice(-600)); await sleep(100); }
+    ok(true, "once allowed, the broker switches to it");
+    const rwant = spawn(BIN, ["want", "github", "--repo", "vanpelt/sparky", "--why", "approve me from the laptop"], { env: genv });
+    let rw = ""; rwant.stdout.on("data", (d) => (rw += d)); rwant.stderr.on("data", (d) => (rw += d));
+    const rexit = new Promise((r) => rwant.on("exit", r));
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants GitHub for vanpelt/sparky')`, "App dialog (remote)");
+    for (let i = 0; !rout.includes("[h] 1 hour"); i++) { if (i > 50) throw new Error("no keys: " + rout.slice(-400)); await sleep(100); }
+    rbroker.stdin.write("h");
+    ok((await rexit) === 0 && rw.includes("approved for vanpelt/sparky"), "pressing h in the pane gets it approved");
+    ok(apout.includes("Touch ID for:") && apout.includes("signed"), "and the forwarded approver signed it, not the broker's machine");
+    // The approver signs approvals only: anything else is refused.
+    const net = await import("node:net");
+    const odd = await new Promise((res) => { const c = net.createConnection(asock, () => c.write(JSON.stringify({ op: "sign", msg: Buffer.from("prfect/v3/pair-cli\0something").toString("base64url") }) + "\n")); let d = ""; c.on("data", (x) => (d += x)); c.on("end", () => res(d)); c.on("error", () => res(d)); });
+    ok(odd.includes("approvals only"), "the approver won't sign anything but an approval");
+    approver.kill("SIGTERM");
+    rbroker.kill("SIGTERM");
+    await new Promise((r) => rbroker.on("exit", r));
     fake.close();
   }
 

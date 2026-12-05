@@ -153,7 +153,8 @@ type grantRequest struct {
 	Repo      string            // github-app: the one repository (owner/name)
 	Perms     map[string]string // github-app: the permissions (nil: leasePerms)
 
-	decide <-chan paneChoice // the pane's keypresses for this request (approve.go)
+	decide   <-chan paneChoice // the pane's keypresses for this request (approve.go)
+	approver approverKey       // who signs the pane's approvals for it, if anyone
 }
 
 // asker is your prfect tab, as the broker sees it. Tests swap in a fake.
@@ -166,6 +167,9 @@ type asker interface {
 	// renew names a lease the tab approved already, so it signs without
 	// asking; it returns the lease's id (to renew with) and its length.
 	sign(k *known, req grantRequest, info *rexInfo, renew string) (jwt string, ttl time.Duration, lease string, err error)
+	// allowApprover asks whether info's approver (approver.go) may approve
+	// this session's requests: one turned up after the catalog.
+	allowApprover(info *rexInfo) error
 }
 
 type lease struct {
@@ -235,6 +239,14 @@ type broker struct {
 	// request carrying some other token (gh's keychain login, say) is
 	// refused, so a session's access to them goes through you.
 	strict bool
+
+	// The approver (approver.go): who signs the pane's approvals now, and
+	// which approver keys the tab has allowed or refused.
+	approver      approverKey
+	localApprover approverKey
+	localID       approverIdentity
+	allowed       map[string]bool
+	refused       map[string]bool
 }
 
 func newBroker(session rexInfo, ask asker, entries []catalogEntry) (*broker, error) {
@@ -262,6 +274,7 @@ func newBroker(session rexInfo, ask asker, entries []catalogEntry) (*broker, err
 		session: session, ask: ask, known: ks, proxy: p,
 		leases: map[string]*lease{}, pending: map[string]*pendingGrant{}, denied: map[string]time.Time{},
 		changed: make(chan struct{}, 1), now: time.Now,
+		allowed: map[string]bool{}, refused: map[string]bool{},
 	}, nil
 }
 
@@ -374,7 +387,7 @@ func (b *broker) acquire(ctx context.Context, k *known, req grantRequest) (*cred
 	p := b.pending[key]
 	if p == nil {
 		p = &pendingGrant{k: k, done: make(chan struct{}), req: req, since: b.now(), from: map[string]bool{}, decide: make(chan paneChoice, 1)}
-		p.req.decide = p.decide
+		p.req.decide, p.req.approver = p.decide, b.approver
 		b.pending[key] = p
 		go b.resolve(k, key, p)
 	}
@@ -426,10 +439,12 @@ func (k *known) label(repo string) string {
 func (b *broker) resolve(k *known, key string, p *pendingGrant) {
 	who := describeRequester(p.req)
 	name := k.label(p.req.Repo)
-	flagPane(p.req.Pane, "blocked", "auth", "prfect: "+name, fmt.Sprintf("Approve %s in prfect: %s", name, p.req.Command))
+	flagPane(p.req.Pane, key, "blocked", "auth", "prfect: "+name, fmt.Sprintf("Approve %s in prfect: %s", name, p.req.Command))
 	b.logf(false, "asking for %s ← %s", name, who)
 
+	b.mu.Lock()
 	info := b.session
+	b.mu.Unlock()
 	if p.req.Pane != nil {
 		info.Pane, info.App, info.Doing = p.req.Pane.Label, p.req.Pane.App, p.req.Pane.Doing
 	}
@@ -463,10 +478,14 @@ func (b *broker) resolve(k *known, key string, p *pendingGrant) {
 	b.mu.Unlock()
 
 	if err != nil {
-		flagPane(p.req.Pane, "error", "", "prfect: "+name, name+" was not approved")
+		// error lasts until you've seen it (Rex decides when): the agent
+		// was refused, and may say why in its own words.
+		flagPane(p.req.Pane, key, "error", "", "prfect: "+name, name+" was not approved")
 		b.logf(false, "%s not approved (%v) ← %s", name, err, who)
 	} else {
-		flagPane(p.req.Pane, "done", "", "prfect: "+name, name+" approved "+untilText(ttl))
+		// Approved: nothing left to show; the program carries on and
+		// reports its own status.
+		flagPane(p.req.Pane, key, "clear", "", "", "")
 		extra := ""
 		if k.isApp() {
 			extra = " (" + permsText(l.perms) + ")"
@@ -476,7 +495,6 @@ func (b *broker) resolve(k *known, key string, p *pendingGrant) {
 			go b.renewLoop(l)
 		}
 	}
-	go func() { time.Sleep(10 * time.Second); flagPane(p.req.Pane, "clear", "", "", "") }()
 }
 
 func sameHosts(a, b []string) bool {
@@ -1000,9 +1018,8 @@ func (b *broker) close() {
 
 // tabAsker is the real thing: a pairing with your tab per question.
 type tabAsker struct {
-	srv      string
-	browser  bool        // open prfect in the browser when no tab is listening
-	approver approverKey // the pane's Touch ID key, if this Mac has one (approve.go)
+	srv     string
+	browser bool // open prfect in the browser when no tab is listening
 }
 
 func (t tabAsker) catalog(info *rexInfo) ([]catalogEntry, error) {
@@ -1050,7 +1067,7 @@ func (t tabAsker) grant(k *known, req grantRequest, info *rexInfo) (*credential,
 	nonce, stop := newNonce(), make(chan struct{})
 	defer close(stop) // before link.close: deferred calls run last-first
 	if req.decide != nil {
-		go relayDecisions(link, t.approver, req.decide, stop, k.ID, "", nonce)
+		go relayDecisions(link, req.approver, req.decide, stop, k.ID, "", nonce)
 	}
 	meta, content, reply, err := link.openReply(k.ID, req.TTL, nonce)
 	if err != nil {
@@ -1070,6 +1087,34 @@ func (t tabAsker) grant(k *known, req grantRequest, info *rexInfo) (*credential,
 	return c, ttl, nil
 }
 
+func (t tabAsker) allowApprover(info *rexInfo) error {
+	link, err := startPairingWith(t.srv, "prfect rex approve", nil, pairOpts{browser: t.browser, wait: askTimeout, rex: info,
+		purpose: "Let Touch ID on " + info.ApproverLabel + " approve this Rex session's requests from its prfect pane."})
+	if err != nil {
+		return err
+	}
+	defer link.close()
+	if err := link.send(pairMsg{Type: "approver"}); err != nil {
+		return err
+	}
+	w, err := link.c.next(time.Now().Add(askTimeout))
+	if err != nil {
+		return err
+	}
+	var reply pairMsg
+	if err := link.in.open(w, &reply); err != nil {
+		return err
+	}
+	switch reply.Type {
+	case "approver":
+		return nil
+	case "deny":
+		return errDenied{reply.Reason}
+	default:
+		return fmt.Errorf("your prfect tab doesn't know this request (%q): reload it", reply.Type)
+	}
+}
+
 func (t tabAsker) sign(k *known, req grantRequest, info *rexInfo, renew string) (string, time.Duration, string, error) {
 	purpose := req.Why
 	if purpose == "" && req.Pane != nil && req.Pane.Doing != "" {
@@ -1083,7 +1128,7 @@ func (t tabAsker) sign(k *known, req grantRequest, info *rexInfo, renew string) 
 	nonce, stop := newNonce(), make(chan struct{})
 	defer close(stop)
 	if req.decide != nil && renew == "" {
-		go relayDecisions(link, t.approver, req.decide, stop, k.ID, req.Repo, nonce)
+		go relayDecisions(link, req.approver, req.decide, stop, k.ID, req.Repo, nonce)
 	}
 	if err := link.send(pairMsg{Type: "sign", ID: k.ID, TTL: int64(req.TTL / time.Second), Repos: []string{req.Repo}, Perms: req.Perms, Lease: renew, Nonce: nonce}); err != nil {
 		return "", 0, "", err
@@ -1231,7 +1276,7 @@ an hour, or the rest of the session. Agents can ask ahead, with a reason:
 Closing the pane, or the session, ends every credential it lent.`,
 		GroupID: "vault",
 	}
-	c.AddCommand(rexUpCommand(), rexServeCommand(), rexEnvCommand(), wantCommand("want"), rexStatusCommand(), rexRevokeCommand(), rexSkillCommand(), rexHookCommand(), rexSockCommand())
+	c.AddCommand(rexUpCommand(), rexServeCommand(), rexEnvCommand(), wantCommand("want"), rexStatusCommand(), rexRevokeCommand(), rexSkillCommand(), rexHookCommand(), rexSockCommand(), rexApproveCommand())
 	return c
 }
 
@@ -1394,13 +1439,25 @@ func rexServeCommand() *cobra.Command {
 		fmt.Print(statusSeq("", "blocked", "auth", "prfect", "Share your credential list in your prfect tab"))
 		ask := tabAsker{srv: strings.TrimRight(*server, "/"), browser: *browser}
 		interactive := isTerminal(os.Stdin) || os.Getenv("PRFECT_TEST_APPROVER") != ""
+		// Who approves with Touch ID (approver.go): one forwarded from the Mac
+		// you're at, else this machine's own if it has a sensor, else none.
+		var first, local approverKey
+		var localID approverIdentity
 		if *touchID && interactive {
-			if k, err := loadApprover(); err == nil {
-				ask.approver, info.Approver = k, b64u(k.Public())
+			if k, id, err := localApprover(ask.srv); err == nil {
+				local, localID = k, id
+			}
+			if r := forwardedApprover(); r != nil {
+				first = r
+				info.setApprover(r.id)
+			} else if local != nil {
+				first = local
+				info.setApprover(localID)
 			} else {
-				fmt.Fprintln(stderr, dimStyle.Render("no Touch ID approvals in this pane ("+err.Error()+"); answer in your prfect tab"))
+				fmt.Fprintln(stderr, dimStyle.Render("no Touch ID here and none forwarded (prfect rex approve on your Mac): answer in your prfect tab"))
 			}
 		}
+		offered := info.Approver
 		entries, err := ask.catalog(&info)
 		if err != nil {
 			serveFailed(err)
@@ -1414,11 +1471,22 @@ func rexServeCommand() *cobra.Command {
 		}
 		defer b.close()
 		b.strict = *strict
+		b.localApprover, b.localID = local, localID
 		b.logf(true, "your tab shared %d credential%s; none are live yet", len(b.known), pluralS(len(b.known)))
 		if info.Approver != "" {
-			b.logf(true, "your tab lets this pane approve with Touch ID")
-		} else if ask.approver != nil {
-			b.logf(false, "your tab didn't allow approving from this pane: answer in the tab")
+			b.approver = first
+			b.allowed[info.Approver] = true
+			b.logf(true, "Touch ID on %s approves from this pane", info.ApproverLabel)
+		} else if offered != "" {
+			b.refused[offered] = true
+			b.logf(false, "your tab didn't allow Touch ID approvals: answer in the tab")
+		}
+		if *touchID && interactive {
+			if info.Approver == "" {
+				host := cmp.Or(info.Host, "<this Rex host>")
+				b.logf(false, "no Touch ID here; on the Mac you're at: prfect rex approve --host %s", host)
+			}
+			go b.watchApprover()
 		}
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)

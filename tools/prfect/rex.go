@@ -19,10 +19,10 @@ package main
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/charmbracelet/x/ansi"
 	"os"
 	"os/exec"
 	"strconv"
@@ -42,7 +42,14 @@ type rexInfo struct {
 	Host      string `json:"host,omitempty"`      // the Rex server's tailnet name, if it has one
 	// Approver is the pane's Touch ID key (approve.go), base64url: the tab
 	// accepts approvals signed by it if you allowed that for this device.
-	Approver string `json:"approver,omitempty"`
+	Approver       string `json:"approver,omitempty"`
+	ApproverDevice string `json:"approverDevice,omitempty"` // the enrolled device it's on (approver.go)
+	ApproverLabel  string `json:"approverLabel,omitempty"`  // that machine's name
+	ApproverCert   string `json:"approverCert,omitempty"`   // its device key's signature over the approver key
+}
+
+func (r *rexInfo) setApprover(id approverIdentity) {
+	r.Approver, r.ApproverDevice, r.ApproverLabel, r.ApproverCert = id.Pub, id.Device, id.Label, id.Cert
 }
 
 // rexCLI runs `rex` with a short timeout. Tests replace it.
@@ -213,56 +220,48 @@ func ttyOf(pid int) string {
 
 // ---- program status (OSC 7501) ----
 
-// statusSeq builds a program status report. state: idle, working, done,
-// blocked, error or clear. id names the record ("" for the root).
+// statusSeq builds a Program Status Protocol report (OSC 7501, revision
+// 0.4: https://www.superlogical.com/rex/docs/build/program-status). state:
+// idle, working, done, blocked, error or clear; kind (blocked only):
+// permission, question or auth. id names the record: "" for the root, or
+// a child such as "prfect", which sits beside the root record of the
+// program that owns the terminal without replacing it. Charm's encoder
+// keeps it to the spec: it validates ids, kinds and states, strips control
+// characters, and cuts title and msg to the protocol's limits.
 func statusSeq(id, state, kind, title, msg string) string {
-	pairs := []string{"state=" + state}
-	if id != "" {
-		pairs = append(pairs, "id="+id)
-	}
-	if state != "clear" {
-		pairs = append(pairs, "app=prfect")
-		if kind != "" {
-			pairs = append(pairs, "kind="+kind)
-		}
-		if title != "" {
-			pairs = append(pairs, "title="+b64osc(title, 192))
-		}
-		if msg != "" {
-			pairs = append(pairs, "msg="+b64osc(msg, 2048))
-		}
-	}
-	return "\x1b]7501;" + strings.Join(pairs, ":") + "\x1b\\"
+	return ansi.SetProgramStatus(ansi.ProgramStatus{
+		State: ansi.ProgramState(state), ID: id, App: "prfect",
+		Kind: ansi.ProgramStatusKind(kind), Title: title, Message: msg,
+	})
 }
 
-// b64osc encodes one line of text for a status field, cut to max bytes.
-func b64osc(s string, max int) string {
-	s = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return ' '
+// statusRecord is a request's record id: prfect/<key>, in the protocol's
+// id alphabet ([A-Za-z0-9_.+-], 32 to a segment).
+func statusRecord(key string) string {
+	seg := strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '.' || r == '+' || r == '-' {
+			return r
 		}
-		return r
-	}, s)
-	for len(s) > max {
-		_, n := lastRune(s)
-		s = s[:len(s)-n]
+		return '.'
+	}, key)
+	if len(seg) > 32 {
+		seg = seg[len(seg)-32:]
 	}
-	return base64.StdEncoding.EncodeToString([]byte(s))
-}
-
-func lastRune(s string) (rune, int) {
-	for i := len(s) - 1; i >= 0; i-- {
-		if s[i]&0xc0 != 0x80 {
-			return rune(s[i]), len(s) - i
-		}
+	if seg == "" {
+		return "prfect"
 	}
-	return 0, 1
+	return "prfect/" + seg
 }
 
 // flagPane writes a "prfect" status record into another pane, beside the
 // status of the program running there. Writing to a terminal device prints
 // to its screen, which is where Rex reads status from.
-func flagPane(p *paneInfo, state, kind, title, msg string) {
+//
+// Each request gets its own record, prfect/<request>, a child of the pane's
+// root, so a pane waiting on two credentials shows both, and the program's
+// own status (claude-code: "working") stays its own. Rex drops a blocked
+// record on its own if the program exits or the shell prompts again.
+func flagPane(p *paneInfo, record, state, kind, title, msg string) {
 	if p == nil || p.TTY == "" {
 		return
 	}
@@ -271,5 +270,6 @@ func flagPane(p *paneInfo, state, kind, title, msg string) {
 		return
 	}
 	defer f.Close()
-	f.WriteString(statusSeq("prfect", state, kind, title, msg))
+	// One write, so the report can't interleave with the program's output.
+	f.WriteString(statusSeq(statusRecord(record), state, kind, title, msg))
 }

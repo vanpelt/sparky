@@ -2074,6 +2074,7 @@ async function accept(x) {
       else if (m.type === "pin") run(() => pairPin(pair));
       else if (m.type === "catalog") run(() => pairCatalog(pair));
       else if (m.type === "sign") run(() => pairSign(pair, m));
+      else if (m.type === "approver") run(() => pairApprover(pair));
     }
     await busy;
   } finally { await endPairing(pair); }
@@ -2243,7 +2244,8 @@ async function pairCatalog(pair) {
   const rex = pair.info?.rex || {};
   // The pane can approve with Touch ID if you allow its key (approve.go): on by default the first time, then as you left it.
   const known = approvers()[approverSlot(pair)];
-  const touch = rex.approver && h("input", { type: "checkbox", checked: known ? known === rex.approver : true });
+  const vouched = await approverVouched(pair);
+  const touch = vouched && h("input", { type: "checkbox", checked: known ? known === rex.approver : true });
   const ok = await modal({
     title: `Lend credentials to Rex session “${rex.session || "?"}”?`,
     body: [
@@ -2254,8 +2256,8 @@ async function pairCatalog(pair) {
         ["Device", [pair.device.info.host, pair.device.info.os].filter(Boolean).join(" · ")],
         ["Network", h("span", {}, h("code", {}, pair.ip), " ", netChip(pair.sameIP))],
       ]),
-      touch && h("label", { class: "optin" }, touch, h("span", {}, "Let me approve from the session's prfect pane with ", h("strong", {}, "Touch ID"),
-        h("span", { class: "muted" }, ` (a Secure Enclave key on ${pair.device.label}, ${rex.approver.slice(0, 8)}…; a keypress alone never approves, so agents can't)`))),
+      touch && h("label", { class: "optin" }, touch, h("span", {}, "Let me approve from the session's prfect pane with ", h("strong", {}, `Touch ID on ${approverName(pair, vouched)}`),
+        h("span", { class: "muted" }, ` (a Secure Enclave key, ${rex.approver.slice(0, 8)}…, vouched for by that device; a keypress alone never approves, so agents can't)`))),
       h("p", { class: "muted" }, "Only names, hosts and variable names. Each secret still needs its own approval, for as long as you choose, and closing the session's prfect pane ends them all."),
     ],
     actions: [{ label: "Don't share", value: false }, { label: "Share the list", value: true, kind: "", focus: true }],
@@ -2266,7 +2268,7 @@ async function pairCatalog(pair) {
   if (touch) trustApprover(pair, touch.checked ? rex.approver : null);
   const paneOK = !!touch?.checked;
   await pair.send({ type: "catalog", catalog: list, ...(paneOK ? { rex: { approver: rex.approver } } : {}) });
-  if (paneOK) trace(`Let the prfect pane on “${pair.device.label}” approve with Touch ID (key ${rex.approver.slice(0, 8)}…)`, "key");
+  if (paneOK) trace(`Let Touch ID on ${approverName(pair, vouched)} approve this session's requests (key ${rex.approver.slice(0, 8)}…)`, "key");
   trace(`Shared the names and hosts of ${list.length} credential${list.length === 1 ? "" : "s"} (no secrets) with Rex session “${rex.session}” on “${pair.device.label}”`, "key");
 }
 
@@ -2386,18 +2388,60 @@ function askForApp(pair, req, app, repo, perms, ttl, nonce) {
 // nonce, and this tab checks the signature against the key you allowed for
 // that device when you shared the catalog. A deny needs no signature.
 
-const APPROVERS = "prfect.approvers"; // {"user:device id": approver key (base64url)}
-const approverSlot = (pair) => `${state.me?.user}:${pair.device.id}`;
+// Trust is per approver machine (approver.go): you allow "Touch ID on X"
+// once, and it approves for any Rex session that X's approver is forwarded
+// to, on this Mac or a Linux box. Its key is vouched for by X's enrolled
+// device key, checked here against this vault's device records.
+const APPROVERS = "prfect.approvers"; // {"user:approver's device id": approver key (base64url)}
+const approverDevice = (pair) => pair.info?.rex?.approverDevice || pair.device.id;
+const approverSlot = (pair) => `${state.me?.user}:${approverDevice(pair)}`;
 function approvers() { try { return JSON.parse(localStorage.getItem(APPROVERS) || "{}"); } catch { return {}; } }
 function trustApprover(pair, key) {
   const a = approvers();
   if (key) a[approverSlot(pair)] = key; else delete a[approverSlot(pair)];
   localStorage.setItem(APPROVERS, JSON.stringify(a));
 }
-/** The pane's Touch ID key, if you allowed it for this device and the pairing names it. */
+/** The approver key, if you allowed it for its machine and the pairing names it. */
 function trustedApprover(pair) {
   const key = pair.info?.rex?.approver;
   return key && approvers()[approverSlot(pair)] === key ? key : null;
+}
+/** Whether the pairing's approver key is vouched for by one of this vault's devices: that device's record, or null. */
+async function approverVouched(pair) {
+  const rex = pair.info?.rex;
+  if (!rex?.approver || !rex.approverCert || !state.macKey) return null;
+  const record = (state.me?.devices || []).find((d) => d.id === approverDevice(pair));
+  if (!record) return null;
+  return (await P.verifyApproverCert(state.macKey, record, b64u.decode(rex.approver), b64u.decode(rex.approverCert))) ? record : null;
+}
+const approverName = (pair, record) => pair.info?.rex?.approverLabel || record?.label || "that Mac";
+
+/** A broker found a new approver (prfect rex approve on another Mac): may it approve? */
+async function pairApprover(pair) {
+  const rex = pair.info?.rex || {};
+  const deny = (reason) => { trace(`Didn't let Touch ID approve for “${pair.device.label}”: ${reason}`, "bad"); return pair.send({ type: "deny", reason }); };
+  const record = await approverVouched(pair);
+  if (!record) return deny("its key isn't vouched for by one of your trusted devices (run prfect login on that Mac)");
+  const name = approverName(pair, record);
+  const ok = await modal({
+    tone: "warn",
+    title: `Let Touch ID on ${name} approve for Rex session “${rex.session || "?"}”?`,
+    body: [
+      h("p", {}, `prfect on ${pair.device.label} runs the session's broker. `, h("code", {}, "prfect rex approve"), ` on ${name} offers to approve its requests with Touch ID there, so you can answer from the session's prfect pane.`),
+      facts([
+        ["Touch ID on", h("strong", {}, name), `device ${record.id.slice(0, 8)}…, key ${rex.approver.slice(0, 8)}…`],
+        ["Broker on", pair.device.label, [pair.device.info.host, pair.device.info.os].filter(Boolean).join(" · ")],
+        ["Session", h("strong", {}, rex.session || "?")],
+      ]),
+      h("p", { class: "muted" }, `Each approval is signed by a Secure Enclave key on ${name} that needs your finger, over that one request. This tab checks it. A keypress alone never approves.`),
+    ],
+    actions: [{ label: "Not now", value: false }, { label: `Allow ${name}`, value: true, kind: "", focus: true }],
+    skip: () => pair.closed,
+  });
+  if (!ok) return deny("you said no");
+  trustApprover(pair, rex.approver);
+  trace(`Let Touch ID on ${name} approve Rex requests (key ${rex.approver.slice(0, 8)}…, vouched for by its device key)`, "key");
+  return pair.send({ type: "approver" });
 }
 const approvalMsg = (pairID, nonce, item, repo, ttl) => `prfect rex approval v1\npair ${pairID}\nnonce ${nonce}\nitem ${item}\nrepo ${repo}\nttl ${ttl}`;
 
@@ -2428,7 +2472,7 @@ function withPane(pair, req, item, repo, nonce, dialog) {
       if (![900, 3600, -1].includes(d.ttl) || !(await approvalValid(key, approvalMsg(pair.id, nonce, item, repo, d.ttl), d.sig || ""))) {
         return trace(`Ignored an approval from “${pair.device.label}”'s pane: its Touch ID signature didn't check out`, "bad");
       }
-      trace(`Approved in the prfect pane on “${pair.device.label}”, with Touch ID: its Secure Enclave key signed this one request`, "key");
+      trace(`Approved in the prfect pane for “${pair.device.label}”, with Touch ID on ${approverName(pair)}: its Secure Enclave key signed this one request`, "key");
       resolve(d.ttl);
     };
   });

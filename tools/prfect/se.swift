@@ -9,6 +9,7 @@
 //   prfect-se create [--touchid]   -> {"pub": b64, "key": b64}   (pub: x9.63, 65 bytes)
 //   prfect-se sign  < {"key": b64, "msg": b64[, "reason": text]}  -> {"sig": b64} (raw r||s, ECDSA P-256 / SHA-256)
 //   prfect-se check                 -> exit 0 if this Mac has a Secure Enclave
+//   prfect-se biometry              -> exit 0 if Touch ID is available now
 import CryptoKit
 import Foundation
 import LocalAuthentication
@@ -29,6 +30,13 @@ guard SecureEnclave.isAvailable else { fail("no Secure Enclave on this machine")
 switch args.first {
 case "check":
   exit(0)
+
+case "biometry":
+  // Exit 0 if Touch ID is there to use: a Mac mini without a Touch ID
+  // keyboard has a Secure Enclave but would ask for the login password,
+  // on its own screen (approve.go).
+  var err: NSError?
+  exit(LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &err) ? 0 : 1)
 
 case "create":
   // .privateKeyUsage: the key can sign, but never be exported. --touchid adds
@@ -60,5 +68,5 @@ case "sign":
   } catch { fail("sign: \(error)") }
 
 default:
-  fail("usage: prfect-se create [--touchid] | sign | check")
+  fail("usage: prfect-se create [--touchid] | sign | check | biometry")
 }

@@ -118,7 +118,13 @@ func relayDecisions(link *tabLink, approver approverKey, decide <-chan paneChoic
 					err = errors.New("no Touch ID key on this Mac: answer in your prfect tab")
 				} else {
 					var sig []byte
-					sig, err = approver.SignFor(approvalMsg(link.c.id, nonce, item, repo, ch.ttl), "approve "+ch.what)
+					msg := approvalMsg(link.c.id, nonce, item, repo, ch.ttl)
+					what := ch.what
+					if _, remote := approver.(*remoteApprover); !remote {
+						a, _ := parseApproval(msg)
+						what, _ = approvalReason(a, ch.what) // a forwarded approver words its own prompt
+					}
+					sig, err = approver.SignFor(msg, what)
 					m.TTL, m.Sig = int64(ch.ttl/time.Second), b64u(sig)
 					if ch.ttl < 0 {
 						m.TTL = -1
@@ -175,7 +181,7 @@ func (b *broker) answer(p *pendingGrant, ttl time.Duration) {
 		p.touch = "approving here needs Touch ID, which isn't set up: answer in your prfect tab"
 		return
 	}
-	what := p.k.label(p.req.Repo) + " " + untilText(ttl) + " (" + describeRequester(p.req) + ")"
+	what := p.k.label(p.req.Repo) + " for " + describeRequester(p.req)
 	ch := paneChoice{ttl: ttl, what: what, done: func(err error) {
 		b.mu.Lock()
 		if err != nil {

@@ -174,8 +174,16 @@ func (m *tuiModel) View() tea.View {
 	if b.strict {
 		right = append(right, "strict")
 	}
-	if b.session.Approver != "" {
-		right = append(right, "Touch ID")
+	b.mu.Lock()
+	approver := b.session.ApproverLabel
+	if b.session.Approver == "" {
+		approver = ""
+	}
+	b.mu.Unlock()
+	if approver != "" {
+		right = append(right, "Touch ID on "+approver)
+	} else {
+		right = append(right, "approve in your tab")
 	}
 	left := " " + tuiTitle.Render("prfect") + dimStyle.Render(" · “"+b.session.Session+"”")
 	r := dimStyle.Render(strings.Join(right, " · ")) + " "
@@ -224,7 +232,7 @@ func (m *tuiModel) View() tea.View {
 	for _, k := range b.known {
 		names = append(names, k.Name)
 	}
-	add(tuiHead.Render(" CAN ASK FOR ") + dimStyle.Render(strings.Join(names, " · ")), "")
+	add(tuiHead.Render(" CAN ASK FOR ")+dimStyle.Render(strings.Join(names, " · ")), "")
 
 	// The selected row, in full.
 	var sel *tuiRow
@@ -269,6 +277,8 @@ func (m *tuiModel) View() tea.View {
 	if len(waiting) > 0 {
 		st.State, st.Kind = tea.ProgramStateBlocked, tea.ProgramStatusKindAuth
 		st.Message = "Approve " + waiting[0].label + " for " + describeRequester(waiting[0].p.req)
+		// progress: how much of the wait is gone before the request gives up.
+		st.Progress, st.HasProgress = min(100, int(100*now.Sub(waiting[0].p.since)/askTimeout)), true
 	}
 	if m.quitting {
 		st = &tea.ProgramStatus{State: tea.ProgramStateClear}

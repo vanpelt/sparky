@@ -123,6 +123,36 @@ What's left:
 - **The tab can't see that the key requires Touch ID.** It trusts the device that made the key, as it trusts a device's report of where its key is stored.
 - **An agent can't approve, even with the pane's own keys.** It can trigger a Touch ID prompt, but the prompt shows the real request, so touching it approves exactly what it says.
 
+## Where Touch ID happens: local, remote Mac, Linux
+
+One rule covers every setup: **the broker runs where the agents run, and the approver runs where your finger is.**
+
+| The Rex server (where agents run) | You're at | Touch ID comes from |
+|---|---|---|
+| your Mac, with a Touch ID sensor | that Mac | the broker's own approver: nothing to set up |
+| a Mac mini, or a Mac without a sensor | your laptop | `prfect rex approve --host <server>` on the laptop |
+| a Linux box | your Mac | `prfect rex approve --host <server>` on the Mac |
+| anywhere | a machine without Touch ID | nobody: approve in your prfect tab |
+
+- **The approver forwards like ssh-agent.** `prfect rex approve` holds a Secure Enclave key that needs Touch ID for every signature. It has Rex forward its socket into the server (`rex forward new -R ~/.prfect-approver.sock:…`) and stays running until Ctrl-C.
+- **The broker picks an approver in order:**
+  1. a forwarded approver, which wins when present;
+  2. the server's own, only if that Mac can do Touch ID now. A Mac mini has a Secure Enclave but no sensor, so it would ask for the login password on its own screen, where nobody is looking. prfect checks first.
+  3. none, and you approve in the tab.
+
+  It checks every few seconds, so starting or stopping `prfect rex approve` mid-session works. The pane's header always names the approving Mac ("Touch ID on CW-LD4GQL399M-L") or says "approve in your tab".
+- **Trust lives in the tab, and is per Mac.** Each approver key carries a certificate: its Mac's enrolled prfect device key signs it. The tab checks that against your account's devices, so the approving Mac has to have run `prfect login`. You allow "Touch ID on X" once, in the catalog dialog or in a dialog when X first turns up mid-session. After that, X approves for any session it's forwarded to, on a Mac mini or a Linux box. The trust is stored in that browser.
+- **The approver signs approvals and nothing else.** It parses each request and refuses anything that isn't a prfect approval. It writes the Touch ID prompt's repository and duration from the signed message itself. The broker's description is shown, labeled as the broker's.
+- **The cost is the same as ssh-agent forwarding.** Anything on the server running as you can reach the forwarded socket. It can't get a signature without your finger. It can't make one useful without the request's nonce, which only the broker and the tab hold. On Linux, though, a process running as the same user can read the broker's memory unless `kernel.yama.ptrace_scope` is 1 or more. If that matters, run agents as another user or in a container.
+
+## Program status (OSC 7501)
+
+prfect follows Rex's [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status), revision 0.4. Charm's `x/ansi` encoder validates every report and cuts it to the protocol's limits.
+
+- **Its own pane:** the root record, set through Bubble Tea's `View.ProgramStatus`. It's `blocked`/`auth` while something waits, with `progress` showing how much of the 3-minute wait has passed. Otherwise it's `idle`, with a message like "2 lent". It's cleared on exit.
+- **The asking pane:** a child record per request, `prfect/<request>`, beside that program's own root record, never in place of it. Rex lists both: claude-code `working`, prfect `blocked`. Approval clears the record. Denial or timeout leaves it as `error` until you've seen it; Rex decides when that is. A blocked record goes away by itself if the program exits or the shell prompts again.
+- **Reading, not just writing:** the broker reads the asking pane's root record through Rex's API (`com.superlogical.terminal.program_status`). That's how the dialog shows "claude-code" and what it said it was doing.
+
 ## Only the tokens prfect lends (strict)
 
 A broker is strict by default. A request to a lent credential's hosts gets prfect's placeholder, or no credential at all; a request carrying some other token is refused. That covers gh's keychain login (`gh auth token`, `gh auth switch`), a git credential helper's PAT, and anything an agent finds lying around. The refusal is an agent-readable 403 that names `$GH_TOKEN` and says not to switch accounts. Otherwise a broad token in the keychain would be a way around everything here.
@@ -156,15 +186,6 @@ Rex reaches other hosts (`rex -S devbox`) over SSH or its own built-in Tailscale
 
 1. **Ride Rex's connection, like `rex forward ssh-agent` does** (next to build). The broker stays on the Mac with the Secure Enclave device key. `rex -S devbox forward share` exposes its proxy port on the devbox's 127.0.0.1, and `rex forward new` carries the control socket. `prfect rex up --on devbox` would set that up, `rex cp` the CA bundle over, and print the devbox panes' variables. An agent on the devbox gets placeholders, and the secret never leaves your laptop. There's no second tailnet node to approve, and no new trust: Rex already authenticates that link.
 2. **Its own tailnet node, the way Rex runs one** (`tsnet`, `prfect-<host>.<tailnet>.ts.net`). This is for a broker that outlives a session: a team's custodian (TAILSCALE.md, step 3). `WhoIs` names the calling node and user, grants become policy, and a gateway in base-URL mode serves `https://prfect-<host>.ts.net/<host>/…` with a certificate everyone already trusts, so remote tools need no CA. It would sit behind a build tag, so the default CLI doesn't carry the Tailscale dependency. Both TAILSCALE.md rules still apply: tailnet identity decides who is connecting, never what gets decrypted, and anything Tailscale can approve on its own is switched on per item, where you can see it.
-
-### Approving for a remote session
-
-Say your Rex app runs on your Mac, attached to a Rex server on a devbox where the agents run. The browser and Touch ID are on the Mac; the requests come from the devbox.
-
-- **The tab stays on the Mac.** Pairing only needs both ends to reach one prfect server: the hosted one, or your Mac's `prfect serve` over the tailnet. The devbox enrolls as a device (`prfect login`, a key file there, since Linux has no Secure Enclave), and the tab shows it as the device asking.
-- **Touch ID stays on the Mac, through a forwarded approver.** It works like `rex forward ssh-agent`: a small `prfect approver` on the Mac holds the Secure Enclave key and listens on a socket that Rex forwards to the devbox. The devbox's broker sends it the approval message (pairing, nonce, item, repository, duration). The Mac shows the request, asks for Touch ID, and signs. The prfect pane is drawn on the Mac anyway, so pressing `h` there and touching the Mac's sensor is one motion.
-- **The tab is what "delegates" the trust.** The catalog dialog for the devbox's session would say "approvals signed with Touch ID on Home-Lab-M6", and the tab pins the Mac's approver key for that device. No cross-signing is needed: the tab is the root of trust, and pinning any key you approve to any device is a lookup it already does. Two Macs with Touch ID could each have a key pinned for the same devbox.
-- **The risk is the one ssh-agent forwarding has.** Anything on the devbox running as you can reach the forwarded socket and ask for a signature. It can't get one without your finger, and the Touch ID prompt names the real request. It also can't build a useful request without the nonce, which only the broker holds. On Linux, though, a process running as the same user can read the broker's memory unless `ptrace_scope` is 1 or higher. Run agents as another user, or in a container, if that matters.
 
 ### Cloud credentials: Google Cloud and friends
 
