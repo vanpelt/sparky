@@ -81,28 +81,8 @@ final class Jobs {
 
 /// The repo's Python tools (`tools/resolve/resolve.py`, `tools/dailies/cloud`), run with uv.
 enum ResolveScript {
-    /// `tools/` in the repo: from the bundle's Info.plist (bundle.sh writes it), else found by
-    /// walking up from the executable.
-    static var toolsDirectory: URL? {
-        let fm = FileManager.default
-        if let p = Bundle.main.object(forInfoDictionaryKey: "DailiesTools") as? String,
-           fm.fileExists(atPath: p + "/resolve/resolve.py") { return URL(fileURLWithPath: p) }
-        if let p = ProcessInfo.processInfo.environment["DAILIES_TOOLS"] { return URL(fileURLWithPath: p) }
-        var dir = Bundle.main.executableURL?.deletingLastPathComponent()
-        while let d = dir, d.path != "/" {
-            if fm.fileExists(atPath: d.appendingPathComponent("resolve/resolve.py").path) { return d }
-            dir = d.deletingLastPathComponent()
-        }
-        return nil
-    }
-
-    static var uv: String? {
-        let fm = FileManager.default
-        let home = fm.homeDirectoryForCurrentUser.path
-        let candidates = [Bundle.main.object(forInfoDictionaryKey: "DailiesUV") as? String,
-                          "/opt/homebrew/bin/uv", "/usr/local/bin/uv", "\(home)/.local/bin/uv", "\(home)/.cargo/bin/uv"]
-        return candidates.compactMap { $0 }.first { fm.isExecutableFile(atPath: $0) }
-    }
+    static var toolsDirectory: URL? { ToolPaths.toolsDirectory }
+    static var uv: String? { ToolPaths.uv }
 
     struct Failure: Error, CustomStringConvertible {
         var description: String
@@ -125,10 +105,7 @@ enum ResolveScript {
         p.executableURL = URL(fileURLWithPath: uv)
         p.arguments = args
         p.currentDirectoryURL = tools.appendingPathComponent(subdir)
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/sbin:/usr/sbin:" + (env["PATH"] ?? "")
-        env["PYTHONUNBUFFERED"] = "1"
-        p.environment = env
+        p.environment = ToolPaths.environment
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe

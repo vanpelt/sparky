@@ -994,10 +994,57 @@ def check_bucket(be: Backend, prefix: str | None) -> None:
         raise Fail(f"cannot reach {be.host}: {type(e).__name__}: {redact(str(e))}") from None
 
 
+def in_mount_table(mp: Path) -> bool:
+    """In the kernel's table: never stats the mount (a stat on a dead NFS mount can hang)."""
+    return any(m == str(mp) for m, _ in mount_table())
+
+
+def ensure_prepared(mp: Path) -> bool:
+    """For `mount --if-needed` (login items): True if our rclone already serves mp. A mount left over
+    from before a logout (in the table, its rclone gone) is force-unmounted; a stale registry entry
+    (after a reboot) is dropped. Something else mounted at mp is an error."""
+    entry = load_registry().get(mount_key(mp))
+    alive = bool(entry and entry.get("pid") and pid_alive(entry["pid"]) and pid_is_rclone(entry["pid"]))
+    if in_mount_table(mp):
+        if alive:
+            return True
+        if entry is None:
+            raise Fail(f"{mp} is mounted, but not by dailies-cloud")
+        say(f"{mp}: rclone {entry.get('pid')} is gone; clearing the dead mount")
+        for c in unmount_cmds(entry, force=True):
+            if in_mount_table(mp):
+                if shutil.which(c[0]):
+                    subprocess.run(c, capture_output=True, text=True, timeout=60)
+        if in_mount_table(mp):
+            raise Fail(f"could not clear the dead mount at {mp}")
+    if entry:
+        if alive:  # rclone up but not mounted: it would hold the rc port and cache
+            os.kill(entry["pid"], signal.SIGTERM)
+        drop_entry(entry)
+    return False
+
+
+def wait_for_bucket(be: Backend, prefix: str | None, seconds: float) -> None:
+    """check_bucket, retried while the endpoint can't be reached (network not up yet at login)."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            check_bucket(be, prefix)
+            return
+        except Fail as e:
+            if "cannot reach" not in str(e) or time.monotonic() >= deadline:
+                raise
+            say(f"waiting for the network: {e}")
+            time.sleep(5)
+
+
 def cmd_mount(args) -> None:
     be = load_backend(args)
     rclone = rclone_bin()
     mp = Path(os.path.realpath(Path(args.mountpoint).expanduser()))
+    if args.if_needed and ensure_prepared(mp):
+        say(f"{mp} is already mounted")
+        return
     if is_mounted(mp):
         raise Fail(f"{mp} is already a mount point" + (" (dead: its server has gone)" if mount_is_dead(mp) else "")
                    + f"; run: dailies-cloud unmount {shlex.quote(str(mp))}")
@@ -1006,7 +1053,7 @@ def cmd_mount(args) -> None:
     mode = args.mode or "mount"
     if mode == "mount" and sys.platform.startswith("linux") and not Path("/dev/fuse").exists():
         raise Fail("/dev/fuse missing: install fuse3, or use --mode nfsmount")
-    check_bucket(be, args.prefix)
+    wait_for_bucket(be, args.prefix, args.wait)
     mp.mkdir(parents=True, exist_ok=True)
     hid = hashlib.sha256(str(mp).encode()).hexdigest()[:10]
     conf = write_rclone_conf(be, state_dir() / f"rclone-{hid}.conf")
@@ -2242,6 +2289,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cache-dir")
     p.add_argument("--cache-max-size", default="auto",
                    help="VFS cache cap, e.g. 30G; auto (default) = min(50G, 25%% of free disk), off = no cap")
+    p.add_argument("--if-needed", action="store_true",
+                   help="do nothing if this tool's rclone already serves the mountpoint; clear a dead one first "
+                        "(for login items)")
+    p.add_argument("--wait", type=float, default=0,
+                   help="seconds to keep retrying while the endpoint can't be reached (network not up yet)")
     p.add_argument("--cache-min-free", default=CACHE_MIN_FREE,
                    help=f"evict from the cache to keep this much disk free (default {CACHE_MIN_FREE}; off = no floor)")
     p.add_argument("--extra", help="extra rclone flags as one string, e.g. \"--vfs-read-ahead 1G\"; a lone flag "

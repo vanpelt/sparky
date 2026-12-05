@@ -12,6 +12,10 @@ app=.build/Dailies.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp .build/release/Dailies "$app/Contents/MacOS/Dailies"
+# "Mount at login": the helper the launch agent runs, and the agent for SMAppService.
+cp .build/release/dailies-cli "$app/Contents/MacOS/dailies-cli"
+mkdir -p "$app/Contents/Library/LaunchAgents"
+cp Resources/dev.sparky.dailies.r2mount.plist "$app/Contents/Library/LaunchAgents/"
 
 # App icon: Resources/AppIcon.png (artwork on the 824/1024 macOS icon grid) -> .icns
 iconset=.build/AppIcon.iconset
@@ -46,6 +50,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+codesign --force --sign - "$app/Contents/MacOS/dailies-cli" >/dev/null 2>&1 || true
 codesign --force --sign - "$app" >/dev/null 2>&1 || true
 echo "built $app"
 [[ "${1:-}" == "--no-open" ]] || open "$app"

@@ -348,6 +348,9 @@ private struct SettingsTile: View {
                     PathField(path: $storage.settings.mountpoint, placeholder: "~/r2", directory: true, clearable: false)
                         .disabled(storage.state == .mounted)
                 }
+                LabeledContent("At login") {
+                    LoginToggle()
+                }
             }
             .formStyle(.columns)
             HStack(spacing: 6) {
@@ -358,6 +361,33 @@ private struct SettingsTile: View {
             .font(.caption)
             .foregroundStyle(storage.settingsPending ? .orange : .secondary)
         }
+    }
+}
+
+/// "Mount at login" and what the system says about it.
+private struct LoginToggle: View {
+    @Environment(Library.self) private var library
+    private var storage: Storage { library.storage }
+
+    var body: some View {
+        let state = storage.loginState
+        HStack(spacing: 10) {
+            Toggle("Mount at login", isOn: Binding(get: { state == .on || state == .needsApproval },
+                                                   set: { storage.setMountAtLogin($0) }))
+            switch state {
+            case .on:
+                Text("Mounts \(storage.settings.mountpoint) with these settings when you log in, unless it's already up")
+                    .foregroundStyle(.secondary)
+            case .needsApproval:
+                Text("Allow Dailies in Login Items to turn it on").foregroundStyle(.orange)
+                Button("Open Login Items") { LoginMount.openLoginItemsSettings() }
+            case .unavailable(let why):
+                Text(why).foregroundStyle(.secondary)
+            case .off:
+                Text("So Resolve finds its clips after a restart").foregroundStyle(.secondary)
+            }
+        }
+        .help("Log: ~/.config/dailies-cloud/logs/login-mount.log")
     }
 }
 

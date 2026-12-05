@@ -116,6 +116,8 @@ uv run dailies-cloud bench api --prefix synth --label r2-api
 uv run dailies-cloud mount ~/r2 --profile tuned --mode nfsmount     # macOS without FUSE; Linux: drop --mode
 #    the VFS cache is capped at min(50G, 25% of free disk) and keeps 10G of the disk free;
 #    change with --cache-max-size 30G (or off) and --cache-min-free 20G (or off)
+#    --if-needed: no-op if already mounted, clear a dead mount first; --wait 180: retry until the
+#    network is up (both for Dailies' "Mount at login")
 
 # 5a. R2, through the mount (label defaults to r2-rclone-<profile>)
 uv run dailies-cloud bench fs ~/r2/synth/{IMG_0001.MOV,DJI_20261129120500_0001_D.MP4}

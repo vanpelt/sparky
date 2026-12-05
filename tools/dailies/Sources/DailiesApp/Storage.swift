@@ -4,37 +4,6 @@ import Darwin
 import Foundation
 import Observation
 
-/// How the next mount is made. Saved in UserDefaults; a live mount keeps the settings it was
-/// made with until it is remounted.
-struct CloudSettings: Codable, Equatable {
-    var mountpoint = "~/r2"
-    /// A `dailies-cloud profiles` name.
-    var profile = "tuned"
-    /// Cap the VFS cache at min(50 GB, 25% of free disk), worked out at mount time.
-    var autoCap = true
-    var capGB = 30.0
-    /// rclone evicts from the cache to keep this much of the disk free.
-    var minFreeGB = 10.0
-    /// Empty: the tool's default (~/.config/dailies-cloud/cache/<id>).
-    var cacheDir = ""
-    /// Where `dailies-cloud bench`/`warm` wrote results. Empty: tools/dailies/cloud/results.
-    var resultsDir = ""
-
-    var mountURL: URL { URL(fileURLWithPath: (mountpoint as NSString).expandingTildeInPath).resolvingSymlinksInPath() }
-
-    static let key = "cloudSettings"
-
-    static func load() -> CloudSettings {
-        guard let d = UserDefaults.standard.data(forKey: key),
-              let s = try? JSONDecoder().decode(CloudSettings.self, from: d) else { return CloudSettings() }
-        return s
-    }
-
-    func save() {
-        if let d = try? JSONEncoder().encode(self) { UserDefaults.standard.set(d, forKey: Self.key) }
-    }
-}
-
 /// A mount `dailies-cloud mount` made: its entry in ~/.config/dailies-cloud/mounts.json.
 struct MountEntry: Decodable, Equatable {
     var mountpoint: String
@@ -58,12 +27,7 @@ struct MountEntry: Decodable, Equatable {
         return f[i + 1]
     }
 
-    static var stateDirectory: URL {
-        if let h = ProcessInfo.processInfo.environment["DAILIES_CLOUD_HOME"] {
-            return URL(fileURLWithPath: (h as NSString).expandingTildeInPath)
-        }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/dailies-cloud")
-    }
+    static var stateDirectory: URL { ToolPaths.cloudState }
 
     /// The registry, keyed by mountpoint (real path).
     static func registry() -> [String: MountEntry] {
@@ -214,7 +178,10 @@ final class Storage {
     func poll() async {
         loadProfiles()
         last = nil  // a gap since the pane was last open isn't one sample
+        var tick = 0
         while !Task.isCancelled {
+            if tick % 10 == 0 { refreshLogin() }  // approval happens in System Settings
+            tick += 1
             refreshMount()
             if state == .mounted, let e = entry { await sample(e) }
             try? await Task.sleep(for: .seconds(1))
@@ -301,8 +268,6 @@ final class Storage {
         return max(gib, min(50 * gib, room / 4) / gib * gib)
     }
 
-    var capArgument: String { settings.autoCap ? "auto" : "\(Int(settings.capGB.rounded()))G" }
-
     /// The live mount differs from the settings: they take effect on a remount.
     var settingsPending: Bool {
         guard state == .mounted, let e = entry else { return false }
@@ -335,11 +300,7 @@ final class Storage {
     var resolveIsRunning: Bool { !NSRunningApplication.runningApplications(withBundleIdentifier: Self.resolveBundleID).isEmpty }
 
     func mount() {
-        var args = ["run", "--quiet", "dailies-cloud", "mount", settings.mountURL.path, "--profile", settings.profile,
-                    "--mode", "nfsmount", "--cache-max-size", capArgument,
-                    "--cache-min-free", "\(Int(settings.minFreeGB.rounded()))G"]
-        if !settings.cacheDir.isEmpty { args += ["--cache-dir", (settings.cacheDir as NSString).expandingTildeInPath] }
-        run("Mounting", args) { ok, out in
+        run("Mounting", settings.mountArguments()) { ok, out in
             ok ? (out.split(separator: "\n").first { $0.hasPrefix("mounted ") }.map(String.init) ?? "Mounted") : out
         }
     }
@@ -372,6 +333,22 @@ final class Storage {
             refreshMount()
             notice = (ok, message(ok, text.trimmingCharacters(in: .whitespacesAndNewlines)))
         }
+    }
+
+    // MARK: Mount at login
+
+    private(set) var loginState: LoginMount.State = LoginMount.state
+
+    func refreshLogin() { loginState = LoginMount.state }
+
+    func setMountAtLogin(_ on: Bool) {
+        do {
+            try on ? LoginMount.enable() : LoginMount.disable()
+            notice = nil
+        } catch {
+            notice = (false, "Mount at login: \(error)")
+        }
+        refreshLogin()
     }
 
     // MARK: Tools
