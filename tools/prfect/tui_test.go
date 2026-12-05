@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -126,7 +127,22 @@ func TestTUIGuide(t *testing.T) {
 		t.Errorf("the guide stays up with nothing left to do:\n%s", screen())
 	}
 	key(m, "g")
-	if s := screen(); !strings.Contains(s, "SETUP") || !strings.Contains(s, "✓ Touch ID on CW-LD4GQL399M-L") {
+	if s := screen(); !strings.Contains(s, "SETUP") || !strings.Contains(s, "✓ 2 shared · Touch ID on CW-LD4GQL399M-L") {
 		t.Errorf("g didn't bring the guide back:\n%s", s)
+	}
+}
+
+func TestTUICapturesStderr(t *testing.T) {
+	r := newBrokerRig(t, githubCatalog)
+	restore := captureStderr(r.b)
+	notef("Answer in your prfect tab in %s: it shows a notification", "Chrome")
+	fmt.Fprintln(os.Stderr, "\x1b[2mconnected to your browser\x1b[0m")
+	restore()
+	var got []string
+	for _, e := range r.b.events {
+		got = append(got, e.text)
+	}
+	if !slices.Contains(got, "Answer in your prfect tab in Chrome: it shows a notification") || !slices.Contains(got, "connected to your browser") {
+		t.Fatalf("stderr didn't reach RECENT: %q", got)
 	}
 }

@@ -23,6 +23,7 @@ type guideItem struct {
 	text string // what's true now
 	do   string // the command or step that would finish it
 	note string // where to run it, or why
+	tag  string // a few words for the one-line summary of what's done
 }
 
 // rexClient is a Rex app attached to this session, as `rex client ls` says.
@@ -125,7 +126,7 @@ func (b *broker) guide(f guideFacts) []guideItem {
 
 	var items []guideItem
 	n := len(b.known)
-	items = append(items, guideItem{done: true, text: "your tab shared " + strconv.Itoa(n) + " credential" + pluralS(n) + " (names and hosts only)"})
+	items = append(items, guideItem{done: true, tag: strconv.Itoa(n) + " shared", text: "your tab shared " + strconv.Itoa(n) + " credential" + pluralS(n) + " (names and hosts only)"})
 
 	// Touch ID: where your finger is.
 	var remote []string
@@ -136,7 +137,7 @@ func (b *broker) guide(f guideFacts) []guideItem {
 	}
 	switch {
 	case approver != "":
-		items = append(items, guideItem{done: true, text: "Touch ID on " + label + " approves from this pane"})
+		items = append(items, guideItem{done: true, tag: "Touch ID on " + label, text: "Touch ID on " + label + " approves from this pane"})
 	case asking:
 		items = append(items, guideItem{wait: true, text: "your tab is asking whether Touch ID on that Mac may approve", note: "answer it in your prfect tab"})
 	default:
@@ -154,7 +155,7 @@ func (b *broker) guide(f guideFacts) []guideItem {
 	if !f.claude {
 		items = append(items, guideItem{text: "Claude Code doesn't pick this up by itself", do: "prfect rex hook claude --install", note: "then restart Claude (claude --continue)"})
 	} else {
-		items = append(items, guideItem{done: true, text: "Claude Code's commands use this broker (Claude hook)"})
+		items = append(items, guideItem{done: true, tag: "Claude hook", text: "Claude Code's commands use this broker (Claude hook)"})
 	}
 	if !f.shell {
 		sh := cmp.Or(f.shellName, "zsh")
@@ -165,19 +166,19 @@ func (b *broker) guide(f guideFacts) []guideItem {
 		items = append(items, guideItem{text: "shells need eval \"$(prfect rex env)\" by hand",
 			do: "echo 'eval \"$(prfect rex hook " + sh + ")\"' >> " + rc, note: "panes then pick it up at their next prompt"})
 	} else {
-		items = append(items, guideItem{done: true, text: "shells pick this up at their next prompt (shell hook)"})
+		items = append(items, guideItem{done: true, tag: "shell hook", text: "shells pick this up at their next prompt (shell hook)"})
 	}
 	if !f.skill {
 		items = append(items, guideItem{text: "agents learn the rules from refusals", do: "prfect rex skill --install ~/.claude/skills", note: "teaches them prfect want, and not to retry"})
 	} else {
-		items = append(items, guideItem{done: true, text: "agents know the rules (prfect skill)"})
+		items = append(items, guideItem{done: true, tag: "skill", text: "agents know the rules (prfect skill)"})
 	}
 	if strict {
 		t := "strict: tokens prfect didn't lend are refused"
 		if refusedForeign {
 			t += " (one was, just now)"
 		}
-		items = append(items, guideItem{done: true, text: t})
+		items = append(items, guideItem{done: true, tag: "strict", text: t})
 	}
 	if lent == 0 {
 		items = append(items, guideItem{text: "nothing asked yet", do: "gh api user --jq .login", note: "in a pane with the hook, or ask your agent: you'll be asked here"})

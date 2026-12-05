@@ -5,9 +5,13 @@ package main
 // Program Status Protocol (OSC 7501): blocked on you while a request waits.
 
 import (
+	"bufio"
+	"cmp"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -29,6 +33,7 @@ type tuiModel struct {
 	quitting bool
 
 	facts     guideFacts
+	scroll    int   // RECENT: lines back from the newest
 	showGuide *bool // nil: shown while something's left to do and nothing waits
 }
 
@@ -100,6 +105,13 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(waiting) > 0 && !strings.HasPrefix(m.sel, "w:") {
 			m.sel = waiting[0].id
 		}
+	case tea.MouseWheelMsg:
+		switch msg.Button {
+		case tea.MouseWheelUp:
+			m.scroll += 3
+		case tea.MouseWheelDown:
+			m.scroll = max(0, m.scroll-3)
+		}
 	case tea.KeyPressMsg:
 		k := msg.String()
 		if m.confirm {
@@ -151,6 +163,14 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.b.dropLease(cur.l) {
 				m.b.logf(false, "revoked %s", cur.label)
 			}
+		case "pgup", "ctrl+u":
+			m.scroll += max(3, m.h/3)
+		case "pgdown", "ctrl+d":
+			m.scroll = max(0, m.scroll-max(3, m.h/3))
+		case "end", "G":
+			m.scroll = 0
+		case "home":
+			m.scroll = 1 << 20 // View clamps it to the oldest
 		case "X":
 			if n := m.b.revoke(nil); n == 0 {
 				m.say("nothing is lent")
@@ -253,10 +273,6 @@ func (m *tuiModel) View() tea.View {
 	}
 	add(tuiHead.Render(" CAN ASK FOR ")+dimStyle.Render(strings.Join(names, " · ")), "")
 
-	if m.guideVisible(len(waiting) > 0) {
-		add(m.renderGuide(w)...)
-	}
-
 	// The selected row, in full.
 	var sel *tuiRow
 	for _, rr := range append(append([]tuiRow{}, waiting...), live...) {
@@ -269,25 +285,45 @@ func (m *tuiModel) View() tea.View {
 		add(strings.Split(m.detail(sel, w-2), "\n")...)
 	}
 
-	// Recent events fill what's left above the footer.
+	// The bottom: the setup guide, then the keys. If the guide would leave
+	// the log no room, it folds to one line.
 	foot := m.footer(sel)
-	b.mu.Lock()
-	events := append([]brokerEvent{}, b.events...)
-	b.mu.Unlock()
-	room := h - len(out) - len(foot) - 2
-	if room > 2 && len(events) > 0 {
-		add("", tuiHead.Render(" RECENT"))
-		if len(events) > room-1 {
-			events = events[len(events)-(room-1):]
-		}
-		for _, e := range events {
-			mark := dimStyle.Render("·")
-			if e.ok {
-				mark = okStyle.Render("✓")
+	var bottom []string
+	if m.guideVisible(len(waiting) > 0) {
+		bottom = m.renderGuide(w)
+		if h-len(out)-len(bottom)-len(foot) < 5 {
+			left := 0
+			for _, it := range m.b.guide(m.facts) {
+				if !it.done && !it.wait {
+					left++
+				}
 			}
-			add(fmt.Sprintf("  %s %s %s", dimStyle.Render(e.at.Format("15:04")), mark, e.text))
+			bottom = []string{tuiHead.Render(" SETUP ") + dimStyle.Render(fmt.Sprintf("%d step%s left: make the pane taller, or g to hide", left, pluralS(left)))}
 		}
 	}
+
+	// Recent events fill what's in between, newest at the bottom; the
+	// wheel or PgUp/PgDn scrolls back.
+	room := h - len(out) - len(bottom) - len(foot) - 1
+	if room > 0 {
+		log := m.logLines(w)
+		m.scroll = min(m.scroll, max(0, len(log)-room))
+		end := len(log) - m.scroll
+		start := max(0, end-room)
+		head := tuiHead.Render(" RECENT")
+		if start > 0 {
+			head += dimStyle.Render(fmt.Sprintf("  ↑ %d earlier (scroll, PgUp)", start))
+		}
+		if m.scroll > 0 {
+			head += dimStyle.Render(fmt.Sprintf("  ↓ %d newer (End)", m.scroll))
+		}
+		add(head)
+		add(log[start:end]...)
+		for i := end - start; i < room; i++ {
+			out = append(out, "")
+		}
+	}
+	add(bottom...)
 	for len(out) < h-len(foot) {
 		out = append(out, "")
 	}
@@ -295,6 +331,7 @@ func (m *tuiModel) View() tea.View {
 
 	v := tea.NewView(strings.Join(out, "\n"))
 	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion // the wheel scrolls RECENT
 	v.WindowTitle = "prfect · " + b.session.Session
 	st := &tea.ProgramStatus{App: "prfect", Title: "prfect", State: tea.ProgramStateIdle, Message: fmt.Sprintf("%d lent", len(live))}
 	if len(waiting) > 0 {
@@ -310,6 +347,30 @@ func (m *tuiModel) View() tea.View {
 	return v
 }
 
+// logLines is the event log, wrapped to the pane's width.
+func (m *tuiModel) logLines(w int) []string {
+	m.b.mu.Lock()
+	events := append([]brokerEvent{}, m.b.events...)
+	m.b.mu.Unlock()
+	var out []string
+	wrap := lipgloss.NewStyle().Width(max(w-11, 20))
+	for _, e := range events {
+		mark := dimStyle.Render("·")
+		if e.ok {
+			mark = okStyle.Render("✓")
+		}
+		for i, l := range strings.Split(wrap.Render(e.text), "\n") {
+			l = strings.TrimRight(l, " ")
+			if i == 0 {
+				out = append(out, fmt.Sprintf("  %s %s %s", dimStyle.Render(e.at.Format("15:04")), mark, l))
+			} else {
+				out = append(out, "          "+l)
+			}
+		}
+	}
+	return out
+}
+
 func (m *tuiModel) guideVisible(waiting bool) bool {
 	if m.showGuide != nil {
 		return *m.showGuide
@@ -319,11 +380,30 @@ func (m *tuiModel) guideVisible(waiting bool) bool {
 
 func (m *tuiModel) renderGuide(w int) []string {
 	items := m.b.guide(m.facts)
-	out := []string{tuiHead.Render(" SETUP") + dimStyle.Render("  (g hides this)")}
+	out := []string{"", tuiHead.Render(" SETUP") + dimStyle.Render("  (g hides this)")}
 	wrap := func(s string, indent int) []string {
 		return strings.Split(lipgloss.NewStyle().Width(max(w-indent, 20)).Render(s), "\n")
 	}
+	// What's done fits on one line; what's left gets its command.
+	var done []string
 	for _, it := range items {
+		if it.done {
+			done = append(done, cmp.Or(it.tag, it.text))
+		}
+	}
+	if len(done) > 0 {
+		for i, l := range wrap(strings.Join(done, " · "), 4) {
+			mark := okStyle.Render("✓") + " "
+			if i > 0 {
+				mark = "  "
+			}
+			out = append(out, " "+mark+dimStyle.Render(strings.TrimRight(l, " ")))
+		}
+	}
+	for _, it := range items {
+		if it.done {
+			continue
+		}
 		mark := tuiWarn.Render("○")
 		switch {
 		case it.done:
@@ -353,7 +433,7 @@ func (m *tuiModel) renderGuide(w int) []string {
 			}
 		}
 	}
-	return append(out, "")
+	return out
 }
 
 func (m *tuiModel) detail(r *tuiRow, w int) string {
@@ -443,6 +523,7 @@ func (m *tuiModel) footer(sel *tuiRow) []string {
 			"  " + k("d", "deny it (no Touch ID: denying can't hurt you)"),
 			"  " + k("x", "revoke the selected credential now   ") + k("X", "revoke all"),
 			"  " + k("g", "show or hide the setup guide: what's left to do, with the commands"),
+			"  " + k("PgUp/PgDn", "or the mouse wheel: scroll RECENT   ") + k("End", "newest"),
 			"  " + k("q", "end every credential and close (or close the pane)"),
 			"  " + dimStyle.Render("A keypress alone never approves: agents can type into panes. Your tab checks the Touch ID signature."),
 			dimStyle.Render("  any key closes this"),
@@ -453,6 +534,7 @@ func (m *tuiModel) footer(sel *tuiRow) []string {
 
 // runTUI shows the pane until you quit or stop is closed.
 func runTUI(b *broker, stop <-chan struct{}) error {
+	defer captureStderr(b)()
 	m := &tuiModel{b: b}
 	p := tea.NewProgram(m)
 	go func() {
@@ -468,4 +550,42 @@ func runTUI(b *broker, stop <-chan struct{}) error {
 	}()
 	_, err := p.Run()
 	return err
+}
+
+// captureStderr sends what the process writes to stderr (the tab pairing's
+// "connected to your browser…", log lines) to RECENT while the TUI owns
+// the screen, instead of over it. It returns a func that puts stderr back.
+func captureStderr(b *broker) func() {
+	saved, err := syscall.Dup(2)
+	if err != nil {
+		return func() {}
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		syscall.Close(saved)
+		return func() {}
+	}
+	if dupTo(int(w.Fd()), 2) != nil {
+		r.Close()
+		w.Close()
+		syscall.Close(saved)
+		return func() {}
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sc := bufio.NewScanner(r)
+		for sc.Scan() {
+			if line := strings.TrimSpace(ansi.Strip(sc.Text())); line != "" {
+				b.logf(false, "%s", line)
+			}
+		}
+	}()
+	return func() {
+		dupTo(saved, 2)
+		syscall.Close(saved)
+		w.Close()
+		<-done
+		r.Close()
+	}
 }

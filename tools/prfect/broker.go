@@ -288,8 +288,8 @@ func (b *broker) poke() {
 func (b *broker) logf(ok bool, format string, a ...any) {
 	b.mu.Lock()
 	b.events = append(b.events, brokerEvent{b.now(), ok, fmt.Sprintf(format, a...)})
-	if len(b.events) > 50 {
-		b.events = b.events[len(b.events)-50:]
+	if len(b.events) > 500 {
+		b.events = b.events[len(b.events)-500:]
 	}
 	b.mu.Unlock()
 	b.poke()
