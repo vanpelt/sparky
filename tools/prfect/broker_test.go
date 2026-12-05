@@ -114,7 +114,7 @@ func (r *brokerRig) client(user string) *http.Client {
 	pool.AddCert(r.b.proxy.ca.cert)
 	pool.AddCert(r.up.Certificate())
 	pu, _ := url.Parse(r.proxy.URL)
-	pu.User = url.UserPassword(user, r.b.proxy.nonce)
+	pu.User = url.UserPassword(user, r.b.pass)
 	return &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pu), TLSClientConfig: &tls.Config{RootCAs: pool}}}
 }
 
@@ -134,7 +134,7 @@ func (r *brokerRig) get(t *testing.T, c *http.Client, host, path string, hdr map
 }
 
 func (r *brokerRig) ph(id int64) string {
-	for _, k := range r.b.known {
+	for _, k := range r.b.catalog() {
 		if k.ID == id {
 			return k.placeholder()
 		}
@@ -240,7 +240,7 @@ func TestBrokerLeaseExpiresAndRevokes(t *testing.T) {
 func TestBrokerHeaderCredentialAndBaseURL(t *testing.T) {
 	r := newBrokerRig(t, githubCatalog)
 	// Base URL mode: http://addr/<nonce>/<host>/path, the header is added.
-	resp, err := http.Get("http://" + r.b.addr + "/" + r.b.proxy.nonce + "/llm.example.test:" + r.port + "/v1/models")
+	resp, err := http.Get("http://" + r.b.addr + "/" + r.b.pass + "/llm.example.test:" + r.port + "/v1/models")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +271,7 @@ func TestBrokerEnvLeavesTheAgentsOwnAPIAlone(t *testing.T) {
 	if !strings.Contains(env, "GH_TOKEN="+r.ph(7)) || strings.Contains(env, "ANTHROPIC_API_KEY") {
 		t.Fatalf("env:\n%s", env)
 	}
-	if !strings.Contains(env, "HTTPS_PROXY=http://rex-01a2:"+r.b.proxy.nonce+"@") {
+	if !strings.Contains(env, "HTTPS_PROXY=http://rex-01a2:"+r.b.pass+"@") {
 		t.Fatalf("the proxy user should name the pane:\n%s", env)
 	}
 	if !strings.Contains(strings.Join(r.b.env("block:01a2", true), "\n"), "ANTHROPIC_API_KEY="+r.ph(9)) {

@@ -103,7 +103,14 @@ func (b *broker) endLease(l *lease, why string) {
 // janitor ends leases whose time is up, so an App's token is revoked then,
 // not at the next request.
 func (b *broker) janitor() {
-	for range time.Tick(15 * time.Second) {
+	t := time.NewTicker(15 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-b.done:
+			return
+		case <-t.C:
+		}
 		b.mu.Lock()
 		var over []*lease
 		for _, l := range b.leases {

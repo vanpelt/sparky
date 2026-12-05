@@ -22,8 +22,31 @@ import (
 type tuiChanged struct{}
 type tuiTick time.Time
 
+// paneActions is what the pane's keys do: to the broker in this process,
+// or to prfectd's (pane.go), where b is a mirror of the session.
+type paneActions interface {
+	answer(p *pendingGrant, key string, ttl time.Duration)
+	revoke(l *lease, label string)
+	revokeAll() int
+	// keeps says whether the credentials outlive the pane (prfectd).
+	keeps() bool
+}
+
+// localActions act on the broker in this process.
+type localActions struct{ b *broker }
+
+func (a localActions) answer(p *pendingGrant, _ string, ttl time.Duration) { a.b.answer(p, ttl) }
+func (a localActions) revoke(l *lease, label string) {
+	if a.b.dropLease(l) {
+		a.b.logf(false, "revoked %s", label)
+	}
+}
+func (a localActions) revokeAll() int { return a.b.revoke(nil) }
+func (a localActions) keeps() bool    { return false }
+
 type tuiModel struct {
 	b        *broker
+	act      paneActions
 	w, h     int
 	sel      string // the selected row: "w:"+lease key (waiting) or "l:"+lease key (live)
 	confirm  bool   // q pressed: end every credential?
@@ -105,6 +128,13 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(waiting) > 0 && !strings.HasPrefix(m.sel, "w:") {
 			m.sel = waiting[0].id
 		}
+	case tuiMirror: // prfectd's newest snapshot (pane.go)
+		m.b = msg.b
+		if w, _ := m.rows(); len(w) > 0 && !strings.HasPrefix(m.sel, "w:") {
+			m.sel = w[0].id
+		}
+	case tuiSay:
+		m.say(string(msg))
 	case tea.MouseWheelMsg:
 		switch msg.Button {
 		case tea.MouseWheelUp:
@@ -154,15 +184,13 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.say("nothing waiting: f, h, s and d answer a waiting request")
 				break
 			}
-			m.b.answer(cur.p, paneKeys[k[0]])
+			m.act.answer(cur.p, strings.TrimPrefix(cur.id, "w:"), paneKeys[k[0]])
 		case "x", "backspace", "delete":
 			if cur == nil || cur.l == nil {
 				m.say("select a live credential to revoke it")
 				break
 			}
-			if m.b.dropLease(cur.l) {
-				m.b.logf(false, "revoked %s", cur.label)
-			}
+			m.act.revoke(cur.l, cur.label)
 		case "pgup", "ctrl+u":
 			m.scroll += max(3, m.h/3)
 		case "pgdown", "ctrl+d":
@@ -172,7 +200,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "home":
 			m.scroll = 1 << 20 // View clamps it to the oldest
 		case "X":
-			if n := m.b.revoke(nil); n == 0 {
+			if n := m.act.revokeAll(); n == 0 {
 				m.say("nothing is lent")
 			}
 		}
@@ -210,6 +238,9 @@ func (m *tuiModel) View() tea.View {
 
 	// Header: the session, and what protects it.
 	right := []string{}
+	if b.daemon {
+		right = append(right, "prfectd")
+	}
 	if b.strict {
 		right = append(right, "strict")
 	}
@@ -268,7 +299,7 @@ func (m *tuiModel) View() tea.View {
 	}
 	add("")
 	var names []string
-	for _, k := range b.known {
+	for _, k := range b.catalog() {
 		names = append(names, k.Name)
 	}
 	add(tuiHead.Render(" CAN ASK FOR ")+dimStyle.Render(strings.Join(names, " · ")), "")
@@ -509,6 +540,8 @@ func (m *tuiModel) footer(sel *tuiRow) []string {
 	k := func(key, what string) string { return tuiKey.Render(key) + " " + dimStyle.Render(what) }
 	var line string
 	switch {
+	case m.confirm && m.act.keeps():
+		line = tuiWarn.Render(" Close this pane? prfectd keeps what's lent (X revokes it all) ") + k("y", "yes") + "  " + k("any key", "no")
 	case m.confirm:
 		line = tuiWarn.Render(" End every credential this session holds and close? ") + k("y", "yes") + "  " + k("any key", "no")
 	case m.flash != "" && time.Since(m.flashAt) < 4*time.Second:
@@ -519,6 +552,8 @@ func (m *tuiModel) footer(sel *tuiRow) []string {
 		line = " " + strings.Join([]string{dimStyle.Render("approve in your prfect tab"), k("d", "deny"), k("?", "help")}, "  ")
 	case sel != nil && sel.l != nil:
 		line = " " + strings.Join([]string{k("x", "revoke"), k("X", "revoke all"), k("↑↓", "select"), k("g", "setup"), k("q", "quit"), k("?", "help")}, "  ")
+	case m.act.keeps():
+		line = " " + strings.Join([]string{k("g", "setup"), k("q", "close the pane"), k("?", "help")}, "  ")
 	default:
 		line = " " + strings.Join([]string{k("g", "setup"), k("q", "quit and end every credential"), k("?", "help")}, "  ")
 	}
@@ -545,7 +580,7 @@ func (m *tuiModel) footer(sel *tuiRow) []string {
 // runTUI shows the pane until you quit or stop is closed.
 func runTUI(b *broker, stop <-chan struct{}) error {
 	defer captureStderr(b)()
-	m := &tuiModel{b: b}
+	m := &tuiModel{b: b, act: localActions{b}}
 	p := tea.NewProgram(m)
 	go func() {
 		for {

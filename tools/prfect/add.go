@@ -156,6 +156,15 @@ session with a broker.`,
 		if kind == "github" {
 			notef("%s", dimStyle.Render("  Lent one repository at a time: REST and git requests are held to it; GraphQL isn't pinned."))
 		}
+		// prfectd fetches the list again, from your open tab, so its sessions
+		// can ask for this one now.
+		if daemonUp() {
+			if _, err := daemonCall("POST", "/v1/connect", map[string]any{"online": true}); err == nil {
+				notef("%s", dimStyle.Render("  prfectd has it: every session can ask for it now."))
+			} else {
+				notef("%s", dimStyle.Render("  prfectd will have it after "+cmdStyle.Render("prfect daemon connect")+"."))
+			}
+		}
 		if !*fromGH {
 			return
 		}

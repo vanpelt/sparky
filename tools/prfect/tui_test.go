@@ -16,12 +16,12 @@ func tuiRig(t *testing.T, w, h int) (*brokerRig, *tuiModel, *pendingGrant) {
 	r := newBrokerRig(t, githubCatalog)
 	r.b.strict, r.b.session.Approver, r.b.session.ApproverLabel, r.b.session.Session = true, "x", "CW-Laptop", "sparky"
 	r.get(t, r.client("rex-01a2"), "api.example.test", "/user", map[string]string{"Authorization": "token " + r.ph(7)})
-	p := &pendingGrant{k: r.b.known[1], done: make(chan struct{}), since: time.Now().Add(-7 * time.Second), from: map[string]bool{}, decide: make(chan paneChoice, 1),
+	p := &pendingGrant{k: r.b.catalog()[1], done: make(chan struct{}), since: time.Now().Add(-7 * time.Second), from: map[string]bool{}, decide: make(chan paneChoice, 1),
 		req: grantRequest{Command: "POST llm.example.test/v1/messages", Why: "summarize the diff", Pane: &paneInfo{Label: "shell", App: "claude-code"}}}
 	r.b.mu.Lock()
 	r.b.pending["9"] = p
 	r.b.mu.Unlock()
-	m := &tuiModel{b: r.b}
+	m := &tuiModel{b: r.b, act: localActions{r.b}}
 	m.Update(tea.WindowSizeMsg{Width: w, Height: h})
 	m.Update(tuiChanged{})
 	return r, m, p
@@ -105,7 +105,7 @@ func TestTUIGuide(t *testing.T) {
 		t.Errorf("--server for another machine still says localhost: %q", got)
 	}
 	r.b.ask = fake
-	m := &tuiModel{b: r.b}
+	m := &tuiModel{b: r.b, act: localActions{r.b}}
 	m.Update(tea.WindowSizeMsg{Width: 72, Height: 44})
 	m.Update(tuiFacts{at: time.Now(), shellName: "zsh", clients: []rexClient{{Label: "Home Lab M6", Local: true}, {Label: "CW-LD4GQL399M-L"}}})
 	screen := func() string { return ansi.Strip(m.View().Content) }

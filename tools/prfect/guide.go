@@ -127,7 +127,7 @@ func (b *broker) guide(f guideFacts) []guideItem {
 	b.mu.Unlock()
 
 	var items []guideItem
-	n := len(b.known)
+	n := len(b.catalog())
 	items = append(items, guideItem{done: true, tag: strconv.Itoa(n) + " shared", text: "your tab shared " + strconv.Itoa(n) + " credential" + pluralS(n) + " (names and hosts only)"})
 
 	// Touch ID: where your finger is.
@@ -158,7 +158,9 @@ func (b *broker) guide(f guideFacts) []guideItem {
 		items = append(items, guideItem{text: "Claude Code doesn't pick this up by itself", do: "prfect rex hook claude --install", note: "then restart Claude (claude --continue)"})
 	} else {
 		items = append(items, guideItem{done: true, tag: "Claude hook", text: "Claude Code's commands use this broker (Claude hook)"})
-		if f.starts {
+		if b.daemon {
+			// prfectd serves every session: there's no pane to open.
+		} else if f.starts {
 			items = append(items, guideItem{done: true, tag: "opens by itself", text: "new Claude sessions open this pane by themselves"})
 		} else {
 			items = append(items, guideItem{opt: true, text: "optional: open this pane by itself in new Claude sessions (in a background window)",

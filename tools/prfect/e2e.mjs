@@ -391,6 +391,51 @@ console.log("3b. trusted device: prfect login, then prfect download through this
     ok(await js(`[...document.querySelectorAll('#devices button')].some(b => b.textContent.includes('shares credential list'))`), "Trusted devices shows it, with a way to undo it");
     again.proc.kill("SIGTERM");
     await again.exited;
+
+    console.log("3b4d. prfectd: one broker for every session, each with its own leases");
+    {
+      const dsock = join(tmp, "prfectd.sock");
+      const denv = { ...env, REX_BLOCK: "", PRFECT_BROKER: "", PRFECT_DAEMON_SOCK: dsock };
+      const drun = (args, extra = {}) => {
+        const p = spawn(BIN, args, { env: { ...denv, ...extra } });
+        const r = { stdout: "", stderr: "", proc: p };
+        p.stdout.on("data", (d) => (r.stdout += d));
+        p.stderr.on("data", (d) => (r.stderr += d));
+        r.exited = new Promise((res) => p.on("exit", res));
+        return r;
+      };
+      const dstatus = () => JSON.parse(execFileSync(BIN, ["daemon", "status", "--json"], { encoding: "utf8", env: denv, stdio: ["ignore", "pipe", "ignore"] }));
+      const daemon = drun(["daemon", "--server", ORIGIN, "--touchid=false"]);
+      for (let i = 0; ; i++) {
+        try { if (dstatus().ready) break; } catch {}
+        if (i > 150) throw new Error("prfectd never got the credential list: " + daemon.stderr);
+        await sleep(100);
+      }
+      ok(!(await js(`document.querySelector('#modal').open`)) && dstatus().catalog.some((c) => c.name === "GitHub (e2e)"),
+        "prfectd gets the credential list from the open tab by itself, without a dialog (a trusted device)");
+      const e1 = execFileSync(BIN, ["rex", "env"], { encoding: "utf8", env: { ...denv, PRFECT_SESSION: "e2e-d1" } });
+      const e2 = execFileSync(BIN, ["rex", "env"], { encoding: "utf8", env: { ...denv, PRFECT_SESSION: "e2e-d2" } });
+      const pass = (e) => (e.match(/HTTPS_PROXY='http:\/\/[^:]+:([0-9a-f]+)@/) || [])[1];
+      ok(pass(e1) && pass(e2) && pass(e1) !== pass(e2) && e1.includes("PRFECT_SESSION='e2e-d1'") && !e1.includes(SECRET),
+        "each session gets its own proxy password from prfectd, and no secret");
+
+      const w1 = drun(["want", "github", "--why", "daemon session one"], { PRFECT_SESSION: "e2e-d1" });
+      await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('daemon session one')`, "prfectd want dialog");
+      await click("This session");
+      ok((await w1.exited) === 0, "a session's `prfect want` through prfectd returns once approved: " + w1.stdout.trim());
+      const w2 = drun(["want", "github", "--why", "daemon session two"], { PRFECT_SESSION: "e2e-d2" });
+      await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('daemon session two')`, "second session's dialog");
+      ok(true, "another session asking for the same credential is asked about on its own");
+      await click("Deny");
+      ok((await w2.exited) === 1, "and denying it there leaves it refused");
+      const ds = dstatus();
+      const s1 = ds.sessions.find((s) => s.key === "e2e-d1"), s2 = ds.sessions.find((s) => s.key === "e2e-d2");
+      ok(s1?.leases.length === 1 && s2?.leases.length === 0 && !JSON.stringify(ds).includes(SECRET),
+        "prfectd's status: the first session's lease, nothing for the second, no secret");
+      daemon.proc.kill("SIGTERM");
+      await daemon.exited;
+      ok(!(await import("node:fs")).existsSync(dsock), "stopping prfectd ends every lease and removes its socket");
+    }
     console.log("3b5. a GitHub App: a token per repository, signed for by the tab, the App's key never leaving it");
     const { generateKeyPairSync, createVerify } = await import("node:crypto");
     const { createServer } = await import("node:http");

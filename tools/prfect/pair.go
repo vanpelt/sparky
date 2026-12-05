@@ -426,6 +426,7 @@ type pairOpts struct {
 	online  bool          // only if a tab is already listening (else errNoTab)
 	purpose string        // shown in the dialog (rex.go)
 	rex     *rexInfo      // the Rex session and pane asking (rex.go)
+	onHello func(browser string) // the tab answered (its browser), before anything is asked of it
 }
 
 var errNoTab = errors.New("no unlocked prfect tab is open")
@@ -538,6 +539,9 @@ func startPairingWith(srv, cmd string, ids []int64, o pairOpts) (*tabLink, error
 		return fail(errors.New("REFUSING: the answer didn't come from a holder of your account key (relay tampering?)"))
 	}
 	s.out, s.in = newPairCipher(keys.cliToTab, keys.th), newPairCipher(keys.tabToCli, keys.th)
+	if o.onHello != nil {
+		o.onHello(browserHint(w.Browser))
+	}
 	notef("%s", dimStyle.Render("connected to your browser over an end-to-end encrypted channel"))
 	notef("Answer in your prfect tab in %s: it shows a notification, and its title starts with ● while it waits", browserHint(w.Browser))
 	if err := s.send(pairMsg{Type: "info", Cmd: cmd, IDs: ids, Purpose: o.purpose, Rex: o.rex}); err != nil {

@@ -47,6 +47,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -240,8 +241,9 @@ const (
 type broker struct {
 	session rexInfo
 	ask     asker
-	known   []*known
+	known   atomic.Pointer[[]*known] // the catalog: catalog() reads it; prfectd swaps it on a refresh
 	proxy   *credProxy
+	pass    string // the proxy's password for this session (prfectd: one per session)
 	addr    string // the proxy's 127.0.0.1:port
 	dir     string // CA files; removed at the end
 	sock    string // the control socket
@@ -260,6 +262,11 @@ type broker struct {
 	// request carrying some other token (gh's keychain login, say) is
 	// refused, so a session's access to them goes through you.
 	strict bool
+
+	// daemon: this session lives in prfectd (daemon.go), which owns the
+	// proxy's listener, the CA files and the control socket.
+	daemon bool
+	done   chan struct{} // closed when the session ends: stops its janitor
 
 	// The approver (approver.go): who signs the pane's approvals now, and
 	// which approver keys the tab has allowed or refused.
@@ -291,13 +298,31 @@ func newBroker(session rexInfo, ask asker, entries []catalogEntry) (*broker, err
 	if p.ca, err = newLocalCA(shapes, time.Time{}); err != nil {
 		return nil, err
 	}
-	return &broker{
-		session: session, ask: ask, known: ks, proxy: p,
-		leases: map[string]*lease{}, pending: map[string]*pendingGrant{}, denied: map[string]time.Time{},
-		changed: make(chan struct{}, 1), now: time.Now,
-		allowed: map[string]bool{}, refused: map[string]bool{},
-	}, nil
+	b := newSessionBroker(session, ask, p, p.nonce)
+	b.setCatalog(ks)
+	return b, nil
 }
+
+// newSessionBroker is a broker's per-session state around a proxy it may
+// share with other sessions (prfectd), told apart by its password.
+func newSessionBroker(session rexInfo, ask asker, p *credProxy, pass string) *broker {
+	return &broker{
+		session: session, ask: ask, proxy: p, pass: pass,
+		leases: map[string]*lease{}, pending: map[string]*pendingGrant{}, denied: map[string]time.Time{},
+		changed: make(chan struct{}, 1), now: time.Now, done: make(chan struct{}),
+		allowed: map[string]bool{}, refused: map[string]bool{},
+	}
+}
+
+// catalog is the credentials this session can ask for.
+func (b *broker) catalog() []*known {
+	if ks := b.known.Load(); ks != nil {
+		return *ks
+	}
+	return nil
+}
+
+func (b *broker) setCatalog(ks []*known) { b.known.Store(&ks) }
 
 func (b *broker) poke() {
 	select {
@@ -319,7 +344,7 @@ func (b *broker) logf(ok bool, format string, a ...any) {
 // knownFor lists the catalog credentials for a host.
 func (b *broker) knownFor(hostport string) []*known {
 	var out []*known
-	for _, k := range b.known {
+	for _, k := range b.catalog() {
 		if k.shape.matches(hostport) {
 			out = append(out, k)
 		}
@@ -332,7 +357,7 @@ func (b *broker) knownFor(hostport string) []*known {
 func (b *broker) find(q string) (*known, error) {
 	q = strings.TrimSpace(strings.TrimPrefix(q, "#"))
 	if id, err := strconv.ParseInt(q, 10, 64); err == nil {
-		for _, k := range b.known {
+		for _, k := range b.catalog() {
 			if k.ID == id {
 				return k, nil
 			}
@@ -340,7 +365,7 @@ func (b *broker) find(q string) (*known, error) {
 	}
 	lq := strings.ToLower(q)
 	var exact, prefix []*known
-	for _, k := range b.known {
+	for _, k := range b.catalog() {
 		n := strings.ToLower(k.Name)
 		if n == lq {
 			exact = append(exact, k)
@@ -371,7 +396,7 @@ func (b *broker) find(q string) (*known, error) {
 		}
 	}
 	var names []string
-	for _, k := range b.known {
+	for _, k := range b.catalog() {
 		names = append(names, k.Name)
 	}
 	if len(prefix) > 1 {
@@ -582,49 +607,61 @@ func (b *broker) revoke(k *known) int {
 
 func (b *broker) authorized(r *http.Request) (string, bool) {
 	user, pass, ok := parseBasic(r.Header.Get("Proxy-Authorization"))
-	if !ok || subtle.ConstantTimeCompare([]byte(pass), []byte(b.proxy.nonce)) != 1 {
+	if !ok || subtle.ConstantTimeCompare([]byte(pass), []byte(b.pass)) != 1 {
 		return "", false
 	}
 	return user, true
 }
 
 func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	switch {
-	case r.Method == http.MethodConnect:
+	if r.Method == http.MethodConnect || r.URL.IsAbs() {
 		user, ok := b.authorized(r)
 		if !ok {
-			w.Header().Set("Proxy-Authenticate", `Basic realm="prfect"`)
-			http.Error(w, "prfect: proxy password required", http.StatusProxyAuthRequired)
+			proxyAuthRequired(w)
 			return
 		}
-		if len(b.knownFor(r.Host)) == 0 {
-			b.proxy.tunnel(w, r.Host)
-			return
-		}
-		hostport := r.Host
-		b.proxy.interceptWith(w, hostport, func(target string) http.Handler { return b.gated(target, hostport, user) })
-	case r.URL.IsAbs(): // plain http://: passed on, never given a secret
-		if _, ok := b.authorized(r); !ok {
-			w.Header().Set("Proxy-Authenticate", `Basic realm="prfect"`)
-			http.Error(w, "prfect: proxy password required", http.StatusProxyAuthRequired)
-			return
-		}
-		b.proxy.reverse(r.URL.Scheme, r.URL.Host, nil).ServeHTTP(w, r)
-	default: // base URL mode: /<nonce>/<host>/<path>
-		rest, ok := strings.CutPrefix(r.URL.Path, "/"+b.proxy.nonce+"/")
-		if !ok {
-			http.NotFound(w, r)
-			return
-		}
-		host, path, _ := strings.Cut(rest, "/")
-		if len(b.knownFor(host)) == 0 {
-			http.Error(w, "prfect: "+host+" isn't a host of any credential in this session", http.StatusForbidden)
-			return
-		}
-		r2 := r.Clone(r.Context())
-		r2.URL.Path, r2.URL.RawPath = "/"+path, ""
-		b.gated(host, host, "prfect").ServeHTTP(w, r2)
+		b.serveProxy(w, r, user)
+		return
 	}
+	// base URL mode: /<password>/<host>/<path>
+	rest, ok := strings.CutPrefix(r.URL.Path, "/"+b.pass+"/")
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	b.serveBase(w, r, rest)
+}
+
+func proxyAuthRequired(w http.ResponseWriter) {
+	w.Header().Set("Proxy-Authenticate", `Basic realm="prfect"`)
+	http.Error(w, "prfect: proxy password required", http.StatusProxyAuthRequired)
+}
+
+// serveProxy handles a proxy request whose password named this session.
+func (b *broker) serveProxy(w http.ResponseWriter, r *http.Request, user string) {
+	if r.Method != http.MethodConnect { // plain http://: passed on, never given a secret
+		b.proxy.reverse(r.URL.Scheme, r.URL.Host, nil).ServeHTTP(w, r)
+		return
+	}
+	if len(b.knownFor(r.Host)) == 0 {
+		b.proxy.tunnel(w, r.Host)
+		return
+	}
+	hostport := r.Host
+	b.proxy.interceptWith(w, hostport, func(target string) http.Handler { return b.gated(target, hostport, user) })
+}
+
+// serveBase handles a base-URL request, rest being what follows the
+// password: <host>/<path>.
+func (b *broker) serveBase(w http.ResponseWriter, r *http.Request, rest string) {
+	host, path, _ := strings.Cut(rest, "/")
+	if len(b.knownFor(host)) == 0 {
+		http.Error(w, "prfect: "+host+" isn't a host of any credential in this session", http.StatusForbidden)
+		return
+	}
+	r2 := r.Clone(r.Context())
+	r2.URL.Path, r2.URL.RawPath = "/"+path, ""
+	b.gated(host, host, "prfect").ServeHTTP(w, r2)
 }
 
 // gated serves the requests inside a credential host's TLS: each one that
@@ -866,8 +903,8 @@ func (b *broker) control() http.Handler {
 // model API (ANTHROPIC_*, by default) are left out, so the agent keeps using
 // its own account; `all` includes them.
 func (b *broker) env(block string, all bool) []string {
-	proxyURL := fmt.Sprintf("http://%s:%s@%s", userForBlock(block), b.proxy.nonce, b.addr)
-	base := fmt.Sprintf("http://%s/%s", b.addr, b.proxy.nonce)
+	proxyURL := fmt.Sprintf("http://%s:%s@%s", userForBlock(block), b.pass, b.addr)
+	base := fmt.Sprintf("http://%s/%s", b.addr, b.pass)
 	noProxy := "localhost,127.0.0.1,::1"
 	env := []string{
 		"HTTPS_PROXY=" + proxyURL, "https_proxy=" + proxyURL, "HTTP_PROXY=" + proxyURL, "http_proxy=" + proxyURL,
@@ -876,15 +913,19 @@ func (b *broker) env(block string, all bool) []string {
 		"NODE_EXTRA_CA_CERTS=" + b.caFile, "NODE_USE_ENV_PROXY=1",
 		"PRFECT_RUN_BASE=" + base, "PRFECT_RUN_CA=" + b.caFile, "PRFECT_BROKER=" + b.sock,
 	}
+	if b.daemon {
+		// prfect want and friends say which of prfectd's sessions they're in.
+		env = append(env, "PRFECT_SESSION="+b.session.SessionID)
+	}
 	// Two credentials for one variable (a GitHub token and a GitHub App):
 	// the App wins, since its tokens are the narrower ones.
 	owner := map[string]*known{}
-	for _, k := range b.known {
+	for _, k := range b.catalog() {
 		if o := owner[k.Env]; k.Env != "" && (o == nil || k.isApp() && !o.isApp()) {
 			owner[k.Env] = k
 		}
 	}
-	for _, k := range b.known {
+	for _, k := range b.catalog() {
 		if k.Env != "" && owner[k.Env] == k && (all || !agentOwned(k.Env)) {
 			env = append(env, k.Env+"="+k.placeholder())
 			if k.isApp() && k.Env == "GH_TOKEN" {
@@ -961,7 +1002,7 @@ func (b *broker) status() brokerStatus {
 			For: describeRequester(p.req) + " · " + p.req.Command, Since: p.since.Format(time.RFC3339)})
 		busy[k.ID] = true
 	}
-	for _, k := range b.known {
+	for _, k := range b.catalog() {
 		if !busy[k.ID] || k.isApp() { // an App can always lend to another repository
 			st.Known = append(st.Known, leaseStatus{ID: k.ID, Name: k.Name, Hosts: k.Hosts, Env: k.Env, Kind: k.Kind})
 		}
@@ -1052,11 +1093,21 @@ func (b *broker) close() {
 type tabAsker struct {
 	srv     string
 	browser bool // open prfect in the browser when no tab is listening
+
+	// For the catalog: only ask a tab that's already open (prfectd's
+	// background fetch), and what the dialog says it's for.
+	online  bool
+	command string
+	purpose string
+
+	// onHello hears which browser the tab that answered is in (prfectd
+	// tells the app, which can bring that tab forward).
+	onHello func(browser string)
 }
 
 func (t tabAsker) catalog(info *rexInfo) ([]catalogEntry, error) {
-	link, err := startPairingWith(t.srv, "prfect rex up", nil, pairOpts{browser: t.browser, wait: 5 * time.Minute, rex: info,
-		purpose: "Share your credentials' names and hosts (never a secret) with this Rex session, so its agents can ask for one when they need it."})
+	link, err := startPairingWith(t.srv, cmp.Or(t.command, "prfect rex up"), nil, pairOpts{onHello: t.onHello, browser: t.browser && !t.online, online: t.online, wait: 5 * time.Minute, rex: info,
+		purpose: cmp.Or(t.purpose, "Share your credentials' names and hosts (never a secret) with this Rex session, so its agents can ask for one when they need it.")})
 	if err != nil {
 		return nil, err
 	}
@@ -1091,7 +1142,7 @@ func (t tabAsker) grant(k *known, req grantRequest, info *rexInfo) (*credential,
 	if purpose == "" && req.Pane != nil && req.Pane.Doing != "" {
 		purpose = req.Pane.Doing
 	}
-	link, err := startPairingWith(t.srv, req.Command, []int64{k.ID}, pairOpts{browser: t.browser, wait: askTimeout, purpose: purpose, rex: info})
+	link, err := startPairingWith(t.srv, req.Command, []int64{k.ID}, pairOpts{onHello: t.onHello, browser: t.browser, wait: askTimeout, purpose: purpose, rex: info})
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1120,7 +1171,7 @@ func (t tabAsker) grant(k *known, req grantRequest, info *rexInfo) (*credential,
 }
 
 func (t tabAsker) allowApprover(info *rexInfo) error {
-	link, err := startPairingWith(t.srv, "prfect rex approve", nil, pairOpts{browser: t.browser, wait: askTimeout, rex: info,
+	link, err := startPairingWith(t.srv, "prfect rex approve", nil, pairOpts{onHello: t.onHello, browser: t.browser, wait: askTimeout, rex: info,
 		purpose: "Let Touch ID on " + info.ApproverLabel + " approve this Rex session's requests from its prfect pane."})
 	if err != nil {
 		return err
@@ -1152,7 +1203,7 @@ func (t tabAsker) sign(k *known, req grantRequest, info *rexInfo, renew string) 
 	if purpose == "" && req.Pane != nil && req.Pane.Doing != "" {
 		purpose = req.Pane.Doing
 	}
-	link, err := startPairingWith(t.srv, req.Command, []int64{k.ID}, pairOpts{browser: t.browser && renew == "", wait: askTimeout, purpose: purpose, rex: info})
+	link, err := startPairingWith(t.srv, req.Command, []int64{k.ID}, pairOpts{onHello: t.onHello, browser: t.browser && renew == "", wait: askTimeout, purpose: purpose, rex: info})
 	if err != nil {
 		return "", 0, "", err
 	}
@@ -1308,15 +1359,18 @@ an hour, or the rest of the session. Agents can ask ahead, with a reason:
 Closing the pane, or the session, ends every credential it lent.`,
 		GroupID: "vault",
 	}
-	c.AddCommand(rexUpCommand(), rexServeCommand(), rexEnvCommand(), wantCommand("want"), rexStatusCommand(), rexRevokeCommand(), rexSkillCommand(), rexHookCommand(), rexSockCommand(), rexApproveCommand())
+	c.AddCommand(rexUpCommand(), rexServeCommand(), rexEnvCommand(), wantCommand("want"), rexStatusCommand(), rexRevokeCommand(), rexSkillCommand(), rexHookCommand(), rexSockCommand(), rexApproveCommand(), rexPaneCommand())
 	return c
 }
 
-// brokerFor finds this session's broker: $PRFECT_BROKER, or the one for
-// this Rex session.
+// brokerFor finds this session's broker: $PRFECT_BROKER, prfectd if it
+// runs, or the one for this Rex session.
 func brokerFor(session string) (string, error) {
 	if s := os.Getenv("PRFECT_BROKER"); s != "" && session == "" {
 		return s, nil
+	}
+	if session == "" && daemonUp() {
+		return daemonSock(), nil
 	}
 	if session == "" {
 		w, err := rexWho()
@@ -1354,6 +1408,7 @@ print the variables for this shell once it's ready:
 	}
 	server := serverFlag(c)
 	window := c.Flags().Bool("window", false, "open the pane in a window of its own, in the background, instead of beside this one")
+	pane := c.Flags().Bool("pane", false, "with prfectd: open the prfect pane beside this one too (without prfectd, the pane is the broker)")
 	c.Run = func(*cobra.Command, []string) {
 		w, err := rexWho()
 		if err != nil {
@@ -1363,7 +1418,17 @@ print the variables for this shell once it's ready:
 		if err != nil {
 			log.Fatal(err)
 		}
-		if !brokerUp(sock) {
+		if daemonUp() && !brokerUp(sock) {
+			sock = daemonSock()
+			if err := daemonReady(); err != nil {
+				log.Fatal(err)
+			}
+			if *pane && !sessionHasPrfectPane(w.SessionID) {
+				if _, err := startClientPane(w, *window); err != nil {
+					log.Fatal(err)
+				}
+			}
+		} else if !brokerUp(sock) {
 			block, err := startBrokerPane(w, *server, *window)
 			if err != nil {
 				log.Fatal(err)
@@ -1382,10 +1447,14 @@ print the variables for this shell once it's ready:
 				time.Sleep(500 * time.Millisecond)
 			}
 		}
+		running := "the prfect pane is running for this session"
+		if isDaemonSock(sock) {
+			running = "prfectd serves this session"
+		}
 		// From a Claude Code session (its ! or Bash tool), exports would go
 		// nowhere: its commands pick the broker up through the Claude hook.
 		if os.Getenv("CLAUDECODE") != "" {
-			okf("the prfect pane is running for this session")
+			okf("%s", running)
 			if claudeHookInstalled() {
 				notef("  Claude Code's commands use it from the next one (the Claude hook is installed).")
 			} else {
@@ -1395,28 +1464,52 @@ print the variables for this shell once it's ready:
 		}
 		if fi, err := os.Stdout.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
 			// Run plainly, not under eval: say how panes pick it up.
-			okf("the prfect pane is running for this session")
+			okf("%s", running)
 			notef("  Panes with the shell hook pick it up at their next prompt (prfect rex hook --help).")
 			notef("  Without it: %s", cmdStyle.Render(`eval "$(prfect rex env)"`))
 			return
 		}
-		printEnv(sock, w.BlockID, false)
+		printEnv(sock, w.BlockID, false, false)
 		notef("%s", dimStyle.Render("prfect: this shell now uses the session's broker"))
 	}
 	return c
 }
 
-func printEnv(sock, block string, all bool) {
+func printEnv(sock, block string, all, quiet bool) {
 	q := url.Values{"block": {block}}
 	if all {
 		q.Set("all", "1")
+	}
+	if isDaemonSock(sock) {
+		q.Set("session", daemonSession())
 	}
 	resp, err := brokerClient(sock).Get("http://broker/v1/env?" + q.Encode())
 	if err != nil {
 		log.Fatalf("no broker for this session (%v): start one with `prfect rex up`", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		// prfectd without a credential list yet: nothing to export.
+		if msg, _ := io.ReadAll(resp.Body); !quiet {
+			fmt.Fprint(stderr, strings.TrimPrefix(string(msg), "# "))
+		}
+		os.Exit(1)
+	}
 	io.Copy(os.Stdout, resp.Body)
+}
+
+// isDaemonSock says whether sock is prfectd's, which serves many sessions
+// (so a request says which), rather than one session's broker.
+func isDaemonSock(sock string) bool {
+	return sock == daemonSock() || strings.HasSuffix(sock, "/prfectd.sock")
+}
+
+// sessionQuery is ?session= for prfectd, nothing for a session's broker.
+func sessionQuery(sock string) string {
+	if !isDaemonSock(sock) {
+		return ""
+	}
+	return "?session=" + url.QueryEscape(daemonSession())
 }
 
 func rexServeCommand() *cobra.Command {
@@ -1495,7 +1588,7 @@ func rexServeCommand() *cobra.Command {
 		defer b.close()
 		b.strict = *strict
 		b.localApprover, b.localID = local, localID
-		b.logf(true, "your tab shared %d credential%s; none are live yet", len(b.known), pluralS(len(b.known)))
+		b.logf(true, "your tab shared %d credential%s; none are live yet", len(b.catalog()), pluralS(len(b.catalog())))
 		if info.Approver != "" {
 			b.approver = first
 			b.allowed[info.Approver] = true
@@ -1594,13 +1687,14 @@ func paneError(block string) string {
 
 func rexSockCommand() *cobra.Command {
 	return &cobra.Command{
-		Use: "sock", Short: "Print where this session's broker listens (for shell hooks)", Args: cobra.NoArgs, Hidden: true,
+		Use: "sock", Short: "Print where brokers for this session listen, prfectd's first (for shell hooks)", Args: cobra.NoArgs, Hidden: true,
 		Run: func(*cobra.Command, []string) {
-			sock, err := brokerFor("")
-			if err != nil {
-				os.Exit(1)
+			fmt.Println(daemonSock())
+			if w, err := rexWho(); err == nil {
+				if sock, err := brokerSock(w.SessionID); err == nil {
+					fmt.Println(sock)
+				}
 			}
-			fmt.Println(sock)
 		},
 	}
 }
@@ -1609,17 +1703,23 @@ func rexSockCommand() *cobra.Command {
 // panes opened before `prfect rex up` (and ones opened after) get its
 // variables without an eval, and lose them when the broker goes. Only a
 // file test runs per prompt; prfect runs when the broker appears.
-const zshHook = `# prfect: use this Rex session's credential broker, when there is one
+const zshHook = `# prfect: use this Rex session's credential broker (prfectd's, or the pane's), when there is one
 _prfect_rex_precmd() {
   [[ -n $REX_BLOCK ]] || return
-  if [[ -z $_prfect_rex_sock ]]; then
-    _prfect_rex_sock=$(%[1]s rex sock 2>/dev/null) || { _prfect_rex_sock=none; return; }
+  if [[ -z $_prfect_rex_socks ]]; then
+    _prfect_rex_socks=(${(f)"$(%[1]s rex sock 2>/dev/null)"})
+    (( ${#_prfect_rex_socks} )) || _prfect_rex_socks=(none)
   fi
-  if [[ -S $_prfect_rex_sock ]]; then
-    # .gen names the running broker: a new one (rex up again) means new settings.
-    local gen=""; [[ -r $_prfect_rex_sock.gen ]] && gen=$(<$_prfect_rex_sock.gen)
+  local s _prfect_rex_sock=""
+  for s in $_prfect_rex_socks; do
+    # A broker that's ready writes <socket>.gen.
+    if [[ -S $s && -r $s.gen ]]; then _prfect_rex_sock=$s; break; fi
+  done
+  if [[ -n $_prfect_rex_sock ]]; then
+    # .gen names the running broker: a new one (or a new credential list) means new settings.
+    local gen=$(<$_prfect_rex_sock.gen)
     [[ -n $_prfect_rex_vars && $gen == $_prfect_rex_gen ]] && return
-    local out; out=$(PRFECT_BROKER=$_prfect_rex_sock %[1]s rex env --quiet) || return
+    local out; out=$(PRFECT_BROKER=$_prfect_rex_sock %[1]s rex env --quiet 2>/dev/null) || return
     [[ -n $out ]] || return
     [[ -n $_prfect_rex_vars ]] && unset $_prfect_rex_vars
     eval "$out"
@@ -1629,21 +1729,26 @@ _prfect_rex_precmd() {
     unset $_prfect_rex_vars; _prfect_rex_vars=()
   fi
 }
-typeset -ga _prfect_rex_vars
+typeset -ga _prfect_rex_vars _prfect_rex_socks
 autoload -Uz add-zsh-hook && add-zsh-hook precmd _prfect_rex_precmd
 `
 
-const bashHook = `# prfect: use this Rex session's credential broker, when there is one
+const bashHook = `# prfect: use this Rex session's credential broker (prfectd's, or the pane's), when there is one
 _prfect_rex_prompt() {
   [ -n "$REX_BLOCK" ] || return
-  if [ -z "$_prfect_rex_sock" ]; then
-    _prfect_rex_sock=$(%[1]s rex sock 2>/dev/null) || { _prfect_rex_sock=none; return; }
+  if [ -z "$_prfect_rex_d" ]; then
+    { IFS= read -r _prfect_rex_d; IFS= read -r _prfect_rex_p; } <<< "$(%[1]s rex sock 2>/dev/null)"
+    [ -n "$_prfect_rex_d" ] || _prfect_rex_d=none
   fi
-  if [ -S "$_prfect_rex_sock" ]; then
-    # .gen names the running broker: a new one (rex up again) means new settings.
-    local gen=""; [ -r "$_prfect_rex_sock.gen" ] && read -r gen < "$_prfect_rex_sock.gen"
+  local _prfect_rex_sock=""
+  # A broker that's ready writes <socket>.gen.
+  if [ -S "$_prfect_rex_d" ] && [ -r "$_prfect_rex_d.gen" ]; then _prfect_rex_sock=$_prfect_rex_d
+  elif [ -S "$_prfect_rex_p" ] && [ -r "$_prfect_rex_p.gen" ]; then _prfect_rex_sock=$_prfect_rex_p; fi
+  if [ -n "$_prfect_rex_sock" ]; then
+    # .gen names the running broker: a new one (or a new credential list) means new settings.
+    local gen=""; read -r gen < "$_prfect_rex_sock.gen"
     [ -n "$_prfect_rex_vars" ] && [ "$gen" = "$_prfect_rex_gen" ] && return
-    local out; out=$(PRFECT_BROKER=$_prfect_rex_sock %[1]s rex env --quiet) || return
+    local out; out=$(PRFECT_BROKER=$_prfect_rex_sock %[1]s rex env --quiet 2>/dev/null) || return
     [ -n "$out" ] || return
     [ -n "$_prfect_rex_vars" ] && unset $_prfect_rex_vars
     eval "$out"
@@ -1655,6 +1760,41 @@ _prfect_rex_prompt() {
 }
 PROMPT_COMMAND="_prfect_rex_prompt${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
 `
+
+// daemonReady makes sure prfectd has the credential list, asking your tab
+// (and opening it) if it doesn't.
+func daemonReady() error {
+	out, err := daemonCall("GET", "/v1/status", nil)
+	if err != nil {
+		return err
+	}
+	var st daemonSnapshot
+	json.Unmarshal(out, &st)
+	if st.Ready {
+		return nil
+	}
+	notef("prfectd is asking your prfect tab for your credential list (names and hosts, never a secret)…")
+	_, err = daemonCall("POST", "/v1/connect", map[string]any{})
+	return err
+}
+
+// startClientPane opens the prfect pane as prfectd's client (pane.go).
+func startClientPane(w *rexWhoami, window bool) (string, error) {
+	self, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	cmd := []string{self, "rex", "pane", "--session", w.SessionID}
+	args := append([]string{"split", "-b", w.BlockID, "--split=right", "--ratio", "36", "--label", "prfect", "--focus=false", "--json", "--"}, cmd...)
+	if window {
+		args = append([]string{"run", "-s", w.SessionID, "--label", "prfect", "--focus=false", "--json", "--"}, cmd...)
+	}
+	out, err := rexCLI(args...)
+	if err != nil {
+		return "", fmt.Errorf("opening the prfect pane: %v %s", err, out)
+	}
+	return "", nil
+}
 
 // startBrokerPane opens the prfect pane running the session's broker:
 // beside the caller's pane, or in a window of its own, in the background.
@@ -1775,26 +1915,48 @@ it's up, and stops when it closes. Print the line, or add it to
 // once you've shared the catalog.
 func claudeSessionStart(self, startServer string) {
 	f := os.Getenv("CLAUDE_ENV_FILE")
-	if f == "" || !inRex() {
+	if f == "" {
 		return
 	}
-	w, err := rexWho()
-	if err != nil {
+	// prfectd: the session is the Rex session, or outside Rex this Claude
+	// session (its id comes on stdin), which ends after prfectd's --idle.
+	var hook struct {
+		SessionID string `json:"session_id"`
+	}
+	if !isTerminal(os.Stdin) {
+		json.NewDecoder(io.LimitReader(os.Stdin, 1<<20)).Decode(&hook)
+	}
+	dsock, session, psock := daemonSock(), "", ""
+	if inRex() {
+		w, err := rexWho()
+		if err != nil {
+			return
+		}
+		session = w.SessionID
+		psock, _ = brokerSock(w.SessionID)
+	} else if hook.SessionID != "" {
+		session = "claude:" + hook.SessionID
+	}
+	if session == "" || !sessionKeyRe.MatchString(session) {
 		return
 	}
-	sock, err := brokerSock(w.SessionID)
-	if err != nil {
-		return
+	line := fmt.Sprintf("if [ -S %[1]s ] && [ -r %[1]s.gen ]; then eval \"$(PRFECT_BROKER=%[1]s PRFECT_SESSION=%[2]s %[3]s rex env --quiet 2>/dev/null)\"", shellQuote(dsock), shellQuote(session), shellQuote(self))
+	if psock != "" {
+		line += fmt.Sprintf("; elif [ -S %[1]s ]; then eval \"$(PRFECT_BROKER=%[1]s %[2]s rex env --quiet 2>/dev/null)\"", shellQuote(psock), shellQuote(self))
 	}
-	line := fmt.Sprintf("if [ -S %[1]s ]; then eval \"$(PRFECT_BROKER=%[1]s %[2]s rex env --quiet 2>/dev/null)\"; fi\n", shellQuote(sock), shellQuote(self))
+	line += "; fi\n"
 	fh, err := os.OpenFile(f, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
 	if err != nil {
 		return
 	}
 	defer fh.Close()
 	fh.WriteString(line)
-	if startServer != "" && !brokerUp(sock) && !sessionHasPrfectPane(w.SessionID) {
-		startBrokerPane(w, startServer, true)
+	// With prfectd there's nothing to start: it serves every session.
+	if startServer != "" && psock != "" && !daemonUp() && !brokerUp(psock) {
+		w, err := rexWho()
+		if err == nil && !sessionHasPrfectPane(w.SessionID) {
+			startBrokerPane(w, startServer, true)
+		}
 	}
 }
 
@@ -1902,7 +2064,7 @@ when the session has no broker, so it's safe in a shell's startup file:
 			}
 			log.Fatal(err)
 		}
-		printEnv(sock, os.Getenv("REX_BLOCK"), *all)
+		printEnv(sock, os.Getenv("REX_BLOCK"), *all, *quiet)
 	}
 	return c
 }
@@ -1942,7 +2104,11 @@ prfect want api.openai.com --why "run the eval suite" --for 1h`,
 		if err != nil {
 			log.Fatal(err)
 		}
-		body, _ := json.Marshal(map[string]any{"query": args[0], "why": *why, "block": os.Getenv("REX_BLOCK"), "for": int64(ttl / time.Second), "repo": *repo, "perms": *perms})
+		q := map[string]any{"query": args[0], "why": *why, "block": os.Getenv("REX_BLOCK"), "for": int64(ttl / time.Second), "repo": *repo, "perms": *perms}
+		if isDaemonSock(sock) {
+			q["session"] = daemonSession()
+		}
+		body, _ := json.Marshal(q)
 		if !*asJSON {
 			notef("%s", dimStyle.Render("prfect: asking for "+args[0]+"; waiting for approval in the prfect tab…"))
 		}
@@ -1992,7 +2158,7 @@ func rexStatusCommand() *cobra.Command {
 		if err != nil {
 			log.Fatal(err)
 		}
-		resp, err := brokerClient(sock).Get("http://broker/v1/status")
+		resp, err := brokerClient(sock).Get("http://broker/v1/status" + sessionQuery(sock))
 		if err != nil {
 			log.Fatalf("no broker for this session: start one with `prfect rex up`")
 		}
@@ -2035,7 +2201,11 @@ func rexRevokeCommand() *cobra.Command {
 		if len(args) == 1 {
 			q = args[0]
 		}
-		body, _ := json.Marshal(map[string]string{"query": q})
+		rq := map[string]string{"query": q}
+		if isDaemonSock(sock) {
+			rq["session"] = daemonSession()
+		}
+		body, _ := json.Marshal(rq)
 		resp, err := brokerClient(sock).Post("http://broker/v1/revoke", "application/json", strings.NewReader(string(body)))
 		if err != nil {
 			log.Fatal(err)

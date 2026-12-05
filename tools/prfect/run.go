@@ -245,6 +245,46 @@ type credProxy struct {
 	mu   sync.Mutex
 	used map[string]int // "name → host" -> requests the secret went into
 	warn map[string]bool
+
+	// more: prfectd's CAs after the first, made when a catalog refresh
+	// brought hosts the first doesn't cover. A host's leaf comes from the
+	// oldest CA that covers it, so programs that trust only an older CA
+	// keep working for its hosts.
+	caMu sync.RWMutex
+	more []*localCA
+}
+
+// caFor is the CA that issues host's leaf.
+func (p *credProxy) caFor(host string) *localCA {
+	p.caMu.RLock()
+	defer p.caMu.RUnlock()
+	if len(p.more) == 0 || p.ca.covers(host) {
+		return p.ca
+	}
+	for _, ca := range p.more {
+		if ca.covers(host) {
+			return ca
+		}
+	}
+	return p.ca
+}
+
+// addCA adds a CA for hosts the ones before it don't cover.
+func (p *credProxy) addCA(ca *localCA) {
+	p.caMu.Lock()
+	p.more = append(p.more, ca)
+	p.caMu.Unlock()
+}
+
+// caPEMs is every CA's certificate, oldest first: what programs trust.
+func (p *credProxy) caPEMs() []byte {
+	p.caMu.RLock()
+	defer p.caMu.RUnlock()
+	out := slices.Clone(p.ca.pem)
+	for _, ca := range p.more {
+		out = append(out, ca.pem...)
+	}
+	return out
 }
 
 func newCredProxy(creds []*credential, expires time.Time) (*credProxy, error) {
@@ -477,7 +517,7 @@ func (p *credProxy) intercept(w http.ResponseWriter, hostport string, creds []*c
 // session broker, rex.go, decides per request which credentials to add).
 func (p *credProxy) interceptWith(w http.ResponseWriter, hostport string, handler func(target string) http.Handler) {
 	host, port := splitHostPort(hostport)
-	cert, err := p.ca.leaf(host)
+	cert, err := p.caFor(host).leaf(host)
 	if err != nil {
 		http.Error(w, "prfect run: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -597,6 +637,17 @@ func newLocalCA(creds []*credential, expires time.Time) (*localCA, error) {
 func serial() *big.Int {
 	n, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
 	return n
+}
+
+// covers says whether the CA's name constraints allow a leaf for host.
+func (ca *localCA) covers(host string) bool {
+	host = strings.ToLower(host)
+	for _, d := range ca.cert.PermittedDNSDomains {
+		if host == d || strings.HasSuffix(host, "."+d) {
+			return true
+		}
+	}
+	return false
 }
 
 func (ca *localCA) leaf(host string) (*tls.Certificate, error) {
