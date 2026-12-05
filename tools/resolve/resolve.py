@@ -5,6 +5,7 @@ using set to Local. Works on the timeline Resolve is showing. Commands that chan
 music swap, place) need --timeline "<its name>" and refuse if Resolve is showing a different one.
 
     uv run resolve.py status
+    uv run resolve.py media [--json]          (what the open project uses; read-only, for Dailies' hot/cold)
     uv run resolve.py dump [--json] [--clips 1-20]
     uv run resolve.py sheet [--clips 1-40] [--at in|mid|out] [--out sheet.jpg] [--size 3000]
     uv run resolve.py frame <clip#> [--at SECONDS|mid] [--out frame.jpg]
@@ -581,6 +582,109 @@ def sub_folder(mp, parent, name: str):
     return mp.AddSubFolder(parent, name)
 
 
+def project_media(project) -> dict:
+    """Every file the project uses, read without switching timelines or projects: per timeline, each use with its
+    source in/out (seconds), and the media pool's other files. Read-only."""
+    def item_use(it) -> dict | None:
+        mpi = it.GetMediaPoolItem()
+        if not mpi:
+            return None
+        path = mpi.GetClipProperty("File Path") or ""
+        if not path:
+            return None
+        fps = float(mpi.GetClipProperty("FPS") or 0) or None
+        src_in = it.GetSourceStartTime() if hasattr(it, "GetSourceStartTime") else None
+        src_out = it.GetSourceEndTime() if hasattr(it, "GetSourceEndTime") else None
+        if src_in is None and fps:
+            src_in = it.GetLeftOffset() / fps
+        if src_out is None and fps and src_in is not None:
+            src_out = src_in + it.GetDuration() / fps
+        frames = float(mpi.GetClipProperty("Frames") or 0)
+        u = {"path": path, "in": round(src_in or 0, 3), "out": round(src_out or 0, 3)}
+        if fps and frames:
+            u["duration"] = round(frames / fps, 3)
+        return u
+
+    timelines = []
+    used: set[str] = set()
+    for n in range(1, (project.GetTimelineCount() or 0) + 1):
+        t = project.GetTimelineByIndex(n)
+        if not t:
+            continue
+        uses = []
+        for kind in ("video", "audio"):
+            for tr in range(1, (t.GetTrackCount(kind) or 0) + 1):
+                for it in t.GetItemListInTrack(kind, tr) or []:
+                    u = item_use(it)
+                    if u:
+                        uses.append(u)
+                        used.add(u["path"])
+        timelines.append({"name": t.GetName(), "uses": merge_uses(uses)})
+
+    pool: list[str] = []
+
+    def walk(folder) -> None:
+        for c in folder.GetClipList() or []:
+            p = c.GetClipProperty("File Path") or ""
+            if p and p not in used and p not in pool:
+                pool.append(p)
+        for sub in folder.GetSubFolderList() or []:
+            walk(sub)
+
+    mp = project.GetMediaPool()
+    if mp and mp.GetRootFolder():
+        walk(mp.GetRootFolder())
+    cur = project.GetCurrentTimeline()
+    return {"project": project.GetName(), "current_timeline": cur.GetName() if cur else None,
+            "timelines": timelines, "unused_in_pool": sorted(pool)}
+
+
+def merge_uses(uses: list[dict], gap: float = 2.0) -> list[dict]:
+    """Uses of the same file merged into ranges (overlapping or within `gap` seconds), so a clip cut into many
+    pieces becomes the few spans of it a timeline actually needs."""
+    by: dict[str, list[tuple[float, float]]] = {}
+    durations: dict[str, float] = {}
+    for u in uses:
+        by.setdefault(u["path"], []).append((u["in"], max(u["out"], u["in"])))
+        if u.get("duration"):
+            durations[u["path"]] = u["duration"]
+    out = []
+    for path in sorted(by):
+        spans = sorted(by[path])
+        merged = [list(spans[0])]
+        for a, b in spans[1:]:
+            if a <= merged[-1][1] + gap:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        d = {"duration": durations[path]} if path in durations else {}
+        out += [{"path": path, "in": round(a, 3), "out": round(b, 3), **d} for a, b in merged]
+    return out
+
+
+def cmd_media(a) -> None:
+    """What the open project uses (read-only; never switches project or timeline)."""
+    import DaVinciResolveScript as dvr  # noqa: E402
+    resolve = dvr.scriptapp("Resolve")
+    if not resolve:
+        die("Resolve isn't answering. Open DaVinci Resolve Studio and set Preferences › System › General › "
+            "External scripting using to Local.")
+    project = resolve.GetProjectManager().GetCurrentProject()
+    if not project:
+        die("No project is open in Resolve.")
+    m = project_media(project)
+    if a.json:
+        print(json.dumps(m, indent=1))
+        return
+    print(f"project {m['project']} · {len(m['timelines'])} timelines")
+    for t in m["timelines"]:
+        files = {u["path"] for u in t["uses"]}
+        secs = sum(u["out"] - u["in"] for u in t["uses"])
+        print(f"  {t['name']}: {len(files)} files, {secs:.0f} s of source")
+    if m["unused_in_pool"]:
+        print(f"  media pool, not on a timeline: {len(m['unused_in_pool'])} files")
+
+
 def cmd_import_shoot(a) -> None:
     import DaVinciResolveScript as dvr  # noqa: E402
     m = json.load(open(a.manifest))
@@ -776,6 +880,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
+    p = sub.add_parser("media", help="files the open project uses, per timeline with source in/out (read-only)")
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("dump"); p.add_argument("--json", action="store_true"); p.add_argument("--clips")
     p = sub.add_parser("sheet"); p.add_argument("--clips"); p.add_argument("--at", choices=["in", "mid", "out"], default="mid")
     p.add_argument("--out"); p.add_argument("--size", type=int, default=3000)
@@ -816,7 +922,7 @@ def main() -> None:
     else:
         {"status": cmd_status, "dump": cmd_dump, "sheet": cmd_sheet, "frame": cmd_frame,
          "lut": cmd_lut, "place": cmd_place, "render": cmd_render, "import-shoot": cmd_import_shoot,
-         "selects": cmd_selects}[a.cmd](a)
+         "selects": cmd_selects, "media": cmd_media}[a.cmd](a)
 
 
 if __name__ == "__main__":

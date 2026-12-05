@@ -121,6 +121,14 @@ camera's own uploads use, to R2 + Drive (default), R2 or Drive, and the receipt 
 only when every copy is proven against the card's MD5. See `dailies-cloud ingest` in
 [cloud/README.md](cloud/README.md).
 
+**Resolve projects.** Open a project in Resolve, then click **+** next to "Resolve projects" in the sidebar:
+Dailies reads (never switches or changes) which files the project's timelines use and which spans of
+each (`resolve.py media --json`), and keeps a snapshot. The project's page shows where those files live
+and runs Make Hot / Archive / Make Cold over exactly them (optionally the media pool's other files too),
+and **Prefetch** per timeline reads just the spans each cut uses (±3 s, plus each file's header and
+trailer) through the R2 drive into its cache, so the first jump to any cut plays at once
+(`dailies-cloud prefetch`). Measured: 2 s of a 4.15 GB ProRes clip with padding fetched 639 MB in 11 s.
+
 `DAILIES_SUPPORT_DIR` points the app at another catalog folder, to try a build without touching the
 real one.
 

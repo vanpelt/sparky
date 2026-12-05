@@ -240,6 +240,27 @@ uv run dailies-cloud cold moab $T              # archive, prove, then delete the
 - R2's Infrequent Access class ($0.010/GB-month, $0.01/GB to read, 30-day minimum) is not used: Drive is free up
   to the plan's size.
 
+## Ingest and prefetch
+
+```sh
+# a card, a folder or files: routed to where each camera's own uploads go, to R2 then Drive (default)
+uv run dailies-cloud ingest /Volumes/Untitled/DCIM $T --dry-run      # see where each file goes
+uv run dailies-cloud ingest /Volumes/Untitled/DCIM $T                # --to r2 | drive, --dest FOLDER
+# what a Resolve timeline uses, read into the mount's cache (the spans its cuts use, ±3 s)
+uv run --directory ../../resolve resolve.py media --json > /tmp/media.json
+uv run dailies-cloud prefetch /tmp/media.json [--timeline NAME | --all] [--pad 3] [--dry-run]
+```
+
+- `ingest` hashes every source file, uploads to R2 (multipart, ~1 Gbit/s), reads R2 back, archives to the
+  file's Drive home, and writes a receipt (`<state>/receipts/`). "SAFE TO FORMAT" only when every file is
+  proven against the source's MD5 in every target. A different file already at a path is a conflict, never
+  overwritten. Routing: `DJI_<yyyymmdd>…_D.MP4/.LRF` → `DJI Device/OsmoPocket4JP/<yyyymmdd>/`, `IMG_*.MOV` →
+  `IPhone ProRes/`, `a7V_*` → `a7v/`, card-numbered `C####` → `a7v/<day>/`, anything else → `Uploads/<day>/`.
+- Tier verbs and `tiers` take `--files-from LIST` (bucket paths): a shoot's or a project's files, grouped by
+  Drive home.
+- `prefetch` maps a time to bytes by its share of the clip's duration (close for the cameras'
+  near-constant-bitrate codecs) and maps Drive for desktop paths onto the R2 drive by key.
+
 ## Tests
 
 ```sh

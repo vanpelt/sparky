@@ -223,7 +223,7 @@ struct ShootTierControl: View {
                     Text(storage.driveConnected ? "Checking where this shoot lives…" : "Sign in to Google Drive (R2 Drive pane) to see where this shoot lives")
                 }
                 Divider()
-                Button("Check Again") { storage.refreshFileTiers(Array(library.catalog.clips.values)) }
+                Button("Check Again") { storage.refreshFileTiers(library.tierKeys) }
             } label: {
                 TierLabel(tier: t)
             }
@@ -240,7 +240,7 @@ struct ShootTierControl: View {
     }
 
     private func run(_ verb: Storage.TierVerb) {
-        library.storage.tierShoot(verb, day: shoot.day, clips: shoot.clips, all: Array(library.catalog.clips.values), jobs: library.jobs)
+        library.storage.tierFiles(verb, day: shoot.day, keys: Storage.keys(shoot.clips), all: library.tierKeys, jobs: library.jobs)
     }
 
     private func detail(_ t: Storage.ShootTier) -> String {

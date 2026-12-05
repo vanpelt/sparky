@@ -3124,6 +3124,134 @@ def cmd_warm(args) -> None:
 
 
 # --------------------------------------------------------------------------------------------
+# Prefetch: what a Resolve timeline uses, read through the mount ahead of time so the first jump to any cut is
+# served from the VFS cache. `resolve.py media --json` lists every use with its source in/out; a time maps to a
+# byte offset by its share of the clip's duration (close for the cameras' near-constant-bitrate codecs), padded
+# either side. The header and trailer (container metadata; DJI keeps its moov at the end) are read too.
+
+
+def prefetch_ranges(size: int, duration: float | None, spans: list[tuple[float, float]], pad_s: float,
+                    head: int, tail: int) -> list[tuple[int, int]]:
+    """Byte ranges [a, b) to read for these source spans, merged."""
+    rs = [(0, min(head, size)), (max(0, size - tail), size)]
+    if duration and duration > 0:
+        per_s = size / duration
+        for a, b in spans:
+            lo = max(0, int((a - pad_s) * per_s))
+            hi = min(size, int((b + pad_s) * per_s) + 1)
+            rs.append((lo, hi))
+    else:  # no duration: the whole file
+        rs.append((0, size))
+    rs.sort()
+    out = [list(rs[0])]
+    for a, b in rs[1:]:
+        if a <= out[-1][1] + MiB:  # close enough: one read
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return [(a, b) for a, b in out if b > a]
+
+
+def to_mount_path(path: str, reg: dict) -> str:
+    """A path on a managed mount as is; a Drive for desktop path (…/My Drive/<key>) mapped onto a managed mount that
+    shows Drive (same key); else unchanged."""
+    p = Path(path)
+    for e in reg.values():
+        if str(p).startswith(e["mountpoint"].rstrip("/") + "/"):
+            return path
+    if "/My Drive/" in path:
+        key = path.split("/My Drive/", 1)[1]
+        for e in reg.values():
+            if (e.get("drive_inboxes") or e.get("cold_tier")) and is_mounted(Path(e["mountpoint"])):
+                return str(Path(e["mountpoint"]) / key)
+    return path
+
+
+def read_ranges(path: Path, ranges: list[tuple[int, int]], chunk: int = 4 * MiB) -> int:
+    n = 0
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        for a, b in ranges:
+            off = a
+            while off < b:
+                got = os.pread(fd, min(chunk, b - off), off)
+                if not got:
+                    break
+                off += len(got)
+                n += len(got)
+    finally:
+        os.close(fd)
+    return n
+
+
+def cmd_prefetch(args) -> None:
+    doc = json.loads(sys.stdin.read() if args.media == "-" else Path(args.media).expanduser().read_text())
+    timelines = doc.get("timelines") or []
+    if args.timeline:
+        timelines = [t for t in timelines if t["name"] == args.timeline]
+        if not timelines:
+            raise Fail(f"no timeline {args.timeline!r} in {doc.get('project')}")
+    elif not args.all and doc.get("current_timeline"):
+        timelines = [t for t in timelines if t["name"] == doc["current_timeline"]] or timelines
+    reg = load_registry()
+    spans: dict[str, list[tuple[float, float]]] = {}
+    durs: dict[str, float] = {}
+    for t in timelines:
+        for u in t["uses"]:
+            p = to_mount_path(u["path"], reg)
+            spans.setdefault(p, []).append((u["in"], u["out"]))
+            if u.get("duration"):
+                durs[p] = u["duration"]
+    on_mount = [p for p in spans if managed_mount_for(Path(p))]
+    skipped = len(spans) - len(on_mount)
+    if not on_mount:
+        raise Fail("none of the timeline's files is on the R2 drive; nothing to prefetch")
+    head, tailn, pad = parse_size(args.head_size), parse_size(args.tail_size), args.pad
+    plan = []
+    for p in on_mount:
+        try:
+            size = os.stat(p).st_size
+        except OSError as e:
+            warn(f"{p}: {e}")
+            continue
+        rs = prefetch_ranges(size, durs.get(p), spans[p], pad, head, tailn)
+        plan.append((p, size, rs, sum(b - a for a, b in rs)))
+    total = sum(x[3] for x in plan)
+    say(f"prefetch {', '.join(t['name'] for t in timelines)}: {len(plan)} files, {fmt_gb(total)} of "
+        f"{fmt_gb(sum(x[1] for x in plan))}" + (f" ({skipped} files not on the R2 drive)" if skipped else ""))
+    if args.dry_run:
+        for p, size, rs, n in plan:
+            say(f"  {Path(p).name}: {len(rs)} ranges, {fmt_gb(n)} of {fmt_gb(size)}")
+        return
+    prog = Progress(args.progress)
+    done, lock = [0], threading.Lock()
+    t0 = time.monotonic()
+
+    def one(item):
+        p, size, rs, n = item
+        try:
+            got = read_ranges(Path(p), rs)
+        except OSError as e:
+            return p, str(e)
+        with lock:
+            done[0] += got
+            prog(done[0] / max(total, 1), f"Prefetching {Path(p).name}")
+        return p, None
+
+    with ThreadPoolExecutor(args.jobs) as ex:
+        res = list(ex.map(one, plan))
+    s = time.monotonic() - t0
+    bad = [(p, e) for p, e in res if e]
+    for p, e in bad:
+        warn(f"{Path(p).name}: {e}")
+    prog(1, "Done", force=True)
+    say(f"prefetched {fmt_gb(done[0])} in {s:.0f} s ({mbit(done[0], s) or 0:.0f} Mbit/s); "
+        "the timeline's cuts now play from the cache")
+    if bad:
+        raise Fail(f"{len(bad)} files could not be read")
+
+
+# --------------------------------------------------------------------------------------------
 # report
 
 
@@ -3528,6 +3656,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="show where each file would go")
     p.add_argument("--progress", action="store_true", help="print '@progress <0-1> <what>' lines (for the app)")
     p.set_defaults(func=cmd_ingest)
+
+    p = sub.add_parser("prefetch", help="read what a Resolve timeline uses (resolve.py media --json) through the "
+                                        "mount, so its cuts play from the cache")
+    p.add_argument("media", help="JSON from `resolve.py media --json` (- for stdin)")
+    p.add_argument("--timeline", help="this timeline (default: the one Resolve is showing)")
+    p.add_argument("--all", action="store_true", help="every timeline of the project")
+    p.add_argument("--pad", type=float, default=3.0, help="seconds of source either side of each use (default 3)")
+    p.add_argument("--head-size", default="4M")
+    p.add_argument("--tail-size", default="8M")
+    p.add_argument("--jobs", type=int, default=4)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--progress", action="store_true", help="print '@progress <0-1> <what>' lines (for the app)")
+    p.set_defaults(func=cmd_prefetch)
 
     p = sub.add_parser("drive-signin", help="sign Google Drive in with your own OAuth client "
                                             f"(<state>/{GOOGLE_CLIENT_JSON}, from Google Cloud Console)")
