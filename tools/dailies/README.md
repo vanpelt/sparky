@@ -47,7 +47,7 @@ cd tools/dailies
   `Contents/Library/LaunchAgents`; a plist in `~/Library/LaunchAgents` if that's refused) that
   runs `dailies-cli mount-r2` at login: the same mount with the saved settings, `--if-needed`
   (a live mount is left alone, one left dead by a logout is cleared first) and `--wait 180`
-  for the network. Log: `~/.config/dailies-cloud/logs/login-mount.log`. The agent points into
+  for the network. Log: `~/Library/Logs/Dailies/login-mount.log`. The agent points into
   this `Dailies.app`, so rebuild or move the app and toggle it again. `dailies-cli login-item
   on|off|status` (the copy inside the app) is the same switch.
 

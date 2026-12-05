@@ -41,7 +41,14 @@ KiB = 1024
 MiB = 1024 * 1024
 GiB = 1024 * MiB
 REMOTE = "r2"
-DEFAULT_CREDS = Path("~/.config/dailies-cloud/r2.json").expanduser()
+APP_ID = "dev.sparky.dailies"
+# Where everything lived before it moved to the macOS locations (see "Paths, state"). Read once, then emptied.
+LEGACY_HOME = Path("~/.config/dailies-cloud").expanduser()
+# A credentials file is still read if present (`--creds`, or this one from before the Keychain), but new
+# credentials go to the Keychain: `dailies-cloud creds set`.
+DEFAULT_CREDS = LEGACY_HOME / "r2.json"
+KEYCHAIN_SERVICE = APP_ID + ".r2"
+KEYCHAIN_ACCOUNT = "default"
 
 # --------------------------------------------------------------------------------------------
 # Secrets and redaction
@@ -77,10 +84,233 @@ def warn(*parts) -> None:
 # Paths, state
 
 
-def state_dir() -> Path:
-    d = Path(os.environ.get("DAILIES_CLOUD_HOME") or "~/.config/dailies-cloud").expanduser()
+def _override_home() -> Path | None:
+    """$DAILIES_CLOUD_HOME puts state, cache and logs in one folder and turns the Keychain off (tests)."""
+    h = os.environ.get("DAILIES_CLOUD_HOME")
+    return Path(h).expanduser() if h else None
+
+
+def _private_dir(d: Path) -> Path:
     d.mkdir(parents=True, exist_ok=True, mode=0o700)
     return d
+
+
+def state_dir() -> Path:
+    """Settings and secrets-adjacent files: the mount registry, per-mount rclone configs, the Drive sign-in.
+    macOS: ~/Library/Application Support/Dailies/cloud, next to the app's catalog (backed up, never purged)."""
+    if (h := _override_home()) is not None:
+        return _private_dir(h)
+    if sys.platform == "darwin":
+        return _private_dir(Path.home() / "Library/Application Support/Dailies/cloud")
+    return _private_dir(Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "dailies-cloud")
+
+
+def cache_root() -> Path:
+    """rclone's VFS caches, one folder per mount. macOS: ~/Library/Caches/dev.sparky.dailies/rclone, which Time
+    Machine skips and macOS may clear when the disk runs low. Fine for a read-only mount: everything in it can be
+    fetched again. A read-write mount's cache holds uploads not yet sent, so `mount --read-write` keeps its
+    cache in state_dir() instead (see default_cache_dir)."""
+    if (h := _override_home()) is not None:
+        return _private_dir(h / "cache")
+    if sys.platform == "darwin":
+        return _private_dir(Path.home() / "Library/Caches" / APP_ID / "rclone")
+    return _private_dir(Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "dailies-cloud")
+
+
+def logs_dir() -> Path:
+    if (h := _override_home()) is not None:
+        return _private_dir(h / "logs")
+    if sys.platform == "darwin":
+        return _private_dir(Path.home() / "Library/Logs/Dailies")
+    return _private_dir(state_dir() / "logs")
+
+
+def default_cache_dir(hid: str, read_write: bool) -> Path:
+    return (state_dir() / "write-cache" / hid) if read_write else cache_root() / hid
+
+
+# --------------------------------------------------------------------------------------------
+# R2 credentials in the Keychain
+#
+# Stored as one generic password (service dev.sparky.dailies.r2) whose value is the credentials JSON, base64'd so
+# it is one shell-safe word. Written through `security -i` on stdin and read with `security find-generic-password`,
+# so the secret is never on a command line, and the item's creator (/usr/bin/security) is also its reader: no
+# Keychain prompt, even from the login item. Off on other platforms and under $DAILIES_CLOUD_HOME.
+
+
+def keychain_enabled() -> bool:
+    return sys.platform == "darwin" and _override_home() is None and Path("/usr/bin/security").exists()
+
+
+_KEYCHAIN_CACHE: list = []  # [value] once read in this process; cleared on write/delete
+
+
+def keychain_read() -> dict | None:
+    if not keychain_enabled():
+        return None
+    if _KEYCHAIN_CACHE:
+        return _KEYCHAIN_CACHE[0]
+    p = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT,
+                        "-w"], capture_output=True, text=True, timeout=20)
+    if p.returncode != 0:
+        return None
+    try:
+        data = json.loads(base64.b64decode(p.stdout.strip()))
+    except (ValueError, json.JSONDecodeError):
+        raise Fail(f"the Keychain item {KEYCHAIN_SERVICE} is not Dailies credentials; replace it with: "
+                   "dailies-cloud creds set") from None
+    if not isinstance(data, dict):
+        return None
+    for k in ("secret_access_key", "session_token", "access_key_id"):
+        add_secret(data.get(k))
+    _KEYCHAIN_CACHE[:] = [data]
+    return data
+
+
+def keychain_write(data: dict) -> None:
+    if not keychain_enabled():
+        raise Fail("the Keychain is only used on macOS (and not under $DAILIES_CLOUD_HOME)")
+    blob = base64.b64encode(json.dumps(data, separators=(",", ":")).encode()).decode()
+    cmd = (f"add-generic-password -U -s {KEYCHAIN_SERVICE} -a {KEYCHAIN_ACCOUNT} -l \"Dailies R2\" "
+           f"-D \"R2 credentials\" -w {blob}\n")
+    p = subprocess.run(["/usr/bin/security", "-i"], input=cmd, capture_output=True, text=True, timeout=20)
+    _KEYCHAIN_CACHE.clear()
+    if p.returncode != 0 or keychain_read() != data:
+        raise Fail(f"couldn't save the R2 credentials to the Keychain: {redact(p.stderr.strip())[-300:]}")
+
+
+def keychain_delete() -> bool:
+    if not keychain_enabled():
+        return False
+    _KEYCHAIN_CACHE.clear()
+    return subprocess.run(["/usr/bin/security", "delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a",
+                           KEYCHAIN_ACCOUNT], capture_output=True, timeout=20).returncode == 0
+
+
+CRED_KEYS = ("endpoint", "account_id", "bucket", "access_key_id", "secret_access_key", "session_token", "provider")
+
+
+def cmd_creds(args) -> None:
+    if args.action == "set":
+        # From a file (0600, as before) or stdin: never argv.
+        src = Path(args.file).expanduser() if args.file else None
+        data = read_creds_file(src) if src else json.loads(sys.stdin.read() or "{}")
+        data = {k: v for k, v in data.items() if k in CRED_KEYS and v}
+        for k in ("secret_access_key", "session_token", "access_key_id"):
+            add_secret(data.get(k))
+        missing = [k for k in ("access_key_id", "secret_access_key", "bucket") if not data.get(k)]
+        if not (data.get("endpoint") or data.get("account_id")):
+            missing.append("endpoint or account_id")
+        if missing:
+            raise Fail("credentials need: " + ", ".join(missing))
+        keychain_write(data)
+        say(f"saved to the Keychain ({KEYCHAIN_SERVICE}), bucket {data['bucket']}")
+        if src and args.remove_file:
+            src.unlink()
+            say(f"removed {src}")
+    elif args.action == "show":
+        data, where = keychain_read(), "Keychain"
+        if data is None and DEFAULT_CREDS.exists():
+            data, where = read_creds_file(DEFAULT_CREDS), str(DEFAULT_CREDS)
+        if data is None:
+            raise Fail("no R2 credentials (dailies-cloud creds set < r2.json)")
+        kid = data.get("access_key_id") or ""
+        out = {"source": where, "bucket": data.get("bucket"), "endpoint": data.get("endpoint") or data.get("account_id"),
+               "access_key_id": ("…" + kid[-4:]) if kid else None}
+        print(json.dumps(out, indent=2) if args.json else "\n".join(f"{k}: {v}" for k, v in out.items()))
+    elif args.action == "delete":
+        say("deleted from the Keychain" if keychain_delete() else "nothing in the Keychain")
+
+
+def cmd_paths(args) -> None:
+    out = {"state": str(state_dir()), "cache": str(cache_root()), "logs": str(logs_dir()),
+           "credentials": f"Keychain:{KEYCHAIN_SERVICE}" if keychain_enabled() else "env / --creds"}
+    print(json.dumps(out, indent=2) if args.json else "\n".join(f"{k}: {v}" for k, v in out.items()))
+
+
+# --------------------------------------------------------------------------------------------
+# Moving out of ~/.config/dailies-cloud
+#
+# Everything used to live in ~/.config/dailies-cloud, which Time Machine backs up (10-50 GB of cache every hour).
+# On the first run after the move: the registry merges into the new one (entries carry absolute paths, so a mount
+# that is up keeps its config, cache and log where they are until it is unmounted), the Drive sign-in and Google
+# client move, r2.json goes into the Keychain and is deleted once read back, and the caches and logs of mounts
+# that are down move to their new places. A cache that is in use moves at that mount's next `mount`.
+
+
+def _prune_legacy() -> None:
+    for d in (LEGACY_HOME / "cache", LEGACY_HOME / "logs", LEGACY_HOME):
+        try:
+            d.rmdir()  # only if empty
+        except OSError:
+            pass
+
+
+def migrate_legacy_home() -> list[str]:
+    """Move what the tool kept in ~/.config/dailies-cloud to the macOS places. Idempotent; returns what moved."""
+    if sys.platform != "darwin" or _override_home() is not None or not LEGACY_HOME.is_dir():
+        return []
+    import fcntl
+
+    moved: list[str] = []
+    new = state_dir()
+    with open(new / ".migrate.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not LEGACY_HOME.is_dir():
+            return []
+        # 1. registry: merge, keeping entries already in the new one
+        old_reg = LEGACY_HOME / "mounts.json"
+        if old_reg.exists():
+            try:
+                legacy = json.loads(old_reg.read_text())
+            except json.JSONDecodeError:
+                legacy = {}
+            reg = load_registry()
+            for k, e in legacy.items():
+                reg.setdefault(k, e)
+            save_registry(reg)
+            old_reg.unlink()
+            moved.append("mount registry")
+        # 2. Drive sign-in and the Google client: plain files, not held open by anything
+        for name in ("gdrive.conf", GOOGLE_CLIENT_JSON):
+            src = LEGACY_HOME / name
+            if src.exists():
+                if not (new / name).exists():
+                    src.rename(new / name)
+                    os.chmod(new / name, 0o600)
+                    moved.append(name)
+                else:
+                    src.unlink()
+        # 3. R2 credentials into the Keychain, the file deleted only once the Keychain gives them back
+        if DEFAULT_CREDS.exists() and keychain_enabled() and keychain_read() is None:
+            try:
+                data = {k: v for k, v in read_creds_file(DEFAULT_CREDS).items() if k in CRED_KEYS and v}
+                keychain_write(data)
+                DEFAULT_CREDS.unlink()
+                moved.append("R2 credentials -> Keychain")
+            except Fail as e:
+                warn(f"left {DEFAULT_CREDS} in place: {e}")
+        # 4. caches and logs of mounts that are down (a live mount's paths are in its registry entry)
+        live = {Path(e.get("cache_dir", "")).name for e in load_registry().values()
+                if e.get("mountpoint") and is_mounted(Path(e["mountpoint"]))}
+        live_logs = {e.get("log") for e in load_registry().values()
+                     if e.get("mountpoint") and is_mounted(Path(e["mountpoint"]))}
+        if (LEGACY_HOME / "cache").is_dir():
+            for d in sorted((LEGACY_HOME / "cache").iterdir()):
+                if d.is_dir() and d.name not in live and not (cache_root() / d.name).exists():
+                    d.rename(cache_root() / d.name)
+                    moved.append(f"cache {d.name}")
+        if (LEGACY_HOME / "logs").is_dir():
+            for f in sorted((LEGACY_HOME / "logs").iterdir()):
+                if str(f) not in live_logs and not (logs_dir() / f.name).exists():
+                    f.rename(logs_dir() / f.name)
+        # 5. leftovers of mounts that are gone (run configs, htpasswd, temp lists): rebuilt on the next mount
+        keep = {Path(e[k]).name for e in load_registry().values() for k in ("conf", "htpasswd") if e.get(k)}
+        for f in LEGACY_HOME.glob("*"):
+            if f.is_file() and f.name not in keep and f != DEFAULT_CREDS:
+                f.unlink()
+        _prune_legacy()
+    return moved
 
 
 def write_private(path: Path, text: str) -> None:
@@ -164,12 +394,17 @@ def read_creds_file(path: Path) -> dict:
 
 
 def load_backend(args, need_bucket: bool = True) -> Backend:
+    # env vars > --creds FILE > the Keychain > ~/.config/dailies-cloud/r2.json (until it is migrated)
     creds_path = Path(args.creds).expanduser() if getattr(args, "creds", None) else DEFAULT_CREDS
     data: dict = {}
-    if creds_path.exists():
+    if getattr(args, "creds", None):
+        if not creds_path.exists():
+            raise Fail(f"credentials file not found: {creds_path}")
         data = read_creds_file(creds_path)
-    elif getattr(args, "creds", None):
-        raise Fail(f"credentials file not found: {creds_path}")
+    elif (kc := keychain_read()) is not None:
+        data, creds_path = kc, Path(f"Keychain:{KEYCHAIN_SERVICE}")
+    elif creds_path.exists():
+        data = read_creds_file(creds_path)
     keys = {"endpoint": "R2_ENDPOINT", "account_id": "R2_ACCOUNT_ID", "bucket": "R2_BUCKET",
             "access_key_id": "R2_ACCESS_KEY_ID", "secret_access_key": "R2_SECRET_ACCESS_KEY",
             "session_token": "R2_SESSION_TOKEN", "provider": "R2_PROVIDER"}
@@ -185,7 +420,7 @@ def load_backend(args, need_bucket: bool = True) -> Backend:
         missing.append("R2_BUCKET")
     if missing:
         raise Fail("missing backend settings: " + ", ".join(missing) +
-                   f" (set them as env vars or in {creds_path}, mode 0600)")
+                   " (save them with `dailies-cloud creds set < r2.json`, or set them as env vars)")
     be = Backend(endpoint=v["endpoint"].rstrip("/"), bucket=v["bucket"] or "", access_key_id=v["access_key_id"],
                  secret_access_key=v["secret_access_key"], session_token=v["session_token"] or None,
                  provider=v["provider"] or "Cloudflare")
@@ -204,6 +439,10 @@ def register_known_secrets() -> None:
     """Best effort: learn secret values from env/creds file so errors can be redacted."""
     for env in ("R2_SECRET_ACCESS_KEY", "R2_SESSION_TOKEN", "R2_ACCESS_KEY_ID"):
         add_secret(os.environ.get(env))
+    try:
+        keychain_read()  # registers its secrets
+    except Fail:
+        pass
     try:
         if DEFAULT_CREDS.exists() and not DEFAULT_CREDS.stat().st_mode & 0o077:
             d = json.loads(DEFAULT_CREDS.read_text())
@@ -1638,7 +1877,7 @@ def cmd_mount(args) -> None:
     rc_user, rc_pass = "dailies", pysecrets.token_urlsafe(18)
     add_secret(rc_pass)
     htpasswd = write_htpasswd(state_dir() / f"rc-{hid}.htpasswd", rc_user, rc_pass)
-    cache = Path(args.cache_dir).expanduser() if args.cache_dir else state_dir() / "cache" / hid
+    cache = Path(args.cache_dir).expanduser() if args.cache_dir else default_cache_dir(hid, args.read_write)
     if args.cold:
         shutil.rmtree(cache, ignore_errors=True)
     remote = f"{MERGED_REMOTE}:" if inboxes or cold_tier else f"{REMOTE}:{be.bucket}" + (f"/{args.prefix.strip('/')}" if args.prefix else "")
@@ -1654,7 +1893,7 @@ def cmd_mount(args) -> None:
     if args.log_level == "DEBUG":
         warn("DEBUG logs every request rclone makes (paths, headers minus secrets); delete the log when done")
     port = args.rc_port or free_port()
-    log = state_dir() / "logs" / f"mount-{hid}.log"
+    log = logs_dir() / f"mount-{hid}.log"
     argv = [rclone, mode, remote, str(mp), "--config", str(conf), "--cache-dir", str(cache),
             *flags, "--rc", "--rc-addr", f"127.0.0.1:{port}", "--rc-htpasswd", str(htpasswd),
             "--log-level", args.log_level, "--log-file", str(log)]
@@ -3034,9 +3273,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("drive-signin", help="sign Google Drive in with your own OAuth client "
                                             f"(<state>/{GOOGLE_CLIENT_JSON}, from Google Cloud Console)")
-    p.add_argument("--client-json", help=f"default: ~/.config/dailies-cloud/{GOOGLE_CLIENT_JSON}")
+    p.add_argument("--client-json", help=f"default: ~/Library/Application Support/Dailies/cloud/{GOOGLE_CLIENT_JSON}")
     p.add_argument("--timeout", type=float, default=600)
     p.set_defaults(func=cmd_drive_signin)
+
+    p = sub.add_parser("creds", help="R2 credentials in the Keychain: set (JSON from --file or stdin), show, delete")
+    p.add_argument("action", choices=["set", "show", "delete"])
+    p.add_argument("--file", help="read the JSON from this file (mode 0600) instead of stdin")
+    p.add_argument("--remove-file", action="store_true", help="with set --file: delete the file once saved")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_creds)
+
+    p = sub.add_parser("paths", help="where state, cache and logs live")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_paths)
 
     p = sub.add_parser("report", help="markdown comparison of results JSON files")
     p.add_argument("results", nargs="*", default=[str(TOOL_DIR / "results")])
@@ -3049,6 +3299,8 @@ def main(argv: list[str] | None = None) -> None:
     register_known_secrets()
     args = build_parser().parse_args(argv)
     try:
+        if moved := migrate_legacy_home():
+            warn(f"moved out of {LEGACY_HOME}: {', '.join(moved)}")
         args.func(args)
     except Fail as e:
         print("error: " + redact(str(e)), file=sys.stderr)

@@ -344,7 +344,7 @@ private struct SettingsTile: View {
                     }
                 }
                 LabeledContent("Cache folder") {
-                    PathField(path: $storage.settings.cacheDir, placeholder: "Default (~/.config/dailies-cloud/cache)", directory: true)
+                    PathField(path: $storage.settings.cacheDir, placeholder: "Default (~/Library/Caches/dev.sparky.dailies)", directory: true)
                 }
                 LabeledContent("Mount point") {
                     PathField(path: $storage.settings.mountpoint, placeholder: "~/r2", directory: true, clearable: false)
@@ -389,7 +389,7 @@ private struct LoginToggle: View {
                 Text("So Resolve finds its clips after a restart").foregroundStyle(.secondary)
             }
         }
-        .help("Log: ~/.config/dailies-cloud/logs/login-mount.log")
+        .help("Log: ~/Library/Logs/Dailies/login-mount.log")
     }
 }
 
@@ -542,7 +542,7 @@ private struct TiersTile: View {
                     Button("Sign in with my client") { storage.driveSignIn(jobs: library.jobs) }
                         .disabled(!storage.googleClientSaved || library.jobs.isRunning)
                         .help(storage.googleClientSaved ? "Opens Google sign-in in your browser"
-                                                        : "Save the client JSON as ~/.config/dailies-cloud/google-client.json first")
+                                                        : "Save the client JSON as ~/Library/Application Support/Dailies/cloud/google-client.json first")
                 }
                 .font(.caption)
             }

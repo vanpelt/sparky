@@ -70,19 +70,38 @@ Needs `ffmpeg`/`ffprobe` and `rclone` on PATH (or `RCLONE_BIN`).
 
 Credentials: create the bucket first (Cloudflare dashboard → R2 → Create bucket; `upload` and
 `mount` don't create it), then make an R2 API token (Cloudflare dashboard → R2 → Manage API tokens,
-Object Read & Write, scoped to the bucket). Put it in `~/.config/dailies-cloud/r2.json`, **mode 0600** (the tool
-won't read it otherwise), with keys `endpoint` or `account_id`, `bucket`, `access_key_id`,
-`secret_access_key` and, for temporary credentials, `session_token`:
+Object Read & Write, scoped to the bucket). Save it in the **Keychain** as JSON with keys `endpoint` or
+`account_id`, `bucket`, `access_key_id`, `secret_access_key` and, for temporary credentials, `session_token`.
+Write the JSON to a 0600 file, hand it over, and let the tool delete the file:
 
 ```sh
-mkdir -p ~/.config/dailies-cloud && (umask 077 && ${EDITOR:-nano} ~/.config/dailies-cloud/r2.json)
+(umask 077 && ${EDITOR:-nano} /tmp/r2.json)
+uv run dailies-cloud creds set --file /tmp/r2.json --remove-file
+uv run dailies-cloud creds show          # bucket, endpoint, last 4 of the key id
 ```
+
+The secret goes to `security` on stdin, never on a command line. `--creds FILE` (mode 0600) still works for
+one run.
+
+Where things live (`dailies-cloud paths`):
+
+| What | Where |
+|---|---|
+| Mount registry, per-mount rclone configs, Drive sign-in | `~/Library/Application Support/Dailies/cloud` |
+| Read cache | `~/Library/Caches/dev.sparky.dailies/rclone/<mount id>`: Time Machine skips it, and macOS may clear it when the disk is low; everything in it can be fetched again. A `--read-write` mount keeps its cache in Application Support instead, since files waiting to upload live there. |
+| R2 credentials | Keychain, service `dev.sparky.dailies.r2` |
+| Logs | `~/Library/Logs/Dailies` |
+
+Everything used to be in `~/.config/dailies-cloud`. The first run after updating moves it: registry, Drive
+sign-in, `r2.json` into the Keychain (the file is deleted once the Keychain returns it), and the caches and
+logs of mounts that are down. A mount that is up keeps its files until it is next unmounted; the next `mount`
+picks its cache up from the old place.
 
 Or use env vars `R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`,
 `R2_SESSION_TOKEN`, but don't type secrets on the command line (shell history): `read -s
 R2_SECRET_ACCESS_KEY && export R2_SECRET_ACCESS_KEY`, or load them from a password manager. Plain
 `http://` endpoints are refused unless they are on this machine (`--insecure-endpoint` to override).
-Each mount gets its own private rclone config (`~/.config/dailies-cloud/rclone-<id>.conf`, 0600,
+Each mount gets its own private rclone config (`~/Library/Application Support/Dailies/cloud/rclone-<id>.conf`, 0600,
 deleted by `unmount`) and rc password file; your own rclone.conf and `RCLONE_*` env vars are never
 used. Secrets are never printed or written to results.
 
@@ -186,7 +205,7 @@ after its move.
 
 ```sh
 # once: make your own Google client (GOOGLE_CLIENT.md), save its JSON as
-# ~/.config/dailies-cloud/google-client.json (chmod 600), then sign in (opens Google's consent page):
+# ~/Library/Application Support/Dailies/cloud/google-client.json (chmod 600), then sign in (opens Google's consent page):
 uv run dailies-cloud drive-signin
 
 uv run dailies-cloud mount ~/r2 --profile tuned --mode nfsmount --drive-inbox "DJI Device" --drive-inbox a7v

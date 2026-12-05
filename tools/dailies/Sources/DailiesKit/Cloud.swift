@@ -12,7 +12,7 @@ public struct CloudSettings: Codable, Equatable, Sendable {
     public var capGB = 30.0
     /// rclone evicts from the cache to keep this much of the disk free.
     public var minFreeGB = 10.0
-    /// Empty: the tool's default (~/.config/dailies-cloud/cache/<id>).
+    /// Empty: the tool's default (~/Library/Caches/dev.sparky.dailies/rclone/<id>).
     public var cacheDir = ""
     /// Where `dailies-cloud bench`/`warm` wrote results. Empty: tools/dailies/cloud/results.
     public var resultsDir = ""
@@ -104,12 +104,36 @@ public enum ToolPaths {
         return env
     }
 
-    /// ~/.config/dailies-cloud (or $DAILIES_CLOUD_HOME), as the tool has it.
+    /// The tool's state (mount registry, Drive sign-in): ~/Library/Application Support/Dailies/cloud, or
+    /// $DAILIES_CLOUD_HOME, as `dailies-cloud paths` has it. Until the tool's first run after the move out of
+    /// ~/.config/dailies-cloud, that folder is still where the registry is.
     public static var cloudState: URL {
         if let h = ProcessInfo.processInfo.environment["DAILIES_CLOUD_HOME"] {
             return URL(fileURLWithPath: (h as NSString).expandingTildeInPath)
         }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/dailies-cloud")
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let current = home.appendingPathComponent("Library/Application Support/Dailies/cloud")
+        let legacy = home.appendingPathComponent(".config/dailies-cloud")
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: current.appendingPathComponent("mounts.json").path),
+           fm.fileExists(atPath: legacy.appendingPathComponent("mounts.json").path) { return legacy }
+        return current
+    }
+
+    /// rclone's read caches: ~/Library/Caches/dev.sparky.dailies/rclone (Time Machine skips it).
+    public static var cloudCache: URL {
+        if let h = ProcessInfo.processInfo.environment["DAILIES_CLOUD_HOME"] {
+            return URL(fileURLWithPath: (h as NSString).expandingTildeInPath).appendingPathComponent("cache")
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/\(CloudSettings.appDomain)/rclone")
+    }
+
+    /// ~/Library/Logs/Dailies: the mount and login-item logs, where Console.app looks.
+    public static var logs: URL {
+        if let h = ProcessInfo.processInfo.environment["DAILIES_CLOUD_HOME"] {
+            return URL(fileURLWithPath: (h as NSString).expandingTildeInPath).appendingPathComponent("logs")
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Dailies")
     }
 }
 
@@ -136,7 +160,7 @@ public enum LoginMount {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(plistName)")
     }
 
-    public static var log: URL { ToolPaths.cloudState.appendingPathComponent("logs/login-mount.log") }
+    public static var log: URL { ToolPaths.logs.appendingPathComponent("login-mount.log") }
 
     /// The helper inside the app bundle.
     static var helper: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/dailies-cli") }

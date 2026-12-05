@@ -4,7 +4,7 @@ import Darwin
 import Foundation
 import Observation
 
-/// A mount `dailies-cloud mount` made: its entry in ~/.config/dailies-cloud/mounts.json.
+/// A mount `dailies-cloud mount` made: its entry in ~/Library/Application Support/Dailies/cloud/mounts.json.
 struct MountEntry: Decodable, Equatable {
     var mountpoint: String
     var mode: String?
@@ -140,8 +140,8 @@ final class Storage {
 
     private func refreshDisk() {
         // The cache's disk: its folder, or the nearest existing parent (the tool's default lives in
-        // ~/.config, on the boot volume).
-        let dir = entry?.cacheDir ?? (settings.cacheDir.isEmpty ? MountEntry.stateDirectory.path : settings.cacheDir)
+        // ~/Library/Caches, on the boot volume).
+        let dir = entry?.cacheDir ?? (settings.cacheDir.isEmpty ? ToolPaths.cloudCache.path : settings.cacheDir)
         var url = URL(fileURLWithPath: (dir as NSString).expandingTildeInPath)
         while !FileManager.default.fileExists(atPath: url.path), url.path != "/" { url.deleteLastPathComponent() }
         var s = statfs()
