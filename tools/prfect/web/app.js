@@ -1796,7 +1796,13 @@ function modal({ tone = "", title, body, actions, cancel = false, onOpen, skip }
     if (skip?.()) return resolve(cancel); // e.g. the CLI left while an earlier prompt was up
     const dlg = $("#modal");
     dlg.className = tone;
-    const done = (v) => { dlg.close(); resolve(v); };
+    // Flag the tab while it waits for you: a CLI or agent may have opened this dialog in a background tab.
+    const tabTitle = document.title.replace(/^● /, "");
+    document.title = "● " + tabTitle;
+    const note = notifyDialog(typeof title === "string" ? title : "A request is waiting in this tab");
+    // Unflag here, not on the dialog's "close" event: that event comes a task
+    // later, after the next queued modal has opened and listened for it too.
+    const done = (v) => { document.title = tabTitle; note?.close(); dlg.close(); resolve(v); };
     dlg.replaceChildren(
       h("h2", { class: "m-title" }, title),
       h("div", { class: "m-body" }, body),
@@ -1808,11 +1814,6 @@ function modal({ tone = "", title, body, actions, cancel = false, onOpen, skip }
           try { done(await a.run()); } catch (err) { e.target.disabled = false; toast(err.name === "NotAllowedError" ? "Passkey prompt cancelled" : err.message, true); }
         },
       }, a.label))));
-    // Flag the tab while it waits for you: a CLI or agent may have opened this dialog in a background tab.
-    const tabTitle = document.title.replace(/^● /, "");
-    document.title = "● " + tabTitle;
-    const note = notifyDialog(typeof title === "string" ? title : "A request is waiting in this tab");
-    dlg.addEventListener("close", () => { if (!dlg.open) document.title = tabTitle; note?.close(); }, { once: true });
     dlg.oncancel = (e) => { e.preventDefault(); done(cancel); };
     dlg.dismiss = () => done(cancel);
     dlg.showModal();
