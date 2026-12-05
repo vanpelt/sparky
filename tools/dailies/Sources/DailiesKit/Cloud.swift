@@ -22,8 +22,16 @@ public struct CloudSettings: Codable, Equatable, Sendable {
     public var driveInboxes: [String]?
     /// Migrate: also move Drive copies whose R2 copy matches by MD5 to Drive's trash.
     public var trashMigrated: Bool?
+    /// The cold tier: a My Drive folder holding shoots moved out of R2 (`dailies-cloud to-cold`), shown in
+    /// the mount at their usual paths. Nil or empty: no cold tier.
+    public var coldTier: String?
 
     public var inboxes: [String] { driveInboxes ?? [] }
+    public var coldFolder: String? {
+        let t = (coldTier ?? "").trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return t.isEmpty ? nil : t
+    }
+    public static let defaultColdFolder = "Dailies Cold"
 
     public init() {}
 
@@ -36,6 +44,7 @@ public struct CloudSettings: Codable, Equatable, Sendable {
                  "--mode", "nfsmount", "--cache-max-size", capArgument, "--cache-min-free", "\(Int(minFreeGB.rounded()))G"]
         if !cacheDir.isEmpty { a += ["--cache-dir", (cacheDir as NSString).expandingTildeInPath] }
         for f in inboxes { a += ["--drive-inbox", f] }
+        if let c = coldFolder { a += ["--cold-tier", c] }
         if ifNeeded { a.append("--if-needed") }
         if wait > 0 { a += ["--wait", "\(wait)"] }
         return a

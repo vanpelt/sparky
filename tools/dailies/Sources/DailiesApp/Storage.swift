@@ -21,6 +21,7 @@ struct MountEntry: Decodable, Equatable {
     var pid: Int32?
     var label: String?
     var driveInboxes: [String]?
+    var coldTier: String?
 
     /// The last value of a flag (rclone takes the last one).
     func flag(_ name: String) -> String? {
@@ -279,6 +280,7 @@ final class Storage {
         if !settings.cacheDir.isEmpty, let d = e.cacheDir,
            URL(fileURLWithPath: (settings.cacheDir as NSString).expandingTildeInPath).standardized.path != d { return true }
         if (e.driveInboxes ?? []) != settings.inboxes { return true }
+        if e.coldTier != settings.coldFolder { return true }
         return false
     }
 
@@ -396,13 +398,45 @@ final class Storage {
 
     /// Signed in to Drive for the tool (rclone wrote gdrive.conf).
     var driveConnected: Bool {
-        FileManager.default.fileExists(atPath: ToolPaths.cloudState.appendingPathComponent("gdrive.conf").path)
+        _ = driveSignInGeneration
+        return FileManager.default.fileExists(atPath: ToolPaths.cloudState.appendingPathComponent("gdrive.conf").path)
     }
 
     /// The command that connects Drive (opens Google's sign-in in the browser).
     var driveSignInCommand: String {
         "rclone config create gdrive drive scope=drive --config " + abbreviate(ToolPaths.cloudState.appendingPathComponent("gdrive.conf").path)
     }
+
+    /// The Desktop-app OAuth client JSON downloaded from Google Cloud Console (see GOOGLE_CLIENT.md).
+    var googleClientSaved: Bool {
+        FileManager.default.fileExists(atPath: ToolPaths.cloudState.appendingPathComponent("google-client.json").path)
+    }
+
+    /// Drive is signed in with rclone's shared Google client (an empty client_id), which is being retired.
+    var driveUsesSharedClient: Bool {
+        _ = driveSignInGeneration
+        guard let s = try? String(contentsOf: ToolPaths.cloudState.appendingPathComponent("gdrive.conf"), encoding: .utf8) else { return false }
+        let id = s.split(separator: "\n").first { $0.hasPrefix("client_id") }?.split(separator: "=", maxSplits: 1).last
+        return (id.map { $0.trimmingCharacters(in: .whitespaces) } ?? "").isEmpty
+    }
+
+    var googleClientSteps: URL? {
+        ToolPaths.toolsDirectory?.appendingPathComponent("dailies/cloud/GOOGLE_CLIENT.md")
+    }
+
+    /// `dailies-cloud drive-signin`, as a job: signs Drive in with the user's own client (browser opens).
+    func driveSignIn(jobs: Jobs) {
+        jobs.run("Signing in to Google Drive") { r in
+            _ = try await ResolveScript.uv(["run", "--quiet", "dailies-cloud", "drive-signin"],
+                                           in: "dailies/cloud", reporter: r, echo: "dailies-cloud drive-signin")
+        } done: { ok in
+            self.driveSignInGeneration += 1
+            if ok { self.refreshInbox(); self.refreshTiers() }
+        }
+    }
+
+    /// Bumped after a sign-in so views re-read the Drive state.
+    private(set) var driveSignInGeneration = 0
 
     /// Folders changed during a check: check again when it ends.
     @ObservationIgnored private var inboxRecheck = false
@@ -444,6 +478,69 @@ final class Storage {
                                            echo: "dailies-cloud migrate " + folders.map { $0.contains(" ") ? "\"\($0)\"" : $0 }.joined(separator: " ") + (trash ? " --delete" : ""))
         } done: { _ in
             self.refreshInbox()
+        }
+    }
+
+    // MARK: Hot and cold tiers
+
+    /// `dailies-cloud tiers --json`: one bucket folder's bytes in R2 (hot) and in the Drive cold folder.
+    struct TierFolder: Decodable, Identifiable, Equatable {
+        var id: String { path }
+        var path: String
+        var hotFiles: Int
+        var hotBytes: Int64
+        var coldFiles: Int
+        var coldBytes: Int64
+    }
+
+    private(set) var tiers: [TierFolder] = []
+    private(set) var tiersHotUSD: Double?
+    private(set) var tiersError: String?
+    private(set) var tiersChecking = false
+    /// Paths being moved right now (one job at a time, but shown on its row).
+    private(set) var tierMoving: String?
+
+    /// The live mount shows the cold folder the settings name (or nothing is mounted). Moving a shoot
+    /// to cold while the mount can't see the cold folder would make it vanish from the drive.
+    var mountShowsCold: Bool {
+        guard state == .mounted, let e = entry else { return true }
+        return e.coldTier == settings.coldFolder
+    }
+
+    func refreshTiers() {
+        guard let cold = settings.coldFolder, driveConnected, !tiersChecking else { return }
+        tiersChecking = true
+        Task {
+            defer { tiersChecking = false }
+            do {
+                let out = try await ResolveScript.uv(["run", "--quiet", "dailies-cloud", "tiers", "--json", "--cold-tier", cold],
+                                                     in: "dailies/cloud", reporter: Reporter(), echo: "dailies-cloud tiers --json")
+                guard let start = out.firstIndex(of: "{") else { throw DailiesError("no JSON from dailies-cloud tiers") }
+                struct Doc: Decodable { var folders: [TierFolder]; var hotUsdMonth: Double? }
+                let dec = JSONDecoder()
+                dec.keyDecodingStrategy = .convertFromSnakeCase
+                let doc = try dec.decode(Doc.self, from: Data(out[start...].utf8))
+                tiers = doc.folders.filter { !$0.path.isEmpty }
+                tiersHotUSD = doc.hotUsdMonth
+                tiersError = nil
+            } catch {
+                tiersError = "\(error)"
+            }
+        }
+    }
+
+    /// `dailies-cloud to-cold|to-hot PATH`, as a job. To cold: copy to Drive, verify, delete from R2.
+    /// To hot: copy to R2, verify, Drive copy to Drive's trash.
+    func moveTier(_ path: String, toCold: Bool, jobs: Jobs) {
+        guard let cold = settings.coldFolder else { return }
+        let cmd = toCold ? "to-cold" : "to-hot"
+        tierMoving = path
+        jobs.run(toCold ? "Moving \(path) to cold (Drive)" : "Moving \(path) to hot (R2)") { r in
+            _ = try await ResolveScript.uv(["run", "--quiet", "dailies-cloud", cmd, path, "--cold-tier", cold],
+                                           in: "dailies/cloud", reporter: r, echo: "dailies-cloud \(cmd) \"\(path)\"")
+        } done: { _ in
+            self.tierMoving = nil
+            self.refreshTiers()
         }
     }
 

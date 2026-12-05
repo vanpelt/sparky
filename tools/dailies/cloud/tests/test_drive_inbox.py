@@ -39,8 +39,10 @@ def test_merged_view_config(drive_conf, tmp_path):
     assert cp["inbox"]["type"] == "combine"
     assert cp["inbox"]["upstreams"] == '"DJI Device=gdrive:DJI Device" "a7v=gdrive:a7v"'
     assert cp["footage"]["type"] == "union"
-    # R2 is listed first: the whole bucket (moab/ and migrated camera folders) plus the Drive inbox
-    assert cp["footage"]["upstreams"] == "r2:footage-bucket inbox:"
+    # R2 is listed first: the whole bucket (moab/ and migrated camera folders) plus the Drive inbox,
+    # which never receives new files (:nc)
+    assert cp["footage"]["upstreams"] == "r2:footage-bucket inbox::nc"
+    assert "cold" not in cp
 
 
 def test_plain_mount_has_no_drive(tmp_path, monkeypatch):
@@ -110,3 +112,13 @@ def test_refreshed_token_is_saved_back(drive_conf, tmp_path):
     dc.save_drive_token_from(run)
     assert "fresh-access" in drive_conf.read_text()
     assert oct(drive_conf.stat().st_mode & 0o777) == "0o600"
+
+
+def test_token_from_another_client_is_not_saved_back(drive_conf, tmp_path):
+    run = tmp_path / "run.conf"
+    run.write_text(drive_conf.read_text().replace("secret-access", "stale-access"))
+    # signed in again with the user's own client while the run was going
+    drive_conf.write_text(drive_conf.read_text().replace("client_id = ", "client_id = 123.apps.googleusercontent.com")
+                          .replace("secret-access", "new-client-access"))
+    dc.save_drive_token_from(run)
+    assert "new-client-access" in drive_conf.read_text() and "stale-access" not in drive_conf.read_text()

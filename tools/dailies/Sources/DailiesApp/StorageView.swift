@@ -27,6 +27,7 @@ struct StorageView: View {
                 }
                 SettingsTile()
                 InboxTile()
+                TiersTile()
                 ToolsTile()
             }
             .padding(20)
@@ -517,6 +518,109 @@ private struct InboxTile: View {
 
     private func remove(_ name: String) {
         storage.settings.driveInboxes = storage.settings.inboxes.filter { $0 != name }
+    }
+}
+
+private struct TiersTile: View {
+    @Environment(Library.self) private var library
+    @State private var confirmCold: Storage.TierFolder?
+    private var storage: Storage { library.storage }
+
+    var body: some View {
+        @Bindable var storage = library.storage
+        Tile(title: "Hot and cold", systemImage: "thermometer.medium") {
+            Text("R2 is the hot tier: fast to scrub, about $15 per TB a month. A My Drive folder is the cold tier: space your Google plan already pays for, slower to open. A shoot keeps its path in the drive in either tier, so Resolve links keep working.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if storage.driveConnected && storage.driveUsesSharedClient {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                    Text("Drive is signed in with rclone's shared Google client, which is being retired. Make your own, then sign in again.")
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let steps = storage.googleClientSteps {
+                        Button("Steps") { NSWorkspace.shared.open(steps) }
+                    }
+                    Button("Sign in with my client") { storage.driveSignIn(jobs: library.jobs) }
+                        .disabled(!storage.googleClientSaved || library.jobs.isRunning)
+                        .help(storage.googleClientSaved ? "Opens Google sign-in in your browser"
+                                                        : "Save the client JSON as ~/.config/dailies-cloud/google-client.json first")
+                }
+                .font(.caption)
+            }
+            Toggle(isOn: Binding(get: { storage.settings.coldFolder != nil },
+                                 set: { storage.settings.coldTier = $0 ? (storage.settings.coldTier.flatMap { $0.isEmpty ? nil : $0 } ?? CloudSettings.defaultColdFolder) : "" })) {
+                HStack(spacing: 6) {
+                    Text("Cold tier in the My Drive folder")
+                    TextField("", text: Binding(get: { storage.settings.coldTier ?? CloudSettings.defaultColdFolder },
+                                                set: { storage.settings.coldTier = $0 }))
+                        .frame(width: 160).disabled(storage.settings.coldFolder == nil)
+                }
+            }
+            .disabled(!storage.driveConnected)
+            if storage.settings.coldFolder != nil {
+                if !storage.mountShowsCold {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                        Text("Remount first, so the drive shows the cold folder; until then, moving a shoot to cold would hide it from \(abbreviate(storage.settings.mountURL.path)).")
+                    }
+                    .font(.caption)
+                }
+                Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 6) {
+                    GridRow {
+                        Text("Folder"); Text("Hot (R2)"); Text("Cold (Drive)"); Text("")
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
+                    ForEach(storage.tiers) { f in
+                        GridRow {
+                            Label(f.path, systemImage: "folder").lineLimit(1)
+                            cell(f.hotFiles, f.hotBytes)
+                            cell(f.coldFiles, f.coldBytes)
+                            HStack(spacing: 6) {
+                                if storage.tierMoving == f.path {
+                                    ProgressView().controlSize(.small)
+                                }
+                                if f.hotFiles > 0 {
+                                    Button("Move to cold") { confirmCold = f }
+                                        .disabled(busy || !storage.mountShowsCold)
+                                }
+                                if f.coldFiles > 0 {
+                                    Button("Move to hot") { storage.moveTier(f.path, toCold: false, jobs: library.jobs) }
+                                        .disabled(busy)
+                                }
+                            }
+                        }
+                    }
+                }
+                HStack(spacing: 10) {
+                    Button(storage.tiersChecking ? "Checking…" : "Check tiers") { storage.refreshTiers() }
+                        .disabled(storage.tiersChecking || !storage.driveConnected)
+                    if let usd = storage.tiersHotUSD {
+                        let hot = storage.tiers.reduce(Int64(0)) { $0 + $1.hotBytes }
+                        let cold = storage.tiers.reduce(Int64(0)) { $0 + $1.coldBytes }
+                        Text("Hot \(binaryBytes(hot)) ≈ \(usd, format: .currency(code: "USD"))/month · cold \(cold == 0 ? "empty" : binaryBytes(cold))")
+                            .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                    }
+                    if let e = storage.tiersError {
+                        Text(e).font(.caption).foregroundStyle(.red).lineLimit(2)
+                    }
+                }
+                Text("Every file is copied and checked by MD5 against the stored bytes before its original is removed. Drive accepts up to 750 GB of uploads a day, so a big move may finish over more than one day.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .task(id: storage.settings.coldFolder) { storage.refreshTiers() }
+        .confirmationDialog("Move \(confirmCold?.path ?? "") to cold?", isPresented: Binding(get: { confirmCold != nil }, set: { if !$0 { confirmCold = nil } }),
+                            presenting: confirmCold) { f in
+            Button("Move to cold") { storage.moveTier(f.path, toCold: true, jobs: library.jobs) }
+            Button("Cancel", role: .cancel) {}
+        } message: { f in
+            Text("\(f.hotFiles) files (\(binaryBytes(f.hotBytes))) are copied to “\(storage.settings.coldFolder ?? "")” in your Drive and checked file by file, then deleted from R2 (R2 has no trash). The path in the drive stays the same; clips open more slowly until you move them back.")
+        }
+    }
+
+    private var busy: Bool { library.jobs.isRunning || storage.tierMoving != nil }
+
+    @ViewBuilder private func cell(_ n: Int, _ b: Int64) -> some View {
+        Text(n == 0 ? "—" : "\(n) · \(binaryBytes(b))").monospacedDigit()
     }
 }
 

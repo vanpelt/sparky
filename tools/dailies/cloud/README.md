@@ -185,8 +185,9 @@ A clip linked in Resolve through the mount (`~/r2/a7v/a7V_0126.MP4`) keeps worki
 after its move.
 
 ```sh
-# once: sign in to Drive for rclone (opens Google's consent page; full Drive scope, so migrate can trash)
-rclone config create gdrive drive scope=drive --config ~/.config/dailies-cloud/gdrive.conf   # then chmod 600
+# once: make your own Google client (GOOGLE_CLIENT.md), save its JSON as
+# ~/.config/dailies-cloud/google-client.json (chmod 600), then sign in (opens Google's consent page):
+uv run dailies-cloud drive-signin
 
 uv run dailies-cloud mount ~/r2 --profile tuned --mode nfsmount --drive-inbox "DJI Device" --drive-inbox a7v
 uv run dailies-cloud inbox "DJI Device" a7v              # only in Drive / in both / in R2, per folder
@@ -195,7 +196,8 @@ uv run dailies-cloud migrate "DJI Device" a7v --delete   # ... then move verifie
 ```
 
 - The mount is rclone remotes `gdrive` (Drive), `inbox` (a `combine` of only the inbox folders, so the rest
-  of My Drive stays out of view) and `footage` (a `union` of the whole bucket and `inbox`).
+  of My Drive stays out of view) and `footage` (a `union` of the whole bucket and `inbox`). New files are only
+  ever created in R2 (`inbox::nc`).
 - `migrate` copies with `rclone copy` (skipping files changed within `--min-age`, default 1h, in case a
   camera is still uploading), then compares every file's Drive MD5 with R2's. With `--delete` it reads the
   R2 copies back and hashes the stored bytes (the md5 on a multipart R2 object is the one rclone carried
@@ -203,8 +205,37 @@ uv run dailies-cloud migrate "DJI Device" a7v --delete   # ... then move verifie
   30 days. Results go to `results/*-migrate-*.json`.
 - A path in both Drive and R2 is served by whichever answers first; that only happens between the copy and
   the cleanup, when both hold the same verified bytes.
-- rclone's shared Google Drive client ID is being retired; for lasting use, create your own OAuth client
-  (rclone.org/drive/#making-your-own-client-id) and give it to `rclone config create ... client_id=...`.
+- rclone's shared Google Drive client ID is being retired, and Google rate-limits it heavily (we saw 35 s
+  for one folder listing). `drive-signin` signs in with your own client instead ([GOOGLE_CLIENT.md](GOOGLE_CLIENT.md));
+  the secret goes from the JSON into the 0600 config, never onto a command line. An unpublished ("Testing")
+  client's sign-in lasts 7 days; publish it (no verification needed) for one that lasts.
+
+## Hot and cold tiers
+
+R2 Standard is the **hot** tier: fast to scrub, $0.015/GB-month (≈ $15/TB). A My Drive folder (default
+`Dailies Cold`) is the **cold** tier: space the Google plan already pays for, slower to open (a few seconds
+per clip, and Drive limits uploads to 750 GB a day). A folder of the bucket keeps its path in the mount in
+either tier: `moab/x.MP4` in R2 moves to `Dailies Cold/moab/x.MP4` in Drive and is still `~/r2/moab/x.MP4`.
+
+```sh
+uv run dailies-cloud mount ~/r2 --profile tuned --mode nfsmount --cold-tier "Dailies Cold" [--drive-inbox a7v ...]
+uv run dailies-cloud tiers                     # per top-level folder: files and bytes hot / cold, R2 cost
+uv run dailies-cloud to-cold moab              # copy to Drive, verify, delete from R2
+uv run dailies-cloud to-hot moab               # copy to R2, verify, Drive copies to Drive's trash
+uv run dailies-cloud to-cold moab --keep       # copy and verify only
+```
+
+- Proof before removal, both ways: Drive's MD5 (computed by Drive over the bytes it received) must equal the
+  MD5 of the R2 object read back in full (no egress fees). Anything missing, a different size, without a
+  Drive hash or not matching keeps its original, and the command exits non-zero. Results go to
+  `results/*-tier-*.json`.
+- `to-cold` deletes from R2 for good (R2 has no trash), but only after that proof. `to-hot` puts the Drive
+  copies in Drive's trash (30 days).
+- The cold folder is `cold`, an rclone `alias` of `gdrive:Dailies Cold`, added to the union as `cold::nc`.
+  Mount with `--cold-tier` before moving anything to cold, or the moved folders vanish from the mount (the
+  Dailies app won't move to cold until the mount shows the cold folder).
+- R2's own Infrequent Access class ($0.010/GB-month, $0.01/GB to read, 30-day minimum) is not used: Drive is
+  free up to the plan's size, and IA objects can't go back to Standard by lifecycle rule.
 
 ## Tests
 

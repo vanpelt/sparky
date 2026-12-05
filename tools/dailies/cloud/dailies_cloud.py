@@ -698,14 +698,14 @@ def rclone_bin() -> str:
     return b
 
 
-def write_rclone_conf(be: Backend, path: Path, inboxes: list[str] | None = None) -> Path:
+def write_rclone_conf(be: Backend, path: Path, inboxes: list[str] | None = None, cold: str | None = None) -> Path:
     """A private rclone config for one mount (0600); the user's rclone.conf is never touched.
     One file per mount, so a cold remount of one mount can't pick up another mount's endpoint or keys.
-    Deleted again by `unmount`. With Drive inbox folders it also defines the Drive remote and the
-    merged view (see drive_inbox_sections)."""
+    Deleted again by `unmount`. With Drive inbox folders or a Drive cold tier it also defines the Drive
+    remote and the merged view (see drive_inbox_sections)."""
     lines = r2_conf_lines(be)
-    if inboxes:
-        lines += drive_inbox_sections(be, inboxes)
+    if inboxes or cold:
+        lines += drive_inbox_sections(be, inboxes or [], cold)
     write_private(path, "\n".join(lines) + "\n")
     return path
 
@@ -731,7 +731,10 @@ def r2_conf_lines(be: Backend) -> list[str]:
 
 DRIVE_REMOTE = "gdrive"
 INBOX_REMOTE = "inbox"
+COLD_REMOTE = "cold"
 MERGED_REMOTE = "footage"
+DEFAULT_COLD_FOLDER = "Dailies Cold"
+GOOGLE_CLIENT_JSON = "google-client.json"
 
 
 def drive_conf_path() -> Path:
@@ -746,6 +749,8 @@ def read_drive_remote() -> dict[str, str]:
     p = drive_conf_path()
     if not p.exists():
         raise Fail(f"Google Drive is not connected ({p} missing). Sign in with:\n"
+                   f"  dailies-cloud drive-signin   (your own Google OAuth client, see README)\n"
+                   f"or, with rclone's shared client:\n"
                    f"  rclone config create {DRIVE_REMOTE} drive scope=drive --config {shlex.quote(str(p))}")
     if p.stat().st_mode & 0o077:
         raise Fail(f"refusing to read {p}: mode {oct(p.stat().st_mode & 0o777)}; run: chmod 600 {shlex.quote(str(p))}")
@@ -776,6 +781,10 @@ def save_drive_token_from(conf: Path) -> None:
             return
         main = configparser.ConfigParser(interpolation=None)
         main.read(drive_conf_path())
+        # Only a refresh of the same sign-in: if gdrive.conf was signed in again (another client) while this
+        # run was going, its token is newer than ours and must win.
+        if DRIVE_REMOTE in main and (main[DRIVE_REMOTE].get("client_id") or "") != (cp[DRIVE_REMOTE].get("client_id") or ""):
+            return
         if DRIVE_REMOTE in main and main[DRIVE_REMOTE].get("token") != tok:
             main[DRIVE_REMOTE]["token"] = tok
             from io import StringIO
@@ -799,39 +808,69 @@ def check_inbox_names(inboxes: list[str]) -> list[str]:
     return out
 
 
-def drive_inbox_sections(be: Backend, inboxes: list[str]) -> list[str]:
+def check_cold_folder(name: str | None, inboxes: list[str] | None = None) -> str | None:
+    if name is None:
+        return None
+    (n,) = check_inbox_names([name])
+    if n in (inboxes or []):
+        raise Fail(f"the cold tier folder {n!r} is also a Drive inbox folder; pick another name")
+    return n
+
+
+def check_tier_path(p: str) -> str:
+    """A folder of the bucket, as it appears in the mount: 'moab', 'a7v/2026-11-29'."""
+    n = p.strip().strip("/")
+    parts = n.split("/")
+    if not n or any(x in ("", ".", "..") for x in parts) or "\n" in n:
+        raise Fail(f"tier paths are folders of the bucket like moab or a7v/2026-11-29, got {p!r}")
+    return n
+
+
+def drive_inbox_sections(be: Backend, inboxes: list[str], cold: str | None = None) -> list[str]:
     """rclone remotes for the merged view:
     gdrive  = Google Drive (from the sign-in config),
     inbox   = only the camera folders of My Drive (combine), so the rest of the Drive stays out of view,
-    footage = union of R2 (whole bucket) and the inbox; a path in both is served by whichever upstream answers
-              first, which is only the case between migrate's copy and its Drive cleanup, when both hold the
-              same verified bytes."""
+    cold    = the cold tier: one My Drive folder holding shoots moved out of R2, at their bucket paths,
+    footage = union of R2 (whole bucket, the hot tier), the inbox and the cold tier. A file lives in one of
+              them except between a move's copy and its cleanup, when both hold the same verified bytes, so
+              any upstream that answers first is right. New files are only ever created in R2 (:nc)."""
     drive = read_drive_remote()
     lines = ["", f"[{DRIVE_REMOTE}]"]
     lines += [f"{k} = {v}" for k, v in drive.items()]
     lines += ["skip_gdocs = true", "skip_shortcuts = true", ""]
-    ups = " ".join(f'"{n}={DRIVE_REMOTE}:{n}"' for n in check_inbox_names(inboxes))
-    lines += [f"[{INBOX_REMOTE}]", "type = combine", f"upstreams = {ups}", ""]
-    lines += [f"[{MERGED_REMOTE}]", "type = union", f"upstreams = {REMOTE}:{be.bucket} {INBOX_REMOTE}:",
+    ups = [f"{REMOTE}:{be.bucket}"]
+    if inboxes:
+        combine = " ".join(f'"{n}={DRIVE_REMOTE}:{n}"' for n in check_inbox_names(inboxes))
+        lines += [f"[{INBOX_REMOTE}]", "type = combine", f"upstreams = {combine}", ""]
+        ups.append(f"{INBOX_REMOTE}::nc")
+    if cold:
+        lines += [f"[{COLD_REMOTE}]", "type = alias", f"remote = {DRIVE_REMOTE}:{check_cold_folder(cold, inboxes)}", ""]
+        ups.append(f"{COLD_REMOTE}::nc")
+    lines += [f"[{MERGED_REMOTE}]", "type = union", f"upstreams = {' '.join(ups)}",
               "search_policy = ff", "action_policy = epff", "create_policy = epmfs"]
     return lines
 
 
-def rclone_json(conf: Path, *args: str, timeout: float = 600) -> list[dict]:
+def rclone_json(conf: Path, *args: str, timeout: float = 600, missing_ok: bool = False) -> list[dict]:
     cp = subprocess.run([rclone_bin(), *args, "--config", str(conf)], capture_output=True, text=True,
                         env=rclone_env(), timeout=timeout)
+    if cp.returncode == 3 and missing_ok:  # directory not found
+        return []
     if cp.returncode != 0:
         raise Fail(f"rclone {args[0]} failed ({cp.returncode}): {redact(cp.stderr.strip()[-800:])}")
     return json.loads(cp.stdout or "[]")
 
 
-def list_files(conf: Path, remote: str, hashes: bool = False) -> dict[str, dict]:
+def list_files(conf: Path, remote: str, hashes: bool = False, missing_ok: bool = False) -> dict[str, dict]:
     """path -> {size, md5?, mtime} for every file under remote (no Google Docs)."""
-    args = ["lsjson", "-R", "--files-only", "--no-mimetype", "--drive-skip-gdocs", remote]
+    args = ["lsjson", "-R", "--files-only", "--no-mimetype", "--drive-skip-gdocs", "--fast-list", remote]
     if hashes:
         args += ["--hash", "--hash-type", "MD5"]
+    elif remote.startswith(f"{REMOTE}:"):
+        # S3 keeps rclone's modtime in object metadata: one HEAD per object. Sizes don't need it.
+        args.append("--use-server-modtime")
     out = {}
-    for e in rclone_json(conf, *args):
+    for e in rclone_json(conf, *args, missing_ok=missing_ok):
         out[e["Path"]] = {"size": e.get("Size", -1), "mtime": e.get("ModTime"),
                           "md5": (e.get("Hashes") or {}).get("md5") or (e.get("Hashes") or {}).get("MD5")}
     return out
@@ -890,8 +929,8 @@ def r2_md5_by_download(conf: Path, remote: str, paths: list[str]) -> dict[str, s
     return out
 
 
-def run_conf(be: Backend, inboxes: list[str], hid: str) -> Path:
-    return write_rclone_conf(be, state_dir() / f"rclone-run-{hid}.conf", inboxes)
+def run_conf(be: Backend, inboxes: list[str], hid: str, cold: str | None = None) -> Path:
+    return write_rclone_conf(be, state_dir() / f"rclone-run-{hid}.conf", inboxes, cold)
 
 
 def cmd_inbox(args) -> None:
@@ -1018,7 +1057,233 @@ def cmd_migrate(args) -> None:
         conf.unlink(missing_ok=True)
     report["total_s"] = round(time.monotonic() - t_all, 2)
     if not args.dry_run:
-        say(f"results: {write_results(args, 'migrate', args.label or 'drive-to-r2', report)}")
+        write_results(args, 'migrate', args.label or 'drive-to-r2', report)
+
+
+# --------------------------------------------------------------------------------------------
+# Hot and cold tiers. R2 Standard is the hot tier (fast, $0.015/GB-month); a My Drive folder is the cold tier
+# (space the Google plan already pays for). A shoot keeps its path in the mount in either tier: R2 key
+# "moab/x.MP4" moves to Drive "Dailies Cold/moab/x.MP4". Moving copies, proves the copy, then removes the
+# original. The proof is the same both ways: Drive's MD5 (computed by Drive over the bytes it received)
+# against an MD5 of the R2 object read back in full (R2 has no egress fees).
+
+def classify_copies(paths: list[str], drive: dict[str, dict], r2: dict[str, dict],
+                    readback: dict[str, str]) -> dict[str, list[str]]:
+    """For files that should now be in both tiers: verified only if R2's bytes hash to Drive's MD5."""
+    res = {"verified": [], "missing": [], "size_differs": [], "no_md5": [], "mismatch": []}
+    for p in paths:
+        d, r = drive.get(p), r2.get(p)
+        if d is None or r is None:
+            res["missing"].append(p)
+        elif d["size"] != r["size"]:
+            res["size_differs"].append(p)
+        elif not d.get("md5"):
+            res["no_md5"].append(p)
+        elif (readback.get(p) or "").lower() == d["md5"].lower():
+            res["verified"].append(p)
+        else:
+            res["mismatch"].append(p)
+    return res
+
+
+def group_by_folder(files: dict[str, dict], depth: int) -> dict[str, list[int]]:
+    """folder (first `depth` path parts) -> [files, bytes]; files at the top level group under ''."""
+    out: dict[str, list[int]] = {}
+    for p, f in files.items():
+        parts = p.split("/")[:-1][:depth]
+        g = out.setdefault("/".join(parts), [0, 0])
+        g[0] += 1
+        g[1] += max(f["size"], 0)
+    return out
+
+
+def tier_rows(hot: dict[str, dict], cold: dict[str, dict], depth: int = 1) -> list[dict]:
+    h, c = group_by_folder(hot, depth), group_by_folder(cold, depth)
+    return [{"path": k, "hot_files": h.get(k, [0, 0])[0], "hot_bytes": h.get(k, [0, 0])[1],
+             "cold_files": c.get(k, [0, 0])[0], "cold_bytes": c.get(k, [0, 0])[1]}
+            for k in sorted(set(h) | set(c), key=str.lower)]
+
+
+HOT_USD_PER_GB_MONTH = 0.015  # R2 Standard; first 10 GB free
+
+
+def cmd_tiers(args) -> None:
+    """Which bucket folders are hot (R2) and which are cold (Drive). Sizes only, no hashing."""
+    be = load_backend(args)
+    cold = check_cold_folder(args.cold_tier)
+    conf = run_conf(be, [], "tiers", cold)
+    try:
+        hot = list_files(conf, f"{REMOTE}:{be.bucket}", missing_ok=True)
+        coldf = list_files(conf, f"{COLD_REMOTE}:", missing_ok=True)
+    finally:
+        save_drive_token_from(conf)
+        conf.unlink(missing_ok=True)
+    rows = tier_rows(hot, coldf, args.depth)
+    hot_b, cold_b = sum(r["hot_bytes"] for r in rows), sum(r["cold_bytes"] for r in rows)
+    usd = max(hot_b / 1e9 - 10, 0) * HOT_USD_PER_GB_MONTH
+    if args.json:
+        print(json.dumps({"bucket": be.bucket, "cold_folder": cold, "hot_bytes": hot_b, "cold_bytes": cold_b,
+                          "hot_usd_month": round(usd, 2), "folders": rows}, indent=2))
+        return
+    for r in rows:
+        say(f"{r['path'] or '(top level)':32} hot {r['hot_files']:5} {fmt_size(r['hot_bytes']):>10}   "
+            f"cold {r['cold_files']:5} {fmt_size(r['cold_bytes']):>10}")
+    say(f"hot (R2) {fmt_size(hot_b)} ≈ ${usd:.2f}/month; cold (Drive: {cold}) {fmt_size(cold_b)}")
+
+
+def delete_listed(conf: Path, remote: str, paths: list[str], *extra: str) -> str | None:
+    """Delete exactly these files under remote; returns an error message or None."""
+    lst = state_dir() / f"delete-{os.getpid()}.txt"
+    write_private(lst, "\n".join(paths) + "\n")
+    try:
+        dp = subprocess.run([rclone_bin(), "delete", remote, "--config", str(conf), "--files-from-raw", str(lst),
+                             "--log-level", "NOTICE", *extra], env=rclone_env(), capture_output=True, text=True)
+    finally:
+        lst.unlink(missing_ok=True)
+    return redact(dp.stderr.strip()[-400:]) if dp.returncode != 0 else None
+
+
+def cmd_tier_move(args) -> None:
+    """to-cold: R2 -> Drive cold folder, then delete the R2 objects (R2 has no trash).
+    to-hot:  Drive cold folder -> R2, then move the Drive copies to Drive's trash (30 days).
+    Only files whose copy is proven (Drive MD5 == MD5 of the R2 bytes read back) lose their original."""
+    to = args.to
+    be = load_backend(args)
+    cold = check_cold_folder(args.cold_tier)
+    paths = [check_tier_path(p) for p in args.paths]
+    conf = run_conf(be, [], f"tier-{to}", cold)
+    report = {"to": to, "cold_folder": cold, "keep": bool(args.keep), "dry_run": bool(args.dry_run), "paths": []}
+    t_all = time.monotonic()
+    try:
+        if not args.dry_run:
+            subprocess.run([rclone_bin(), "mkdir", f"{COLD_REMOTE}:", "--config", str(conf)], env=rclone_env(),
+                           capture_output=True, check=False)
+        for p in paths:
+            hot_r, cold_r = f"{REMOTE}:{be.bucket}/{p}", f"{COLD_REMOTE}:{p}"
+            src, dst = (hot_r, cold_r) if to == "cold" else (cold_r, hot_r)
+            rec = {"path": p}
+            report["paths"].append(rec)
+            files = list_files(conf, src, missing_ok=True)
+            rec["files"], rec["bytes"] = len(files), sum(f["size"] for f in files.values())
+            if not files:
+                say(f"== {p}: nothing in the {'hot' if to == 'cold' else 'cold'} tier")
+                continue
+            say(f"== {p}: {len(files)} files, {fmt_size(rec['bytes'])} to the {to} tier")
+            t0 = time.monotonic()
+            cp_args = [rclone_bin(), "copy", src, dst, "--config", str(conf), "--drive-skip-gdocs",
+                       "--transfers", str(args.transfers), "--checkers", "16",
+                       "--s3-chunk-size", "64M", "--s3-upload-concurrency", "8",
+                       "--drive-chunk-size", "64M", "--drive-stop-on-upload-limit",
+                       "--stats", "10s", "--stats-one-line", "--stats-log-level", "NOTICE", "--log-level", "NOTICE"]
+            if args.dry_run:
+                cp_args.append("--dry-run")
+            proc = subprocess.run(cp_args, env=rclone_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            for line in proc.stdout.splitlines():
+                say("  " + line)
+            rec["copy_s"] = round(time.monotonic() - t0, 2)
+            rec["copy_mbit_s"] = mbit(rec["bytes"], rec["copy_s"])
+            if proc.returncode != 0:
+                rec["copy_error"] = proc.returncode
+                hint = " (Drive allows 750 GB of uploads a day; run again tomorrow)" if "upload limit" in proc.stdout.lower() else ""
+                warn(f"{p}: rclone copy exited {proc.returncode}{hint}; nothing removed from this folder")
+                continue
+            if args.dry_run:
+                continue
+            t1 = time.monotonic()
+            drive = list_files(conf, cold_r, hashes=True, missing_ok=True)
+            r2 = list_files(conf, hot_r, missing_ok=True)
+            todo = [f for f in files if f in drive and f in r2 and drive[f]["size"] == r2[f]["size"] and drive[f].get("md5")]
+            readback = r2_md5_by_download(conf, hot_r, todo) if todo else {}
+            c = classify_copies(list(files), drive, r2, readback)
+            rec["verify_s"] = round(time.monotonic() - t1, 2)
+            rec.update({k: (len(v) if k == "verified" else v) for k, v in c.items()})
+            say(f"  verified {len(c['verified'])}/{len(files)}: R2 bytes read back hash to Drive's MD5 "
+                f"({rec['verify_s']:.0f} s)")
+            for k in ("missing", "size_differs", "no_md5", "mismatch"):
+                if c[k]:
+                    warn(f"{p}: {len(c[k])} {k.replace('_', ' ')}, kept in the {'hot' if to == 'cold' else 'cold'} tier: "
+                         + ", ".join(c[k][:5]) + (" ..." if len(c[k]) > 5 else ""))
+            if args.keep or not c["verified"]:
+                continue
+            gone = sum(files[f]["size"] for f in c["verified"])
+            if to == "cold":
+                err = delete_listed(conf, hot_r, c["verified"])
+                what = f"deleted {len(c['verified'])} R2 objects ({fmt_size(gone)}); they live in Drive now"
+            else:
+                err = delete_listed(conf, cold_r, c["verified"], "--drive-use-trash=true", "--drive-skip-gdocs")
+                what = f"moved {len(c['verified'])} Drive copies ({fmt_size(gone)}) to Drive's trash"
+                if not err:
+                    subprocess.run([rclone_bin(), "rmdirs", cold_r, "--config", str(conf), "--drive-use-trash=true"],
+                                   env=rclone_env(), capture_output=True, check=False)
+            if err:
+                rec["remove_error"] = err
+                warn(f"{p}: removing originals failed: {err}")
+            else:
+                rec["removed"], rec["removed_bytes"] = len(c["verified"]), gone
+                say("  " + what)
+    finally:
+        save_drive_token_from(conf)
+        conf.unlink(missing_ok=True)
+    report["total_s"] = round(time.monotonic() - t_all, 2)
+    if not args.dry_run:
+        write_results(args, 'tier', args.label or f'to-{to}', report)
+    if any(r.get("copy_error") or r.get("remove_error") or r.get("mismatch") or r.get("missing")
+           or r.get("size_differs") or r.get("no_md5") for r in report["paths"]):
+        raise Fail("some files did not move; see warnings above (originals of those were kept)")
+
+
+def read_google_client(path: Path) -> tuple[str, str]:
+    """client_id and client_secret from the JSON Google Cloud Console downloads for a Desktop app client."""
+    if not path.exists():
+        raise Fail(f"{path} missing: create a Desktop app OAuth client in Google Cloud Console and save its "
+                   f"downloaded JSON there (see README, 'Your own Google client')")
+    if path.stat().st_mode & 0o077:
+        raise Fail(f"refusing to read {path}: mode {oct(path.stat().st_mode & 0o777)}; run: chmod 600 {shlex.quote(str(path))}")
+    try:
+        d = json.loads(path.read_text())
+    except ValueError:
+        raise Fail(f"{path} is not JSON")
+    c = d.get("installed") or d.get("web") or d
+    cid, secret = c.get("client_id"), c.get("client_secret")
+    if not cid or not secret:
+        raise Fail(f"{path} has no client_id/client_secret")
+    add_secret(secret)
+    return cid, secret
+
+
+def cmd_drive_signin(args) -> None:
+    """Sign Google Drive in with the user's own OAuth client (rclone's shared one is being retired).
+    The secret goes from the downloaded JSON into a 0600 config, never into argv or the shell history."""
+    cid, secret = read_google_client(Path(args.client_json).expanduser() if args.client_json
+                                      else state_dir() / GOOGLE_CLIENT_JSON)
+    tmp = state_dir() / "gdrive-signin.conf"
+    write_private(tmp, f"[{DRIVE_REMOTE}]\ntype = drive\nscope = drive\nclient_id = {cid}\n"
+                       f"client_secret = {secret}\n")
+    try:
+        say("opening Google sign-in in your browser (an unverified-app warning is expected for your own client: "
+            "Advanced -> Go to ...)")
+        proc = subprocess.run([rclone_bin(), "config", "reconnect", f"{DRIVE_REMOTE}:", "--config", str(tmp),
+                               "--auto-confirm"], env=rclone_env(), stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, timeout=args.timeout)
+        log = redact(proc.stdout)
+        import configparser
+
+        cp = configparser.ConfigParser(interpolation=None)
+        cp.read(tmp)
+        if proc.returncode != 0 or not cp.has_option(DRIVE_REMOTE, "token"):
+            raise Fail(f"Drive sign-in failed ({proc.returncode}): {log.strip()[-600:]}")
+        add_secret(cp[DRIVE_REMOTE]["token"])
+        check = subprocess.run([rclone_bin(), "about", f"{DRIVE_REMOTE}:", "--json", "--config", str(tmp)],
+                               env=rclone_env(), capture_output=True, text=True)
+        if check.returncode != 0:
+            raise Fail(f"signed in, but Drive refused a test call: {redact(check.stderr.strip()[-400:])}")
+        write_private(drive_conf_path(), tmp.read_text())
+        about = json.loads(check.stdout)
+        say(f"Drive connected with your own client ({fmt_size(about.get('used', 0))} used of "
+            f"{fmt_size(about.get('total', 0))}); saved to {drive_conf_path()}")
+        say("remount the drive (or click Remount in Dailies) so the mount uses it")
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def write_htpasswd(path: Path, user: str, password: str) -> Path:
@@ -1363,16 +1628,20 @@ def cmd_mount(args) -> None:
     mp.mkdir(parents=True, exist_ok=True)
     hid = hashlib.sha256(str(mp).encode()).hexdigest()[:10]
     inboxes = check_inbox_names(args.drive_inbox or [])
-    if inboxes and args.prefix:
-        raise Fail("--drive-inbox shows the whole bucket merged with Drive; it can't be combined with --prefix")
-    conf = write_rclone_conf(be, state_dir() / f"rclone-{hid}.conf", inboxes)
+    cold_tier = check_cold_folder(args.cold_tier, inboxes)
+    if (inboxes or cold_tier) and args.prefix:
+        raise Fail("--drive-inbox/--cold-tier show the whole bucket merged with Drive; they can't be combined with --prefix")
+    conf = write_rclone_conf(be, state_dir() / f"rclone-{hid}.conf", inboxes, cold_tier)
+    if cold_tier:  # the union can't list an alias whose folder doesn't exist yet
+        subprocess.run([rclone, "mkdir", f"{COLD_REMOTE}:", "--config", str(conf)], env=rclone_env(),
+                       capture_output=True, check=False, timeout=120)
     rc_user, rc_pass = "dailies", pysecrets.token_urlsafe(18)
     add_secret(rc_pass)
     htpasswd = write_htpasswd(state_dir() / f"rc-{hid}.htpasswd", rc_user, rc_pass)
     cache = Path(args.cache_dir).expanduser() if args.cache_dir else state_dir() / "cache" / hid
     if args.cold:
         shutil.rmtree(cache, ignore_errors=True)
-    remote = f"{MERGED_REMOTE}:" if inboxes else f"{REMOTE}:{be.bucket}" + (f"/{args.prefix.strip('/')}" if args.prefix else "")
+    remote = f"{MERGED_REMOTE}:" if inboxes or cold_tier else f"{REMOTE}:{be.bucket}" + (f"/{args.prefix.strip('/')}" if args.prefix else "")
     extra = [*shlex.split(args.extra or ""), *(args.rclone_args or [])]
     # Cache limits go between the profile and the user's flags: rclone takes the last value of a flag.
     flags = ["--vfs-cache-mode", "full", *PROFILES[args.profile]["flags"],
@@ -1390,7 +1659,8 @@ def cmd_mount(args) -> None:
              "flags": flags, "argv": argv, "remote": remote, "cache_dir": str(cache), "rc_port": port,
              "rc_user": rc_user, "rc_pass": rc_pass, "conf": str(conf), "htpasswd": str(htpasswd),
              "log": str(log), "rclone_version": tool_version([rclone, "version"]),
-             "backend": be.public(), "label": args.label or f"r2-rclone-{args.profile}", "drive_inboxes": inboxes}
+             "backend": be.public(), "label": args.label or f"r2-rclone-{args.profile}", "drive_inboxes": inboxes,
+             "cold_tier": cold_tier}
     try:
         start_mount(entry)
     except BaseException:
@@ -1406,7 +1676,7 @@ def cmd_mount(args) -> None:
 
 def remove_mount_files(entry: dict) -> None:
     """The per-mount rclone config (holds the keys) and rc htpasswd: only needed while mounted."""
-    if entry.get("drive_inboxes") and entry.get("conf") and Path(entry["conf"]).exists():
+    if (entry.get("drive_inboxes") or entry.get("cold_tier")) and entry.get("conf") and Path(entry["conf"]).exists():
         save_drive_token_from(Path(entry["conf"]))
     for k in ("conf", "htpasswd"):
         if entry.get(k):
@@ -2615,6 +2885,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--drive-inbox", action="append", metavar="FOLDER",
                    help="a top-level My Drive folder cameras upload to (repeatable): shown in the mount merged with "
                         "R2 at the same path, until `migrate` moves it to R2")
+    p.add_argument("--cold-tier", metavar="FOLDER",
+                   help=f"a My Drive folder holding shoots moved out of R2 by `to-cold` (e.g. \"{DEFAULT_COLD_FOLDER}\"): "
+                        "shown in the mount at their usual paths")
     p.add_argument("--rc-port", type=int)
     p.add_argument("--log-level", default="NOTICE", choices=["ERROR", "NOTICE", "INFO", "DEBUG"])
     p.add_argument("--label")
@@ -2690,6 +2963,31 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--transfers", type=int, default=4)
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_migrate)
+
+    p = sub.add_parser("tiers", help="which bucket folders are hot (R2) and which are cold (Drive)")
+    backend_opts(p)
+    p.add_argument("--cold-tier", default=DEFAULT_COLD_FOLDER, metavar="FOLDER", help="My Drive folder of the cold tier")
+    p.add_argument("--depth", type=int, default=1, help="folder depth to group by (default 1: moab, a7v, ...)")
+    p.add_argument("--json", action="store_true", help="machine-readable, for the Dailies app")
+    p.set_defaults(func=cmd_tiers)
+
+    for to, doc in (("cold", "move bucket folders from R2 to the Drive cold tier: copy, verify, delete from R2"),
+                    ("hot", "move folders from the Drive cold tier back to R2: copy, verify, Drive copies to trash")):
+        p = sub.add_parser(f"to-{to}", help=doc)
+        backend_opts(p)
+        results_opts(p)
+        p.add_argument("paths", nargs="+", help="bucket folders as seen in the mount, e.g. moab \"IPhone ProRes\"")
+        p.add_argument("--cold-tier", default=DEFAULT_COLD_FOLDER, metavar="FOLDER")
+        p.add_argument("--keep", action="store_true", help="copy and verify only; keep the originals")
+        p.add_argument("--transfers", type=int, default=4)
+        p.add_argument("--dry-run", action="store_true")
+        p.set_defaults(func=cmd_tier_move, to=to)
+
+    p = sub.add_parser("drive-signin", help="sign Google Drive in with your own OAuth client "
+                                            f"(<state>/{GOOGLE_CLIENT_JSON}, from Google Cloud Console)")
+    p.add_argument("--client-json", help=f"default: ~/.config/dailies-cloud/{GOOGLE_CLIENT_JSON}")
+    p.add_argument("--timeout", type=float, default=600)
+    p.set_defaults(func=cmd_drive_signin)
 
     p = sub.add_parser("report", help="markdown comparison of results JSON files")
     p.add_argument("results", nargs="*", default=[str(TOOL_DIR / "results")])
