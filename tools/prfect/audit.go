@@ -253,14 +253,23 @@ func auditFiles(home string) []auditFinding {
 
 // auditDotenv finds .env files under dir: projects keep keys there, and an
 // agent working in the project reads them first.
-func auditDotenv(dir string) []auditFinding {
+//
+// It doesn't go into the folders macOS guards with a prompt (Desktop,
+// Documents, Downloads, iCloud and network volumes…) unless you start there
+// or pass protected: one scan shouldn't ask for a pile of permissions.
+func auditDotenv(dir string, protected bool) []auditFinding {
 	var out []auditFinding
 	root := filepath.Clean(dir)
+	home, _ := os.UserHomeDir()
+	guarded := guardedDirs(home)
 	filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
 		if d.IsDir() {
+			if !protected && path != root && guarded[path] {
+				return filepath.SkipDir
+			}
 			switch d.Name() {
 			case "node_modules", ".git", "vendor", ".venv", "venv", "dist", "build", ".next", "target":
 				return filepath.SkipDir
@@ -294,6 +303,22 @@ func auditDotenv(dir string) []auditFinding {
 		return nil
 	})
 	return out
+}
+
+// guardedDirs are the folders reading which makes macOS ask first (TCC),
+// and the ones outside home that hold other volumes and the system.
+func guardedDirs(home string) map[string]bool {
+	m := map[string]bool{}
+	if runtime.GOOS != "darwin" {
+		return m
+	}
+	for _, rel := range []string{"Desktop", "Documents", "Downloads", "Library", "Pictures", "Movies", "Music", "Public"} {
+		m[filepath.Join(home, rel)] = true
+	}
+	for _, p := range []string{"/Volumes", "/Network", "/System", "/Library", "/private", "/Applications", "/cores", "/opt", "/usr"} {
+		m[p] = true
+	}
+	return m
 }
 
 func auditSSH(home string) []auditFinding {
@@ -515,6 +540,7 @@ it changes nothing. For each finding it says how to move it behind prfect
 	asJSON := c.Flags().Bool("json", false, "print the findings as JSON")
 	dir := c.Flags().String("dir", ".", "look for .env files under this folder")
 	noKeychain := c.Flags().Bool("no-keychain", false, "skip the keychain")
+	protected := c.Flags().Bool("protected", false, "also look in the folders macOS asks about (Desktop, Documents, Downloads, other volumes…)")
 	c.Run = func(*cobra.Command, []string) {
 		home, _ := os.UserHomeDir()
 		var all []auditFinding
@@ -522,7 +548,7 @@ it changes nothing. For each finding it says how to move it behind prfect
 		all = append(all, auditShell(home)...)
 		all = append(all, auditFiles(home)...)
 		if *dir != "" {
-			all = append(all, auditDotenv(*dir)...)
+			all = append(all, auditDotenv(*dir, *protected)...)
 		}
 		all = append(all, auditSSH(home)...)
 		var kcErr error

@@ -6,6 +6,7 @@ import (
 	"encoding/pem"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -129,5 +130,34 @@ func TestAuditShellAndFiles(t *testing.T) {
 	}
 	if strings.Join(where, " ") != "~/.git-credentials ~/.aws/credentials" {
 		t.Fatalf("file findings: %v", where)
+	}
+}
+
+func TestAuditDotenvSkipsGuardedFolders(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS guards these folders")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, d := range []string{"code/app", "Documents/proj", "Desktop"} {
+		os.MkdirAll(filepath.Join(home, d), 0o755)
+		os.WriteFile(filepath.Join(home, d, ".env"), []byte("OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz0123456789\n"), 0o600)
+	}
+	where := func(fs []auditFinding) (out []string) {
+		for _, f := range fs {
+			out = append(out, f.Where)
+		}
+		return
+	}
+	got := where(auditDotenv(home, false))
+	if len(got) != 1 || !strings.Contains(got[0], filepath.Join("code", "app")) {
+		t.Fatalf("got %v, want only code/app", got)
+	}
+	if got := auditDotenv(home, true); len(got) != 3 {
+		t.Fatalf("--protected found %v, want all three", where(got))
+	}
+	// Started inside a guarded folder, it looks there: you asked.
+	if got := auditDotenv(filepath.Join(home, "Documents"), false); len(got) != 1 {
+		t.Fatalf("from Documents: %v", where(got))
 	}
 }

@@ -101,7 +101,9 @@ struct AuditView: View {
         loading = true
         defer { loading = false }
         failure = nil
-        let r = await CLI.run(["audit", "--json"])
+        // Your home folder, not the app's working directory (/): prfect skips
+        // the folders macOS asks about (Documents, Desktop, other volumes…).
+        let r = await CLI.run(["audit", "--json", "--dir", FileManager.default.homeDirectoryForCurrentUser.path])
         struct Out: Decodable { var findings: [Finding]? }
         if let o = try? JSONDecoder().decode(Out.self, from: Data(r.out.utf8)) {
             findings = o.findings ?? []
