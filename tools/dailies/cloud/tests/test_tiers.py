@@ -1,6 +1,7 @@
 """Hot (R2) / cold (Drive) tiers and the Drive sign-in helper (no network)."""
 
 import configparser
+import datetime as dt
 import json
 
 import pytest
@@ -57,13 +58,45 @@ def test_only_readback_matches_are_verified():
 
 
 def test_tier_rows_group_by_top_folder():
-    hot = {"moab/a.MP4": {"size": 10}, "moab/day2/b.MP4": {"size": 5}, "loose.txt": {"size": 1}}
-    cold = {"a7v/x.MP4": {"size": 7}, "moab/old.MP4": {"size": 3}}
-    rows = {r["path"]: r for r in dc.tier_rows(hot, cold)}
-    assert rows["moab"] == {"path": "moab", "hot_files": 2, "hot_bytes": 15, "cold_files": 1, "cold_bytes": 3}
-    assert rows["a7v"]["hot_files"] == 0 and rows["a7v"]["cold_bytes"] == 7
-    assert rows[""]["hot_bytes"] == 1
-    assert "moab/day2" in {r["path"] for r in dc.tier_rows(hot, cold, depth=2)}
+    hot = {"moab/a.MP4": {"size": 10}, "moab/day2/b.MP4": {"size": 5}, "loose.txt": {"size": 1},
+           "IPhone ProRes/IMG_1.MOV": {"size": 4}}
+    drive = {"a7v/x.MP4": {"size": 7}, "moab/old.MP4": {"size": 3}, "moab/a.MP4": {"size": 10},
+             "IPhone ProRes/IMG_1.MOV": {"size": 4}}
+    rows = {r["path"]: r for r in dc.tier_rows(hot, drive, inboxes=["IPhone ProRes"])}
+    m = rows["moab"]
+    assert (m["hot_only_files"], m["hot_only_bytes"], m["both_files"], m["cold_only_bytes"]) == (1, 5, 1, 3)
+    assert (m["hot_bytes"], m["drive_bytes"], m["state"]) == (15, 13, "mixed")
+    assert rows["a7v"]["state"] == "cold" and rows["a7v"]["drive_bytes"] == 7
+    assert rows["IPhone ProRes"]["state"] == "hot" and rows["IPhone ProRes"]["inbox"]
+    assert rows[""]["hot_only_bytes"] == 1
+    assert "moab/day2" in {r["path"] for r in dc.tier_rows(hot, drive, depth=2)}
+
+
+def test_drive_homes():
+    assert dc.drive_homes("IPhone ProRes/2026", ["IPhone ProRes"], "Dailies Cold") == \
+        ["gdrive:IPhone ProRes/2026", "cold:IPhone ProRes/2026"]
+    assert dc.drive_homes("moab", ["IPhone ProRes"], "Dailies Cold") == ["cold:moab"]
+    assert dc.drive_homes("moab", [], None) == []
+
+
+def test_plan_never_overwrites_drive():
+    hot = {"a": {"size": 1}, "b": {"size": 2}, "c": {"size": 3}}
+    drive = {"b": {"size": 2, "mtime": None}, "c": {"size": 9}, "d": {"size": 4, "mtime": None}}
+    arch = dc.plan_tier("archive", hot, drive, 0)
+    assert arch["copy"] == ["a"] and arch["prove"] == ["a"] and arch["differs"] == ["c"]
+    # cold proves what it copies and what was already in both, before deleting any of it from R2
+    assert dc.plan_tier("cold", hot, drive, 0)["prove"] == ["a", "b"]
+    hot_plan = dc.plan_tier("hot", hot, drive, 0)
+    assert hot_plan["copy"] == ["d"] and hot_plan["differs"] == ["c"]
+
+
+def test_hot_waits_for_uploads_to_settle():
+    now = dt.datetime.now(dt.timezone.utc)
+    fresh = (now - dt.timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
+    stale = (now - dt.timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    plan = dc.plan_tier("hot", {}, {"new": {"size": 1, "mtime": fresh}, "old": {"size": 1, "mtime": stale}},
+                        dc.parse_age("15m"))
+    assert plan["copy"] == ["old"] and plan["skipped"] == ["new"]
 
 
 def test_google_client_json(tmp_path):

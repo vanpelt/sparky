@@ -55,7 +55,6 @@ struct ShootHeader: View {
         @Bindable var library = library
         let _ = library.revision
         let missing = library.missingProxies
-        let originals = shoot.clips.reduce(Int64(0)) { $0 + $1.size }
         HStack(spacing: 14) {
             ForEach(Camera.allCases, id: \.self) { cam in
                 let clips = shoot.clips.filter { $0.camera == cam }
@@ -64,7 +63,7 @@ struct ShootHeader: View {
                         .foregroundStyle(cam.color)
                 }
             }
-            Text("Originals \(originals.human) in Drive").foregroundStyle(.secondary)
+            ShootTierControl(shoot: shoot)
             if missing.isEmpty {
                 Label("Proxies ready", systemImage: "checkmark.circle").foregroundStyle(.green)
             } else {
@@ -192,6 +191,130 @@ struct Scrubber: View {
                 if let r = model.range, !r.contains(t) { model.range = nil }  // left the pick: play on
                 model.seek(to: t)
             })
+        }
+    }
+}
+
+/// A shoot's place: hot (in R2, fast to edit), cold (only in Drive), or mixed, and the three moves.
+struct ShootTierControl: View {
+    @Environment(Library.self) private var library
+    var shoot: Shoot
+    @State private var confirmCold = false
+
+    var body: some View {
+        let storage = library.storage
+        let t = storage.shootTier(shoot.clips)
+        let moving = storage.shootMoving == shoot.day
+        HStack(spacing: 6) {
+            if moving {
+                ProgressView().controlSize(.small)
+            }
+            Menu {
+                if let t {
+                    Text(detail(t))
+                    Divider()
+                    Button("Make Hot — copy to R2 for fast editing") { run(.hot) }
+                        .disabled(t.coldOnly == 0)
+                    Button("Archive to Drive — keep R2 too") { run(.archive) }
+                        .disabled(t.hotOnly == 0)
+                    Button("Make Cold — free R2, keep in Drive…") { confirmCold = true }
+                        .disabled(t.hotOnly + t.both == 0 || !storage.mountShowsDrive)
+                } else {
+                    Text(storage.driveConnected ? "Checking where this shoot lives…" : "Sign in to Google Drive (R2 Drive pane) to see where this shoot lives")
+                }
+                Divider()
+                Button("Check Again") { storage.refreshFileTiers(library.tierKeys) }
+            } label: {
+                TierLabel(tier: t)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(moving || library.jobs.isRunning)
+        }
+        .confirmationDialog("Make \(shoot.day) cold?", isPresented: $confirmCold) {
+            Button("Make Cold") { run(.cold) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(coldMessage)
+        }
+    }
+
+    private func run(_ verb: Storage.TierVerb) {
+        library.storage.tierFiles(verb, day: shoot.day, keys: Storage.keys(shoot.clips), all: library.tierKeys, jobs: library.jobs)
+    }
+
+    private func detail(_ t: Storage.ShootTier) -> String {
+        var parts: [String] = []
+        if t.hotOnly > 0 { parts.append("\(t.hotOnly) only in R2 (\(decimalBytes(t.hotOnlyBytes)))") }
+        if t.both > 0 { parts.append("\(t.both) in R2 and Drive (\(decimalBytes(t.bothBytes)))") }
+        if t.coldOnly > 0 { parts.append("\(t.coldOnly) only in Drive (\(decimalBytes(t.coldOnlyBytes)))") }
+        if t.missing > 0 { parts.append("\(t.missing) not found") }
+        return parts.joined(separator: " · ")
+    }
+
+    private var coldMessage: String {
+        guard let t = library.storage.shootTier(shoot.clips) else { return "" }
+        var s = ""
+        if t.hotOnly > 0 { s += "\(t.hotOnly) files are only in R2; they are copied to Drive first. " }
+        s += "Every file is read back from R2 and checked against Drive's MD5, then the R2 copies (\(decimalBytes(t.hotBytes))) are deleted; Drive keeps every file. "
+        s += "Clips keep their paths, so Resolve still finds them; they open more slowly until you make the shoot hot again."
+        return s
+    }
+}
+
+/// 🔥 hot · ❄️ cold · ◐ mixed, with an orange mark when something is only in R2.
+struct TierLabel: View {
+    var tier: Storage.ShootTier?
+    var compact = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: symbol).foregroundStyle(color)
+            if !compact {
+                Text(text)
+            }
+            if tier?.atRisk == true {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    .help("Some files are only in R2, not backed up to Drive")
+            }
+        }
+        .help(help)
+    }
+
+    private var symbol: String {
+        switch tier?.state {
+        case .hot: "flame.fill"
+        case .cold: "snowflake"
+        case .mixed: "circle.lefthalf.filled"
+        default: "questionmark.circle"
+        }
+    }
+
+    private var color: Color {
+        switch tier?.state {
+        case .hot: .orange
+        case .cold: .cyan
+        case .mixed: .purple
+        default: .secondary
+        }
+    }
+
+    private var text: String {
+        guard let t = tier else { return "Where?" }
+        switch t.state {
+        case .hot: return "Hot · \(decimalBytes(t.hotBytes)) in R2"
+        case .cold: return "Cold · in Drive"
+        case .mixed: return "Partly hot · \(decimalBytes(t.hotBytes)) of \(decimalBytes(t.totalBytes)) in R2"
+        case .unknown: return "Not found"
+        }
+    }
+
+    private var help: String {
+        switch tier?.state {
+        case .hot: "Hot: in R2, quick to scrub"
+        case .cold: "Cold: only in Google Drive, slower to open"
+        case .mixed: "Partly in R2"
+        default: "Not checked yet"
         }
     }
 }

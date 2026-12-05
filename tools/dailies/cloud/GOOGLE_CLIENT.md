@@ -21,7 +21,7 @@ At <https://console.cloud.google.com>, signed in as the Google account that owns
 7. **Save it where dailies-cloud looks** (and keep it private):
 
    ```bash
-   mv ~/Downloads/client_secret_*.json ~/.config/dailies-cloud/google-client.json && chmod 600 ~/.config/dailies-cloud/google-client.json
+   mv ~/Downloads/client_secret_*.json "$HOME/Library/Application Support/Dailies/cloud/google-client.json" && chmod 600 "$HOME/Library/Application Support/Dailies/cloud/google-client.json"
    ```
 
 8. **Sign in** (opens your browser once):
@@ -31,5 +31,5 @@ At <https://console.cloud.google.com>, signed in as the Google account that owns
    ```
 
    This reads the JSON, signs in, checks Drive answers, and only then replaces
-   `~/.config/dailies-cloud/gdrive.conf`. The secret never goes on a command line or into shell history.
+   `~/Library/Application Support/Dailies/cloud/gdrive.conf`. The secret never goes on a command line or into shell history.
    Remount the drive afterwards so the mount uses the new sign-in.

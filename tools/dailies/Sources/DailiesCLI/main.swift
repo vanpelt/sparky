@@ -21,7 +21,7 @@ dailies-cli: catalogue camera footage on the Google Drive mount, make proxies, h
   dailies-cli still YYYY-MM-DD NAME SEC OUT.jpg  a frame of a clip's proxy with the app's preview grade
   dailies-cli mount-r2 [--wait SEC] [--mountpoint DIR]
                                                mount the R2 drive with Dailies' saved settings unless it's
-                                               up (what "Mount at login" runs); log: ~/.config/dailies-cloud/logs
+                                               up (what "Mount at login" runs); log: ~/Library/Logs/Dailies
   dailies-cli login-item on|off|status         the app's "Mount at login" switch (run the copy inside Dailies.app)
 
 Drive mount: ~/Library/CloudStorage/GoogleDrive-*/My Drive (override with DAILIES_DRIVE).

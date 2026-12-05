@@ -114,6 +114,12 @@ struct ContentView: View {
         } detail: {
             if library.showingStorage {
                 StorageView()
+            } else if let name = library.projectName {
+                if let p = library.projects.project(name) {
+                    ProjectView(project: p)
+                } else {
+                    ContentUnavailableView("Project not found", systemImage: "film")
+                }
             } else if let shoot = library.shoot {
                 ShootView(shoot: shoot)
             } else {
@@ -148,6 +154,28 @@ struct Sidebar: View {
             Section("Storage") {
                 StorageRow().tag(Library.storageTag)
             }
+            Section {
+                ForEach(library.projects.all) { p in
+                    ProjectRow(project: p).tag(Library.projectTag(p.project))
+                }
+                if let e = library.projects.error {
+                    Text(e).font(.caption).foregroundStyle(.red).lineLimit(3)
+                } else if library.projects.all.isEmpty {
+                    Text("Open a project in Resolve, then +").font(.caption).foregroundStyle(.secondary)
+                }
+            } header: {
+                HStack {
+                    Text("Resolve projects")
+                    Spacer()
+                    if library.projects.reading {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Button { readProject() } label: { Image(systemName: "plus") }
+                            .buttonStyle(.borderless)
+                            .help("Read the project open in Resolve (read-only): which files its timelines use")
+                    }
+                }
+            }
             ForEach(groups, id: \.0) { month, days in
                 Section(month) {
                     ForEach(days) { d in
@@ -157,6 +185,7 @@ struct Sidebar: View {
             }
         }
         .listStyle(.sidebar)
+        .task { library.storage.refreshFileTiers(library.tierKeys) }
         .task {
             // The drive's row: mount state only (the pane polls rclone itself while it's open).
             while !Task.isCancelled {
@@ -168,6 +197,14 @@ struct Sidebar: View {
             if library.days.isEmpty, let err = library.driveError {
                 Text(err).font(.callout).foregroundStyle(.secondary).padding()
             }
+        }
+    }
+
+    private func readProject() {
+        library.projects.readOpen { name in
+            guard let name else { return }
+            library.selectedDay = Library.projectTag(name)
+            library.storage.refreshFileTiers(library.tierKeys)
         }
     }
 
@@ -184,6 +221,7 @@ struct Sidebar: View {
 }
 
 struct DayRow: View {
+    @Environment(Library.self) private var library
     var day: DaySummary
 
     var body: some View {
@@ -193,6 +231,9 @@ struct DayRow: View {
                 Spacer()
                 if day.hasSelects {
                     Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow).help("Has selects")
+                }
+                if let t = library.storage.shootTier(library.catalog.clips(on: day.day)) {
+                    TierLabel(tier: t, compact: true).font(.caption2)
                 }
             }
             HStack(spacing: 6) {
