@@ -144,7 +144,8 @@ var paneKeys = map[byte]time.Duration{
 }
 
 // paneKey acts on a key pressed in the prfect pane, for the request that has
-// waited longest. It returns false for keys it doesn't use.
+// waited longest (the TUI picks one instead: tui.go). It returns false for
+// keys it doesn't use.
 func (b *broker) paneKey(c byte) bool {
 	ttl, ok := paneKeys[c]
 	if !ok {
@@ -157,22 +158,24 @@ func (b *broker) paneKey(c byte) bool {
 			p = q
 		}
 	}
-	if p == nil {
-		b.mu.Unlock()
-		return true
+	b.mu.Unlock()
+	if p != nil {
+		b.answer(p, ttl)
 	}
+	return true
+}
+
+// answer sends the pane's answer for one waiting request to the tab: a
+// deny as is, an approval once Touch ID signs it (relayDecisions).
+func (b *broker) answer(p *pendingGrant, ttl time.Duration) {
+	b.mu.Lock()
+	defer b.poke()
+	defer b.mu.Unlock()
 	if ttl != 0 && b.session.Approver == "" {
 		p.touch = "approving here needs Touch ID, which isn't set up: answer in your prfect tab"
-		b.mu.Unlock()
-		b.poke()
-		return true
+		return
 	}
 	what := p.k.label(p.req.Repo) + " " + untilText(ttl) + " (" + describeRequester(p.req) + ")"
-	if ttl != 0 {
-		p.touch = "Touch ID…"
-	} else {
-		p.touch = "denying…"
-	}
 	ch := paneChoice{ttl: ttl, what: what, done: func(err error) {
 		b.mu.Lock()
 		if err != nil {
@@ -185,12 +188,14 @@ func (b *broker) paneKey(c byte) bool {
 	}}
 	select {
 	case p.decide <- ch:
+		if ttl != 0 {
+			p.touch = "Touch ID…"
+		} else {
+			p.touch = "denying…"
+		}
 	default:
 		p.touch = "already answering it…"
 	}
-	b.mu.Unlock()
-	b.poke()
-	return true
 }
 
 // paneHelp is the line under a waiting request: what the keys do.

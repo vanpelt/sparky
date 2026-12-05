@@ -1,0 +1,96 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
+)
+
+func tuiRig(t *testing.T, w, h int) (*brokerRig, *tuiModel, *pendingGrant) {
+	r := newBrokerRig(t, githubCatalog)
+	r.b.strict, r.b.session.Approver, r.b.session.Session = true, "x", "sparky"
+	r.get(t, r.client("rex-01a2"), "api.example.test", "/user", map[string]string{"Authorization": "token " + r.ph(7)})
+	p := &pendingGrant{k: r.b.known[1], done: make(chan struct{}), since: time.Now().Add(-7 * time.Second), from: map[string]bool{}, decide: make(chan paneChoice, 1),
+		req: grantRequest{Command: "POST llm.example.test/v1/messages", Why: "summarize the diff", Pane: &paneInfo{Label: "shell", App: "claude-code"}}}
+	r.b.mu.Lock()
+	r.b.pending["9"] = p
+	r.b.mu.Unlock()
+	m := &tuiModel{b: r.b}
+	m.Update(tea.WindowSizeMsg{Width: w, Height: h})
+	m.Update(tuiChanged{})
+	return r, m, p
+}
+
+func key(m *tuiModel, k string) { m.Update(tea.KeyPressMsg{Code: rune(k[0]), Text: k}) }
+
+func TestTUI(t *testing.T) {
+	r, m, p := tuiRig(t, 78, 30)
+	v := m.View()
+	screen := ansi.Strip(v.Content)
+	if os.Getenv("TUI_PREVIEW") != "" {
+		fmt.Println(screen)
+	}
+	for _, want := range []string{"WAITING FOR YOU (1)", "LIVE (1)", "claude-code in “shell” wants Anthropic", "“summarize the diff”", "h 1h", "strict · Touch ID"} {
+		if !strings.Contains(screen, want) {
+			t.Fatalf("the pane doesn't show %q:\n%s", want, screen)
+		}
+	}
+	if v.ProgramStatus == nil || v.ProgramStatus.State != tea.ProgramStateBlocked || v.ProgramStatus.Kind != tea.ProgramStatusKindAuth {
+		t.Fatalf("Rex isn't told the pane waits on you: %+v", v.ProgramStatus)
+	}
+	if n := len(strings.Split(v.Content, "\n")); n != 30 {
+		t.Fatalf("the view is %d lines for a 30-line pane", n)
+	}
+
+	// d denies the selected (waiting) request: no Touch ID.
+	key(m, "d")
+	select {
+	case ch := <-p.decide:
+		if ch.ttl != 0 {
+			t.Fatalf("d sent %v", ch.ttl)
+		}
+	default:
+		t.Fatal("d sent nothing")
+	}
+	// h approves for an hour, through Touch ID (relayDecisions signs it).
+	key(m, "h")
+	if ch := <-p.decide; ch.ttl != time.Hour || !strings.Contains(ch.what, "Anthropic for 1h") {
+		t.Fatalf("h sent %+v", ch)
+	}
+
+	// j selects the live lease; x revokes it.
+	key(m, "j")
+	if !strings.Contains(ansi.Strip(m.View().Content), "x revoke") {
+		t.Fatal("the footer doesn't offer revoking the selected credential")
+	}
+	key(m, "x")
+	if len(r.b.status().Leases) != 0 {
+		t.Fatal("x didn't revoke the lease")
+	}
+
+	// q asks first; any other key keeps it running.
+	key(m, "q")
+	if !strings.Contains(ansi.Strip(m.View().Content), "End every credential") {
+		t.Fatal("q didn't ask before ending")
+	}
+	if _, cmd := m.Update(tea.KeyPressMsg{Code: 'n', Text: "n"}); cmd != nil || m.quitting {
+		t.Fatal("n ended the session")
+	}
+}
+
+func TestTUINarrowPane(t *testing.T) {
+	_, m, _ := tuiRig(t, 44, 20)
+	for i, l := range strings.Split(m.View().Content, "\n") {
+		if w := ansi.StringWidth(l); w > 44 {
+			t.Fatalf("line %d is %d wide in a 44-column pane: %q", i, w, ansi.Strip(l))
+		}
+	}
+	if os.Getenv("TUI_PREVIEW") != "" {
+		fmt.Println(ansi.Strip(m.View().Content))
+	}
+}

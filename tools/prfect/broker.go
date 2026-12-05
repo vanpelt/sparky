@@ -979,6 +979,9 @@ func (b *broker) start(sock string) error {
 	}
 	os.Chmod(sock, 0o600)
 	b.sock = sock
+	// Which broker this is, for the shell hooks: a pane whose environment
+	// came from an earlier broker of the session reloads it.
+	os.WriteFile(sock+".gen", []byte(newNonce()+"\n"), 0o600)
 	go (&http.Server{Handler: b.control(), ErrorLog: log.New(io.Discard, "", 0)}).Serve(cl)
 	go b.janitor()
 	return nil
@@ -988,6 +991,7 @@ func (b *broker) close() {
 	b.revoke(nil)
 	if b.sock != "" {
 		os.Remove(b.sock)
+		os.Remove(b.sock + ".gen")
 	}
 	if b.dir != "" {
 		os.RemoveAll(b.dir)
@@ -1310,6 +1314,17 @@ print the variables for this shell once it's ready:
 				time.Sleep(500 * time.Millisecond)
 			}
 		}
+		// From a Claude Code session (its ! or Bash tool), exports would go
+		// nowhere: its commands pick the broker up through the Claude hook.
+		if os.Getenv("CLAUDECODE") != "" {
+			okf("the prfect pane is running for this session")
+			if claudeHookInstalled() {
+				notef("  Claude Code's commands use it from the next one (the Claude hook is installed).")
+			} else {
+				notef("  For Claude Code's commands to use it: %s, then restart Claude (claude --continue).", cmdStyle.Render("prfect rex hook claude --install"))
+			}
+			return
+		}
 		if fi, err := os.Stdout.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
 			// Run plainly, not under eval: say how panes pick it up.
 			okf("the prfect pane is running for this session")
@@ -1405,6 +1420,21 @@ func rexServeCommand() *cobra.Command {
 		} else if ask.approver != nil {
 			b.logf(false, "your tab didn't allow approving from this pane: answer in the tab")
 		}
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+		if isTerminal(os.Stdin) && isTerminal(os.Stdout) && os.Getenv("PRFECT_PLAIN") == "" {
+			// The pane as a TUI (tui.go). Closing the pane (SIGHUP) or a
+			// signal ends it like q does.
+			stop := make(chan struct{})
+			go func() { <-sig; close(stop) }()
+			err := runTUI(b, stop)
+			fmt.Print(statusSeq("", "clear", "", "", ""))
+			if err != nil {
+				fmt.Fprintln(stderr, err)
+			}
+			fmt.Println("prfect: every credential this session held is gone.")
+			return
+		}
 		if interactive {
 			restore, err := cbreak(int(os.Stdin.Fd()))
 			if err == nil {
@@ -1423,8 +1453,6 @@ func rexServeCommand() *cobra.Command {
 			}
 		}
 
-		sig := make(chan os.Signal, 1)
-		signal.Notify(sig, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 		tick := time.NewTicker(time.Second)
 		defer tick.Stop()
 		for {
@@ -1497,10 +1525,14 @@ _prfect_rex_precmd() {
     _prfect_rex_sock=$(%[1]s rex sock 2>/dev/null) || { _prfect_rex_sock=none; return; }
   fi
   if [[ -S $_prfect_rex_sock ]]; then
-    [[ -n $_prfect_rex_vars ]] && return
+    # .gen names the running broker: a new one (rex up again) means new settings.
+    local gen=""; [[ -r $_prfect_rex_sock.gen ]] && gen=$(<$_prfect_rex_sock.gen)
+    [[ -n $_prfect_rex_vars && $gen == $_prfect_rex_gen ]] && return
     local out; out=$(PRFECT_BROKER=$_prfect_rex_sock %[1]s rex env --quiet) || return
     [[ -n $out ]] || return
+    [[ -n $_prfect_rex_vars ]] && unset $_prfect_rex_vars
     eval "$out"
+    _prfect_rex_gen=$gen
     _prfect_rex_vars=(${(f)"$(print -r -- "$out" | sed -n 's/^export \([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p')"})
   elif [[ -n $_prfect_rex_vars ]]; then
     unset $_prfect_rex_vars; _prfect_rex_vars=()
@@ -1517,10 +1549,14 @@ _prfect_rex_prompt() {
     _prfect_rex_sock=$(%[1]s rex sock 2>/dev/null) || { _prfect_rex_sock=none; return; }
   fi
   if [ -S "$_prfect_rex_sock" ]; then
-    [ -n "$_prfect_rex_vars" ] && return
+    # .gen names the running broker: a new one (rex up again) means new settings.
+    local gen=""; [ -r "$_prfect_rex_sock.gen" ] && read -r gen < "$_prfect_rex_sock.gen"
+    [ -n "$_prfect_rex_vars" ] && [ "$gen" = "$_prfect_rex_gen" ] && return
     local out; out=$(PRFECT_BROKER=$_prfect_rex_sock %[1]s rex env --quiet) || return
     [ -n "$out" ] || return
+    [ -n "$_prfect_rex_vars" ] && unset $_prfect_rex_vars
     eval "$out"
+    _prfect_rex_gen=$gen
     _prfect_rex_vars=$(printf '%%s\n' "$out" | sed -n 's/^export \([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | tr '\n' ' ')
   elif [ -n "$_prfect_rex_vars" ]; then
     unset $_prfect_rex_vars; _prfect_rex_vars=
@@ -1915,4 +1951,15 @@ func pluralS(n int) string {
 		return ""
 	}
 	return "s"
+}
+
+// claudeHookInstalled says whether ~/.claude/settings.json has prfect's
+// SessionStart hook (installClaudeHook).
+func claudeHookInstalled() bool {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false
+	}
+	b, err := os.ReadFile(filepath.Join(home, ".claude", "settings.json"))
+	return err == nil && strings.Contains(string(b), "rex hook claude --session-start")
 }
