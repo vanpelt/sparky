@@ -698,10 +698,19 @@ def rclone_bin() -> str:
     return b
 
 
-def write_rclone_conf(be: Backend, path: Path) -> Path:
+def write_rclone_conf(be: Backend, path: Path, inboxes: list[str] | None = None) -> Path:
     """A private rclone config for one mount (0600); the user's rclone.conf is never touched.
     One file per mount, so a cold remount of one mount can't pick up another mount's endpoint or keys.
-    Deleted again by `unmount`."""
+    Deleted again by `unmount`. With Drive inbox folders it also defines the Drive remote and the
+    merged view (see drive_inbox_sections)."""
+    lines = r2_conf_lines(be)
+    if inboxes:
+        lines += drive_inbox_sections(be, inboxes)
+    write_private(path, "\n".join(lines) + "\n")
+    return path
+
+
+def r2_conf_lines(be: Backend) -> list[str]:
     lines = [f"[{REMOTE}]", "type = s3", f"provider = {be.provider}", "env_auth = false",
              f"access_key_id = {be.access_key_id}", f"secret_access_key = {be.secret_access_key}",
              f"endpoint = {be.endpoint}", "region = auto", "no_check_bucket = true"]
@@ -711,8 +720,305 @@ def write_rclone_conf(be: Backend, path: Path) -> Path:
         lines.append("acl = private")
     else:
         lines.append("force_path_style = true")
-    write_private(path, "\n".join(lines) + "\n")
-    return path
+    return lines
+
+
+# --------------------------------------------------------------------------------------------
+# Google Drive inbox: cameras and phones keep uploading to Drive folders; the mount shows those folders
+# merged with R2 at the same paths, and `migrate` moves originals from Drive to R2. A file keeps its path
+# when it moves (Drive "a7v/x.MP4" becomes R2 key "a7v/x.MP4"), so Resolve links made through the mount
+# survive the move.
+
+DRIVE_REMOTE = "gdrive"
+INBOX_REMOTE = "inbox"
+MERGED_REMOTE = "footage"
+
+
+def drive_conf_path() -> Path:
+    return Path(os.environ.get("DAILIES_DRIVE_CONF") or state_dir() / "gdrive.conf").expanduser()
+
+
+def read_drive_remote() -> dict[str, str]:
+    """The [gdrive] section rclone wrote at sign-in (`rclone config create gdrive drive scope=drive
+    --config <state>/gdrive.conf`); mode 0600 like the R2 credentials."""
+    import configparser
+
+    p = drive_conf_path()
+    if not p.exists():
+        raise Fail(f"Google Drive is not connected ({p} missing). Sign in with:\n"
+                   f"  rclone config create {DRIVE_REMOTE} drive scope=drive --config {shlex.quote(str(p))}")
+    if p.stat().st_mode & 0o077:
+        raise Fail(f"refusing to read {p}: mode {oct(p.stat().st_mode & 0o777)}; run: chmod 600 {shlex.quote(str(p))}")
+    cp = configparser.ConfigParser(interpolation=None)
+    cp.read(p)
+    if DRIVE_REMOTE not in cp or cp[DRIVE_REMOTE].get("type") != "drive":
+        raise Fail(f"{p} has no [{DRIVE_REMOTE}] drive remote")
+    sec = dict(cp[DRIVE_REMOTE])
+    for k in ("token", "client_secret"):
+        add_secret(sec.get(k))
+        try:  # the refresh token inside the token JSON is the long-lived secret
+            add_secret(json.loads(sec.get(k) or "{}").get("refresh_token"))
+        except (ValueError, AttributeError):
+            pass
+    return sec
+
+
+def save_drive_token_from(conf: Path) -> None:
+    """rclone refreshes the Drive OAuth token and writes it into the config it was given. Copy a newer
+    token back into gdrive.conf before a per-run config is deleted."""
+    import configparser
+
+    try:
+        cp = configparser.ConfigParser(interpolation=None)
+        cp.read(conf)
+        tok = cp[DRIVE_REMOTE].get("token") if DRIVE_REMOTE in cp else None
+        if not tok:
+            return
+        main = configparser.ConfigParser(interpolation=None)
+        main.read(drive_conf_path())
+        if DRIVE_REMOTE in main and main[DRIVE_REMOTE].get("token") != tok:
+            main[DRIVE_REMOTE]["token"] = tok
+            from io import StringIO
+
+            buf = StringIO()
+            main.write(buf)
+            write_private(drive_conf_path(), buf.getvalue())
+    except Exception as e:  # never lose the mount/unmount over this
+        warn(f"could not save the refreshed Drive token: {type(e).__name__}")
+
+
+def check_inbox_names(inboxes: list[str]) -> list[str]:
+    out = []
+    for name in inboxes:
+        n = name.strip().strip("/")
+        if not n or n in (".", "..") or "/" in n or "=" in n or '"' in n:
+            raise Fail(f"Drive inbox must be one top-level My Drive folder name, got {name!r}")
+        out.append(n)
+    if len(set(out)) != len(out):
+        raise Fail("Drive inbox folders repeat")
+    return out
+
+
+def drive_inbox_sections(be: Backend, inboxes: list[str]) -> list[str]:
+    """rclone remotes for the merged view:
+    gdrive  = Google Drive (from the sign-in config),
+    inbox   = only the camera folders of My Drive (combine), so the rest of the Drive stays out of view,
+    footage = union of R2 (whole bucket) and the inbox; a path in both is served by whichever upstream answers
+              first, which is only the case between migrate's copy and its Drive cleanup, when both hold the
+              same verified bytes."""
+    drive = read_drive_remote()
+    lines = ["", f"[{DRIVE_REMOTE}]"]
+    lines += [f"{k} = {v}" for k, v in drive.items()]
+    lines += ["skip_gdocs = true", "skip_shortcuts = true", ""]
+    ups = " ".join(f'"{n}={DRIVE_REMOTE}:{n}"' for n in check_inbox_names(inboxes))
+    lines += [f"[{INBOX_REMOTE}]", "type = combine", f"upstreams = {ups}", ""]
+    lines += [f"[{MERGED_REMOTE}]", "type = union", f"upstreams = {REMOTE}:{be.bucket} {INBOX_REMOTE}:",
+              "search_policy = ff", "action_policy = epff", "create_policy = epmfs"]
+    return lines
+
+
+def rclone_json(conf: Path, *args: str, timeout: float = 600) -> list[dict]:
+    cp = subprocess.run([rclone_bin(), *args, "--config", str(conf)], capture_output=True, text=True,
+                        env=rclone_env(), timeout=timeout)
+    if cp.returncode != 0:
+        raise Fail(f"rclone {args[0]} failed ({cp.returncode}): {redact(cp.stderr.strip()[-800:])}")
+    return json.loads(cp.stdout or "[]")
+
+
+def list_files(conf: Path, remote: str, hashes: bool = False) -> dict[str, dict]:
+    """path -> {size, md5?, mtime} for every file under remote (no Google Docs)."""
+    args = ["lsjson", "-R", "--files-only", "--no-mimetype", "--drive-skip-gdocs", remote]
+    if hashes:
+        args += ["--hash", "--hash-type", "MD5"]
+    out = {}
+    for e in rclone_json(conf, *args):
+        out[e["Path"]] = {"size": e.get("Size", -1), "mtime": e.get("ModTime"),
+                          "md5": (e.get("Hashes") or {}).get("md5") or (e.get("Hashes") or {}).get("MD5")}
+    return out
+
+
+def parse_age(s: str) -> float:
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([smhd]?)", s.strip().lower())
+    if not m:
+        raise Fail(f"bad age {s!r}; use e.g. 30m, 1h, 2d")
+    return float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+def older_than(mtime: str | None, age_s: float) -> bool:
+    if not age_s:
+        return True
+    if not mtime:
+        return False
+    t = dt.datetime.fromisoformat(mtime.replace("Z", "+00:00"))
+    return (dt.datetime.now(dt.timezone.utc) - t).total_seconds() >= age_s
+
+
+def compare_inbox(drive: dict[str, dict], r2: dict[str, dict]) -> dict[str, list[str]]:
+    """Classify Drive inbox files against R2: only_drive (to copy), size_differs (to re-copy),
+    in_both (copied; verified only if both MD5s are known and equal)."""
+    res = {"only_drive": [], "size_differs": [], "verified": [], "unverified": []}
+    for p, d in drive.items():
+        r = r2.get(p)
+        if r is None:
+            res["only_drive"].append(p)
+        elif r["size"] != d["size"]:
+            res["size_differs"].append(p)
+        elif d.get("md5") and r.get("md5") and d["md5"].lower() == r["md5"].lower():
+            res["verified"].append(p)
+        else:
+            res["unverified"].append(p)
+    return res
+
+
+def r2_md5_by_download(conf: Path, remote: str, paths: list[str]) -> dict[str, str]:
+    """MD5 of each object as actually stored, by reading it back (R2 has no egress fees)."""
+    lst = state_dir() / f"readback-{os.getpid()}.txt"
+    write_private(lst, "\n".join(paths) + "\n")
+    try:
+        cp = subprocess.run([rclone_bin(), "md5sum", remote, "--download", "--files-from-raw", str(lst),
+                             "--checkers", "8", "--config", str(conf)],
+                            capture_output=True, text=True, env=rclone_env())
+    finally:
+        lst.unlink(missing_ok=True)
+    if cp.returncode != 0:
+        raise Fail(f"reading R2 copies back failed: {redact(cp.stderr.strip()[-400:])}")
+    out = {}
+    for line in cp.stdout.splitlines():
+        h, _, p = line.partition("  ")
+        if p:
+            out[p] = h.strip()
+    return out
+
+
+def run_conf(be: Backend, inboxes: list[str], hid: str) -> Path:
+    return write_rclone_conf(be, state_dir() / f"rclone-run-{hid}.conf", inboxes)
+
+
+def cmd_inbox(args) -> None:
+    """How far each Drive inbox folder has been moved to R2 (sizes only, quick: no hashes)."""
+    be = load_backend(args)
+    inboxes = check_inbox_names(args.folders)
+    conf = run_conf(be, inboxes, "inbox")
+    try:
+        out = []
+        for name in inboxes:
+            drive = list_files(conf, f"{DRIVE_REMOTE}:{name}")
+            r2 = list_files(conf, f"{REMOTE}:{be.bucket}/{name}")
+            c = compare_inbox(drive, r2)
+            in_both = c["verified"] + c["unverified"]
+            out.append({"folder": name,
+                        "drive_files": len(drive), "drive_bytes": sum(d["size"] for d in drive.values()),
+                        "to_copy_files": len(c["only_drive"]) + len(c["size_differs"]),
+                        "to_copy_bytes": sum(drive[p]["size"] for p in c["only_drive"] + c["size_differs"]),
+                        "in_both_files": len(in_both), "in_both_bytes": sum(drive[p]["size"] for p in in_both),
+                        "r2_files": len(r2), "r2_bytes": sum(r["size"] for r in r2.values())})
+    finally:
+        save_drive_token_from(conf)
+        conf.unlink(missing_ok=True)
+    if args.json:
+        print(json.dumps({"bucket": be.bucket, "folders": out}, indent=2))
+        return
+    for f in out:
+        say(f"{f['folder']}: Drive {f['drive_files']} files {fmt_size(f['drive_bytes'])}; "
+            f"to copy {f['to_copy_files']} ({fmt_size(f['to_copy_bytes'])}); "
+            f"in both {f['in_both_files']} ({fmt_size(f['in_both_bytes'])}); "
+            f"R2 {f['r2_files']} ({fmt_size(f['r2_bytes'])})")
+
+
+def cmd_migrate(args) -> None:
+    """Copy Drive inbox folders to R2 at the same paths, verify every file by MD5 (Drive's against the
+    md5 rclone stores on the R2 object), and with --delete move the verified Drive copies to Drive's
+    trash (recoverable there for 30 days). Files younger than --min-age are left for the next run."""
+    be = load_backend(args)
+    inboxes = check_inbox_names(args.folders)
+    min_age = parse_age(args.min_age)
+    conf = run_conf(be, inboxes, "migrate")
+    report = {"folders": [], "delete": bool(args.delete), "dry_run": bool(args.dry_run), "min_age": args.min_age}
+    t_all = time.monotonic()
+    try:
+        for name in inboxes:
+            src, dst = f"{DRIVE_REMOTE}:{name}", f"{REMOTE}:{be.bucket}/{name}"
+            before = compare_inbox(list_files(conf, src), list_files(conf, dst))
+            say(f"== {name}: {len(before['only_drive'])} new, {len(before['size_differs'])} changed, "
+                f"{len(before['verified']) + len(before['unverified'])} already in R2")
+            rec = {"folder": name}
+            t0 = time.monotonic()
+            cp_args = [rclone_bin(), "copy", src, dst, "--config", str(conf), "--drive-skip-gdocs",
+                       "--transfers", str(args.transfers), "--checkers", "16",
+                       "--s3-chunk-size", "64M", "--s3-upload-concurrency", "8",
+                       "--stats", "10s", "--stats-one-line", "--stats-log-level", "NOTICE",
+                       "--log-level", "NOTICE"]
+            if min_age:
+                cp_args += ["--min-age", f"{int(min_age)}s"]
+            if args.dry_run:
+                cp_args.append("--dry-run")
+            proc = subprocess.run(cp_args, env=rclone_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  text=True)
+            for line in proc.stdout.splitlines():
+                say("  " + line)
+            rec["copy_s"] = round(time.monotonic() - t0, 2)
+            if proc.returncode != 0:
+                rec["copy_error"] = proc.returncode
+                report["folders"].append(rec)
+                warn(f"{name}: rclone copy exited {proc.returncode}; nothing deleted from this folder")
+                continue
+            if args.dry_run:
+                report["folders"].append(rec)
+                continue
+            drive = list_files(conf, src, hashes=True)
+            r2 = list_files(conf, dst, hashes=True)
+            c = compare_inbox(drive, r2)
+            new_bytes = sum(drive[p]["size"] for p in before["only_drive"] + before["size_differs"]
+                            if p in drive)
+            rec.update({"copied_bytes": new_bytes, "copy_mbit_s": mbit(new_bytes, rec["copy_s"]),
+                        "verified": len(c["verified"]), "unverified": c["unverified"],
+                        "missing_in_r2": c["only_drive"], "size_differs": c["size_differs"]})
+            say(f"  verified {len(c['verified'])} by MD5" +
+                (f"; {fmt_size(new_bytes)} copied at {rec['copy_mbit_s']:.0f} Mbit/s" if new_bytes and rec["copy_mbit_s"] else ""))
+            c["only_drive"] = [p for p in c["only_drive"] if older_than(drive[p]["mtime"], min_age)]
+            for k in ("unverified", "only_drive", "size_differs"):
+                if c[k]:
+                    warn(f"{name}: {len(c[k])} {k.replace('_', ' ')}: " + ", ".join(c[k][:5]) +
+                         (" ..." if len(c[k]) > 5 else ""))
+            if args.delete:
+                doomed = [p for p in c["verified"] if older_than(drive[p]["mtime"], min_age)]
+                # The md5 on a multipart R2 object is the one rclone took from Drive, not one computed over
+                # the stored bytes. Before a Drive original goes, read the R2 copy back and hash it.
+                if doomed:
+                    t1 = time.monotonic()
+                    readback = r2_md5_by_download(conf, dst, doomed)
+                    bad = [p for p in doomed if (readback.get(p) or "").lower() != (drive[p]["md5"] or "").lower()]
+                    rec["readback_s"] = round(time.monotonic() - t1, 2)
+                    rec["readback_mismatch"] = bad
+                    if bad:
+                        warn(f"{name}: {len(bad)} R2 copies don't hash to Drive's MD5 when read back; kept in Drive: "
+                             + ", ".join(bad[:5]))
+                    doomed = [p for p in doomed if p not in bad]
+                    say(f"  read back {len(doomed)} files from R2 and hashed them: match Drive "
+                        f"({fmt_size(sum(drive[p]['size'] for p in doomed))} in {rec['readback_s']:.0f} s)")
+                rec["trashed"] = len(doomed)
+                rec["trashed_bytes"] = sum(drive[p]["size"] for p in doomed)
+                if doomed:
+                    lst = state_dir() / f"migrate-{hashlib.sha256(name.encode()).hexdigest()[:8]}.txt"
+                    write_private(lst, "\n".join(doomed) + "\n")
+                    dp = subprocess.run([rclone_bin(), "delete", src, "--config", str(conf), "--files-from-raw",
+                                         str(lst), "--drive-use-trash=true", "--drive-skip-gdocs",
+                                         "--log-level", "NOTICE"],
+                                        env=rclone_env(), capture_output=True, text=True)
+                    lst.unlink(missing_ok=True)
+                    if dp.returncode != 0:
+                        rec["trash_error"] = redact(dp.stderr.strip()[-400:])
+                        warn(f"{name}: moving Drive copies to trash failed: {rec['trash_error']}")
+                    else:
+                        say(f"  moved {len(doomed)} verified Drive copies ({fmt_size(rec['trashed_bytes'])}) "
+                            "to Drive's trash")
+            report["folders"].append(rec)
+    finally:
+        save_drive_token_from(conf)
+        conf.unlink(missing_ok=True)
+    report["total_s"] = round(time.monotonic() - t_all, 2)
+    if not args.dry_run:
+        say(f"results: {write_results(args, 'migrate', args.label or 'drive-to-r2', report)}")
 
 
 def write_htpasswd(path: Path, user: str, password: str) -> Path:
@@ -1056,14 +1362,17 @@ def cmd_mount(args) -> None:
     wait_for_bucket(be, args.prefix, args.wait)
     mp.mkdir(parents=True, exist_ok=True)
     hid = hashlib.sha256(str(mp).encode()).hexdigest()[:10]
-    conf = write_rclone_conf(be, state_dir() / f"rclone-{hid}.conf")
+    inboxes = check_inbox_names(args.drive_inbox or [])
+    if inboxes and args.prefix:
+        raise Fail("--drive-inbox shows the whole bucket merged with Drive; it can't be combined with --prefix")
+    conf = write_rclone_conf(be, state_dir() / f"rclone-{hid}.conf", inboxes)
     rc_user, rc_pass = "dailies", pysecrets.token_urlsafe(18)
     add_secret(rc_pass)
     htpasswd = write_htpasswd(state_dir() / f"rc-{hid}.htpasswd", rc_user, rc_pass)
     cache = Path(args.cache_dir).expanduser() if args.cache_dir else state_dir() / "cache" / hid
     if args.cold:
         shutil.rmtree(cache, ignore_errors=True)
-    remote = f"{REMOTE}:{be.bucket}" + (f"/{args.prefix.strip('/')}" if args.prefix else "")
+    remote = f"{MERGED_REMOTE}:" if inboxes else f"{REMOTE}:{be.bucket}" + (f"/{args.prefix.strip('/')}" if args.prefix else "")
     extra = [*shlex.split(args.extra or ""), *(args.rclone_args or [])]
     # Cache limits go between the profile and the user's flags: rclone takes the last value of a flag.
     flags = ["--vfs-cache-mode", "full", *PROFILES[args.profile]["flags"],
@@ -1081,7 +1390,7 @@ def cmd_mount(args) -> None:
              "flags": flags, "argv": argv, "remote": remote, "cache_dir": str(cache), "rc_port": port,
              "rc_user": rc_user, "rc_pass": rc_pass, "conf": str(conf), "htpasswd": str(htpasswd),
              "log": str(log), "rclone_version": tool_version([rclone, "version"]),
-             "backend": be.public(), "label": args.label or f"r2-rclone-{args.profile}"}
+             "backend": be.public(), "label": args.label or f"r2-rclone-{args.profile}", "drive_inboxes": inboxes}
     try:
         start_mount(entry)
     except BaseException:
@@ -1097,6 +1406,8 @@ def cmd_mount(args) -> None:
 
 def remove_mount_files(entry: dict) -> None:
     """The per-mount rclone config (holds the keys) and rc htpasswd: only needed while mounted."""
+    if entry.get("drive_inboxes") and entry.get("conf") and Path(entry["conf"]).exists():
+        save_drive_token_from(Path(entry["conf"]))
     for k in ("conf", "htpasswd"):
         if entry.get(k):
             Path(entry[k]).unlink(missing_ok=True)
@@ -2301,6 +2612,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("rclone_args", nargs="*", metavar="-- RCLONE_FLAGS",
                    help="extra rclone flags after a --, e.g. mount ~/r2 -- --no-checksum --vfs-read-ahead 1G")
     p.add_argument("--read-write", action="store_true", help="default is --read-only")
+    p.add_argument("--drive-inbox", action="append", metavar="FOLDER",
+                   help="a top-level My Drive folder cameras upload to (repeatable): shown in the mount merged with "
+                        "R2 at the same path, until `migrate` moves it to R2")
     p.add_argument("--rc-port", type=int)
     p.add_argument("--log-level", default="NOTICE", choices=["ERROR", "NOTICE", "INFO", "DEBUG"])
     p.add_argument("--label")
@@ -2358,6 +2672,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cold", action="store_true", help="remount with an empty cache first (managed mounts)")
     p.add_argument("--no-drop-cache", action="store_true")
     p.set_defaults(func=cmd_warm)
+
+    p = sub.add_parser("inbox", help="how much of each Drive inbox folder is still only in Drive")
+    backend_opts(p)
+    p.add_argument("folders", nargs="+", help="top-level My Drive folders, e.g. \"DJI Device\" a7v")
+    p.add_argument("--json", action="store_true", help="machine-readable, for the Dailies app")
+    p.set_defaults(func=cmd_inbox)
+
+    p = sub.add_parser("migrate", help="copy Drive inbox folders to R2 at the same paths, verify by MD5, "
+                                       "optionally move the Drive copies to Drive's trash")
+    backend_opts(p)
+    results_opts(p)
+    p.add_argument("folders", nargs="+", help="top-level My Drive folders, e.g. \"DJI Device\" a7v")
+    p.add_argument("--delete", action="store_true",
+                   help="move Drive copies whose R2 copy has the same MD5 to Drive's trash (30-day recovery)")
+    p.add_argument("--min-age", default="1h", help="skip Drive files modified more recently (uploads still landing)")
+    p.add_argument("--transfers", type=int, default=4)
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(func=cmd_migrate)
 
     p = sub.add_parser("report", help="markdown comparison of results JSON files")
     p.add_argument("results", nargs="*", default=[str(TOOL_DIR / "results")])

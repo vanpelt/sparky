@@ -26,6 +26,7 @@ struct StorageView: View {
                     TransfersTile()
                 }
                 SettingsTile()
+                InboxTile()
                 ToolsTile()
             }
             .padding(20)
@@ -425,6 +426,97 @@ private struct PathField: View {
                 Button("Default") { path = "" }
             }
         }
+    }
+}
+
+/// Google Drive folders cameras upload to: shown in the mount next to R2, and moved to R2 by
+/// `dailies-cloud migrate` at the same paths, so links made through the mount survive the move.
+private struct InboxTile: View {
+    @Environment(Library.self) private var library
+    @State private var newFolder = ""
+    private var storage: Storage { library.storage }
+
+    var body: some View {
+        @Bindable var storage = library.storage
+        Tile(title: "Google Drive inbox", systemImage: "tray.and.arrow.down") {
+            Text("Cameras and phones keep uploading to these My Drive folders. The mount shows them next to R2 at the same paths, and Migrate moves the originals to R2, so links in Resolve keep working.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if !storage.driveConnected {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                    Text("Google Drive isn't connected. In a terminal, run:")
+                    Text(storage.driveSignInCommand).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                    Button("Copy") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(storage.driveSignInCommand, forType: .string)
+                    }
+                }
+            }
+            Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 6) {
+                GridRow {
+                    Text("Folder")
+                    Text("Only in Drive")
+                    Text("In both")
+                    Text("In R2")
+                    Text("")
+                }
+                .font(.caption).foregroundStyle(.secondary)
+                ForEach(storage.settings.inboxes, id: \.self) { name in
+                    let f = storage.inbox.first { $0.folder == name }
+                    GridRow {
+                        Label(name, systemImage: "folder").lineLimit(1)
+                        cell(f.map { ($0.toCopyFiles, $0.toCopyBytes) }, highlight: (f?.toCopyFiles ?? 0) > 0)
+                        cell(f.map { ($0.inBothFiles, $0.inBothBytes) })
+                        cell(f.map { ($0.r2Files, $0.r2Bytes) })
+                        Button { remove(name) } label: { Image(systemName: "minus.circle") }
+                            .buttonStyle(.borderless).help("Stop treating this folder as an inbox")
+                    }
+                }
+                GridRow {
+                    TextField("", text: $newFolder, prompt: Text("Add a My Drive folder, e.g. a7v"))
+                        .frame(width: 220).onSubmit(add)
+                    Button("Add", action: add).disabled(newFolder.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+            Toggle("After a verified copy, move the Drive original to Drive's Trash (recoverable for 30 days)",
+                   isOn: Binding(get: { storage.settings.trashMigrated ?? false }, set: { storage.settings.trashMigrated = $0 }))
+            HStack(spacing: 10) {
+                Button(storage.inboxChecking ? "Checking…" : "Check Drive") { storage.refreshInbox() }
+                    .disabled(storage.inboxChecking || !storage.driveConnected || storage.settings.inboxes.isEmpty)
+                Button((storage.settings.trashMigrated ?? false) ? "Migrate to R2" : "Copy to R2") { storage.migrate(jobs: library.jobs) }
+                    .disabled(!storage.driveConnected || storage.settings.inboxes.isEmpty || library.jobs.isRunning)
+                if let t = storage.inboxCheckedAt {
+                    Text("Checked \(t.formatted(date: .omitted, time: .shortened))").font(.caption).foregroundStyle(.secondary)
+                }
+                if let e = storage.inboxError {
+                    Text(e).font(.caption).foregroundStyle(.red).lineLimit(2)
+                }
+            }
+            Text("Files changed in the last hour are left for the next run, in case a camera is still uploading. Each copy is checked by MD5 before anything leaves Drive.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .task { storage.refreshInbox() }
+    }
+
+    @ViewBuilder private func cell(_ v: (Int, Int64)?, highlight: Bool = false) -> some View {
+        if let v {
+            Text(v.0 == 0 ? "—" : "\(v.0) · \(binaryBytes(v.1))")
+                .monospacedDigit().foregroundStyle(highlight ? Color.orange : Color.primary)
+        } else {
+            Text(storage.inboxChecking ? "…" : "?").foregroundStyle(.secondary)
+        }
+    }
+
+    private func add() {
+        let n = newFolder.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !n.isEmpty, !n.contains("/"), !storage.settings.inboxes.contains(n) else { return }
+        storage.settings.driveInboxes = storage.settings.inboxes + [n]
+        newFolder = ""
+        storage.refreshInbox()
+    }
+
+    private func remove(_ name: String) {
+        storage.settings.driveInboxes = storage.settings.inboxes.filter { $0 != name }
     }
 }
 

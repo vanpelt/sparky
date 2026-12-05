@@ -20,6 +20,7 @@ struct MountEntry: Decodable, Equatable {
     var log: String?
     var pid: Int32?
     var label: String?
+    var driveInboxes: [String]?
 
     /// The last value of a flag (rclone takes the last one).
     func flag(_ name: String) -> String? {
@@ -277,6 +278,7 @@ final class Storage {
         if let floor = stats?.minFreeBytes, floor != Int64(settings.minFreeGB.rounded()) * Int64(gib) { return true }
         if !settings.cacheDir.isEmpty, let d = e.cacheDir,
            URL(fileURLWithPath: (settings.cacheDir as NSString).expandingTildeInPath).standardized.path != d { return true }
+        if (e.driveInboxes ?? []) != settings.inboxes { return true }
         return false
     }
 
@@ -368,6 +370,80 @@ final class Storage {
         jobs.run("Warming the R2 cache (\(what))") { r in
             _ = try await ResolveScript.uv(["run", "--quiet", "dailies-cloud", "warm", list.path, "--what", what],
                                            in: "dailies/cloud", reporter: r, echo: "dailies-cloud warm \(list.lastPathComponent) --what \(what)")
+        }
+    }
+
+    // MARK: Google Drive inbox
+
+    /// `dailies-cloud inbox --json`: one folder's progress from Drive to R2.
+    struct InboxFolder: Decodable, Identifiable, Equatable {
+        var id: String { folder }
+        var folder: String
+        var driveFiles: Int
+        var driveBytes: Int64
+        var toCopyFiles: Int
+        var toCopyBytes: Int64
+        var inBothFiles: Int
+        var inBothBytes: Int64
+        var r2Files: Int
+        var r2Bytes: Int64
+    }
+
+    private(set) var inbox: [InboxFolder] = []
+    private(set) var inboxError: String?
+    private(set) var inboxChecking = false
+    private(set) var inboxCheckedAt: Date?
+
+    /// Signed in to Drive for the tool (rclone wrote gdrive.conf).
+    var driveConnected: Bool {
+        FileManager.default.fileExists(atPath: ToolPaths.cloudState.appendingPathComponent("gdrive.conf").path)
+    }
+
+    /// The command that connects Drive (opens Google's sign-in in the browser).
+    var driveSignInCommand: String {
+        "rclone config create gdrive drive scope=drive --config " + abbreviate(ToolPaths.cloudState.appendingPathComponent("gdrive.conf").path)
+    }
+
+    /// Folders changed during a check: check again when it ends.
+    @ObservationIgnored private var inboxRecheck = false
+
+    func refreshInbox() {
+        guard !settings.inboxes.isEmpty, driveConnected else { return }
+        guard !inboxChecking else { inboxRecheck = true; return }
+        inboxChecking = true
+        Task {
+            defer {
+                inboxChecking = false
+                if inboxRecheck { inboxRecheck = false; refreshInbox() }
+            }
+            do {
+                let out = try await ResolveScript.uv(["run", "--quiet", "dailies-cloud", "inbox", "--json"] + settings.inboxes,
+                                                     in: "dailies/cloud", reporter: Reporter(), echo: "dailies-cloud inbox --json")
+                guard let start = out.firstIndex(of: "{") else { throw DailiesError("no JSON from dailies-cloud inbox") }
+                struct Doc: Decodable { var folders: [InboxFolder] }
+                let dec = JSONDecoder()
+                dec.keyDecodingStrategy = .convertFromSnakeCase
+                inbox = try dec.decode(Doc.self, from: Data(out[start...].utf8)).folders
+                inboxError = nil
+                inboxCheckedAt = Date()
+            } catch {
+                inboxError = "\(error)"
+            }
+        }
+    }
+
+    /// `dailies-cloud migrate FOLDERS [--delete]`, as a job: copy to R2, verify by MD5, and (if set)
+    /// move the verified Drive copies to Drive's trash.
+    func migrate(jobs: Jobs) {
+        let folders = settings.inboxes
+        guard !folders.isEmpty else { return }
+        let trash = settings.trashMigrated ?? false
+        let args = ["run", "--quiet", "dailies-cloud", "migrate"] + folders + (trash ? ["--delete"] : [])
+        jobs.run(trash ? "Moving Drive inbox to R2" : "Copying Drive inbox to R2") { r in
+            _ = try await ResolveScript.uv(args, in: "dailies/cloud", reporter: r,
+                                           echo: "dailies-cloud migrate " + folders.map { $0.contains(" ") ? "\"\($0)\"" : $0 }.joined(separator: " ") + (trash ? " --delete" : ""))
+        } done: { _ in
+            self.refreshInbox()
         }
     }
 
