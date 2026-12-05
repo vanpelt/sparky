@@ -39,6 +39,7 @@ VERSION = "0.1.0"
 TOOL_DIR = Path(__file__).resolve().parent
 KiB = 1024
 MiB = 1024 * 1024
+GiB = 1024 * MiB
 REMOTE = "r2"
 DEFAULT_CREDS = Path("~/.config/dailies-cloud/r2.json").expanduser()
 
@@ -622,22 +623,70 @@ PROFILES: dict[str, dict] = {
     "tuned": {
         "doc": "parallel 16M chunk streams, 512M disk read-ahead: high-latency object store, mixed use",
         "flags": ["--vfs-read-chunk-size", "16M", "--vfs-read-chunk-streams", "8", "--buffer-size", "32M",
-                  "--vfs-read-ahead", "512M", "--vfs-cache-max-size", "200G", "--vfs-cache-max-age", "720h",
+                  "--vfs-read-ahead", "512M", "--vfs-cache-max-age", "720h",
                   "--dir-cache-time", "1h", "--attr-timeout", "10s", "--no-modtime", "--vfs-fast-fingerprint"],
     },
     "scrub": {
         "doc": "small chunks, little read-ahead: cheapest random access (scrubbing, probing)",
         "flags": ["--vfs-read-chunk-size", "4M", "--vfs-read-chunk-streams", "4", "--buffer-size", "8M",
-                  "--vfs-read-ahead", "16M", "--vfs-cache-max-size", "200G", "--vfs-cache-max-age", "720h",
+                  "--vfs-read-ahead", "16M", "--vfs-cache-max-age", "720h",
                   "--dir-cache-time", "1h", "--attr-timeout", "10s", "--no-modtime", "--vfs-fast-fingerprint"],
     },
     "stream": {
         "doc": "wide parallel 32M chunks, 2G read-ahead: sustained playback of high-bitrate originals",
         "flags": ["--vfs-read-chunk-size", "32M", "--vfs-read-chunk-streams", "16", "--buffer-size", "64M",
-                  "--vfs-read-ahead", "2G", "--vfs-cache-max-size", "200G", "--vfs-cache-max-age", "720h",
+                  "--vfs-read-ahead", "2G", "--vfs-cache-max-age", "720h",
                   "--dir-cache-time", "1h", "--attr-timeout", "10s", "--no-modtime", "--vfs-fast-fingerprint"],
     },
 }
+
+
+# The VFS cache lives on the boot disk with everything else, so its cap follows the free space instead
+# of a fixed number: a fixed 200G fills a nearly full disk.
+CACHE_CAP_MAX = 50 * GiB
+CACHE_CAP_SHARE = 0.25
+CACHE_MIN_FREE = "10G"
+
+
+def dir_bytes(root: Path) -> int:
+    """Allocated bytes under root (VFS cache files are sparse)."""
+    n = 0
+    for dirpath, _dirs, names in os.walk(root):
+        for name in names:
+            try:
+                n += os.lstat(os.path.join(dirpath, name)).st_blocks * 512
+            except OSError:
+                pass
+    return n
+
+
+def auto_cache_max_size(cache: Path) -> int:
+    """min(50G, 25% of what the cache could use: free space on its disk plus what it already holds),
+    rounded down to a whole GiB, at least 1 GiB."""
+    probe = cache
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    room = shutil.disk_usage(probe).free + (dir_bytes(cache) if cache.exists() else 0)
+    return max(GiB, min(CACHE_CAP_MAX, int(room * CACHE_CAP_SHARE)) // GiB * GiB)
+
+
+def fmt_rclone_size(n: int) -> str:
+    for unit, mult in (("G", GiB), ("M", MiB), ("K", KiB)):
+        if n >= mult and n % mult == 0:
+            return f"{n // mult}{unit}"
+    return str(n)
+
+
+def cache_limit_flags(cache: Path, max_size: str, min_free: str) -> list[str]:
+    """--vfs-cache-max-size and --vfs-cache-min-free-space for a mount. 'auto' sizes the cap from free
+    space; 'off' leaves rclone's default (no limit)."""
+    flags: list[str] = []
+    if max_size != "off":
+        n = auto_cache_max_size(cache) if max_size == "auto" else parse_size(max_size)
+        flags += ["--vfs-cache-max-size", fmt_rclone_size(n)]
+    if min_free != "off":
+        flags += ["--vfs-cache-min-free-space", fmt_rclone_size(parse_size(min_free))]
+    return flags
 
 
 def rclone_bin() -> str:
@@ -969,7 +1018,9 @@ def cmd_mount(args) -> None:
         shutil.rmtree(cache, ignore_errors=True)
     remote = f"{REMOTE}:{be.bucket}" + (f"/{args.prefix.strip('/')}" if args.prefix else "")
     extra = [*shlex.split(args.extra or ""), *(args.rclone_args or [])]
-    flags = ["--vfs-cache-mode", "full", *PROFILES[args.profile]["flags"], *extra]
+    # Cache limits go between the profile and the user's flags: rclone takes the last value of a flag.
+    flags = ["--vfs-cache-mode", "full", *PROFILES[args.profile]["flags"],
+             *cache_limit_flags(cache, args.cache_max_size, args.cache_min_free), *extra]
     if not args.read_write:
         flags.append("--read-only")
     if args.log_level == "DEBUG":
@@ -1002,6 +1053,17 @@ def remove_mount_files(entry: dict) -> None:
     for k in ("conf", "htpasswd"):
         if entry.get(k):
             Path(entry[k]).unlink(missing_ok=True)
+
+
+def cmd_profiles(args) -> None:
+    if args.json:
+        print(json.dumps({"profiles": PROFILES, "cache_max_size": "auto", "cache_cap_max": CACHE_CAP_MAX,
+                          "cache_cap_share": CACHE_CAP_SHARE, "cache_min_free": CACHE_MIN_FREE}, indent=2))
+        return
+    for k, v in PROFILES.items():
+        say(f"{k}: {v['doc']}\n    {' '.join(v['flags']) or '(rclone defaults)'}")
+    say(f"every profile: --vfs-cache-mode full, cache cap --cache-max-size (default auto: min({fmt_rclone_size(CACHE_CAP_MAX)}, "
+        f"{CACHE_CAP_SHARE:.0%} of free disk)), floor --cache-min-free (default {CACHE_MIN_FREE})")
 
 
 def cmd_unmount(args) -> None:
@@ -1037,19 +1099,7 @@ def cache_dir_bytes(entry: dict) -> int | None:
     """Bytes the VFS cache holds on disk (allocated blocks of the sparse cache files). rclone's own
     vfs/stats bytesUsed only moves on its cache poll interval, so it reads 0 right after a test."""
     root = Path(entry["cache_dir"]) / "vfs"
-    if not root.exists():
-        return 0
-    n = 0
-    try:
-        for dirpath, _dirs, names in os.walk(root):
-            for name in names:
-                try:
-                    n += os.lstat(os.path.join(dirpath, name)).st_blocks * 512
-                except OSError:
-                    pass
-    except OSError:
-        return None
-    return n
+    return dir_bytes(root) if root.exists() else 0
 
 
 SETTLE_QUIET_S = 1.0  # minimum stillness; for rclone the handle-cache wait below is added
@@ -2190,6 +2240,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--prefix", help="mount only this prefix of the bucket")
     p.add_argument("--cold", action="store_true", help="wipe the VFS cache dir first")
     p.add_argument("--cache-dir")
+    p.add_argument("--cache-max-size", default="auto",
+                   help="VFS cache cap, e.g. 30G; auto (default) = min(50G, 25%% of free disk), off = no cap")
+    p.add_argument("--cache-min-free", default=CACHE_MIN_FREE,
+                   help=f"evict from the cache to keep this much disk free (default {CACHE_MIN_FREE}; off = no floor)")
     p.add_argument("--extra", help="extra rclone flags as one string, e.g. \"--vfs-read-ahead 1G\"; a lone flag "
                                    "needs the = form (--extra=--no-checksum), or put flags after --")
     p.add_argument("rclone_args", nargs="*", metavar="-- RCLONE_FLAGS",
@@ -2206,8 +2260,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_unmount)
 
     p = sub.add_parser("profiles", help="list mount profiles and their flags")
-    p.set_defaults(func=lambda a: [say(f"{k}: {v['doc']}\n    {' '.join(v['flags']) or '(rclone defaults)'}")
-                                   for k, v in PROFILES.items()])
+    p.add_argument("--json", action="store_true", help="machine-readable, for the Dailies app")
+    p.set_defaults(func=cmd_profiles)
 
     bench = sub.add_parser("bench", help="benchmarks").add_subparsers(dest="bench", required=True)
     p = bench.add_parser("api", help="HEAD / ranged GET / sequential / parallel against the object store")

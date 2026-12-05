@@ -114,6 +114,8 @@ uv run dailies-cloud bench api --prefix synth --label r2-api
 
 # 4. mount (profiles: `dailies-cloud profiles`; extra rclone flags go after --)
 uv run dailies-cloud mount ~/r2 --profile tuned --mode nfsmount     # macOS without FUSE; Linux: drop --mode
+#    the VFS cache is capped at min(50G, 25% of free disk) and keeps 10G of the disk free;
+#    change with --cache-max-size 30G (or off) and --cache-min-free 20G (or off)
 
 # 5a. R2, through the mount (label defaults to r2-rclone-<profile>)
 uv run dailies-cloud bench fs ~/r2/synth/{IMG_0001.MOV,DJI_20261129120500_0001_D.MP4}
@@ -160,6 +162,10 @@ Things to keep in mind:
 - **Uploading from Drive**: a source file that is only partly local is first made local (read through
   the mount, or `--materialize-cmd "... {}"`) and that time is reported apart, so the upload Mbit/s
   is R2's, not Drive's read path. Re-runs compare size and source mtime instead of re-hashing.
+- **Cache size**: the VFS cache lives on the boot disk. Profiles carry no size; each mount gets
+  `--vfs-cache-max-size` from `--cache-max-size` (default `auto`: min(50G, 25% of free disk plus
+  what the cache already holds)) and `--vfs-cache-min-free-space` from `--cache-min-free`
+  (default 10G), so a nearly full disk isn't filled. Flags after `--` still win.
 - **Busy mounts**: `unmount` (and each cold remount) refuses while a file on the mount is open
   (Resolve, Finder, a shell inside it) instead of killing rclone under it. A mount whose rclone died
   is cleaned up by `unmount`.

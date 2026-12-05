@@ -35,6 +35,14 @@ cd tools/dailies
 - **Send Selects** also runs `resolve.py selects --show`. That adds a new `Selects <day>`
   timeline of the kept picks and shows it in Resolve.
 - **Make Proxies** and **Free Local Copies** run the same steps as the CLI.
+- **R2 Drive** (top of the sidebar, ⌘3; `open .build/Dailies.app --args --storage` opens
+  straight to it) fronts the `dailies-cloud` rclone mount: mount state, Mount / Unmount /
+  Remount (all run `dailies-cloud`; an unmount refused because Resolve has files open says so),
+  the cache's use against its cap and the disk's free space, the fetch rate over the last two
+  minutes and the files rclone is fetching, polled from rclone's rc API once a second while the
+  pane is open. Its settings (profile, cache cap, space to keep free, cache folder) are saved
+  and apply on the next mount. **Warm** runs `dailies-cloud warm` on a list; **Open Benchmark
+  Report** runs `dailies-cloud report` over a results folder and opens it.
 
 Only one step runs at a time. Its progress and log are in the bar at the bottom. If Resolve
 has another project open, the bar asks before saving it and switching.
