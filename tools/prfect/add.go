@@ -1,0 +1,282 @@
+package main
+
+// prfect add: seal a credential into your vault from the command line, from
+// a preset that knows where its secret goes. `prfect add github --from-gh`
+// moves your gh login there, so agents get it only through prfect, a
+// repository at a time (broker.go perRepo).
+
+import (
+	"cmp"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+
+	"github.com/spf13/cobra"
+	"golang.org/x/term"
+)
+
+const credentialType = "application/vnd.prfect.credential+json"
+
+// credPreset is where a service's secret goes. Keep these in step with
+// CRED_PRESETS in web/app.js (TestAddPresetsMatchTheTab).
+type credPreset struct {
+	Name   string
+	Hosts  []string
+	Env    string
+	Header string
+	Hint   string // where to get one
+}
+
+var credPresets = map[string]credPreset{
+	"github":      {"GitHub", []string{"api.github.com", "github.com", "uploads.github.com"}, "GH_TOKEN", "Authorization: Bearer {secret}", "--from-gh moves your gh login; or a token from github.com/settings/tokens"},
+	"openai":      {"OpenAI", []string{"api.openai.com"}, "OPENAI_API_KEY", "Authorization: Bearer {secret}", "platform.openai.com/api-keys"},
+	"anthropic":   {"Anthropic", []string{"api.anthropic.com"}, "ANTHROPIC_API_KEY", "x-api-key: {secret}", "console.anthropic.com/settings/keys"},
+	"cloudflare":  {"Cloudflare", []string{"api.cloudflare.com"}, "CLOUDFLARE_API_TOKEN", "Authorization: Bearer {secret}", "dash.cloudflare.com/profile/api-tokens"},
+	"huggingface": {"Hugging Face", []string{"huggingface.co"}, "HF_TOKEN", "Authorization: Bearer {secret}", "huggingface.co/settings/tokens"},
+	"npm":         {"npm", []string{"registry.npmjs.org"}, "NPM_TOKEN", "Authorization: Bearer {secret}", "npmjs.com → Access Tokens"},
+}
+
+func addCommand() *cobra.Command {
+	var names []string
+	for k := range credPresets {
+		names = append(names, k)
+	}
+	slices.Sort(names)
+	c := &cobra.Command{
+		Use:   "add <" + strings.Join(names, "|") + "|custom>",
+		Short: "Seal a credential into your vault",
+		Long: `Seal an API key or token into your vault as a credential: which hosts its
+secret may be sent to, and the variable tools read it from. Agents in a Rex
+session get only a placeholder; prfect adds the secret to their requests
+once you approve (prfect rex up).
+
+The secret comes from --from-gh, --from-env, or a hidden prompt (or stdin).
+It's sealed on this machine and never printed.
+
+github --from-gh moves your gh login into the vault. A GitHub token is lent
+one repository at a time: prfect holds REST and git requests to that
+repository. GraphQL (gh uses it for pull requests) isn't pinned, so the
+token can still do there what you can. --logout-gh then removes gh's own
+copy from this machine (without revoking it), so an agent here can't take
+it from your keychain: your own gh then goes through prfect too, in a
+session with a broker.`,
+		Example: `  prfect add github --from-gh --logout-gh
+  prfect add openai --from-env OPENAI_API_KEY
+  prfect add custom --name "Linear" --hosts api.linear.app --env LINEAR_API_KEY --header "Authorization: {secret}"`,
+		GroupID: "vault",
+		Args:    cobra.ExactArgs(1),
+	}
+	server := serverFlag(c)
+	name := c.Flags().String("name", "", "the name in your vault (default: the service's)")
+	fromGH := c.Flags().Bool("from-gh", false, "github: your gh login's token (gh auth token)")
+	logoutGH := c.Flags().Bool("logout-gh", false, "github, with --from-gh: then remove gh's copy from this machine (gh auth logout --no-revoke)")
+	fromEnv := c.Flags().String("from-env", "", "read the secret from this environment variable")
+	hosts := c.Flags().String("hosts", "", "custom: hosts the secret may go to, comma separated")
+	env := c.Flags().String("env", "", "custom: the variable tools read it from")
+	header := c.Flags().String("header", "", `custom: the header it goes in, e.g. "Authorization: Bearer {secret}"`)
+	c.Run = func(_ *cobra.Command, args []string) {
+		kind := strings.ToLower(args[0])
+		p, ok := credPresets[kind]
+		switch {
+		case kind == "custom":
+			p = credPreset{Name: *name, Env: *env, Header: *header}
+			for _, h := range strings.Split(*hosts, ",") {
+				if h = strings.TrimSpace(h); h != "" {
+					p.Hosts = append(p.Hosts, h)
+				}
+			}
+			if p.Name == "" || len(p.Hosts) == 0 {
+				log.Fatal("custom: give --name and --hosts, and --env or --header")
+			}
+		case !ok:
+			log.Fatalf("no preset %q: use one of %s, or custom", kind, strings.Join(names, ", "))
+		}
+		if (*fromGH || *logoutGH) && kind != "github" {
+			log.Fatal("--from-gh and --logout-gh are for github")
+		}
+		if *logoutGH && !*fromGH {
+			log.Fatal("--logout-gh goes with --from-gh: it removes the copy you just moved")
+		}
+
+		var secret, login string
+		var err error
+		switch {
+		case *fromGH:
+			secret, err = ghToken()
+			if err == nil {
+				login, err = githubLogin(secret)
+			}
+		case *fromEnv != "":
+			secret = strings.TrimSpace(os.Getenv(*fromEnv))
+			if secret == "" {
+				err = fmt.Errorf("$%s is empty", *fromEnv)
+			}
+		default:
+			if p.Hint != "" {
+				notef("%s", dimStyle.Render("Get one: "+p.Hint))
+			}
+			secret, err = readSecret(p.Name + " secret: ")
+		}
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer func() { secret = "" }()
+
+		cred := map[string]any{"v": 1, "secret": secret, "hosts": p.Hosts}
+		if p.Env != "" {
+			cred["env"] = p.Env
+		}
+		if p.Header != "" {
+			cred["header"] = p.Header
+		}
+		content, _ := json.Marshal(cred)
+		defer clear(content)
+		title := cmp.Or(*name, p.Name)
+		if _, err := parseCredential(0, SealMeta{Kind: credentialKind, Name: title}, content); err != nil {
+			log.Fatal(err) // the same checks the broker and the tab make
+		}
+		sl := newSealer(strings.TrimRight(*server, "/"), "", "", "")
+		id, _, err := sl.put(SealMeta{Name: title, Type: credentialType, Kind: credentialKind, Size: len(content), Source: "prfect add"},
+			ItemLabel{Title: title, Kind: credentialKind}, content)
+		if err != nil {
+			log.Fatal(err)
+		}
+		who := ""
+		if login != "" {
+			who = " (" + login + "'s gh login)"
+		}
+		okf("sealed %s%s as #%d: sent only to %s", boldStyle.Render(title), who, id, strings.Join(p.Hosts, ", "))
+		if kind == "github" {
+			notef("%s", dimStyle.Render("  Lent one repository at a time: REST and git requests are held to it; GraphQL isn't pinned."))
+		}
+		// prfectd fetches the list again, from your open tab, so its sessions
+		// can ask for this one now.
+		if daemonUp() {
+			if _, err := daemonCall("POST", "/v1/connect", map[string]any{"online": true}); err == nil {
+				notef("%s", dimStyle.Render("  prfectd has it: every session can ask for it now."))
+			} else {
+				notef("%s", dimStyle.Render("  prfectd will have it after "+cmdStyle.Render("prfect daemon connect")+"."))
+			}
+		}
+		if !*fromGH {
+			return
+		}
+		if !*logoutGH {
+			warnf("gh still has its own copy in your keychain, and anything running as you can read it (gh auth token).")
+			notef("  To remove it from this machine, without revoking the copy you just sealed:\n    %s",
+				cmdStyle.Render("gh auth logout --hostname github.com --user "+cmp.Or(login, "<you>")+" --no-revoke"))
+			return
+		}
+		if err := ghLogoutLocal(login); err != nil {
+			warnf("couldn't remove gh's copy: %v", err)
+			return
+		}
+		okf("removed gh's copy from this machine (not revoked: the vault's copy still works)")
+		notef("  Your own gh now needs a session with a broker (prfect rex up), or %s again.", cmdStyle.Render("gh auth login"))
+	}
+	return c
+}
+
+// ghEnv is the environment for asking gh about your own login: no token in
+// the environment (in a session GH_TOKEN is prfect's placeholder) and no
+// proxy.
+func ghEnv() []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		switch strings.ToUpper(k) {
+		case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "SSL_CERT_FILE":
+			continue
+		}
+		env = append(env, kv)
+	}
+	return env
+}
+
+func ghToken() (string, error) {
+	cmd := exec.Command("gh", "auth", "token", "--hostname", "github.com")
+	cmd.Env = ghEnv()
+	out, err := cmd.Output()
+	tok := strings.TrimSpace(string(out))
+	if err != nil || tok == "" {
+		return "", errors.New("gh isn't logged in to github.com here (gh auth status)")
+	}
+	return tok, nil
+}
+
+// githubLogin checks the token with GitHub, directly (not through a
+// session's proxy), and returns whose it is.
+func githubLogin(tok string) (string, error) {
+	req, _ := http.NewRequest("GET", "https://api.github.com/user", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := directClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("checking the token with GitHub: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return "", fmt.Errorf("GitHub didn't accept gh's token (%s)", resp.Status)
+	}
+	var u struct{ Login string }
+	json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&u)
+	return u.Login, nil
+}
+
+// ghLogoutLocal removes gh's stored token without revoking it. gh 2.10x
+// revokes on logout unless told not to; a gh that doesn't mention revoking
+// never did. One that might revoke without the flag is left alone.
+func ghLogoutLocal(login string) error {
+	help := exec.Command("gh", "auth", "logout", "--help")
+	help.Env = ghEnv()
+	out, _ := help.CombinedOutput()
+	args := []string{"auth", "logout", "--hostname", "github.com"}
+	if login != "" {
+		args = append(args, "--user", login)
+	}
+	switch {
+	case strings.Contains(string(out), "--no-revoke"):
+		args = append(args, "--no-revoke")
+	case strings.Contains(strings.ToLower(string(out)), "revok"):
+		return errors.New("this gh revokes on logout and has no --no-revoke: update gh, or remove its token from your keychain by hand")
+	}
+	cmd := exec.Command("gh", args...)
+	cmd.Env = ghEnv()
+	if b, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(b)))
+	}
+	return nil
+}
+
+func readSecret(prompt string) (string, error) {
+	if term.IsTerminal(int(os.Stdin.Fd())) {
+		fmt.Fprint(os.Stderr, prompt)
+		b, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Fprintln(os.Stderr)
+		if err != nil {
+			return "", err
+		}
+		s := strings.TrimSpace(string(b))
+		clear(b)
+		if s == "" {
+			return "", errors.New("no secret given")
+		}
+		return s, nil
+	}
+	b, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<16))
+	if err != nil {
+		return "", err
+	}
+	s := strings.TrimSpace(string(b))
+	if s == "" {
+		return "", errors.New("no secret on stdin")
+	}
+	return s, nil
+}

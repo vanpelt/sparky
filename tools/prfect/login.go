@@ -144,10 +144,17 @@ type seKey struct {
 	blob string // CryptoKit dataRepresentation, base64: useless off this Mac
 }
 
-func (k *seKey) Public() []byte  { return k.pub }
-func (k *seKey) Storage() string { return "secure-enclave" }
-func (k *seKey) Sign(msg []byte) ([]byte, error) {
-	r, err := runSE(k.bin, map[string]string{"key": k.blob, "msg": base64.StdEncoding.EncodeToString(msg)}, "sign")
+func (k *seKey) Public() []byte                  { return k.pub }
+func (k *seKey) Storage() string                 { return "secure-enclave" }
+func (k *seKey) Sign(msg []byte) ([]byte, error) { return k.SignFor(msg, "") }
+
+// SignFor signs with reason as the Touch ID prompt's text, for a key that asks.
+func (k *seKey) SignFor(msg []byte, reason string) ([]byte, error) {
+	in := map[string]string{"key": k.blob, "msg": base64.StdEncoding.EncodeToString(msg)}
+	if reason != "" {
+		in["reason"] = reason
+	}
+	r, err := runSE(k.bin, in, "sign")
 	if err != nil {
 		return nil, err
 	}
@@ -391,6 +398,12 @@ prfect login --touchid`,
 			log.Fatalf("%v\nNothing was saved. Remove the new device under Trusted devices in your vault.", err)
 		}
 
+		// On a Mac that has never run prfect, this is the first thing that
+		// needs the config folder (a prfect-se shipped beside the binary
+		// means nothing was compiled into it).
+		if err := os.MkdirAll(configDir(), 0o700); err != nil {
+			log.Fatal(err)
+		}
 		keyPath := filepath.Join(configDir(), "device-"+st.DeviceID[:12]+".key")
 		b, _ := json.Marshal(kf)
 		if err := os.WriteFile(keyPath, b, 0o600); err != nil {

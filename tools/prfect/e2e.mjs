@@ -54,7 +54,8 @@ const waitFor = async (expr, what, ms = 8000) => {
   for (let t = 0; t < ms; t += 100) { if (await js(expr).catch(() => false)) return; await sleep(100); }
   const toast = await js(`document.querySelector('#toast').textContent`);
   const tail = await js(`[...document.querySelectorAll('#trace li')].slice(0, 6).map(l=>l.textContent).join(' | ')`).catch(() => "?");
-  throw new Error(`timeout waiting for ${what}; toast=${toast}; recent trace: ${tail}`);
+  const dlg = await js(`(() => { const d = document.querySelector("#modal"); return JSON.stringify({ open: d.open, cls: d.className, title: d.querySelector(".m-title")?.textContent, doc: document.title }); })()`).catch(() => "?");
+  throw new Error(`timeout waiting for ${what}; toast=${toast}; dialog=${dlg}; recent trace: ${tail}`);
 };
 const trace = () => js(`[...document.querySelectorAll('#trace li')].reverse().map(l=>l.textContent).join('\\n')`);
 const shot = async (name, selector) => { // E2E_SHOTS=dir saves screenshots of the key screens
@@ -333,6 +334,247 @@ console.log("3b. trusted device: prfect login, then prfect download through this
   ok((await r5.exited) !== 0 && Date.now() - t0 < 15000 && r5.stderr.includes("stopped from your prfect tab"), `Stop in the tab ends the run and its command (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
   await waitFor(`![...document.querySelectorAll('#devices li.run')].length`, "run gone from the tab", 15000);
   ok(runs().length === 0, "and it's gone from the tab and from `prfect runs`");
+
+  console.log("3b4. a Rex session's broker: a catalog first, then one approval per credential, for as long as you pick");
+  {
+    const sock = join(tmp, "broker.sock");
+    const benv = { ...env, REX_BLOCK: "", PRFECT_BROKER: sock };
+    const brun = (args) => {
+      const p = spawn(BIN, args, { env: benv });
+      const r = { stdout: "", stderr: "", proc: p };
+      p.stdout.on("data", (d) => (r.stdout += d));
+      p.stderr.on("data", (d) => (r.stderr += d));
+      r.exited = new Promise((res) => p.on("exit", res));
+      return r;
+    };
+    await js(`Object.keys(localStorage).filter(k => k.startsWith('prfect.trust.')).forEach(k => localStorage.removeItem(k))`);
+    const broker = brun(["rex", "serve", "--server", ORIGIN, "--browser=false", "--session", "e2e-session", "--socket", sock]);
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('Lend credentials to Rex session')`, "catalog request");
+    const cat = await modalText();
+    ok(cat.includes("GitHub (e2e)") && cat.includes("api.github.com") && cat.includes("$GH_TOKEN") && cat.includes("Anthropic (e2e)") && !cat.includes(SECRET),
+      "the broker first asks for the catalog: names, hosts and variables, no secret");
+    await shot("rex-catalog", "#modal");
+    await click("Share the list");
+    for (let i = 0; !(await import("node:fs")).existsSync(sock); i++) { if (i > 100) throw new Error("broker socket never appeared: " + broker.stderr); await sleep(100); }
+    const exports = execFileSync(BIN, ["rex", "env"], { encoding: "utf8", env: benv });
+    ok(/export GH_TOKEN='ghp_prfect_placeholder_[0-9a-f]+'/.test(exports) && !exports.includes("ANTHROPIC_API_KEY") && !exports.includes(SECRET) && exports.includes("export PRFECT_BROKER="),
+      "`prfect rex env`: a placeholder per credential, the agent's own ANTHROPIC_* left alone, no secret");
+
+    const want = brun(["want", "github", "--why", "push the e2e branch and open a PR", "--for", "2h"]);
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants GitHub (e2e)')`, "want dialog");
+    const wm = await modalText();
+    ok(wm.includes("push the e2e branch and open a PR") && wm.includes("for 2 hours") && wm.includes("This session") && wm.includes("prfect want GitHub (e2e)"),
+      "the dialog quotes the agent's reason and offers 15 min, 1 hour or the session");
+    await shot("rex-want", "#modal");
+    await click("This session");
+    ok(wm.includes("for vanpelt/sparky") && wm.includes("GraphQL") && wm.includes("aren't pinned"), "a GitHub token is asked for one repository, and the dialog says what pinning covers");
+    ok((await want.exited) === 0 && want.stdout.includes("approved for vanpelt/sparky until the end of this session"), "`prfect want` returns once approved: " + want.stdout.trim());
+    const st = JSON.parse(execFileSync(BIN, ["rex", "status", "--json"], { encoding: "utf8", env: benv }));
+    ok(st.leases.length === 1 && st.leases[0].name === "GitHub (e2e) · vanpelt/sparky" && st.leases[0].repo === "vanpelt/sparky" && st.leases[0].until === "session" && !JSON.stringify(st).includes(SECRET), "the lease is live for the session; the status holds no secret");
+    ok(await js(`[...document.querySelectorAll('#trace li')].some(l => l.textContent.includes('for the Rex session'))`), "the tab's trace records who got what, and for how long");
+
+    const want2 = brun(["want", "anthropic", "--why", "summarize the diff"]);
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants Anthropic (e2e)')`, "second want");
+    await click("Deny");
+    ok((await want2.exited) === 1 && want2.stderr.includes("not approved"), "a denial tells the agent to explain, not retry");
+
+    ok(execFileSync(BIN, ["rex", "revoke", "--all"], { encoding: "utf8", env: benv }).includes("ended 1"), "`prfect rex revoke --all` ends the lease early");
+    broker.proc.kill("SIGTERM");
+    await broker.exited;
+    ok(!(await import("node:fs")).existsSync(sock) && broker.stdout.includes("every credential this session held is gone"), "closing the broker's pane ends everything it lent");
+
+    // "Don't ask again" was ticked by default: this device's next session gets the list without a dialog.
+    const again = brun(["rex", "serve", "--server", ORIGIN, "--browser=false", "--session", "e2e-again", "--socket", sock]);
+    for (let i = 0; !(await import("node:fs")).existsSync(sock); i++) { if (i > 100) throw new Error("the second broker didn't start: " + again.stdout + again.stderr); await sleep(100); }
+    ok(!(await js(`document.querySelector('#modal').open`)) && (await trace()).includes("“e2e-again” on") && (await trace()).includes("without asking"),
+      "a device you said not to ask about gets the credential list without a dialog, and the trace says so");
+    ok(await js(`[...document.querySelectorAll('#devices button')].some(b => b.textContent.includes('shares credential list'))`), "Trusted devices shows it, with a way to undo it");
+    again.proc.kill("SIGTERM");
+    await again.exited;
+
+    console.log("3b4d. prfectd: one broker for every session, each with its own leases");
+    {
+      const dsock = join(tmp, "prfectd.sock");
+      const denv = { ...env, REX_BLOCK: "", PRFECT_BROKER: "", PRFECT_DAEMON_SOCK: dsock };
+      const drun = (args, extra = {}) => {
+        const p = spawn(BIN, args, { env: { ...denv, ...extra } });
+        const r = { stdout: "", stderr: "", proc: p };
+        p.stdout.on("data", (d) => (r.stdout += d));
+        p.stderr.on("data", (d) => (r.stderr += d));
+        r.exited = new Promise((res) => p.on("exit", res));
+        return r;
+      };
+      const dstatus = () => JSON.parse(execFileSync(BIN, ["daemon", "status", "--json"], { encoding: "utf8", env: denv, stdio: ["ignore", "pipe", "ignore"] }));
+      const daemon = drun(["daemon", "--server", ORIGIN, "--touchid=false"]);
+      for (let i = 0; ; i++) {
+        try { if (dstatus().ready) break; } catch {}
+        if (i > 150) throw new Error("prfectd never got the credential list: " + daemon.stderr);
+        await sleep(100);
+      }
+      ok(!(await js(`document.querySelector('#modal').open`)) && dstatus().catalog.some((c) => c.name === "GitHub (e2e)"),
+        "prfectd gets the credential list from the open tab by itself, without a dialog (a trusted device)");
+      const e1 = execFileSync(BIN, ["rex", "env"], { encoding: "utf8", env: { ...denv, PRFECT_SESSION: "e2e-d1" } });
+      const e2 = execFileSync(BIN, ["rex", "env"], { encoding: "utf8", env: { ...denv, PRFECT_SESSION: "e2e-d2" } });
+      const pass = (e) => (e.match(/HTTPS_PROXY='http:\/\/[^:]+:([0-9a-f]+)@/) || [])[1];
+      ok(pass(e1) && pass(e2) && pass(e1) !== pass(e2) && e1.includes("PRFECT_SESSION='e2e-d1'") && !e1.includes(SECRET),
+        "each session gets its own proxy password from prfectd, and no secret");
+
+      const w1 = drun(["want", "github", "--why", "daemon session one"], { PRFECT_SESSION: "e2e-d1" });
+      await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('daemon session one')`, "prfectd want dialog");
+      await click("This session");
+      ok((await w1.exited) === 0, "a session's `prfect want` through prfectd returns once approved: " + w1.stdout.trim());
+      const w2 = drun(["want", "github", "--why", "daemon session two"], { PRFECT_SESSION: "e2e-d2" });
+      await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('daemon session two')`, "second session's dialog");
+      ok(true, "another session asking for the same credential is asked about on its own");
+      await click("Deny");
+      ok((await w2.exited) === 1, "and denying it there leaves it refused");
+      const ds = dstatus();
+      const s1 = ds.sessions.find((s) => s.key === "e2e-d1"), s2 = ds.sessions.find((s) => s.key === "e2e-d2");
+      ok(s1?.leases.length === 1 && s2?.leases.length === 0 && !JSON.stringify(ds).includes(SECRET),
+        "prfectd's status: the first session's lease, nothing for the second, no secret");
+      daemon.proc.kill("SIGTERM");
+      await daemon.exited;
+      ok(!(await import("node:fs")).existsSync(dsock), "stopping prfectd ends every lease and removes its socket");
+    }
+    console.log("3b5. a GitHub App: a token per repository, signed for by the tab, the App's key never leaving it");
+    const { generateKeyPairSync, createVerify } = await import("node:crypto");
+    const { createServer } = await import("node:http");
+    const rsa = generateKeyPairSync("rsa", { modulusLength: 2048, publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs1", format: "pem" } });
+    const pemFile = join(tmp, "app.pem");
+    writeFileSync(pemFile, rsa.privateKey);
+    // A stand-in for api.github.com that checks the App JWT the way GitHub does.
+    const gh = { jwts: [], minted: [], revoked: [] };
+    const jwtOK = (auth) => {
+      const [h64, p64, s64] = (auth || "").replace(/^Bearer /, "").split(".");
+      const v = createVerify("RSA-SHA256"); v.update(`${h64}.${p64}`);
+      const claims = JSON.parse(Buffer.from(p64 || "", "base64url").toString() || "{}");
+      const good = !!s64 && v.verify(rsa.publicKey, Buffer.from(s64, "base64url")) && claims.iss === "4242" && claims.exp - claims.iat <= 120;
+      gh.jwts.push({ good, life: claims.exp - claims.iat });
+      return good;
+    };
+    const fake = createServer((req, res) => {
+      let body = "";
+      req.on("data", (d) => (body += d));
+      req.on("end", () => {
+        const send = (code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj || {})); };
+        if (req.method === "GET" && /^\/repos\/vanpelt\/sparky\/installation$/.test(req.url)) return jwtOK(req.headers.authorization) ? send(200, { id: 7 }) : send(401);
+        if (req.method === "POST" && req.url === "/app/installations/7/access_tokens") {
+          if (!jwtOK(req.headers.authorization)) return send(401);
+          gh.minted.push(JSON.parse(body));
+          return send(201, { token: "ghs_e2eTOKEN" + gh.minted.length, expires_at: new Date(Date.now() + 3600e3).toISOString(), permissions: JSON.parse(body).permissions });
+        }
+        if (req.method === "DELETE" && req.url === "/installation/token") { gh.revoked.push(req.headers.authorization); return send(204); }
+        send(404, { message: "Not Found" });
+      });
+    });
+    await new Promise((r) => fake.listen(0, "127.0.0.1", r));
+    const genv = { ...benv, PRFECT_TEST_GITHUB_API: `http://127.0.0.1:${fake.address().port}` };
+    const imp = execFileSync(BIN, ["github-app", "import", "--server", ORIGIN, "--app-id", "4242", "--key", pemFile, "--name", "e2e-app", "--slug", "e2e-app", "--owner", "vanpelt"], { encoding: "utf8", env: genv });
+    ok(/sealed the GitHub App .*e2e-app.* as #\d+/.test(imp), "`prfect github-app import` seals an App's key into the vault: " + imp.trim().split("\n")[0]);
+    await waitFor(`[...document.querySelectorAll('#blobs .icon')].some(i => i.textContent === '🐙')`, "App in the vault", 15000);
+    await openItem("GitHub App · e2e-app");
+    await waitFor(`document.querySelector('#preview').textContent.includes('app id 4242')`, "App preview");
+    ok(!(await js(`document.querySelector('#preview').textContent`)).includes("BEGIN"), "its preview shows the App, never its key");
+
+    await js(`[...document.querySelectorAll('#devices button')].find(b => b.textContent.includes('shares credential list')).click()`);
+    ok(!(await js(`[...document.querySelectorAll('#devices button')].some(b => b.textContent.includes('shares credential list'))`)), "undoing it in Trusted devices means the next session asks again");
+    const gbroker = spawn(BIN, ["rex", "serve", "--server", ORIGIN, "--browser=false", "--session", "e2e-app", "--socket", sock], { env: genv });
+    let gout = ""; gbroker.stdout.on("data", (d) => (gout += d)); gbroker.stderr.on("data", (d) => (gout += d));
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('Lend credentials to Rex session')`, "catalog request (App)");
+    ok((await modalText()).includes("a token per repository"), "the catalog lists the App as minting a token per repository");
+    await click("Share the list");
+    for (let i = 0; !(await import("node:fs")).existsSync(sock); i++) { if (i > 100) throw new Error("broker didn't start: " + gout); await sleep(100); }
+    ok(/export GH_TOKEN='ghs_prfect_placeholder_/.test(execFileSync(BIN, ["rex", "env"], { encoding: "utf8", env: genv })), "GH_TOKEN is the App's placeholder: it wins over the GitHub token");
+
+    const gwant = spawn(BIN, ["want", "github", "--repo", "vanpelt/sparky", "--perm", "contents:write,pull_requests:write", "--why", "open the e2e PR"], { env: genv });
+    let wout = ""; gwant.stdout.on("data", (d) => (wout += d)); gwant.stderr.on("data", (d) => (wout += d));
+    const wexit = new Promise((r) => gwant.on("exit", r));
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants GitHub for vanpelt/sparky')`, "App dialog");
+    const am = await modalText();
+    ok(am.includes("open the e2e PR") && am.includes("contents: write") && am.includes("pull requests: write") && !am.includes("issues"), "the dialog names the one repository and exactly the permissions asked for");
+    await shot("rex-app", "#modal");
+    await click("1 hour");
+    ok((await wexit) === 0 && wout.includes("approved for vanpelt/sparky"), "`prfect want` gets a token for vanpelt/sparky: " + wout.trim().split("\n").pop());
+    ok(gh.jwts.length === 2 && gh.jwts.every((j) => j.good && j.life <= 90), "GitHub got a JWT signed with the App's key, living 90 seconds at most");
+    ok(gh.minted.length === 1 && JSON.stringify(gh.minted[0].repositories) === '["sparky"]' && gh.minted[0].permissions.contents === "write" && !gh.minted[0].permissions.issues, "the token was minted for sparky alone, with the permissions you approved");
+    ok(await js(`[...document.querySelectorAll('#trace li')].some(l => l.textContent.includes("the App's key stays in this tab"))`), "the tab's trace says the key stayed put");
+    const gst = JSON.parse(execFileSync(BIN, ["rex", "status", "--json"], { encoding: "utf8", env: genv }));
+    ok(gst.leases.length === 1 && gst.leases[0].repo === "vanpelt/sparky" && !JSON.stringify(gst).includes("ghs_e2eTOKEN"), "the lease is for vanpelt/sparky, and the status holds no token");
+    // Not execFileSync: the stand-in for GitHub lives in this process and must answer the revoke.
+    await new Promise((r) => spawn(BIN, ["rex", "revoke", "--all"], { env: genv }).on("exit", r));
+    ok(gh.revoked.includes("token ghs_e2eTOKEN1"), "ending the lease revokes the token at GitHub");
+    gbroker.kill("SIGTERM");
+    await new Promise((r) => gbroker.on("exit", r));
+
+    console.log("3b6. approving in the prfect pane: a keypress, signed by the pane's key (Touch ID on a Mac), checked by the tab");
+    const pbroker = spawn(BIN, ["rex", "serve", "--server", ORIGIN, "--browser=false", "--session", "e2e-pane", "--socket", sock], { env: { ...genv, PRFECT_TEST_APPROVER: "1" } });
+    let pout = ""; pbroker.stdout.on("data", (d) => (pout += d)); pbroker.stderr.on("data", (d) => (pout += d));
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('Lend credentials to Rex session')`, "catalog request (pane)");
+    ok((await modalText()).includes("Touch ID") && await js(`document.querySelector('#modal label.optin input').checked`), "the catalog offers approving from the pane with Touch ID, ticked the first time");
+    await shot("rex-pane-optin", "#modal");
+    await click("Share the list");
+    for (let i = 0; !pout.includes("approves from this pane"); i++) { if (i > 100) throw new Error("no pane approvals: " + pout); await sleep(100); }
+    ok(true, "the broker hears that the tab trusts its key");
+
+    const pwant = spawn(BIN, ["want", "github", "--repo", "vanpelt/sparky", "--why", "approve me from the pane"], { env: genv });
+    let pw = ""; pwant.stdout.on("data", (d) => (pw += d)); pwant.stderr.on("data", (d) => (pw += d));
+    const pexit = new Promise((r) => pwant.on("exit", r));
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants GitHub for vanpelt/sparky')`, "App dialog (pane)");
+    ok((await modalText()).includes("in the session's prfect pane"), "the dialog says the pane can answer too");
+    for (let i = 0; !pout.includes("[h] 1 hour"); i++) { if (i > 50) throw new Error("the pane shows no keys: " + pout.slice(-500)); await sleep(100); }
+    ok(true, "the pane shows its keys under the waiting request");
+    pbroker.stdin.write("h");
+    ok((await pexit) === 0 && pw.includes("approved for vanpelt/sparky"), "pressing h in the pane approves it: " + pw.trim().split("\n").pop());
+    await waitFor(`!document.querySelector('#modal').open`, "the dialog to close itself");
+    ok(await js(`[...document.querySelectorAll('#trace li')].some(l => l.textContent.includes("Approved in the prfect pane") && l.textContent.includes("Touch ID"))`), "the tab checked the pane's signature, closed its dialog, and says so");
+    ok(gh.minted.length === 2 && JSON.stringify(gh.minted[1].repositories) === '["sparky"]', "and GitHub minted the token for sparky");
+
+    const dwant = spawn(BIN, ["want", "github", "--repo", "vanpelt/other", "--why", "deny me from the pane"], { env: genv });
+    let dw = ""; dwant.stdout.on("data", (d) => (dw += d)); dwant.stderr.on("data", (d) => (dw += d));
+    const dexit = new Promise((r) => dwant.on("exit", r));
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants GitHub for vanpelt/other')`, "second App dialog (pane)");
+    pbroker.stdin.write("d");
+    ok((await dexit) !== 0 && gh.minted.length === 2, "pressing d denies it, no signature needed: " + dw.trim().split("\n").pop());
+    await waitFor(`!document.querySelector('#modal').open`, "the dialog to close itself (deny)");
+    ok(await js(`[...document.querySelectorAll('#trace li')].some(l => l.textContent.includes("Denied in the prfect pane"))`), "the tab records the pane's denial");
+    pbroker.kill("SIGTERM");
+    await new Promise((r) => pbroker.on("exit", r));
+
+    console.log("3b7. Touch ID where you are: an approver forwarded from another Mac (prfect rex approve) takes over");
+    const asock = join(tmp, "approver.sock");
+    const aenv = { ...genv, PRFECT_TEST_APPROVER: "1", PRFECT_APPROVER_SOCK: asock };
+    const rbroker = spawn(BIN, ["rex", "serve", "--server", ORIGIN, "--browser=false", "--session", "e2e-remote", "--socket", sock], { env: aenv });
+    let rout = ""; rbroker.stdout.on("data", (d) => (rout += d)); rbroker.stderr.on("data", (d) => (rout += d));
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('Lend credentials to Rex session')`, "catalog request (remote)");
+    ok((await modalText()).includes("vouched for by that device"), "the catalog offers this machine's own approver, vouched for by its device key");
+    await click("Share the list");
+    for (let i = 0; !(await import("node:fs")).existsSync(sock); i++) { if (i > 100) throw new Error("broker didn't start: " + rout); await sleep(100); }
+    // Now "the laptop" forwards its approver in: a different key, on the socket the broker watches.
+    const approver = spawn(BIN, ["rex", "approve", "--server", ORIGIN, "--socket", asock], { env: aenv });
+    let apout = ""; approver.stdout.on("data", (d) => (apout += d)); approver.stderr.on("data", (d) => (apout += d));
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('approve for Rex session “e2e-remote”')`, "the tab to ask about the new approver", 15000);
+    ok((await modalText()).includes("prfect rex approve"), "a new approver turning up mid-session is asked about once, in the tab");
+    await shot("rex-approver", "#modal");
+    await click("Allow");
+    for (let i = 0; !rout.includes("approves from this pane") || (rout.match(/approves from this pane/g) || []).length < 2; i++) { if (i > 80) throw new Error("the broker didn't switch: " + rout.slice(-600)); await sleep(100); }
+    ok(true, "once allowed, the broker switches to it");
+    const rwant = spawn(BIN, ["want", "github", "--repo", "vanpelt/sparky", "--why", "approve me from the laptop"], { env: genv });
+    let rw = ""; rwant.stdout.on("data", (d) => (rw += d)); rwant.stderr.on("data", (d) => (rw += d));
+    const rexit = new Promise((r) => rwant.on("exit", r));
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants GitHub for vanpelt/sparky')`, "App dialog (remote)");
+    for (let i = 0; !rout.includes("[h] 1 hour"); i++) { if (i > 50) throw new Error("no keys: " + rout.slice(-400)); await sleep(100); }
+    rbroker.stdin.write("h");
+    ok((await rexit) === 0 && rw.includes("approved for vanpelt/sparky"), "pressing h in the pane gets it approved");
+    ok(apout.includes("Touch ID for:") && apout.includes("signed"), "and the forwarded approver signed it, not the broker's machine");
+    // The approver signs approvals only: anything else is refused.
+    const net = await import("node:net");
+    const odd = await new Promise((res) => { const c = net.createConnection(asock, () => c.write(JSON.stringify({ op: "sign", msg: Buffer.from("prfect/v3/pair-cli\0something").toString("base64url") }) + "\n")); let d = ""; c.on("data", (x) => (d += x)); c.on("end", () => res(d)); c.on("error", () => res(d)); });
+    ok(odd.includes("approvals only"), "the approver won't sign anything but an approval");
+    approver.kill("SIGTERM");
+    rbroker.kill("SIGTERM");
+    await new Promise((r) => rbroker.on("exit", r));
+    fake.close();
+  }
 
   const r6 = run(["run", "--server", ORIGIN, "--browser=false", "--cred", credId, "--", "sleep", "30"]);
   await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants to use a credential')`, "second wrapped request");

@@ -3,6 +3,7 @@ import { b64u } from "./crypto.js";
 import qrcode from "./vendor/qrcode.mjs";
 import * as W from "./webauthn.js";
 import * as P from "./pair.js";
+import * as G from "./github.js";
 import { provider, independence } from "./providers.js";
 import { writeTarGz, readTarAny } from "./tar.js";
 import { Database, isSQLite, quote } from "./db.js";
@@ -324,7 +325,7 @@ async function lock() {
   if (!(await leaveDatabase("lock"))) return;
   if (state.me) await C.cache.del(state.me.user);
   state.amk = state.priv = state.pub = state.ring = state.macKey = null;
-  state.teams = []; state.items.clear(); teamKeyCache.clear(); shareCache.clear(); labels.clear();
+  state.teams = []; state.items.clear(); teamKeyCache.clear(); shareCache.clear(); labels.clear(); ghKeys.clear(); ghLeases.clear();
   closePreview();
   for (const pair of [...state.pairs.values()]) await endPairing(pair, "tab locked");
   trace("Locked: dropped master key from memory and the private key from IndexedDB");
@@ -496,6 +497,7 @@ async function openBlob(b) {
   const pv = $("#preview");
   if (meta.kind === "database") return openDatabase(b, meta, content, title, version);
   if (meta.kind === "credential") return openCredential(b, content, title);
+  if (meta.kind === GH_APP_KIND) return openGithubApp(b, content, title);
   if (meta.kind === CRED_SET_KIND) return openCredentialSet(b, content, title, version);
   if (meta.kind === "folder") {
     const files = await readTarAny(content);
@@ -550,6 +552,9 @@ const CRED_PRESETS = {
   GitHub: { hosts: "api.github.com, github.com, uploads.github.com", env: "GH_TOKEN", header: "Authorization: Bearer {secret}" },
   OpenAI: { hosts: "api.openai.com", env: "OPENAI_API_KEY", header: "Authorization: Bearer {secret}" },
   Anthropic: { hosts: "api.anthropic.com", env: "ANTHROPIC_API_KEY", header: "x-api-key: {secret}" },
+  Cloudflare: { hosts: "api.cloudflare.com", env: "CLOUDFLARE_API_TOKEN", header: "Authorization: Bearer {secret}" },
+  "Hugging Face": { hosts: "huggingface.co", env: "HF_TOKEN", header: "Authorization: Bearer {secret}" },
+  npm: { hosts: "registry.npmjs.org", env: "NPM_TOKEN", header: "Authorization: Bearer {secret}" },
 };
 
 /** The same checks as parseCredential in run.go, so mistakes show up here. */
@@ -646,14 +651,14 @@ const CRED_SET_TYPE = "application/vnd.prfect.credential-set+json";
  * your teams' (from: the team's name): when a run has both, yours replace the
  * team's for the same env variable or header (run.go, preferOwn).
  */
-async function vaultCredentials(team = null) {
+async function vaultCredentials(team = null, kinds = ["credential"]) {
   const lists = team ? [[team, await get(`/api/teams/${team.id}/blobs`)]]
     : [[null, await get("/api/blobs")], ...(await Promise.all(state.teams.filter((t) => t.ring).map(async (t) => [t, await get(`/api/teams/${t.id}/blobs`)])))];
   const out = [];
   for (const [t, blobs] of lists) {
     for (const b of blobs || []) {
       const label = await labelOf(t ? { ...b, team: t } : b);
-      if (label?.kind === "credential") out.push({ id: b.id, title: label.title, from: !team && t ? t.name : "" });
+      if (kinds.includes(label?.kind)) out.push({ id: b.id, title: label.title, kind: label.kind, from: !team && t ? t.name : "" });
     }
   }
   return out;
@@ -957,7 +962,7 @@ const ago = (t) => {
  */
 async function vaultRow(b) {
   const label = await labelOf(b);
-  const icon = !state.priv ? "🔒" : { folder: "📁", database: "🗄️", credential: "🔑", [CRED_SET_KIND]: "🗝️" }[label?.kind] || "📄";
+  const icon = !state.priv ? "🔒" : { folder: "📁", database: "🗄️", credential: "🔑", [CRED_SET_KIND]: "🗝️", [GH_APP_KIND]: "🐙" }[label?.kind] || "📄";
   const stale = b.share && !b.share.item;
   const title = label?.title || (stale ? `#${b.id} (${b.owner} changed it: it opens once their vault re-shares it)`
     : state.priv ? `#${b.id} (untitled${b.share ? "" : ": open it to name it"})` : `Sealed item #${b.id}`);
@@ -1803,6 +1808,11 @@ function modal({ tone = "", title, body, actions, cancel = false, onOpen, skip }
           try { done(await a.run()); } catch (err) { e.target.disabled = false; toast(err.name === "NotAllowedError" ? "Passkey prompt cancelled" : err.message, true); }
         },
       }, a.label))));
+    // Flag the tab while it waits for you: a CLI or agent may have opened this dialog in a background tab.
+    const tabTitle = document.title.replace(/^● /, "");
+    document.title = "● " + tabTitle;
+    const note = notifyDialog(typeof title === "string" ? title : "A request is waiting in this tab");
+    dlg.addEventListener("close", () => { if (!dlg.open) document.title = tabTitle; note?.close(); }, { once: true });
     dlg.oncancel = (e) => { e.preventDefault(); done(cancel); };
     dlg.dismiss = () => done(cancel);
     dlg.showModal();
@@ -1886,6 +1896,10 @@ async function reviewEnrollment() {
 
 const trustKey = (id) => `prfect.trust.${id}`;
 const trustedUntil = (id) => Number(localStorage.getItem(trustKey(id)) || 0);
+// A device whose Rex brokers get the credential list (names and hosts, no
+// secrets) without a dialog: you ticked "don't ask again" for it.
+const catalogKey = (id) => `prfect.catalog.${state.me?.user}.${id}`;
+const sharesList = (id) => localStorage.getItem(catalogKey(id)) === "1";
 
 function renderDevices() {
   const devs = state.me?.devices || [];
@@ -1906,9 +1920,15 @@ function deviceRow(d) {
     `${d.storage === "secure-enclave" ? "Secure Enclave" : "software key ⚠"} · ${d.info.os || "?"} · ${live ? "connected" : `seen ${d.lastSeen ? ago(d.lastSeen) : "never"}`} · added ${ago(d.createdAt)}`,
     until > Date.now() && h("button", { class: "small ghost", title: "Stop auto-approving", onclick: () => { localStorage.removeItem(trustKey(d.id)); renderDevices(); } },
       `auto-approving until ${new Date(until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} ✕`),
+    sharesList(d.id) && h("button", { class: "small ghost", title: "Ask before sharing the credential list with its Rex sessions again", onclick: () => {
+      localStorage.removeItem(catalogKey(d.id));
+      trace(`Will ask again before sharing the credential list with “${d.label}”`);
+      renderDevices();
+    } }, "shares credential list ✕"),
     iconButton("trash", "Remove device (click twice)", { class: "del danger", onclick: (e) => confirmThen(e.currentTarget, async () => {
       await send("DELETE", `/api/devices/${d.id}`);
       localStorage.removeItem(trustKey(d.id));
+      localStorage.removeItem(catalogKey(d.id));
       trace(`Removed trusted device “${d.label}”: its key no longer signs in`);
       refresh();
     }) }));
@@ -1975,6 +1995,36 @@ document.addEventListener("click", (e) => {
 
 // ---- pairing: trusted devices ask this tab to open files (pair.go, pair.js) ----
 
+// ---- which tab answers: the one you used last (relay.go) ----
+// Each tab reports when it last had focus; the server lets that tab claim a
+// new pairing first, across browsers. A random id per page load names it.
+const TAB_ID = b64u.encode(crypto.getRandomValues(new Uint8Array(9)));
+let lastFocus = document.hasFocus() ? Date.now() : 0;
+let presenceSent = 0;
+function focused() {
+  lastFocus = Date.now();
+  if (!state.priv || lastFocus - presenceSent < 2000) return;
+  presenceSent = lastFocus;
+  fetch("/api/pair/presence", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tab: TAB_ID, focus: lastFocus }) }).catch(() => {});
+}
+window.addEventListener("focus", focused);
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") focused(); });
+document.addEventListener("pointerdown", focused, { passive: true });
+
+/** A system notification that brings you to this tab, for a dialog opened while you were elsewhere. */
+function notifyDialog(title) {
+  if (document.hasFocus() || !("Notification" in window) || Notification.permission !== "granted") return null;
+  try {
+    const n = new Notification("prfect needs you", { body: title, tag: "prfect-dialog", requireInteraction: true });
+    n.onclick = () => { window.focus(); n.close(); };
+    return n;
+  } catch { return null; }
+}
+/** Ask once, from a click, so later dialogs can reach you in whichever browser has them. */
+function offerNotifications() {
+  if ("Notification" in window && Notification.permission === "default") Notification.requestPermission().catch(() => {});
+}
+
 /** While unlocked, listen for CLIs; trusted ones connect without a click. */
 async function listen() {
   if (state.listening) return;
@@ -1982,7 +2032,7 @@ async function listen() {
   const seen = new Set();
   try {
     while (state.priv && state.me) {
-      const r = await fetch("/api/pair/incoming").catch(() => null);
+      const r = await fetch(`/api/pair/incoming?tab=${TAB_ID}&focus=${lastFocus}`).catch(() => null);
       if (!r?.ok) { await sleep(3000); continue; }
       for (const raw of await r.json()) {
         if (seen.has(raw.id)) continue;
@@ -2013,24 +2063,33 @@ async function accept(x) {
     // The handshake needs the post-quantum key the device pinned at enrollment (pair.go).
     const reason = "this vault doesn't hold the post-quantum key that device pinned: unlock with your passkey, or run prfect login --force there";
     trace(`“${x.device.label}” tried to connect: ${reason}`, "bad");
-    await new P.Pairing(x, account).decline(reason).catch(() => {});
+    await new P.Pairing(x, account).decline(reason, TAB_ID).catch(() => {});
     return;
   }
   const pair = new P.Pairing(x, { ...account, pqPriv: pq.priv, pqPub: pq.pub });
   pair.reqs = [];
-  try { await pair.connect(); }
-  catch (e) { if (e.status === 409) return; throw e; } // another tab got it
+  try { await pair.connect(TAB_ID); }
+  catch (e) { if (e.status === 409) return; throw e; } // another tab got it: the one you used last, most likely
   state.pairs.set(pair.id, pair);
   trace(`“${x.device.label}” connected: its signature checked out, and only your account keys (P-256 and post-quantum) could answer it`, "key");
   renderDevices();
+  // Requests run one at a time, in order; reading goes on meanwhile, so the
+  // prfect pane's answer ("decide") can reach a dialog that's still open.
+  let busy = Promise.resolve();
+  const run = (f) => { busy = busy.then(f).catch((e) => trace(`“${pair.device.label}”: ${e.message}`, "bad")); };
   try {
     for await (const m of pair.messages()) {
-      if (m.type === "info") { pair.info = m; renderConnections(); }
-      else if (m.type === "open") await pairOpen(pair, m.id, m.ttl);
-      else if (m.type === "pqkey") await pairPQKey(pair);
-      else if (m.type === "pin") await pairPin(pair);
+      if (m.type === "decide") pair.onDecide?.(m);
       else if (m.type === "bye") break;
+      else if (m.type === "info") run(() => { pair.info = m; renderConnections(); });
+      else if (m.type === "open") run(() => pairOpen(pair, m.id, m.ttl, m.nonce, m.repos));
+      else if (m.type === "pqkey") run(() => pairPQKey(pair));
+      else if (m.type === "pin") run(() => pairPin(pair));
+      else if (m.type === "catalog") run(() => pairCatalog(pair));
+      else if (m.type === "sign") run(() => pairSign(pair, m));
+      else if (m.type === "approver") run(() => pairApprover(pair));
     }
+    await busy;
   } finally { await endPairing(pair); }
 }
 
@@ -2056,7 +2115,7 @@ async function openForRequest(id) {
   } catch (e) { return { error: e.message }; }
 }
 
-async function pairOpen(pair, id, ttl) {
+async function pairOpen(pair, id, ttl, nonce, repos) {
   const deny = (reason) => { trace(`Denied #${id} to “${pair.device.label}”: ${reason}`, "bad"); return pair.send({ type: "deny", id, reason }); };
   if (!state.priv) return deny("the tab is locked");
   const { box, meta, content, key, secret: shared, from, vault, error } = await openForRequest(id);
@@ -2085,7 +2144,16 @@ async function pairOpen(pair, id, ttl) {
   pair.reqs.push(req);
   renderConnections();
   let ok;
-  if (pair.approvedViaSet?.has(id) && meta.kind === "credential") {
+  // A Rex session's broker (broker.go) asks per credential, and you pick how
+  // long: 15 minutes, an hour, or the session. Auto-approve doesn't apply.
+  const rex = !!pair.info?.rex && meta.kind === "credential";
+  // A GitHub token is lent for one repository: the broker holds REST and
+  // git requests to it (broker.go perRepo).
+  const repo = repos?.[0] || "";
+  if (repo && (repos.length !== 1 || !/^[a-z0-9-]{1,39}\/[a-z0-9._-]{1,100}$/.test(repo))) return deny("a GitHub token is lent for exactly one repository");
+  if (rex) {
+    ok = await askForRex(pair, req, ttl, nonce, repo);
+  } else if (pair.approvedViaSet?.has(id) && meta.kind === "credential") {
     ok = true;
     trace(`Gave #${id} to “${pair.device.label}” as part of a set you approved`);
   } else if (trustedUntil(pair.device.id) > Date.now()) {
@@ -2107,8 +2175,9 @@ async function pairOpen(pair, id, ttl) {
   const { suite, secret } = req.secret ? { suite: box[0], secret: req.secret } : await C.boxSecret(key.priv, key.pub, box);
   await pair.grant(id);
   // from: where it lives. prfect run lets your own credentials replace a team's.
-  await pair.send({ type: "key", id, suite, secret: b64u.encode(secret), from: from || "" });
-  trace(`Gave “${pair.device.label}” the secret for #${id} (${meta.name}) only${isCred ? `, ${usableFor(ttl)}` : "; it downloads and decrypts the box itself"}`, "key");
+  // For a Rex session, ttl is the lease you picked: seconds, or -1 for the session.
+  await pair.send({ type: "key", id, suite, secret: b64u.encode(secret), from: from || "", ...(rex && { ttl: ok }) });
+  trace(`Gave “${pair.device.label}” the secret for #${id} (${meta.name}) only${rex ? `, ${ok > 0 ? usableFor(ok) : "for the Rex session"}, for ${rexWho(pair.info.rex)}` : isCred ? `, ${usableFor(ttl)}` : "; it downloads and decrypts the box itself"}`, "key");
 }
 
 /** How long a run asks to use credentials (--for), in words. 0: as long as its command runs. */
@@ -2151,6 +2220,312 @@ function askToOpen(pair, req, ttl) {
     if (v === "trust") { localStorage.setItem(trustKey(d.id), String(Date.now() + 15 * 60e3)); renderDevices(); v = true; }
     return v;
   });
+}
+
+// ---- Rex sessions: a broker lends credentials to a session's panes (broker.go, docs/REX.md) ----
+
+// Prefixes a placeholder may keep (run.go: keyPrefixes), so tools that check them are happy.
+const KEY_PREFIXES = ["sk-ant-", "sk-proj-", "sk-", "github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "glpat-", "xoxb-", "xoxp-", "npm_", "pypi-"];
+
+/** Who in Rex is asking, in a line: claude-code in “shell” · session “api-work” · on home-lab-m6. */
+function rexWho(rex) {
+  return [rex.app && `${rex.app}${rex.pane ? ` in “${rex.pane}”` : ""}`, rex.session && `session “${rex.session}”`, rex.host && `on ${rex.host.split(".")[0]}`].filter(Boolean).join(" · ");
+}
+
+/**
+ * A broker starting in a Rex session asks for the catalog: each credential's
+ * name, hosts, env variable and header template, never its secret. Its panes
+ * get placeholders for them, and ask for a secret when they first need it.
+ */
+async function pairCatalog(pair) {
+  const deny = (reason) => { trace(`Didn't share the credential list with “${pair.device.label}”: ${reason}`, "bad"); return pair.send({ type: "deny", reason }); };
+  if (!state.priv) return deny("the tab is locked");
+  const list = [];
+  for (const c of await vaultCredentials(null, ["credential", GH_APP_KIND])) {
+    const o = await openForRequest(c.id);
+    if (!o.error && o.meta.kind === GH_APP_KIND) {
+      // An App: the broker mints a token per repository (pairSign); it learns only the App's name.
+      let app;
+      try { app = JSON.parse(dec.decode(o.content)); } catch { continue; }
+      list.push({ id: c.id, name: c.title.replace(/^GitHub App · /, "GitHub App "), kind: GH_APP_KIND, app_id: app.app_id, hosts: ["api.github.com", "github.com", "uploads.github.com"], env: "GH_TOKEN", prefix: "ghs_", from: c.from ? `team “${c.from}”` : "" });
+      continue;
+    }
+    let cred;
+    try { cred = !o.error && o.meta.kind === "credential" && JSON.parse(dec.decode(o.content)); } catch {}
+    if (!cred) continue;
+    list.push({ id: c.id, name: c.title, hosts: cred.hosts, env: cred.env || "", header: cred.header || "",
+      base_url: cred.base_url || "", base_url_env: cred.base_url_env || "",
+      prefix: KEY_PREFIXES.find((p) => cred.secret?.startsWith(p)) || "", from: c.from ? `team “${c.from}”` : "" });
+  }
+  if (!list.length) return deny("there are no credentials in the vault yet");
+  const rex = pair.info?.rex || {};
+  // The pane can approve with Touch ID if you allow its key (approve.go): on by default the first time, then as you left it.
+  // known: the approver key you allowed for this machine, or "-" + one you
+  // said no to.
+  const known = approvers()[approverSlot(pair)];
+  const vouched = await approverVouched(pair);
+  // Don't ask again: share without a dialog, unless there's a Touch ID key
+  // you haven't decided about (that's a trust decision, not a list).
+  const decided = !vouched || known === rex.approver || known === "-" + rex.approver;
+  if (sharesList(pair.device.id) && decided) {
+    const paneOK = !!vouched && known === rex.approver;
+    await pair.send({ type: "catalog", catalog: list, ...(paneOK ? { rex: { approver: rex.approver } } : {}) });
+    trace(`Shared the names and hosts of ${list.length} credential${list.length === 1 ? "" : "s"} with Rex session “${rex.session}” on “${pair.device.label}” without asking: you said not to ask for this device (Trusted devices undoes it)`, "key");
+    return;
+  }
+  const touch = vouched && h("input", { type: "checkbox", checked: known ? known === rex.approver : true });
+  const again = h("input", { type: "checkbox", checked: true });
+  const ok = await modal({
+    title: `Lend credentials to Rex session “${rex.session || "?"}”?`,
+    body: [
+      h("p", {}, `${pair.device.label} started prfect in a Rex session. It wants the list of your credentials, so agents in the session can ask for one when they need it.`),
+      h("ul", { class: "credlist" }, ...list.map((c) => h("li", {}, h("strong", {}, `${c.kind === GH_APP_KIND ? "🐙" : "🔑"} ${c.name}`), h("span", { class: "muted" }, c.kind === GH_APP_KIND ? " → a token per repository, minted when asked" : ` → ${c.hosts.join(", ")}${c.env ? ` · $${c.env}` : ""}`, c.from ? ` · ${c.from}` : "")))),
+      facts([
+        ["Session", h("strong", {}, rex.session || "?"), rex.host || ""],
+        ["Device", [pair.device.info.host, pair.device.info.os].filter(Boolean).join(" · ")],
+        ["Network", h("span", {}, h("code", {}, pair.ip), " ", netChip(pair.sameIP))],
+      ]),
+      touch && h("label", { class: "optin" }, touch, h("span", {}, "Let me approve from the session's prfect pane with ", h("strong", {}, `Touch ID on ${approverName(pair, vouched)}`),
+        h("span", { class: "muted" }, ` (a Secure Enclave key, ${rex.approver.slice(0, 8)}…, vouched for by that device; a keypress alone never approves, so agents can't)`))),
+      h("p", { class: "muted" }, "Only names, hosts and variable names. Each secret still needs its own approval, for as long as you choose, and closing the session's prfect pane ends them all."),
+      h("label", { class: "optin" }, again, h("span", {}, `Share the list with ${pair.device.label}'s Rex sessions from now on without asking`,
+        h("span", { class: "muted" }, " (this browser remembers; Trusted devices undoes it)"))),
+    ],
+    actions: [{ label: "Don't share", value: false }, { label: "Share the list", value: true, kind: "", focus: true }],
+    skip: () => pair.closed,
+  });
+  if (!ok) return deny("you said no");
+  offerNotifications(); // agents will ask later, likely while you're in the terminal
+  if (touch) trustApprover(pair, touch.checked ? rex.approver : "-" + rex.approver);
+  if (again.checked) { localStorage.setItem(catalogKey(pair.device.id), "1"); renderDevices(); }
+  const paneOK = !!touch?.checked;
+  await pair.send({ type: "catalog", catalog: list, ...(paneOK ? { rex: { approver: rex.approver } } : {}) });
+  if (paneOK) trace(`Let Touch ID on ${approverName(pair, vouched)} approve this session's requests (key ${rex.approver.slice(0, 8)}…)`, "key");
+  trace(`Shared the names and hosts of ${list.length} credential${list.length === 1 ? "" : "s"} (no secrets) with Rex session “${rex.session}” on “${pair.device.label}”`, "key");
+}
+
+/** The dialog for a Rex pane that needs a credential. Resolves to a lease in seconds (-1: the session), or false. */
+function askForRex(pair, req, ttl, nonce, repo = "") {
+  const rex = pair.info.rex, c = req.creds[0];
+  return withPane(pair, req, req.id, repo, nonce, (paneRow) => modal({
+    tone: "warn",
+    title: repo ? `${rex.app || "A program"} wants ${c.name} for ${repo}` : `${rex.app || "A program"} wants ${c.name}`,
+    body: [
+      pair.info.purpose && h("blockquote", { class: "why" }, pair.info.purpose),
+      facts([
+        ["Asking", h("strong", {}, rexWho(rex) || pair.device.label)],
+        ["Request", h("code", {}, pair.info.cmd || "")],
+        ["Sent only to", h("strong", {}, c.hosts.join(", "))],
+        repo && ["Repository", h("strong", {}, repo), "REST and git requests to other repositories ask again. GraphQL (which gh uses for PRs) and account-wide calls aren't pinned: they can reach anything your token can."],
+        ttl > 0 && ["Asked for", usableFor(ttl)],
+        ["Device", h("span", {}, [pair.device.info.host, pair.device.info.os].filter(Boolean).join(" · "), " ", storageChip(pair.device.storage))],
+        paneRow,
+      ]),
+      h("p", { class: "muted" }, `The pane only has a placeholder. prfect on ${pair.device.label} adds the secret to HTTPS requests to these hosts until the time you pick, or until the session's prfect pane closes.`),
+    ],
+    actions: [
+      { label: "Deny", value: false },
+      { label: "15 min", value: 900 },
+      { label: "1 hour", value: 3600 },
+      { label: "This session", value: -1, kind: "", focus: true, title: "Until the Rex session, or its prfect pane, ends" },
+    ],
+    onOpen: (dlg) => { req.dismiss = dlg.dismiss; },
+    skip: () => pair.closed || pair.decided,
+  }));
+}
+
+// ---- GitHub Apps: a token per repository, signed for here (github.go, github.js) ----
+
+const GH_APP_KIND = "github-app";
+const ghKeys = new Map();   // item id → the App's key, imported non-extractable; gone on lock
+const ghLeases = new Map(); // lease id → an approval a renewal may reuse: { id, repo, perms, device, until }
+
+async function ghKey(id, app) {
+  const k = `${id}:${app.app_id}`;
+  if (!ghKeys.has(k)) ghKeys.set(k, await G.importAppKey(app.key));
+  return ghKeys.get(k);
+}
+
+/**
+ * A Rex broker asks for an App JWT for one repository and its permissions.
+ * The first time, you approve it and pick how long; renewals within that
+ * (every hour or so: GitHub's tokens last one) come back with the lease id
+ * and are signed without asking, while this tab stays open.
+ */
+async function pairSign(pair, m) {
+  const deny = (reason) => { trace(`Didn't sign for “${pair.device.label}”: ${reason}`, "bad"); return pair.send({ type: "deny", id: m.id, reason }); };
+  if (!state.priv) return deny("the tab is locked");
+  const repo = m.repos?.[0];
+  if (!repo || m.repos.length !== 1 || !/^[a-z0-9-]{1,39}\/[a-z0-9._-]{1,100}$/.test(repo)) return deny("a token is for exactly one repository");
+  const perms = m.perms || {};
+  const o = await openForRequest(m.id);
+  if (o.error) return deny(o.error);
+  if (o.meta.kind !== GH_APP_KIND) return deny("it isn't a GitHub App");
+  let app;
+  try { app = JSON.parse(dec.decode(o.content)); } catch { return deny("not a valid GitHub App"); }
+  const same = (l) => l && l.id === m.id && l.repo === repo && l.device === pair.device.id && JSON.stringify(l.perms) === JSON.stringify(perms) && l.until > Date.now();
+  let lease = m.lease && ghLeases.get(m.lease), ttl;
+  if (same(lease)) {
+    ttl = lease.ttl;
+    trace(`Renewed ${repo} for “${pair.device.label}” without asking: you approved it until ${new Date(lease.until).toLocaleTimeString()}`);
+  } else {
+    const req = { id: m.id, name: `🐙 ${o.meta.name}`, status: "asking" };
+    pair.reqs.push(req);
+    renderConnections();
+    ttl = await askForApp(pair, req, app, repo, perms, m.ttl, m.nonce);
+    req.status = ttl ? "allowed" : "denied";
+    renderConnections();
+    if (!ttl || !state.priv) return deny("denied in the browser");
+    // "This session" (-1): renewals for up to a day, while this tab stays open.
+    lease = { id: m.id, repo, perms, device: pair.device.id, ttl, until: Date.now() + (ttl > 0 ? ttl : 86400) * 1000 };
+    m.lease = b64u.encode(crypto.getRandomValues(new Uint8Array(12)));
+    ghLeases.set(m.lease, lease);
+  }
+  const jwt = await G.appJWT(await ghKey(m.id, app), app.client_id || app.app_id);
+  await pair.send({ type: "jwt", id: m.id, jwt, ttl, lease: m.lease });
+  trace(`Signed a 60-second request for a ${repo} token (${G.permsText(perms)}) for ${rexWho(pair.info?.rex || {}) || pair.device.label}; the App's key stays in this tab`, "key");
+}
+
+function askForApp(pair, req, app, repo, perms, ttl, nonce) {
+  const rex = pair.info?.rex || {};
+  return withPane(pair, req, req.id, repo, nonce, (paneRow) => modal({
+    tone: "warn",
+    title: `${rex.app || pair.device.label} wants GitHub for ${repo}`,
+    body: [
+      pair.info?.purpose && h("blockquote", { class: "why" }, pair.info.purpose),
+      facts([
+        ["Repository", h("strong", {}, repo), "only this one"],
+        ["Can", h("span", {}, ...Object.entries(perms).filter(([k]) => k !== "metadata").sort().map(([k, v]) => h("span", { class: `pill ${v === "write" ? "warn" : "ok"}` }, `${k.replace(/_/g, " ")}: ${v}`)))],
+        ["Asking", h("strong", {}, rexWho(rex) || pair.device.label)],
+        ["Request", h("code", {}, pair.info?.cmd || "")],
+        ttl > 0 && ["Asked for", usableFor(ttl)],
+        ["App", `${app.name} · app ${app.app_id}`],
+        paneRow,
+      ]),
+      h("p", { class: "muted" }, `This tab signs a one-minute request with the App's key, which never leaves it. prfect on ${pair.device.label} trades it for a token that GitHub limits to ${repo} and these permissions, renewed hourly until the time you pick.`),
+    ],
+    actions: [
+      { label: "Deny", value: false },
+      { label: "15 min", value: 900 },
+      { label: "1 hour", value: 3600 },
+      { label: "This session", value: -1, kind: "", focus: true, title: "Until the Rex session, or its prfect pane, ends (renewals stop if this tab closes)" },
+    ],
+    onOpen: (dlg) => { req.dismiss = dlg.dismiss; },
+    skip: () => pair.closed || pair.decided,
+  }));
+}
+
+// ---- approving from the prfect pane, with Touch ID (approve.go) ----
+// An agent can type into the pane, so a keypress alone never approves: the
+// pane's Secure Enclave key signs, with Touch ID, this request's one-time
+// nonce, and this tab checks the signature against the key you allowed for
+// that device when you shared the catalog. A deny needs no signature.
+
+// Trust is per approver machine (approver.go): you allow "Touch ID on X"
+// once, and it approves for any Rex session that X's approver is forwarded
+// to, on this Mac or a Linux box. Its key is vouched for by X's enrolled
+// device key, checked here against this vault's device records.
+const APPROVERS = "prfect.approvers"; // {"user:approver's device id": approver key (base64url)}
+const approverDevice = (pair) => pair.info?.rex?.approverDevice || pair.device.id;
+const approverSlot = (pair) => `${state.me?.user}:${approverDevice(pair)}`;
+function approvers() { try { return JSON.parse(localStorage.getItem(APPROVERS) || "{}"); } catch { return {}; } }
+function trustApprover(pair, key) {
+  const a = approvers();
+  if (key) a[approverSlot(pair)] = key; else delete a[approverSlot(pair)];
+  localStorage.setItem(APPROVERS, JSON.stringify(a));
+}
+/** The approver key, if you allowed it for its machine and the pairing names it. */
+function trustedApprover(pair) {
+  const key = pair.info?.rex?.approver;
+  return key && approvers()[approverSlot(pair)] === key ? key : null;
+}
+/** Whether the pairing's approver key is vouched for by one of this vault's devices: that device's record, or null. */
+async function approverVouched(pair) {
+  const rex = pair.info?.rex;
+  if (!rex?.approver || !rex.approverCert || !state.macKey) return null;
+  const record = (state.me?.devices || []).find((d) => d.id === approverDevice(pair));
+  if (!record) return null;
+  return (await P.verifyApproverCert(state.macKey, record, b64u.decode(rex.approver), b64u.decode(rex.approverCert))) ? record : null;
+}
+const approverName = (pair, record) => pair.info?.rex?.approverLabel || record?.label || "that Mac";
+
+/** A broker found a new approver (prfect rex approve on another Mac): may it approve? */
+async function pairApprover(pair) {
+  const rex = pair.info?.rex || {};
+  const deny = (reason) => { trace(`Didn't let Touch ID approve for “${pair.device.label}”: ${reason}`, "bad"); return pair.send({ type: "deny", reason }); };
+  const record = await approverVouched(pair);
+  if (!record) return deny("its key isn't vouched for by one of your trusted devices (run prfect login on that Mac)");
+  const name = approverName(pair, record);
+  const ok = await modal({
+    tone: "warn",
+    title: `Let Touch ID on ${name} approve for Rex session “${rex.session || "?"}”?`,
+    body: [
+      h("p", {}, `prfect on ${pair.device.label} runs the session's broker. `, h("code", {}, "prfect rex approve"), ` on ${name} offers to approve its requests with Touch ID there, so you can answer from the session's prfect pane.`),
+      facts([
+        ["Touch ID on", h("strong", {}, name), `device ${record.id.slice(0, 8)}…, key ${rex.approver.slice(0, 8)}…`],
+        ["Broker on", pair.device.label, [pair.device.info.host, pair.device.info.os].filter(Boolean).join(" · ")],
+        ["Session", h("strong", {}, rex.session || "?")],
+      ]),
+      h("p", { class: "muted" }, `Each approval is signed by a Secure Enclave key on ${name} that needs your finger, over that one request. This tab checks it. A keypress alone never approves.`),
+    ],
+    actions: [{ label: "Not now", value: false }, { label: `Allow ${name}`, value: true, kind: "", focus: true }],
+    skip: () => pair.closed,
+  });
+  if (!ok) return deny("you said no");
+  trustApprover(pair, rex.approver);
+  trace(`Let Touch ID on ${name} approve Rex requests (key ${rex.approver.slice(0, 8)}…, vouched for by its device key)`, "key");
+  return pair.send({ type: "approver" });
+}
+const approvalMsg = (pairID, nonce, item, repo, ttl) => `prfect rex approval v1\npair ${pairID}\nnonce ${nonce}\nitem ${item}\nrepo ${repo}\nttl ${ttl}`;
+
+async function approvalValid(key, msg, sig) {
+  try {
+    const pub = await crypto.subtle.importKey("raw", b64u.decode(key), { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+    return await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, pub, b64u.decode(sig), new TextEncoder().encode(msg));
+  } catch { return false; }
+}
+
+/**
+ * Shows a request's dialog and, for a Rex pairing, also takes the answer from
+ * the prfect pane: whichever comes first. dialog(row) makes the modal, with
+ * row a fact line about the pane's keys (or nothing).
+ */
+function withPane(pair, req, item, repo, nonce, dialog) {
+  if (!nonce) return dialog(null);
+  const key = trustedApprover(pair);
+  const row = key ? ["Or", h("span", {}, "press ", h("kbd", {}, "f"), " ", h("kbd", {}, "h"), " or ", h("kbd", {}, "s"), " in the session's prfect pane, then Touch ID")] : null;
+  const fromPane = new Promise((resolve) => {
+    pair.onDecide = async (d) => {
+      if (d.nonce !== nonce || d.id !== item) return trace(`Ignored an answer from “${pair.device.label}”'s pane for another request`, "bad");
+      if (!d.ttl) {
+        trace(`Denied in the prfect pane on “${pair.device.label}”`);
+        return resolve(false);
+      }
+      if (!key) return trace(`Ignored an approval from “${pair.device.label}”'s pane: you haven't allowed Touch ID approvals from it`, "bad");
+      if (![900, 3600, -1].includes(d.ttl) || !(await approvalValid(key, approvalMsg(pair.id, nonce, item, repo, d.ttl), d.sig || ""))) {
+        return trace(`Ignored an approval from “${pair.device.label}”'s pane: its Touch ID signature didn't check out`, "bad");
+      }
+      trace(`Approved in the prfect pane for “${pair.device.label}”, with Touch ID on ${approverName(pair)}: its Secure Enclave key signed this one request`, "key");
+      resolve(d.ttl);
+    };
+  });
+  return Promise.race([dialog(row), fromPane.then((v) => { pair.decided = true; req.dismiss?.(); return v; })]);
+}
+
+function openGithubApp(b, content, title) {
+  let app;
+  try { app = JSON.parse(dec.decode(content)); } catch { throw new Error(`“${title}” isn't a valid GitHub App`); }
+  $("#preview").replaceChildren(
+    h("div", { class: "pv-head" }, h("strong", {}, `🐙 ${title}`), h("span", { class: "muted" }, ` GitHub App #${b.id}`), suiteTag(b.suite),
+      h("button", { class: "small ghost push", onclick: closePreview }, "Close")),
+    facts([
+      ["App", h("a", { href: app.html_url || `https://github.com/apps/${app.slug}`, target: "_blank", rel: "noopener" }, app.name), `app id ${app.app_id}`],
+      ["Owner", app.owner || "?"],
+      ["Private key", "sealed here; never shown, never sent", "in Rex sessions it signs one-minute requests for a single repository's token"],
+      ["Installations", h("a", { href: `https://github.com/apps/${app.slug}/installations/new`, target: "_blank", rel: "noopener" }, "Choose repositories")],
+    ]),
+    h("p", { class: "muted mt12" }, "In a Rex session, ", h("code", {}, "prfect rex up"), " lists this App. A pane that calls GitHub gets a token for its own repository after you approve it, with ", h("code", {}, "prfect want github --repo owner/name"), " to ask ahead."));
+  $("#preview").hidden = false;
 }
 
 async function endPairing(pair, reason) {

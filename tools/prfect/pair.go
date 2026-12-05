@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -185,6 +186,20 @@ func pairNonce(n uint64) []byte {
 	return nonce
 }
 
+// browserHint is what a tab said its browser is, kept short and printable.
+func browserHint(b string) string {
+	b = strings.Map(func(r rune) rune {
+		if r < ' ' || r == 0x7f || r == 0x1b {
+			return -1
+		}
+		return r
+	}, b)
+	if b == "" || len(b) > 24 {
+		return "your browser"
+	}
+	return b
+}
+
 type pairWire struct {
 	T   string `json:"t"`
 	N   uint64 `json:"n,omitempty"`
@@ -200,6 +215,9 @@ type pairWire struct {
 	// "pin" (confirmPin). It isn't authenticated; a relay that strips it only
 	// costs the device a hand-off key, never a wrong pin.
 	Caps []string `json:"caps,omitempty"`
+	// Browser (hello only) names the tab's browser ("Safari"), so the
+	// terminal can say where to look. A hint, unauthenticated like Caps.
+	Browser string `json:"browser,omitempty"`
 }
 
 func (c *pairCipher) seal(v any) pairWire {
@@ -361,11 +379,30 @@ type pairMsg struct {
 	TTL    int64   `json:"ttl,omitempty"`    // open, for credentials: seconds the run asks for (0: until its command exits)
 	Follow string  `json:"follow,omitempty"` // pin: this device's rotation hand-off key (follow.go)
 	From   string  `json:"from,omitempty"`   // key: where the item lives, "" for your own vault, else e.g. team “infra” (run.go: your own credentials win)
+
+	// The Rex session broker (rex.go):
+	Purpose string         `json:"purpose,omitempty"` // info: why it's asking, in the requester's words
+	Rex     *rexInfo       `json:"rex,omitempty"`     // info: the Rex session and pane asking; the tab offers "for this session"
+	Catalog []catalogEntry `json:"catalog,omitempty"` // catalog reply: your credentials' names and hosts, never a secret
+
+	// GitHub Apps (github.go): "sign" asks for a JWT for these repositories
+	// and permissions; "jwt" is the answer. Lease names an approval the tab
+	// already gave, so a renewal doesn't ask again.
+	Repos []string          `json:"repos,omitempty"`
+	Perms map[string]string `json:"perms,omitempty"`
+	JWT   string            `json:"jwt,omitempty"`
+	Lease string            `json:"lease,omitempty"`
+	// Pane approvals (approve.go): "open" and "sign" carry a one-time Nonce;
+	// "decide" answers it from the prfect pane: TTL seconds (-1: the
+	// session; 0: deny), with Sig, the approver key's Touch ID signature.
+	Nonce string `json:"nonce,omitempty"`
+	Sig   string `json:"sig,omitempty"`
 }
 
 // tabLink is an approved, end-to-end encrypted channel to the open tab.
 // `prfect download` and `prfect run` both use one.
 type tabLink struct {
+	sendMu  sync.Mutex // the pane's decision is sent while a reply is awaited
 	c       *pairClient
 	in, out *pairCipher
 	dev     *deviceConfig // who we signed in as (run reports seal to its pinned account key)
@@ -387,6 +424,9 @@ type pairOpts struct {
 	browser bool          // open prfect in the browser if no tab is listening
 	wait    time.Duration // for the tab's hello
 	online  bool          // only if a tab is already listening (else errNoTab)
+	purpose string        // shown in the dialog (rex.go)
+	rex     *rexInfo      // the Rex session and pane asking (rex.go)
+	onHello func(browser string) // the tab answered (its browser), before anything is asked of it
 }
 
 var errNoTab = errors.New("no unlocked prfect tab is open")
@@ -451,7 +491,7 @@ func startPairingWith(srv, cmd string, ids []int64, o pairOpts) (*tabLink, error
 	case o.online && !created.TabOnline:
 		return fail(errNoTab)
 	case created.TabOnline:
-		notef("Waiting for your prfect tab to answer…")
+		notef("Waiting for your prfect tab: the one you used last answers")
 	case o.browser && launchBrowser(srv+"/") == nil:
 		notef("Opened prfect in your browser: sign in or unlock it to answer.")
 	default:
@@ -499,8 +539,12 @@ func startPairingWith(srv, cmd string, ids []int64, o pairOpts) (*tabLink, error
 		return fail(errors.New("REFUSING: the answer didn't come from a holder of your account key (relay tampering?)"))
 	}
 	s.out, s.in = newPairCipher(keys.cliToTab, keys.th), newPairCipher(keys.tabToCli, keys.th)
+	if o.onHello != nil {
+		o.onHello(browserHint(w.Browser))
+	}
 	notef("%s", dimStyle.Render("connected to your browser over an end-to-end encrypted channel"))
-	if err := s.send(pairMsg{Type: "info", Cmd: cmd, IDs: ids}); err != nil {
+	notef("Answer in your prfect tab in %s: it shows a notification, and its title starts with ● while it waits", browserHint(w.Browser))
+	if err := s.send(pairMsg{Type: "info", Cmd: cmd, IDs: ids, Purpose: o.purpose, Rex: o.rex}); err != nil {
 		return fail(err)
 	}
 	// A tab that offers "pin" tells this device the current account key and
@@ -576,6 +620,8 @@ func (s *tabLink) confirmPin(srv string, moved *errPinMoved) error {
 func mustB64(s string) []byte { b, _ := unb64u(s); return b }
 
 func (s *tabLink) send(m pairMsg) error {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
 	return s.c.do("POST", "/api/pair/"+s.c.id+"/cli", s.out.seal(m), nil)
 }
 
@@ -603,8 +649,25 @@ func (s *tabLink) openFor(id int64, ttl time.Duration) (SealMeta, []byte, error)
 // openFrom is openFor, plus where the tab says the item lives: "" for your
 // own vault, else a team or the account that shared it.
 func (s *tabLink) openFrom(id int64, ttl time.Duration) (SealMeta, []byte, string, error) {
-	fail := func(err error) (SealMeta, []byte, string, error) { return SealMeta{}, nil, "", err }
-	if err := s.send(pairMsg{Type: "open", ID: id, TTL: int64(ttl / time.Second)}); err != nil {
+	meta, content, reply, err := s.openReply(id, ttl)
+	return meta, content, reply.From, err
+}
+
+// openReply is openFrom with the tab's whole answer: for the Rex broker, its
+// TTL is how long you allowed (0: as asked; -1: for the Rex session).
+//
+// extra: the approval nonce, then the one repository a GitHub token is lent
+// for (the tab shows it, and the pane's signature covers it).
+func (s *tabLink) openReply(id int64, ttl time.Duration, extra ...string) (SealMeta, []byte, pairMsg, error) {
+	fail := func(err error) (SealMeta, []byte, pairMsg, error) { return SealMeta{}, nil, pairMsg{}, err }
+	m := pairMsg{Type: "open", ID: id, TTL: int64(ttl / time.Second)}
+	if len(extra) > 0 {
+		m.Nonce = extra[0]
+	}
+	if len(extra) > 1 && extra[1] != "" {
+		m.Repos = []string{extra[1]}
+	}
+	if err := s.send(m); err != nil {
 		return fail(err)
 	}
 	w, err := s.c.next(time.Now().Add(10 * time.Minute))
@@ -628,7 +691,7 @@ func (s *tabLink) openFrom(id int64, ttl time.Duration) (SealMeta, []byte, strin
 		return fail(err)
 	}
 	meta, content, err := s.c.fetchAndOpen(id, reply.Suite, ss)
-	return meta, content, reply.From, err
+	return meta, content, reply, err
 }
 
 func parseIDs(args []string) []int64 {
@@ -792,6 +855,11 @@ func outputPath(dir, name string, id int64, force bool) string {
 }
 
 func launchBrowser(url string) error {
+	// In a Rex pane, open it where you are: Rex opens URLs on the computer
+	// running the Rex app, which may not be this one (a session on a devbox).
+	if rexOpen(url) == nil {
+		return nil
+	}
 	switch runtime.GOOS {
 	case "darwin":
 		return exec.Command("open", url).Run()

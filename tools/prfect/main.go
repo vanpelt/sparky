@@ -186,157 +186,8 @@ prfect upload --token prf_… --pin 3f2a… --pq-pin 9c1d… backup.tar`,
 		if *title != "" && len(args) > 1 {
 			log.Fatal("--title applies to a single file or folder")
 		}
-		*server = strings.TrimRight(*server, "/")
-		var dev *deviceConfig
-		var followKey []byte
-		if *token == "" {
-			// No token: act as this machine's trusted device (prfect login).
-			d, _, t, err := deviceSession(*server)
-			var moved *errPinMoved
-			if errors.As(err, &moved) {
-				// Rotated, and this device has no hand-off key yet: confirm the
-				// new key with the tab once (follow.go), then carry on.
-				link, perr := startPairing(*server, "prfect upload (confirming a rotated account key)", nil, true)
-				if perr != nil {
-					log.Fatalf("%v\n(%v)", moved, perr)
-				}
-				link.close()
-				d, _, t, err = deviceSession(*server)
-			}
-			if err != nil {
-				log.Fatal(err)
-			}
-			dev, *token = d, t
-		} else {
-			// "prf_….<F>": F is the token's rotation hand-off key, never sent.
-			*token, followKey = splitToken(*token)
-		}
-
-		// 1. Fetch the account public key. This is the only key ingest ever has.
-		req, _ := http.NewRequest("GET", *server+"/api/pubkey", nil)
-		req.Header.Set("Authorization", "Bearer "+*token)
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			log.Fatal(err)
-		}
-		var pk struct {
-			User        string        `json:"user"`
-			Suite       byte          `json:"suite"`
-			PublicKey   string        `json:"publicKey"`
-			Fingerprint string        `json:"fingerprint"`
-			Keys        []pubKeyEntry `json:"keys"`
-			Expires     int64         `json:"tokenExpires"`
-			Error       string        `json:"error"`
-		}
-		json.NewDecoder(resp.Body).Decode(&pk)
-		resp.Body.Close()
-		if resp.StatusCode != 200 {
-			log.Fatalf("pubkey: %s", pk.Error)
-		}
-		raw, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(pk.PublicKey, "="))
-		if err != nil {
-			log.Fatal(err)
-		}
-		if pk.Suite == 0 {
-			pk.Suite = defaultSuite // servers from before suites were named
-		}
-		suite, err := suiteByID(pk.Suite)
-		if err != nil {
-			log.Fatalf("%v: the account moved to a newer format, so update prfect", err)
-		}
-		if _, err := suite.PublicKey(raw); err != nil {
-			log.Fatal(err)
-		}
-		fp := fingerprint(raw) // computed locally, never trust the server's claim
-
-		// 2. Pin it. A malicious server could otherwise swap in its own key and
-		//    read everything ingested from then on.
-		//    A trusted device pinned at enrollment (and follows rotations in
-		//    deviceSession); a token pins in pins.json and follows here.
-		pins := tokenPins{}
-		if b, err := os.ReadFile(pinPath()); err == nil {
-			json.Unmarshal(b, &pins)
-		}
-		key := *server + "#" + pk.User
-		if dev != nil {
-			if pk.PublicKey != dev.AccountPub {
-				log.Fatalf("REFUSING: the server's account key %s isn't the one this device pinned", fp)
-			}
-		} else {
-			first := pins[key] == "" && *pin == ""
-			changed, n, err := checkTokenPin(pins, key, *pin, fp, raw, followKey, func() ([]Rotation, error) {
-				l, err := fetchRotations(*server, *token)
-				if err != nil {
-					return nil, err
-				}
-				return l.Rotations, nil
-			})
-			if err != nil {
-				log.Fatal(err)
-			}
-			if changed {
-				os.MkdirAll(filepath.Dir(pinPath()), 0o700)
-				b, _ := json.MarshalIndent(pins, "", "  ")
-				os.WriteFile(pinPath(), b, 0o600)
-			}
-			switch {
-			case n > 0:
-				okf("followed %s to the new account key %s %s", plural(n, "key rotation"), boldStyle.Render(fp), dimStyle.Render("(statement verified with this token's hand-off key)"))
-			case first:
-				notef("pinned %s's account key %s %s", pk.User, boldStyle.Render(fp), dimStyle.Render("(first use: compare it with the web vault)"))
-			}
-			if pk.Expires > 0 {
-				if left := time.Until(time.Unix(pk.Expires, 0)); left < 14*24*time.Hour {
-					warnf("this upload token expires in %s (%s): make a new one in the vault", left.Round(time.Hour), time.Unix(pk.Expires, 0).Format("2 Jan 2006"))
-				}
-			}
-		}
-
-		// 2b. Seal to the suite-3 key, once it's authenticated (pq.go). The
-		//     P-256 key pinned above is only the account's identity now.
-		listed := listedKey(pk.Keys, pqSuite)
-		var pub []byte
-		var changed bool
-		if dev != nil {
-			pub, changed, err = pqKeyForDevice(dev, listed, func() ([]byte, error) {
-				notef("Asking your vault tab to confirm the post-quantum key (once per key)…")
-				link, err := startPairing(*server, "prfect upload (confirming the post-quantum key)", nil, true)
-				if err != nil {
-					return nil, err
-				}
-				defer link.close()
-				return link.pqKey()
-			})
-			if err == nil && changed {
-				devs := loadDevices()
-				devs[*server].PQPub = dev.PQPub
-				err = saveDevices(devs)
-			}
-		} else {
-			var n int
-			pub, changed, n, err = pqKeyForToken(pins, key+"#3", *pqPin, listed, followKey, func() ([]Rotation, error) {
-				l, err := fetchRotations(*server, *token)
-				if err != nil {
-					return nil, err
-				}
-				return l.Rotations, nil
-			})
-			if err == nil && (changed || n > 0) {
-				b, _ := json.MarshalIndent(pins, "", "  ")
-				err = os.WriteFile(pinPath(), b, 0o600)
-			}
-			if err == nil && n > 0 {
-				okf("followed %s to the new post-quantum key %s %s", plural(n, "key rotation"), boldStyle.Render(fingerprint(pub)), dimStyle.Render("(statement verified with this token's hand-off key)"))
-				changed = false // said already
-			}
-		}
-		if err != nil {
-			log.Fatal(err)
-		}
-		if changed {
-			notef("pinned the post-quantum key %s", boldStyle.Render(fingerprint(pub)))
-		}
-		suite, raw = boxSuites[pqSuite], pub
+		sl := newSealer(*server, *token, *pin, *pqPin)
+		*server, *token = sl.server, sl.token
 
 		// 3. Seal and upload each file. After this the plaintext only exists on
 		//    this machine and on whichever device holds the passkey.
@@ -371,37 +222,213 @@ prfect upload --token prf_… --pin 3f2a… --pq-pin 9c1d… backup.tar`,
 			if *title != "" {
 				label.Title = *title
 			}
-			box, err := seal(suite, raw, meta, content)
+			id, sealed, err := sl.put(meta, label, content)
 			if err != nil {
-				log.Fatal(err)
-			}
-			sealedLabel, err := sealLabel(suite, raw, label)
-			if err != nil {
-				log.Fatal(err)
-			}
-			req, _ := http.NewRequest("POST", *server+"/api/blobs", bytes.NewReader(box))
-			req.Header.Set("Authorization", "Bearer "+*token)
-			req.Header.Set("Content-Type", "application/octet-stream")
-			req.Header.Set("X-Prfect-Label", b64u(sealedLabel))
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				log.Fatal(err)
-			}
-			body, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if resp.StatusCode != 200 {
-				log.Fatalf("%s: %s", path, body)
+				log.Fatalf("%s: %v", path, err)
 			}
 			what := name
 			if meta.Kind == "folder" {
 				what = fmt.Sprintf("%s/ (%d files)", name, meta.Files)
 			}
-			var made struct{ ID int64 }
-			json.Unmarshal(body, &made)
-			okf("sealed %s as #%d %s", what, made.ID, dimStyle.Render(fmt.Sprintf("(%s → %s sealed, post-quantum)", humanBytes(len(content)), humanBytes(len(box)))))
+			okf("sealed %s as #%d %s", what, id, dimStyle.Render(fmt.Sprintf("(%s → %s sealed, post-quantum)", humanBytes(len(content)), humanBytes(sealed))))
 		}
 	}
 	return c
+}
+
+// sealer can seal items to the account and upload them: as this trusted
+// device, or with an upload token. It never holds a key that opens anything.
+type sealer struct {
+	server, token string
+	suite         *BoxSuite
+	pub           []byte
+}
+
+// newSealer signs in, fetches the account's key and pins it (steps 1-2b of
+// prfect upload). Problems are fatal: it's for commands.
+func newSealer(serverV, tokenV, pinV, pqPinV string) *sealer {
+	server, token, pin, pqPin := &serverV, &tokenV, &pinV, &pqPinV
+	*server = strings.TrimRight(*server, "/")
+	var dev *deviceConfig
+	var followKey []byte
+	if *token == "" {
+		// No token: act as this machine's trusted device (prfect login).
+		d, _, t, err := deviceSession(*server)
+		var moved *errPinMoved
+		if errors.As(err, &moved) {
+			// Rotated, and this device has no hand-off key yet: confirm the
+			// new key with the tab once (follow.go), then carry on.
+			link, perr := startPairing(*server, "prfect upload (confirming a rotated account key)", nil, true)
+			if perr != nil {
+				log.Fatalf("%v\n(%v)", moved, perr)
+			}
+			link.close()
+			d, _, t, err = deviceSession(*server)
+		}
+		if err != nil {
+			log.Fatal(err)
+		}
+		dev, *token = d, t
+	} else {
+		// "prf_….<F>": F is the token's rotation hand-off key, never sent.
+		*token, followKey = splitToken(*token)
+	}
+
+	// 1. Fetch the account public key. This is the only key ingest ever has.
+	req, _ := http.NewRequest("GET", *server+"/api/pubkey", nil)
+	req.Header.Set("Authorization", "Bearer "+*token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		log.Fatal(err)
+	}
+	var pk struct {
+		User        string        `json:"user"`
+		Suite       byte          `json:"suite"`
+		PublicKey   string        `json:"publicKey"`
+		Fingerprint string        `json:"fingerprint"`
+		Keys        []pubKeyEntry `json:"keys"`
+		Expires     int64         `json:"tokenExpires"`
+		Error       string        `json:"error"`
+	}
+	json.NewDecoder(resp.Body).Decode(&pk)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		log.Fatalf("pubkey: %s", pk.Error)
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(pk.PublicKey, "="))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if pk.Suite == 0 {
+		pk.Suite = defaultSuite // servers from before suites were named
+	}
+	suite, err := suiteByID(pk.Suite)
+	if err != nil {
+		log.Fatalf("%v: the account moved to a newer format, so update prfect", err)
+	}
+	if _, err := suite.PublicKey(raw); err != nil {
+		log.Fatal(err)
+	}
+	fp := fingerprint(raw) // computed locally, never trust the server's claim
+
+	// 2. Pin it. A malicious server could otherwise swap in its own key and
+	//    read everything ingested from then on.
+	//    A trusted device pinned at enrollment (and follows rotations in
+	//    deviceSession); a token pins in pins.json and follows here.
+	pins := tokenPins{}
+	if b, err := os.ReadFile(pinPath()); err == nil {
+		json.Unmarshal(b, &pins)
+	}
+	key := *server + "#" + pk.User
+	if dev != nil {
+		if pk.PublicKey != dev.AccountPub {
+			log.Fatalf("REFUSING: the server's account key %s isn't the one this device pinned", fp)
+		}
+	} else {
+		first := pins[key] == "" && *pin == ""
+		changed, n, err := checkTokenPin(pins, key, *pin, fp, raw, followKey, func() ([]Rotation, error) {
+			l, err := fetchRotations(*server, *token)
+			if err != nil {
+				return nil, err
+			}
+			return l.Rotations, nil
+		})
+		if err != nil {
+			log.Fatal(err)
+		}
+		if changed {
+			os.MkdirAll(filepath.Dir(pinPath()), 0o700)
+			b, _ := json.MarshalIndent(pins, "", "  ")
+			os.WriteFile(pinPath(), b, 0o600)
+		}
+		switch {
+		case n > 0:
+			okf("followed %s to the new account key %s %s", plural(n, "key rotation"), boldStyle.Render(fp), dimStyle.Render("(statement verified with this token's hand-off key)"))
+		case first:
+			notef("pinned %s's account key %s %s", pk.User, boldStyle.Render(fp), dimStyle.Render("(first use: compare it with the web vault)"))
+		}
+		if pk.Expires > 0 {
+			if left := time.Until(time.Unix(pk.Expires, 0)); left < 14*24*time.Hour {
+				warnf("this upload token expires in %s (%s): make a new one in the vault", left.Round(time.Hour), time.Unix(pk.Expires, 0).Format("2 Jan 2006"))
+			}
+		}
+	}
+
+	// 2b. Seal to the suite-3 key, once it's authenticated (pq.go). The
+	//     P-256 key pinned above is only the account's identity now.
+	listed := listedKey(pk.Keys, pqSuite)
+	var pub []byte
+	var changed bool
+	if dev != nil {
+		pub, changed, err = pqKeyForDevice(dev, listed, func() ([]byte, error) {
+			notef("Asking your vault tab to confirm the post-quantum key (once per key)…")
+			link, err := startPairing(*server, "prfect upload (confirming the post-quantum key)", nil, true)
+			if err != nil {
+				return nil, err
+			}
+			defer link.close()
+			return link.pqKey()
+		})
+		if err == nil && changed {
+			devs := loadDevices()
+			devs[*server].PQPub = dev.PQPub
+			err = saveDevices(devs)
+		}
+	} else {
+		var n int
+		pub, changed, n, err = pqKeyForToken(pins, key+"#3", *pqPin, listed, followKey, func() ([]Rotation, error) {
+			l, err := fetchRotations(*server, *token)
+			if err != nil {
+				return nil, err
+			}
+			return l.Rotations, nil
+		})
+		if err == nil && (changed || n > 0) {
+			b, _ := json.MarshalIndent(pins, "", "  ")
+			err = os.WriteFile(pinPath(), b, 0o600)
+		}
+		if err == nil && n > 0 {
+			okf("followed %s to the new post-quantum key %s %s", plural(n, "key rotation"), boldStyle.Render(fingerprint(pub)), dimStyle.Render("(statement verified with this token's hand-off key)"))
+			changed = false // said already
+		}
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+	if changed {
+		notef("pinned the post-quantum key %s", boldStyle.Render(fingerprint(pub)))
+	}
+	suite, raw = boxSuites[pqSuite], pub
+	return &sealer{server: *server, token: *token, suite: suite, pub: raw}
+}
+
+// put seals one item and its label, and uploads them. It returns the new
+// item's id and the sealed size.
+func (s *sealer) put(meta SealMeta, label ItemLabel, content []byte) (int64, int, error) {
+	box, err := seal(s.suite, s.pub, meta, content)
+	if err != nil {
+		return 0, 0, err
+	}
+	sealedLabel, err := sealLabel(s.suite, s.pub, label)
+	if err != nil {
+		return 0, 0, err
+	}
+	req, _ := http.NewRequest("POST", s.server+"/api/blobs", bytes.NewReader(box))
+	req.Header.Set("Authorization", "Bearer "+s.token)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("X-Prfect-Label", b64u(sealedLabel))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, 0, err
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return 0, 0, errors.New(strings.TrimSpace(string(body)))
+	}
+	var made struct{ ID int64 }
+	json.Unmarshal(body, &made)
+	return made.ID, len(box), nil
 }
 
 // ---- selftest: seal/open roundtrip + store smoke test ----

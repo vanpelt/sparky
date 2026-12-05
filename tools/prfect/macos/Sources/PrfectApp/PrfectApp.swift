@@ -1,0 +1,131 @@
+import SwiftUI
+
+@main
+struct PrfectApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+
+    var body: some Scene {
+        // The menu bar: a native menu, like any other status item.
+        MenuBarExtra {
+            StatusMenu()
+                .environment(delegate.daemon)
+                .environment(delegate.router)
+        } label: {
+            MenuBarIcon()
+                .environment(delegate.daemon)
+                .environment(delegate.router)
+        }
+        .menuBarExtraStyle(.menu)
+
+        // The app's window: everything prfectd knows, and setup.
+        Window("prfect", id: MainWindow.id) {
+            MainWindow()
+                .environment(delegate.daemon)
+                .environment(delegate.router)
+                .environment(delegate.remotes)
+        }
+        .defaultSize(width: 860, height: 560)
+        .windowToolbarStyle(.unified)
+        .commands { AppCommands(router: delegate.router) }
+
+        Settings {
+            SettingsView()
+                .environment(delegate.daemon)
+        }
+    }
+}
+
+/// The menu bar icon: a key, filled while something's lent, with the count
+/// of requests waiting for you.
+struct MenuBarIcon: View {
+    @Environment(Daemon.self) private var daemon
+    @Environment(Router.self) private var router
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        let s = daemon.snapshot
+        let waiting = s?.requests.count ?? 0
+        let lent = (s?.leaseCount ?? 0) > 0
+        HStack(spacing: 3) {
+            Image(systemName: !daemon.connected ? "key.horizontal.slash" : (lent || waiting > 0) ? "key.horizontal.fill" : "key.horizontal")
+            if waiting > 0 { Text("\(waiting)").monospacedDigit() }
+        }
+        // A notification's body was clicked (Notifier): show its request.
+        .onChange(of: router.wantsWindow) { _, want in
+            guard want else { return }
+            router.wantsWindow = false
+            openWindow(id: MainWindow.id)
+            NSApp.activate()
+        }
+    }
+}
+
+struct AppCommands: Commands {
+    let router: Router
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("New Credential…") {
+                router.section = .credentials
+                router.adding = true
+                openWindow(id: MainWindow.id)
+            }
+            .keyboardShortcut("n")
+        }
+        CommandGroup(after: .sidebar) {
+            ForEach(SidebarItem.allCases) { item in
+                Button(item.title) { router.section = item }
+                    .keyboardShortcut(item.shortcut, modifiers: .command)
+            }
+            Divider()
+        }
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let daemon = Daemon()
+    let remotes = Remotes()
+    let router = Router()
+    lazy var notifier = Notifier(daemon: daemon)
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        // A menu bar app: in the Dock only while its window is open.
+        NSApp.setActivationPolicy(.accessory)
+        // prfectd at login, the first time: the app is its home on a Mac.
+        if !UserDefaults.standard.bool(forKey: "registeredDaemon") {
+            UserDefaults.standard.set(true, forKey: "registeredDaemon")
+            try? LoginItem.set(true)
+        }
+        notifier.setUp()
+        notifier.show = { [weak self] session, request in
+            self?.router.show(session: session, request: request)
+        }
+        daemon.onNewRequest = { [weak self] s, r in self?.notifier.post(s, r) }
+        daemon.onRequestGone = { [weak self] id in self?.notifier.remove(id) }
+        daemon.start()
+        remotes.startEnabled()
+        // prfectd should be running but isn't reachable (a rebuilt app's
+        // agent can fail to spawn): register its agent again, at most every
+        // 30 seconds.
+        Task { [daemon] in
+            try? await Task.sleep(for: .seconds(4))
+            while true {
+                if !daemon.connected && LoginItem.service.status == .enabled {
+                    LoginItem.repair()
+                }
+                try? await Task.sleep(for: .seconds(30))
+            }
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if !hasVisibleWindows { router.wantsWindow = true }
+        return true
+    }
+
+    func applicationWillTerminate(_ n: Notification) {
+        remotes.stopAll()
+    }
+}
