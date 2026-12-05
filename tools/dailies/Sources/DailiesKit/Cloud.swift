@@ -16,6 +16,14 @@ public struct CloudSettings: Codable, Equatable, Sendable {
     public var cacheDir = ""
     /// Where `dailies-cloud bench`/`warm` wrote results. Empty: tools/dailies/cloud/results.
     public var resultsDir = ""
+    /// Top-level My Drive folders cameras upload to. The mount shows them merged with R2 at the same
+    /// paths (`--drive-inbox`), and `dailies-cloud migrate` moves them to R2. Optional so settings
+    /// saved before this existed still decode.
+    public var driveInboxes: [String]?
+    /// Migrate: also move Drive copies whose R2 copy matches by MD5 to Drive's trash.
+    public var trashMigrated: Bool?
+
+    public var inboxes: [String] { driveInboxes ?? [] }
 
     public init() {}
 
@@ -27,6 +35,7 @@ public struct CloudSettings: Codable, Equatable, Sendable {
         var a = ["run", "--quiet", "dailies-cloud", "mount", mountURL.path, "--profile", profile,
                  "--mode", "nfsmount", "--cache-max-size", capArgument, "--cache-min-free", "\(Int(minFreeGB.rounded()))G"]
         if !cacheDir.isEmpty { a += ["--cache-dir", (cacheDir as NSString).expandingTildeInPath] }
+        for f in inboxes { a += ["--drive-inbox", f] }
         if ifNeeded { a.append("--if-needed") }
         if wait > 0 { a += ["--wait", "\(wait)"] }
         return a

@@ -176,6 +176,36 @@ Things to keep in mind:
   on a pre-warmed pool and the median decides saturation.
 - An HTTPS proxy (`HTTPS_PROXY`) in the path changes every number. Results record when one was in use.
 
+## Google Drive inbox
+
+Cameras and phones upload to Google Drive. Instead of keeping two homes for the footage, Drive is treated as
+an **inbox**: the mount shows chosen top-level My Drive folders merged with R2, and `migrate` moves their
+originals to R2 **at the same path** (`a7v/a7V_0126.MP4` in Drive becomes the R2 key `a7v/a7V_0126.MP4`).
+A clip linked in Resolve through the mount (`~/r2/a7v/a7V_0126.MP4`) keeps working before, during and
+after its move.
+
+```sh
+# once: sign in to Drive for rclone (opens Google's consent page; full Drive scope, so migrate can trash)
+rclone config create gdrive drive scope=drive --config ~/.config/dailies-cloud/gdrive.conf   # then chmod 600
+
+uv run dailies-cloud mount ~/r2 --profile tuned --mode nfsmount --drive-inbox "DJI Device" --drive-inbox a7v
+uv run dailies-cloud inbox "DJI Device" a7v              # only in Drive / in both / in R2, per folder
+uv run dailies-cloud migrate "DJI Device" a7v            # copy + verify; Drive untouched
+uv run dailies-cloud migrate "DJI Device" a7v --delete   # ... then move verified Drive copies to Drive's trash
+```
+
+- The mount is rclone remotes `gdrive` (Drive), `inbox` (a `combine` of only the inbox folders, so the rest
+  of My Drive stays out of view) and `footage` (a `union` of the whole bucket and `inbox`).
+- `migrate` copies with `rclone copy` (skipping files changed within `--min-age`, default 1h, in case a
+  camera is still uploading), then compares every file's Drive MD5 with R2's. With `--delete` it reads the
+  R2 copies back and hashes the stored bytes (the md5 on a multipart R2 object is the one rclone carried
+  over from Drive, not one R2 computed), and only files that match go to Drive's trash, recoverable for
+  30 days. Results go to `results/*-migrate-*.json`.
+- A path in both Drive and R2 is served by whichever answers first; that only happens between the copy and
+  the cleanup, when both hold the same verified bytes.
+- rclone's shared Google Drive client ID is being retired; for lasting use, create your own OAuth client
+  (rclone.org/drive/#making-your-own-client-id) and give it to `rclone config create ... client_id=...`.
+
 ## Tests
 
 ```sh
