@@ -78,3 +78,30 @@ def test_google_client_json(tmp_path):
         dc.read_google_client(p)
     with pytest.raises(dc.Fail, match="Google Cloud Console"):
         dc.read_google_client(tmp_path / "missing.json")
+
+
+def test_cache_follows_the_bucket_into_the_merged_view(tmp_path):
+    c = tmp_path / "cache"
+    for top in ("vfs", "vfsMeta"):
+        (c / top / "r2" / "bkt" / "moab").mkdir(parents=True)
+        (c / top / "r2" / "bkt" / "moab" / "a.MP4").write_text(top + "-old-a")
+        (c / top / "r2" / "bkt" / "moab" / "b.MP4").write_text(top + "-old-b")
+    # the merged mount already cached b itself: its copy wins
+    (c / "vfs" / "footage" / "moab").mkdir(parents=True)
+    (c / "vfs" / "footage" / "moab" / "b.MP4").write_text("vfs-new-b")
+    assert dc.adopt_vfs_cache(c, "footage:", "bkt") == "r2:bkt"
+    assert (c / "vfs" / "footage" / "moab" / "a.MP4").read_text() == "vfs-old-a"
+    assert (c / "vfs" / "footage" / "moab" / "b.MP4").read_text() == "vfs-new-b"
+    assert (c / "vfsMeta" / "footage" / "moab" / "a.MP4").read_text() == "vfsMeta-old-a"
+    assert not (c / "vfs" / "r2").exists() and not (c / "vfsMeta" / "r2").exists()
+    # and back to a plain mount
+    assert dc.adopt_vfs_cache(c, "r2:bkt", "bkt") == "footage:"
+    assert (c / "vfs" / "r2" / "bkt" / "moab" / "a.MP4").exists() and not (c / "vfs" / "footage").exists()
+
+
+def test_prefix_mount_cache_is_left_alone(tmp_path):
+    c = tmp_path / "cache"
+    (c / "vfs" / "r2" / "bkt").mkdir(parents=True)
+    (c / "vfs" / "r2" / "bkt" / "x").write_text("x")
+    assert dc.adopt_vfs_cache(c, "r2:bkt/moab", "bkt") is None
+    assert (c / "vfs" / "r2" / "bkt" / "x").exists()

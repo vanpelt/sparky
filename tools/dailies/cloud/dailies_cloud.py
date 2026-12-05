@@ -1642,6 +1642,9 @@ def cmd_mount(args) -> None:
     if args.cold:
         shutil.rmtree(cache, ignore_errors=True)
     remote = f"{MERGED_REMOTE}:" if inboxes or cold_tier else f"{REMOTE}:{be.bucket}" + (f"/{args.prefix.strip('/')}" if args.prefix else "")
+    if cache.is_dir() and (prev := adopt_vfs_cache(cache, remote, be.bucket)):
+        say(f"cache: moved what {prev} had cached under {remote}, within the cache cap "
+            "(rclone re-fetches any file whose fingerprint changed)")
     extra = [*shlex.split(args.extra or ""), *(args.rclone_args or [])]
     # Cache limits go between the profile and the user's flags: rclone takes the last value of a flag.
     flags = ["--vfs-cache-mode", "full", *PROFILES[args.profile]["flags"],
@@ -1672,6 +1675,52 @@ def cmd_mount(args) -> None:
     say(f"mounted {remote} at {mp} ({mode}, profile {args.profile}{', cold cache' if args.cold else ''})")
     say(f"flags: {' '.join(flags)}")
     say(f"cache: {cache}   rc: 127.0.0.1:{port}   log: {entry['log']}")
+
+
+def vfs_cache_key(remote: str) -> Path:
+    """Where rclone keeps a remote's VFS cache under --cache-dir/vfs (and vfsMeta): <name>/<path>."""
+    name, _, path = remote.partition(":")
+    return Path(name) / path.strip("/") if path.strip("/") else Path(name)
+
+
+def adopt_vfs_cache(cache: Path, remote: str, bucket: str) -> str | None:
+    """rclone keys its VFS cache by remote. The whole bucket is `r2:<bucket>` in a plain mount and `footage:`
+    in a merged one (Drive inbox / cold tier), with the same file paths, so turning the merged view on or off
+    would start from an empty cache and strand the old one on disk, where rclone neither counts it against
+    the cache cap nor ever evicts it. Move the cached files (data in vfs/, fingerprints in vfsMeta/) to the
+    new remote's place so they are counted and evicted like any other. rclone compares each file's stored
+    fingerprint on open and re-fetches it if it differs. Between r2: and the union it usually does differ
+    (the union's includes the modtime: "size,modtime," vs "size,"), so expect those files to be fetched
+    again once; rewriting rclone's fingerprints ourselves would tie this to rclone internals.
+    Returns the remote adopted from."""
+    whole = [f"{REMOTE}:{bucket}", f"{MERGED_REMOTE}:"]
+    if remote not in whole:
+        return None
+    dst_key = vfs_cache_key(remote)
+    adopted = None
+    for other in whole:
+        src_key = vfs_cache_key(other)
+        if other == remote or not (cache / "vfs" / src_key).is_dir():
+            continue
+        for top in ("vfs", "vfsMeta"):
+            src, dst = cache / top / src_key, cache / top / dst_key
+            if not src.is_dir():
+                continue
+            for f in sorted(src.rglob("*")):
+                if f.is_file() or f.is_symlink():
+                    t = dst / f.relative_to(src)
+                    if t.exists():  # the new remote already cached this path: it is the newer copy
+                        f.unlink()
+                    else:
+                        t.parent.mkdir(parents=True, exist_ok=True)
+                        f.rename(t)
+            shutil.rmtree(src, ignore_errors=True)
+            d = src.parent  # drop now-empty parents up to vfs/ (e.g. vfs/r2)
+            while d != cache / top and d.is_dir() and not any(d.iterdir()):
+                d.rmdir()
+                d = d.parent
+        adopted = other
+    return adopted
 
 
 def remove_mount_files(entry: dict) -> None:
