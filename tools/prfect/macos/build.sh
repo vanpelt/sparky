@@ -7,6 +7,11 @@
 #                                  signed for distribution (hardened runtime)
 #   PRFECT_NOTARY_PROFILE=prfect ./build.sh
 #                                  …and notarized (xcrun notarytool store-credentials prfect)
+#
+# CI (.github/workflows/prfect-release.yml) signs from a temporary keychain
+# and notarizes with an App Store Connect API key instead:
+#   PRFECT_SIGN_KEYCHAIN           the keychain holding PRFECT_SIGN_ID
+#   NOTARY_KEY, NOTARY_KEY_ID, NOTARY_ISSUER   as release/notarize.sh takes them
 set -euo pipefail
 cd "$(dirname "$0")"
 VERSION="${VERSION:-$(git describe --tags --match 'prfect-v*' --always --dirty 2>/dev/null | sed 's/^prfect-v//' || echo dev)}"
@@ -17,15 +22,21 @@ C="$APP/Contents"
 rm -rf "$APP"
 mkdir -p "$C/MacOS" "$C/Resources" "$C/Library/LaunchAgents"
 
-echo "· prfect (Go)"
-(cd .. && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o "macos/$C/Resources/prfect" .)
-echo "· prfect-se (the Secure Enclave helper)"
-xcrun swiftc -O -o "$C/Resources/prfect-se" ../se.swift
-echo "· the app"
-swift build -c release --arch arm64 --arch x86_64 >/dev/null 2>&1 || swift build -c release
-BIN="$(swift build -c release --show-bin-path 2>/dev/null)/PrfectApp"
-[ -x "$BIN" ] || BIN="$(ls -d .build/apple/Products/Release/PrfectApp .build/release/PrfectApp 2>/dev/null | head -1)"
-cp "$BIN" "$C/MacOS/PrfectApp"
+T=build/tmp && rm -rf "$T" && mkdir -p "$T"
+echo "· prfect (Go, universal)"
+for arch in arm64 amd64; do
+  (cd .. && CGO_ENABLED=0 GOOS=darwin GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o "macos/$T/prfect-$arch" .)
+done
+lipo -create -output "$C/Resources/prfect" "$T/prfect-arm64" "$T/prfect-amd64"
+echo "· prfect-se (the Secure Enclave helper, universal)"
+for arch in arm64 x86_64; do
+  xcrun swiftc -O -target "$arch-apple-macos13" -o "$T/prfect-se-$arch" ../se.swift
+done
+lipo -create -output "$C/Resources/prfect-se" "$T/prfect-se-arm64" "$T/prfect-se-x86_64"
+echo "· the app (universal)"
+swift build -c release --arch arm64 --arch x86_64 >/dev/null
+cp "$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/PrfectApp" "$C/MacOS/PrfectApp"
+rm -rf "$T"
 echo "· the icon"
 rm -rf build/AppIcon.iconset
 swift icon.swift build/AppIcon.iconset
@@ -37,15 +48,21 @@ plutil -lint "$C/Info.plist" "$C/Library/LaunchAgents/"*.plist >/dev/null
 echo "· signing ($([ "$SIGN_ID" = - ] && echo ad-hoc || echo "$SIGN_ID"))"
 opts=(--force --sign "$SIGN_ID")
 [ "$SIGN_ID" != - ] && opts+=(--options runtime --timestamp)
-codesign "${opts[@]}" "$C/Resources/prfect-se"
-codesign "${opts[@]}" "$C/Resources/prfect"
+[ -n "${PRFECT_SIGN_KEYCHAIN:-}" ] && opts+=(--keychain "$PRFECT_SIGN_KEYCHAIN")
+codesign "${opts[@]}" --identifier sh.cvp.prfect.se "$C/Resources/prfect-se"
+codesign "${opts[@]}" --identifier sh.cvp.prfect "$C/Resources/prfect"
 codesign "${opts[@]}" --entitlements Resources/prfect.entitlements "$APP"
 codesign --verify --strict "$APP"
 
-if [ -n "${PRFECT_NOTARY_PROFILE:-}" ]; then
+if [ -n "${PRFECT_NOTARY_PROFILE:-}" ] || [ -n "${NOTARY_KEY:-}" ]; then
   echo "· notarizing"
   ditto -c -k --keepParent "$APP" build/prfect.zip
-  xcrun notarytool submit build/prfect.zip --keychain-profile "$PRFECT_NOTARY_PROFILE" --wait
+  if [ -n "${NOTARY_KEY:-}" ]; then
+    ../release/notarize.sh build/prfect.zip
+  else
+    xcrun notarytool submit build/prfect.zip --keychain-profile "$PRFECT_NOTARY_PROFILE" --wait
+  fi
+  # Unlike the bare CLI, an app takes a stapled ticket: it opens offline.
   xcrun stapler staple "$APP"
   rm build/prfect.zip
 fi

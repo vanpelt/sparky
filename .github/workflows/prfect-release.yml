@@ -87,11 +87,33 @@ jobs:
           release/notarize.sh dist/prfect-*-macos-universal.zip
           rm "$NOTARY_KEY"
 
+      # The menu bar app (macos/): the same certificate and notary key. It
+      # carries its own copy of prfect, so it's built after the CLI's tests.
+      - name: Build, sign and notarize prfect.app
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          PRFECT_SIGN_ID: ${{ steps.cert.outputs.identity }}
+          PRFECT_SIGN_KEYCHAIN: ${{ steps.cert.outputs.keychain }}
+          KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          if [ -n "$PRFECT_SIGN_ID" ]; then
+            export NOTARY_KEY="$RUNNER_TEMP/AuthKey-app.p8"
+            echo "$KEY_P8" | base64 --decode > "$NOTARY_KEY"
+          fi
+          macos/build.sh
+          rm -f "$RUNNER_TEMP/AuthKey-app.p8"
+          ditto -c -k --keepParent macos/build/prfect.app "dist/prfect-$VERSION-macos-app.zip"
+          (cd dist && shasum -a 256 *.zip *.tar.gz > SHA256SUMS && cat SHA256SUMS)
+
       - name: Check what Gatekeeper will say
         if: steps.cert.outputs.identity != ''
         run: |
           codesign -dv --verbose=2 dist/macos/prfect 2>&1 | grep -E "Authority|TeamIdentifier|flags"
           spctl --assess --type install --verbose dist/macos/prfect || true # CLI binaries assess as "install"; informational
+          spctl --assess --type execute --verbose macos/build/prfect.app
+          xcrun stapler validate macos/build/prfect.app
 
       # Build provenance for every archive: a Sigstore-signed statement that
       # this workflow, at this tag, built these exact bytes. Logged publicly in
@@ -120,7 +142,7 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" dist/*.zip dist/*.tar.gz dist/SHA256SUMS \
             --title "prfect ${{ steps.v.outputs.version }}" \
-            --notes "Experimental, unaudited prototype; use at your own risk. macOS build is Developer ID signed and notarized. See tools/prfect/docs/RELEASING.md."
+            --notes "Experimental, unaudited prototype; use at your own risk. macOS builds are Developer ID signed and notarized: prfect-*-macos-app.zip is the menu bar app (it includes the CLI). See tools/prfect/docs/RELEASING.md."
 
       - name: Clean up the keychain
         if: always() && steps.cert.outputs.keychain != ''

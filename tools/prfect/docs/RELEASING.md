@@ -10,6 +10,8 @@
 
 The macOS binaries are universal (Apple silicon and Intel), Developer ID signed, built with the hardened runtime, and notarized by Apple. `prfect` uses the `prfect-se` next to it, so users don't need Xcode. Builds from source still compile `se.swift` on first use.
 
+The release also carries `prfect-<version>-macos-app.zip`: the menu bar app (`macos/`), built by `macos/build.sh` in the same job. The same certificate and notary key sign and notarize it, and its ticket is stapled, so it opens offline. It includes its own `prfect`.
+
 ## One-time setup
 
 You need an Apple Developer Program membership, and the **Account Holder** role to create a Developer ID certificate.
