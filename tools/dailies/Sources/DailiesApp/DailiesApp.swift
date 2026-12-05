@@ -16,6 +16,8 @@ struct DailiesApp: App {
                 .task {
                     appDelegate.library = library
                     library.scan()
+                    // `open Dailies.app --args --storage`: straight to the R2 drive.
+                    if CommandLine.arguments.contains("--storage") { library.selectedDay = Library.storageTag }
                 }
         }
         .windowToolbarStyle(.unified)
@@ -38,8 +40,9 @@ struct DailiesApp: App {
                     .keyboardShortcut("g")
             }
             CommandGroup(before: .sidebar) {
-                Button("Scenes") { library.tab = .scenes }.keyboardShortcut("1")
-                Button("Selects") { library.tab = .selects }.keyboardShortcut("2")
+                Button("Scenes") { library.showShoot(.scenes) }.keyboardShortcut("1")
+                Button("Selects") { library.showShoot(.selects) }.keyboardShortcut("2")
+                Button("R2 Drive") { library.selectedDay = Library.storageTag }.keyboardShortcut("3")
                 Divider()
             }
         }
@@ -109,7 +112,9 @@ struct ContentView: View {
             Sidebar()
                 .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 320)
         } detail: {
-            if let shoot = library.shoot {
+            if library.showingStorage {
+                StorageView()
+            } else if let shoot = library.shoot {
                 ShootView(shoot: shoot)
             } else {
                 ContentUnavailableView {
@@ -140,6 +145,9 @@ struct Sidebar: View {
     var body: some View {
         @Bindable var library = library
         List(selection: $library.selectedDay) {
+            Section("Storage") {
+                StorageRow().tag(Library.storageTag)
+            }
             ForEach(groups, id: \.0) { month, days in
                 Section(month) {
                     ForEach(days) { d in
@@ -149,6 +157,13 @@ struct Sidebar: View {
             }
         }
         .listStyle(.sidebar)
+        .task {
+            // The drive's row: mount state only (the pane polls rclone itself while it's open).
+            while !Task.isCancelled {
+                if !library.showingStorage { library.storage.refreshMount() }
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
         .overlay {
             if library.days.isEmpty, let err = library.driveError {
                 Text(err).font(.callout).foregroundStyle(.secondary).padding()

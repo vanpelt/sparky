@@ -79,30 +79,10 @@ final class Jobs {
     }
 }
 
-/// `tools/resolve/resolve.py`, run with uv.
+/// The repo's Python tools (`tools/resolve/resolve.py`, `tools/dailies/cloud`), run with uv.
 enum ResolveScript {
-    /// `tools/` in the repo: from the bundle's Info.plist (bundle.sh writes it), else found by
-    /// walking up from the executable.
-    static var toolsDirectory: URL? {
-        let fm = FileManager.default
-        if let p = Bundle.main.object(forInfoDictionaryKey: "DailiesTools") as? String,
-           fm.fileExists(atPath: p + "/resolve/resolve.py") { return URL(fileURLWithPath: p) }
-        if let p = ProcessInfo.processInfo.environment["DAILIES_TOOLS"] { return URL(fileURLWithPath: p) }
-        var dir = Bundle.main.executableURL?.deletingLastPathComponent()
-        while let d = dir, d.path != "/" {
-            if fm.fileExists(atPath: d.appendingPathComponent("resolve/resolve.py").path) { return d }
-            dir = d.deletingLastPathComponent()
-        }
-        return nil
-    }
-
-    static var uv: String? {
-        let fm = FileManager.default
-        let home = fm.homeDirectoryForCurrentUser.path
-        let candidates = [Bundle.main.object(forInfoDictionaryKey: "DailiesUV") as? String,
-                          "/opt/homebrew/bin/uv", "/usr/local/bin/uv", "\(home)/.local/bin/uv", "\(home)/.cargo/bin/uv"]
-        return candidates.compactMap { $0 }.first { fm.isExecutableFile(atPath: $0) }
-    }
+    static var toolsDirectory: URL? { ToolPaths.toolsDirectory }
+    static var uv: String? { ToolPaths.uv }
 
     struct Failure: Error, CustomStringConvertible {
         var description: String
@@ -112,20 +92,24 @@ enum ResolveScript {
     /// Runs `uv run resolve.py <args>`, streaming its output to the reporter. Throws with the
     /// last line of output when it exits non-zero.
     static func run(_ args: [String], reporter r: Reporter) async throws -> String {
-        guard let tools = toolsDirectory else { throw DailiesError("can't find tools/resolve/resolve.py") }
+        try await uv(["run", "resolve.py"] + args, in: "resolve", reporter: r,
+                     echo: "resolve.py " + args.map { $0.contains(" ") ? "\"\($0)\"" : $0 }.joined(separator: " "))
+    }
+
+    /// Runs `uv <args>` in `tools/<subdir>`, streaming its output to the reporter. Throws with
+    /// the last line of output (or its `error:` line) when it exits non-zero.
+    static func uv(_ args: [String], in subdir: String, reporter r: Reporter, echo: String) async throws -> String {
+        guard let tools = toolsDirectory else { throw DailiesError("can't find the repo's tools/ folder") }
         guard let uv else { throw DailiesError("can't find uv (brew install uv)") }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: uv)
-        p.arguments = ["run", "resolve.py"] + args
-        p.currentDirectoryURL = tools.appendingPathComponent("resolve")
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
-        env["PYTHONUNBUFFERED"] = "1"
-        p.environment = env
+        p.arguments = args
+        p.currentDirectoryURL = tools.appendingPathComponent(subdir)
+        p.environment = ToolPaths.environment
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
-        r.log("$ resolve.py " + args.map { $0.contains(" ") ? "\"\($0)\"" : $0 }.joined(separator: " "))
+        r.log("$ " + echo)
         let collected = Collected()
         pipe.fileHandleForReading.readabilityHandler = { h in
             let data = h.availableData
@@ -144,7 +128,9 @@ enum ResolveScript {
         }
         let out = collected.text
         if status != 0 {
-            let last = out.split(separator: "\n").last.map(String.init) ?? "resolve.py failed (\(status))"
+            let lines = out.split(separator: "\n").map(String.init)
+            let last = lines.last { $0.hasPrefix("error: ") }.map { String($0.dropFirst(7)) }
+                ?? lines.last ?? "\(args.dropFirst().first ?? "uv") failed (\(status))"
             throw Failure(description: last, output: out)
         }
         return out

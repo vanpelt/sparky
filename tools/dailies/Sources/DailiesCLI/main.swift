@@ -19,6 +19,10 @@ dailies-cli: catalogue camera footage on the Google Drive mount, make proxies, h
                                                `resolve.py selects`; default length 15% of footage
   dailies-cli evict YYYY-MM-DD                 drop the day's originals from Drive's local cache
   dailies-cli still YYYY-MM-DD NAME SEC OUT.jpg  a frame of a clip's proxy with the app's preview grade
+  dailies-cli mount-r2 [--wait SEC] [--mountpoint DIR]
+                                               mount the R2 drive with Dailies' saved settings unless it's
+                                               up (what "Mount at login" runs); log: ~/.config/dailies-cloud/logs
+  dailies-cli login-item on|off|status         the app's "Mount at login" switch (run the copy inside Dailies.app)
 
 Drive mount: ~/Library/CloudStorage/GoogleDrive-*/My Drive (override with DAILIES_DRIVE).
 """
@@ -172,6 +176,17 @@ do {
         let img = try await FrameGrab.graded(URL(fileURLWithPath: Shoot.proxyPath(c)), at: t, log: c.log, rotation: c.rotation, width: 960)
         try FrameGrab.writeJPEG(img, to: URL(fileURLWithPath: args[3]))
         print("\(c.name) at \(t) s (\(c.log ?? "not log")) → \(args[3])")
+    case "mount-r2":
+        let wait = Int(option("--wait") ?? "180") ?? 180
+        exit(LoginMount.run(wait: wait, mountpoint: option("--mountpoint")))
+    case "login-item":
+        switch args.first {
+        case "on": try LoginMount.enable()
+        case "off": try LoginMount.disable()
+        case "status", nil: break
+        default: fail("login-item on|off|status")
+        }
+        print("\(LoginMount.label): \(LoginMount.state)" + (LoginMount.usesFallback ? " (~/Library/LaunchAgents)" : " (SMAppService)"))
     default:
         print(usage)
     }

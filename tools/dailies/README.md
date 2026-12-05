@@ -35,6 +35,21 @@ cd tools/dailies
 - **Send Selects** also runs `resolve.py selects --show`. That adds a new `Selects <day>`
   timeline of the kept picks and shows it in Resolve.
 - **Make Proxies** and **Free Local Copies** run the same steps as the CLI.
+- **R2 Drive** (top of the sidebar, ⌘3; `open .build/Dailies.app --args --storage` opens
+  straight to it) fronts the `dailies-cloud` rclone mount: mount state, Mount / Unmount /
+  Remount (all run `dailies-cloud`; an unmount refused because Resolve has files open says so),
+  the cache's use against its cap and the disk's free space, the fetch rate over the last two
+  minutes and the files rclone is fetching, polled from rclone's rc API once a second while the
+  pane is open. Its settings (profile, cache cap, space to keep free, cache folder) are saved
+  and apply on the next mount. **Warm** runs `dailies-cloud warm` on a list; **Open Benchmark
+  Report** runs `dailies-cloud report` over a results folder and opens it.
+  **Mount at login** (off by default) registers a launch agent (SMAppService, from
+  `Contents/Library/LaunchAgents`; a plist in `~/Library/LaunchAgents` if that's refused) that
+  runs `dailies-cli mount-r2` at login: the same mount with the saved settings, `--if-needed`
+  (a live mount is left alone, one left dead by a logout is cleared first) and `--wait 180`
+  for the network. Log: `~/.config/dailies-cloud/logs/login-mount.log`. The agent points into
+  this `Dailies.app`, so rebuild or move the app and toggle it again. `dailies-cli login-item
+  on|off|status` (the copy inside the app) is the same switch.
 
 Only one step runs at a time. Its progress and log are in the bar at the bottom. If Resolve
 has another project open, the bar asks before saving it and switching.

@@ -25,9 +25,18 @@ enum DetailTab: String, CaseIterable, Identifiable {
 final class Library {
     var catalog = Catalog.load()
     var days: [DaySummary] = []
+    /// A day, or `Library.storageTag` for the R2 drive.
     var selectedDay: String? {
-        didSet { if selectedDay != oldValue { openDay() } }
+        didSet {
+            if selectedDay != oldValue { openDay() }
+            if selectedDay != Self.storageTag { lastDay = selectedDay }
+        }
     }
+    /// The sidebar's R2 drive row, which shares the day list's selection.
+    static let storageTag = "storage:r2"
+    var showingStorage: Bool { selectedDay == Self.storageTag }
+    /// The day to go back to from the drive.
+    private(set) var lastDay: String?
     var shoot: Shoot?
     var selects: Selects?
     var tab: DetailTab = .scenes
@@ -47,6 +56,7 @@ final class Library {
 
     let jobs = Jobs()
     let player = PlayerModel()
+    let storage = Storage()
     var driveError: String?
 
     init() {
@@ -67,7 +77,14 @@ final class Library {
         }.sorted { $0.day > $1.day }
     }
 
+    /// Back to the last shoot, on the given tab.
+    func showShoot(_ t: DetailTab) {
+        tab = t
+        if showingStorage { selectedDay = lastDay ?? days.first?.day }
+    }
+
     func openDay() {
+        if showingStorage { return }  // keep the shoot (and the player) as they were
         guard let day = selectedDay else { shoot = nil; selects = nil; return }
         let clips = catalog.clips(on: day)
         shoot = clips.isEmpty ? nil : Shoot(day: day, clips: clips, gap: gapMinutes * 60)

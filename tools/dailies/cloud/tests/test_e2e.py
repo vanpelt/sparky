@@ -184,6 +184,7 @@ def test_mount_bench_warm_report(work):
     assert p.returncode == 1 and "not found" in p.stderr and not (work["dir"] / "mnt-nb").exists()
     p = cli(work, "mount", str(mnt), "--profile", "scrub", "--cold", "--", "--no-checksum")
     assert os.path.ismount(mnt) and "--vfs-read-chunk-streams 4" in p.stdout and "--no-checksum" in p.stdout
+    assert "--vfs-cache-max-size" in p.stdout and "--vfs-cache-min-free-space 10G" in p.stdout
     home = Path(work["env"]["DAILIES_CLOUD_HOME"])
     (conf,) = home.glob("rclone-*.conf")  # one config per mount
     assert oct(conf.stat().st_mode & 0o777) == "0o600" and "session_token" in conf.read_text()
