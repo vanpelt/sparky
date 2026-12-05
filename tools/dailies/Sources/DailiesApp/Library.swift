@@ -57,6 +57,7 @@ final class Library {
     let jobs = Jobs()
     let player = PlayerModel()
     let storage = Storage()
+    let ingest = Ingest()
     var driveError: String?
 
     init() {

@@ -12,6 +12,7 @@ struct StorageView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 StorageHeader()
+                DropZoneTile()
                 if let n = storage.notice {
                     Notice(ok: n.ok, text: n.text) { storage.notice = nil }
                 }
@@ -754,4 +755,119 @@ struct StorageRow: View {
 func abbreviate(_ path: String) -> String {
     let home = FileManager.default.homeDirectoryForCurrentUser.path
     return path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
+}
+
+/// Bring footage in: drop a card, a folder or files. Shows where each file will land (the path its camera's own
+/// uploads use), then uploads, proves every copy against the card's MD5, and says when the card is safe to format.
+private struct DropZoneTile: View {
+    @Environment(Library.self) private var library
+    @State private var targeted = false
+    @State private var ejectError: String?
+    private var ingest: Ingest { library.ingest }
+    private var storage: Storage { library.storage }
+
+    var body: some View {
+        @Bindable var ingest = library.ingest
+        Tile(title: "Bring footage in", systemImage: "square.and.arrow.down.on.square") {
+            if let r = ingest.receipt {
+                receiptView(r)
+            }
+            HStack(spacing: 12) {
+                Picker("", selection: $ingest.target) {
+                    ForEach(Ingest.Target.allCases) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                .disabled(ingest.running)
+                .onChange(of: ingest.target) { ingest.refreshPlan(storage: storage) }
+                Text(ingest.target.help).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            zone
+            if !ingest.staged.isEmpty {
+                staged
+            }
+        }
+    }
+
+    private var zone: some View {
+        VStack(spacing: 6) {
+            Image(systemName: "sdcard").font(.title2).foregroundStyle(targeted ? Color.accentColor : .secondary)
+            Text(targeted ? "Drop to add" : "Drop a card, a folder or clips here")
+            Button("Choose…", action: choose).buttonStyle(.link)
+        }
+        .frame(maxWidth: .infinity, minHeight: 92)
+        .background(RoundedRectangle(cornerRadius: 10).fill(targeted ? Color.accentColor.opacity(0.08) : Color.clear))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(targeted ? Color.accentColor : Color.secondary.opacity(0.5),
+                                                                   style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])))
+        .contentShape(Rectangle())
+        .dropDestination(for: URL.self) { urls, _ in
+            let files = urls.filter(\.isFileURL)
+            guard !files.isEmpty, !ingest.running else { return false }
+            ingest.stage(files, storage: storage)
+            return true
+        } isTargeted: { targeted = $0 }
+    }
+
+    @ViewBuilder private var staged: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(ingest.planSummary.map { "\(ingest.staged.count) dropped: \($0)" } ?? "\(ingest.staged.count) dropped").font(.callout)
+                Spacer()
+                Button("Clear") { ingest.clear() }.disabled(ingest.running)
+                Button(ingest.running ? "Uploading…" : "Upload") { ingest.send(storage: storage, jobs: library.jobs) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(ingest.running || library.jobs.isRunning || ingest.planError != nil
+                              || (ingest.target != .r2 && !storage.driveConnected))
+            }
+            if let e = ingest.planError {
+                Text(e).font(.caption).foregroundStyle(.red)
+            } else if ingest.target != .r2 && !storage.driveConnected {
+                Text("Google Drive isn't connected: sign in below, or upload to R2 only.").font(.caption).foregroundStyle(.orange)
+            }
+            if !ingest.plan.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(ingest.plan, id: \.self) { line in
+                        Text(line.replacingOccurrences(of: " -> ", with: "  →  "))
+                            .font(.system(.caption, design: .monospaced)).lineLimit(1).truncationMode(.middle)
+                    }
+                }
+                .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder private func receiptView(_ r: Ingest.Receipt) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: r.safeToFormat ? "checkmark.seal.fill" : "exclamationmark.octagon.fill")
+                .font(.title2).foregroundStyle(r.safeToFormat ? .green : .red)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(r.safeToFormat ? "Safe to format" : "Don't format the card yet").font(.headline)
+                Text(r.safeToFormat
+                     ? "All \(r.files.count) files (\(decimalBytes(r.bytes))) are proven byte-for-byte in \(r.target == "both" ? "R2 and Google Drive" : r.target == "r2" ? "R2" : "Google Drive")."
+                     : "\(r.problems) of \(r.files.count) files aren't proven everywhere (a different file already at the same path, or a copy failed). Nothing was overwritten.")
+                    .font(.callout).fixedSize(horizontal: false, vertical: true)
+                if let e = ejectError {
+                    Text(e).font(.caption).foregroundStyle(.red)
+                }
+            }
+            Spacer()
+            if r.safeToFormat, let v = ingest.sourceVolume {
+                Button("Eject \(v.lastPathComponent)") { ejectError = ingest.eject() }
+            }
+            if let url = ingest.receiptURL {
+                Button("Receipt") { NSWorkspace.shared.open(url) }
+            }
+            Button { ingest.dismissReceipt(); ejectError = nil } label: { Image(systemName: "xmark") }.buttonStyle(.borderless)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 8).fill((r.safeToFormat ? Color.green : Color.red).opacity(0.08)))
+    }
+
+    private func choose() {
+        let p = NSOpenPanel()
+        p.canChooseFiles = true
+        p.canChooseDirectories = true
+        p.allowsMultipleSelection = true
+        p.prompt = "Add"
+        if p.runModal() == .OK { ingest.stage(p.urls, storage: storage) }
+    }
 }

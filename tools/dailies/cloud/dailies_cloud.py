@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import Counter
 import datetime as dt
 import functools
 import errno
@@ -28,6 +29,7 @@ import socket
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -1267,6 +1269,14 @@ def cmd_tiers(args) -> None:
     finally:
         save_drive_token_from(conf)
         conf.unlink(missing_ok=True)
+    if args.files_from:
+        want = read_file_list(args.files_from)
+        st = {p: s for s, ps in tier_state({p: hot[p] for p in want if p in hot},
+                                           {p: drive[p] for p in want if p in drive}).items() for p in ps}
+        out = {p: {"state": st.get(p, "missing"), "size": (hot.get(p) or drive.get(p) or {"size": 0})["size"]}
+               for p in want}
+        print(json.dumps({"bucket": be.bucket, "files": out}, indent=2))
+        return
     rows = tier_rows(hot, drive, args.depth, inboxes)
     hot_b = sum(e["size"] for e in hot.values())
     usd = max(hot_b / 1e9 - 10, 0) * HOT_USD_PER_GB_MONTH
@@ -1330,87 +1340,161 @@ def plan_tier(verb: str, hot: dict[str, dict], drive: dict[str, dict], min_age: 
             "differs": st["differs"]}
 
 
+def tier_units(paths: list[str], files: list[str], inboxes: list[str], cold: str | None, bucket: str) -> list[dict]:
+    """What a tier verb works on. A folder path is one unit (its R2 folder against its Drive homes). Single files
+    (a shoot's clips, an ingest) are grouped by Drive home: one unit per inbox folder, with paths relative to it,
+    and one for the cold folder, with paths relative to the bucket. `only` limits a unit to those files."""
+    units: list[dict] = []
+    for p in paths:
+        homes = drive_homes(p, inboxes, cold)
+        if not homes:
+            raise Fail(f"{p} has no Drive home: it isn't under a Drive inbox folder and no cold folder is set")
+        units.append({"name": p, "hot": f"{REMOTE}:{bucket}/{p}", "homes": homes, "only": None})
+    groups: dict[str, dict] = {}
+    for f in files:
+        top, _, rest = f.partition("/")
+        if top in inboxes and rest:
+            g = groups.setdefault(top, {"name": top, "hot": f"{REMOTE}:{bucket}/{top}", "homes": drive_homes(top, inboxes, cold),
+                                        "only": []})
+            g["only"].append(rest)
+        else:
+            if not cold:
+                raise Fail(f"{f} has no Drive home: it isn't under a Drive inbox folder and no cold folder is set")
+            g = groups.setdefault("", {"name": "(cold folder)", "hot": f"{REMOTE}:{bucket}", "homes": [f"{COLD_REMOTE}:"],
+                                       "only": []})
+            g["only"].append(f)
+    return units + list(groups.values())
+
+
+def read_file_list(path: str) -> list[str]:
+    """Bucket paths, one per line ("-" = stdin): the same paths the mount shows under its root."""
+    text = sys.stdin.read() if path == "-" else Path(path).expanduser().read_text()
+    out = []
+    for line in text.splitlines():
+        n = line.strip().strip("/")
+        if not n:
+            continue
+        if any(x in ("", ".", "..") for x in n.split("/")):
+            raise Fail(f"bad path in file list: {line!r}")
+        out.append(n)
+    return list(dict.fromkeys(out))
+
+
+def run_tier_unit(conf: Path, verb: str, unit: dict, *, min_age: float = 0, transfers: int = 4, dry_run: bool = False,
+                  known_r2_md5: dict[str, str] | None = None, min_age_label: str = "") -> dict:
+    """One verb over one unit; returns its record. known_r2_md5: hashes of R2 objects already read back (ingest), so
+    they aren't downloaded twice."""
+    hot_r, homes, only = unit["hot"], unit["homes"], unit["only"]
+    rec: dict = {"path": unit["name"], "drive": homes[0]}
+    hot = list_files(conf, hot_r, missing_ok=True)
+    drive, where = drive_listing(conf, homes)
+    if only is not None:
+        keep = set(only)
+        hot = {k: v for k, v in hot.items() if k in keep}
+        drive = {k: v for k, v in drive.items() if k in keep}
+        rec["requested"] = len(keep)
+        rec["not_found"] = sorted(keep - set(hot) - set(drive))
+        if rec["not_found"]:
+            warn(f"{unit['name']}: {len(rec['not_found'])} files are in neither R2 nor Drive: "
+                 + ", ".join(rec["not_found"][:5]))
+    plan = plan_tier(verb, hot, drive, min_age)
+    rec.update({"copy_files": len(plan["copy"]), "differs": plan["differs"], "too_new": plan["skipped"]})
+    src_sizes = drive if verb == "hot" else hot
+    rec["copy_bytes"] = sum(src_sizes[f]["size"] for f in plan["copy"])
+    say(f"== {unit['name']}: {len(plan['copy'])} files ({fmt_size(rec['copy_bytes'])}) to copy "
+        f"{'to R2' if verb == 'hot' else 'to Drive'}"
+        + (f", {len(plan['prove'])} to prove" if plan["prove"] else "")
+        + (f", {len(plan['skipped'])} changed in the last {min_age_label} (next run)" if plan["skipped"] else ""))
+    if plan["differs"]:
+        warn(f"{unit['name']}: {len(plan['differs'])} files differ in size between R2 and Drive; left alone: "
+             + ", ".join(plan["differs"][:5]))
+    t0 = time.monotonic()
+    if plan["copy"]:
+        if verb == "hot":  # from whichever Drive home holds each file
+            by_home: dict[str, list[str]] = {}
+            for f in plan["copy"]:
+                by_home.setdefault(where[f], []).append(f)
+            rc = max(copy_listed(conf, h, hot_r, fs, transfers, dry_run) for h, fs in by_home.items())
+        else:
+            rc = copy_listed(conf, hot_r, homes[0], plan["copy"], transfers, dry_run)
+        rec["copy_s"] = round(time.monotonic() - t0, 2)
+        rec["copy_mbit_s"] = mbit(rec["copy_bytes"], rec["copy_s"])
+        if rc != 0:
+            rec["copy_error"] = rc
+            warn(f"{unit['name']}: rclone copy exited {rc}; nothing deleted")
+            return rec
+    if dry_run or not plan["prove"]:
+        return rec
+    t1 = time.monotonic()
+    drive_h, _ = drive_listing(conf, homes, hashes=True)
+    r2 = list_files(conf, hot_r, missing_ok=True)
+    todo = [f for f in plan["prove"] if f in drive_h and f in r2 and drive_h[f]["size"] == r2[f]["size"]
+            and drive_h[f].get("md5")]
+    known = known_r2_md5 or {}
+    readback = {f: known[f] for f in todo if f in known}
+    rest = [f for f in todo if f not in readback]
+    if rest:
+        readback.update(r2_md5_by_download(conf, hot_r, rest))
+    c = classify_copies(plan["prove"], drive_h, r2, readback)
+    rec["verify_s"] = round(time.monotonic() - t1, 2)
+    rec["drive_md5"] = {f: drive_h[f]["md5"] for f in c["verified"]}
+    rec.update({k: (len(v) if k == "verified" else v) for k, v in c.items()})
+    say(f"  proved {len(c['verified'])}/{len(plan['prove'])}: R2 bytes read back hash to Drive's MD5 "
+        f"({rec['verify_s']:.0f} s)")
+    for k in ("missing", "size_differs", "no_md5", "mismatch"):
+        if c[k]:
+            warn(f"{unit['name']}: {len(c[k])} {k.replace('_', ' ')}" + (", kept in R2" if verb == "cold" else "") + ": "
+                 + ", ".join(c[k][:5]) + (" ..." if len(c[k]) > 5 else ""))
+    if verb == "cold" and c["verified"]:
+        gone = sum(r2[f]["size"] for f in c["verified"])
+        if err := delete_listed(conf, hot_r, c["verified"]):
+            rec["remove_error"] = err
+            warn(f"{unit['name']}: deleting from R2 failed: {err}")
+        else:
+            rec["removed"], rec["removed_bytes"] = len(c["verified"]), gone
+            say(f"  deleted {len(c['verified'])} R2 copies ({fmt_size(gone)}); Drive has them")
+    return rec
+
+
+def unit_failed(rec: dict) -> bool:
+    return bool(rec.get("copy_error") or rec.get("remove_error") or rec.get("mismatch") or rec.get("missing")
+                or rec.get("size_differs") or rec.get("no_md5"))
+
+
+def ensure_cold_folder(conf: Path, cold: str | None) -> None:
+    if cold:
+        subprocess.run([rclone_bin(), "mkdir", f"{COLD_REMOTE}:", "--config", str(conf)], env=rclone_env(),
+                       capture_output=True, check=False)
+
+
 def cmd_tier(args) -> None:
     verb = args.verb
     be = load_backend(args)
     inboxes, cold = tier_args(args)
     paths = [check_tier_path(p) for p in args.paths]
+    files = read_file_list(args.files_from) if args.files_from else []
+    if not paths and not files:
+        raise Fail("give bucket folders, or --files-from LIST")
+    units = tier_units(paths, files, inboxes, cold, be.bucket)
     min_age = parse_age(args.min_age)
     conf = run_conf(be, inboxes, f"tier-{verb}", cold)
     report = {"verb": verb, "cold_folder": cold, "drive_inboxes": inboxes, "dry_run": bool(args.dry_run), "paths": []}
     t_all = time.monotonic()
     try:
-        if cold and not args.dry_run and verb != "hot":
-            subprocess.run([rclone_bin(), "mkdir", f"{COLD_REMOTE}:", "--config", str(conf)], env=rclone_env(),
-                           capture_output=True, check=False)
-        for p in paths:
-            homes = drive_homes(p, inboxes, cold)
-            if not homes:
-                raise Fail(f"{p} has no Drive home: it isn't under a Drive inbox folder and no cold folder is set")
-            hot_r = f"{REMOTE}:{be.bucket}/{p}"
-            rec: dict = {"path": p, "drive": homes[0]}
+        if not args.dry_run and verb != "hot":
+            ensure_cold_folder(conf, cold)
+        for u in units:
+            rec = run_tier_unit(conf, verb, u, min_age=min_age, transfers=args.transfers, dry_run=args.dry_run,
+                                min_age_label=args.min_age)
+            rec.pop("drive_md5", None)
             report["paths"].append(rec)
-            hot = list_files(conf, hot_r, missing_ok=True)
-            drive, where = drive_listing(conf, homes)
-            plan = plan_tier(verb, hot, drive, min_age)
-            rec.update({"copy_files": len(plan["copy"]), "differs": plan["differs"], "too_new": plan["skipped"]})
-            src_sizes = drive if verb == "hot" else hot
-            rec["copy_bytes"] = sum(src_sizes[f]["size"] for f in plan["copy"])
-            say(f"== {p}: {len(plan['copy'])} files ({fmt_size(rec['copy_bytes'])}) to copy "
-                f"{'to R2' if verb == 'hot' else 'to Drive'}"
-                + (f", {len(plan['prove'])} to prove" if plan["prove"] else "")
-                + (f", {len(plan['skipped'])} changed in the last {args.min_age} (next run)" if plan["skipped"] else ""))
-            if plan["differs"]:
-                warn(f"{p}: {len(plan['differs'])} files differ in size between R2 and Drive; left alone: "
-                     + ", ".join(plan["differs"][:5]))
-            t0 = time.monotonic()
-            if plan["copy"]:
-                if verb == "hot":  # from whichever Drive home holds each file
-                    by_home: dict[str, list[str]] = {}
-                    for f in plan["copy"]:
-                        by_home.setdefault(where[f], []).append(f)
-                    rc = max(copy_listed(conf, h, hot_r, fs, args.transfers, args.dry_run) for h, fs in by_home.items())
-                else:
-                    rc = copy_listed(conf, hot_r, homes[0], plan["copy"], args.transfers, args.dry_run)
-                rec["copy_s"] = round(time.monotonic() - t0, 2)
-                rec["copy_mbit_s"] = mbit(rec["copy_bytes"], rec["copy_s"])
-                if rc != 0:
-                    rec["copy_error"] = rc
-                    warn(f"{p}: rclone copy exited {rc}; nothing deleted")
-                    continue
-            if args.dry_run or not plan["prove"]:
-                continue
-            t1 = time.monotonic()
-            drive_h, _ = drive_listing(conf, homes, hashes=True)
-            r2 = list_files(conf, hot_r, missing_ok=True)
-            todo = [f for f in plan["prove"] if f in drive_h and f in r2 and drive_h[f]["size"] == r2[f]["size"]
-                    and drive_h[f].get("md5")]
-            readback = r2_md5_by_download(conf, hot_r, todo) if todo else {}
-            c = classify_copies(plan["prove"], drive_h, r2, readback)
-            rec["verify_s"] = round(time.monotonic() - t1, 2)
-            rec.update({k: (len(v) if k == "verified" else v) for k, v in c.items()})
-            say(f"  proved {len(c['verified'])}/{len(plan['prove'])}: R2 bytes read back hash to Drive's MD5 "
-                f"({rec['verify_s']:.0f} s)")
-            for k in ("missing", "size_differs", "no_md5", "mismatch"):
-                if c[k]:
-                    warn(f"{p}: {len(c[k])} {k.replace('_', ' ')}" + (", kept in R2" if verb == "cold" else "") + ": "
-                         + ", ".join(c[k][:5]) + (" ..." if len(c[k]) > 5 else ""))
-            if verb == "cold" and c["verified"]:
-                gone = sum(r2[f]["size"] for f in c["verified"])
-                if err := delete_listed(conf, hot_r, c["verified"]):
-                    rec["remove_error"] = err
-                    warn(f"{p}: deleting from R2 failed: {err}")
-                else:
-                    rec["removed"], rec["removed_bytes"] = len(c["verified"]), gone
-                    say(f"  deleted {len(c['verified'])} R2 copies ({fmt_size(gone)}); Drive has them")
     finally:
         save_drive_token_from(conf)
         conf.unlink(missing_ok=True)
     report["total_s"] = round(time.monotonic() - t_all, 2)
     if not args.dry_run:
         write_results(args, "tier", args.label or verb, report)
-    if any(r.get("copy_error") or r.get("remove_error") or r.get("mismatch") or r.get("missing")
-           or r.get("size_differs") or r.get("no_md5") for r in report["paths"]):
+    if any(unit_failed(r) for r in report["paths"]):
         raise Fail("some files did not move; see warnings above (nothing unproven was deleted)")
 
 
@@ -1431,6 +1515,209 @@ def classify_copies(paths: list[str], drive: dict[str, dict], r2: dict[str, dict
         else:
             res["mismatch"].append(p)
     return res
+
+
+# --------------------------------------------------------------------------------------------
+# Ingest: files from a card or a folder into the cloud, each at the path its camera's uploads use, so a card and the
+# camera's own Drive uploads land in the same place and the same shoot. Targets: r2 (hot), drive (its Drive home),
+# both (R2 first, so it is editable at once, then archived to Drive). Nothing existing is overwritten: a different
+# file already at a path is a conflict. The receipt says, per file, where a copy is proven to hold the card's bytes;
+# safe_to_format only when every file is proven in every target.
+
+INGEST_JUNK = {"Thumbs.db", "desktop.ini"}
+DJI_NAME = re.compile(r"DJI_(\d{8})\d{6}_\d+_D\.(MP4|LRF)$", re.I)
+IPHONE_NAME = re.compile(r"IMG_\d+\.MOV$", re.I)
+SONY_PREFIXED = re.compile(r"a7V_\d+(S03|M01)?\.(MP4|XML)$", re.I)
+SONY_CARD = re.compile(r"C\d{4}(S03|M01)?\.(MP4|XML)$", re.I)
+
+
+def ingest_route(name: str, rel: str, mtime: float, dest: str | None = None) -> str:
+    """Bucket path for a dropped file. `dest` puts everything under that folder, keeping the dropped layout."""
+    if dest:
+        return f"{dest.strip('/')}/{rel}"
+    day = dt.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d")
+    if m := DJI_NAME.match(name):
+        return f"DJI Device/OsmoPocket4JP/{m.group(1)}/{name}"  # how the Pocket 4 uploads: one folder per day
+    if IPHONE_NAME.match(name):
+        return f"IPhone ProRes/{name}"
+    if SONY_PREFIXED.match(name):
+        return f"a7v/{name}"  # the a7 V's own uploads: flat, numbered with the a7V_ prefix
+    if SONY_CARD.match(name):
+        return f"a7v/{day}/{name}"  # card numbering (C0001) restarts per card: a folder per day keeps them apart
+    return f"Uploads/{day}/{rel}"
+
+
+def md5_file(path: Path, progress=None) -> str:
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        while chunk := f.read(8 * MiB):
+            h.update(chunk)
+            if progress:
+                progress(len(chunk))
+    return h.hexdigest()
+
+
+class Progress:
+    """`@progress <fraction> <what>` lines for the Dailies app (at most two a second), with --progress."""
+
+    def __init__(self, on: bool):
+        self.on, self.last = on, 0.0
+        self.lock = threading.Lock()
+
+    def __call__(self, frac: float, what: str, force: bool = False) -> None:
+        if not self.on:
+            return
+        with self.lock:
+            now = time.monotonic()
+            if force or now - self.last >= 0.5:
+                self.last = now
+                print(f"@progress {min(max(frac, 0), 1):.3f} {what}", flush=True)
+
+
+def cmd_ingest(args) -> None:
+    from boto3.s3.transfer import TransferConfig
+
+    target = args.to
+    be = load_backend(args)
+    inboxes, cold = tier_args(args)
+    items = []
+    for f, rel in expand_paths(args.sources):
+        if f.name in INGEST_JUNK:
+            continue
+        st = f.stat()
+        items.append({"source": str(f), "path": ingest_route(f.name, rel, st.st_mtime, args.dest), "size": st.st_size})
+    if not items:
+        raise Fail("nothing to ingest")
+    dup = [p for p, n in Counter(i["path"] for i in items).items() if n > 1]
+    if dup:
+        raise Fail(f"two dropped files would land on the same path: {', '.join(dup[:5])}; use --dest")
+    total = sum(i["size"] for i in items)
+    say(f"ingest {len(items)} files ({fmt_gb(total)}) to {target}")
+    for i in items[:8]:
+        say(f"  {Path(i['source']).name} -> {i['path']}")
+    if len(items) > 8:
+        say(f"  ... and {len(items) - 8} more")
+    if args.dry_run:
+        return
+    prog = Progress(args.progress)
+    # Rough share of the time per phase: hashing reads the card, uploading writes it, read-back and Drive follow
+    phases = {"hash": (0, 0.25), "r2": (0.25, 0.7), "readback": (0.7, 0.85), "drive": (0.85, 1.0)} \
+        if target == "both" else {"hash": (0, 0.3), "r2": (0.3, 0.85), "readback": (0.85, 1.0), "drive": (0.3, 1.0)}
+
+    def at(phase: str, frac: float) -> float:
+        a, b = phases[phase]
+        return a + (b - a) * frac
+
+    # 1. hash the card's bytes: what every copy must match
+    t0, done = time.monotonic(), [0]
+
+    def tick(n):
+        done[0] += n
+        prog(at("hash", done[0] / max(total, 1)), "Reading the card")
+
+    for i in items:
+        i["md5"] = md5_file(Path(i["source"]), tick)
+    say(f"hashed {fmt_gb(total)} in {time.monotonic() - t0:.0f} s")
+
+    conf = run_conf(be, inboxes, "ingest", cold) if target != "r2" else run_conf(be, [], "ingest")
+    receipt = {"created": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "target": target,
+               "bucket": be.bucket, "sources": args.sources, "files": items}
+    try:
+        targets_r2 = target in ("r2", "both")
+        targets_drive = target in ("drive", "both")
+        if targets_r2:
+            client = s3_client(be, max_pool=args.concurrency + 2)
+            part = parse_size(args.part_size)
+            cfg = TransferConfig(multipart_threshold=part, multipart_chunksize=part, max_concurrency=args.concurrency,
+                                 use_threads=True)
+            t1, sent = time.monotonic(), 0
+            up = [0]
+
+            def sent_cb(n):
+                up[0] += n
+                prog(at("r2", up[0] / max(total, 1)), "Uploading to R2")
+
+            for i in items:
+                try:
+                    head = client.head_object(Bucket=be.bucket, Key=i["path"])
+                    i["r2"] = "present"  # proven (or found to differ) by the read-back below; never overwritten
+                    say(f"in R2 already: {i['path']}" if head["ContentLength"] == i["size"] else
+                        f"conflict: R2 has a different file at {i['path']}")
+                    sent_cb(i["size"])
+                    continue
+                except client.exceptions.ClientError as e:
+                    if e.response.get("Error", {}).get("Code") not in ("404", "NoSuchKey", "NotFound"):
+                        raise
+                client.upload_file(i["source"], be.bucket, i["path"], Config=cfg, Callback=sent_cb,
+                                   ExtraArgs={"Metadata": {"src-md5": i["md5"], "src-size": str(i["size"])}})
+                sent += i["size"]
+                i["r2"] = "uploaded"
+                say(f"up {i['path']} ({fmt_gb(i['size'])})")
+            s = time.monotonic() - t1
+            if sent:
+                say(f"uploaded {fmt_gb(sent)} in {s:.0f} s ({mbit(sent, s) or 0:.0f} Mbit/s)")
+            prog(at("readback", 0), "Reading R2 back to check it", force=True)
+            readback = r2_md5_by_download(conf, f"{REMOTE}:{be.bucket}", [i["path"] for i in items])
+            for i in items:
+                ok = readback.get(i["path"], "").lower() == i["md5"]
+                i["r2"] = "verified" if ok else "conflict"
+            say(f"R2: {sum(i['r2'] == 'verified' for i in items)}/{len(items)} read back and match the card")
+
+        if targets_drive:
+            prog(at("drive", 0), "Copying to Google Drive", force=True)
+            ensure_cold_folder(conf, cold)
+            if target == "both":
+                # archive from R2 (fast, server side to Drive), proven against the R2 read-back we already have
+                ok_paths = [i["path"] for i in items if i["r2"] == "verified"]
+                for u in tier_units([], ok_paths, inboxes, cold, be.bucket):
+                    top = u["hot"][len(f"{REMOTE}:{be.bucket}"):].strip("/")
+                    known = {(p[len(top) + 1:] if top else p): readback[p] for p in ok_paths
+                             if (not top or p.startswith(top + "/")) and p in readback}
+                    rec = run_tier_unit(conf, "archive", u, transfers=args.transfers, known_r2_md5=known)
+                    for rel, md5 in (rec.get("drive_md5") or {}).items():
+                        full = f"{top}/{rel}" if top else rel
+                        for i in items:
+                            if i["path"] == full:
+                                i["drive"] = "verified" if md5.lower() == i["md5"] else "conflict"
+            else:
+                for i in items:
+                    home = drive_homes(i["path"].rsplit("/", 1)[0], inboxes, cold)
+                    if not home:
+                        i["drive"] = "no home"
+                        continue
+                    dst = f"{home[0]}/{i['path'].rsplit('/', 1)[1]}"
+                    have = list_files(conf, home[0], hashes=True, missing_ok=True).get(i["path"].rsplit("/", 1)[1])
+                    if have is None:
+                        p = subprocess.run([rclone_bin(), "copyto", i["source"], dst, "--config", str(conf),
+                                            "--drive-chunk-size", "64M", "--drive-stop-on-upload-limit",
+                                            "--log-level", "NOTICE"], env=rclone_env(), capture_output=True, text=True)
+                        if p.returncode != 0:
+                            i["drive"] = "failed"
+                            warn(f"{i['path']}: {redact(p.stderr.strip()[-300:])}")
+                            continue
+                        have = list_files(conf, home[0], hashes=True, missing_ok=True).get(i["path"].rsplit("/", 1)[1])
+                    i["drive"] = "verified" if have and (have.get("md5") or "").lower() == i["md5"] else "conflict"
+                    say(f"Drive {i['drive']}: {i['path']}")
+            for i in items:
+                i.setdefault("drive", "not copied")
+            say(f"Drive: {sum(i['drive'] == 'verified' for i in items)}/{len(items)} match the card")
+    finally:
+        save_drive_token_from(conf)
+        conf.unlink(missing_ok=True)
+
+    need = [k for k, on in (("r2", target in ("r2", "both")), ("drive", target in ("drive", "both"))) if on]
+    prog(1, "Done", force=True)
+    receipt["safe_to_format"] = all(i.get(k) == "verified" for i in items for k in need)
+    receipt["problems"] = [{"path": i["path"], **{k: i.get(k) for k in need}} for i in items
+                           if any(i.get(k) != "verified" for k in need)]
+    out = Path(args.receipt).expanduser() if args.receipt else (
+        _private_dir(state_dir() / "receipts") / f"{dt.datetime.now():%Y%m%dT%H%M%S}-ingest.json")
+    write_private(out, json.dumps(receipt, indent=2) + "\n")
+    say(f"receipt: {out}")
+    if receipt["safe_to_format"]:
+        say(f"SAFE TO FORMAT: all {len(items)} files are proven in {' and '.join(need)}")
+    else:
+        raise Fail(f"{len(receipt['problems'])} files are not proven everywhere; do not format the card (see {out})")
 
 
 def read_google_client(path: Path) -> tuple[str, str]:
@@ -3207,6 +3494,8 @@ def build_parser() -> argparse.ArgumentParser:
     tier_opts(p)
     p.add_argument("--depth", type=int, default=1, help="folder depth to group by (default 1: moab, a7v, ...)")
     p.add_argument("--json", action="store_true", help="machine-readable, for the Dailies app")
+    p.add_argument("--files-from", metavar="LIST",
+                   help="instead of folders: JSON state (hot_only/both/cold_only/differs/missing) of these files")
     p.set_defaults(func=cmd_tiers)
 
     for verb, doc in TIER_VERBS.items():
@@ -3214,12 +3503,31 @@ def build_parser() -> argparse.ArgumentParser:
         backend_opts(p)
         results_opts(p)
         tier_opts(p)
-        p.add_argument("paths", nargs="+", help="bucket folders as seen in the mount, e.g. moab \"IPhone ProRes\"")
+        p.add_argument("paths", nargs="*", help="bucket folders as seen in the mount, e.g. moab \"IPhone ProRes\"")
+        p.add_argument("--files-from", metavar="LIST",
+                       help="also these files: bucket paths, one per line (- for stdin), e.g. a shoot's clips")
         p.add_argument("--min-age", default="15m" if verb == "hot" else "0",
                        help="skip Drive files changed more recently (a camera may still be uploading)")
         p.add_argument("--transfers", type=int, default=4)
         p.add_argument("--dry-run", action="store_true")
         p.set_defaults(func=cmd_tier, verb=verb)
+
+    p = sub.add_parser("ingest", help="upload a card or folder: route by camera, verify every copy against the "
+                                      "source's MD5, write a 'safe to format' receipt")
+    backend_opts(p)
+    tier_opts(p)
+    p.add_argument("sources", nargs="+", help="files or folders (a mounted card, a DCIM folder, ...)")
+    p.add_argument("--to", choices=["both", "r2", "drive"], default="both",
+                   help="both (default): R2 now, then archived to Drive; r2: hot only; drive: its Drive home only")
+    p.add_argument("--dest", help="put everything under this bucket folder (keeps the dropped layout) instead of "
+                                  "routing by camera")
+    p.add_argument("--receipt", help="write the receipt here (default: <state>/receipts/)")
+    p.add_argument("--part-size", default="64M")
+    p.add_argument("--concurrency", type=int, default=8)
+    p.add_argument("--transfers", type=int, default=4)
+    p.add_argument("--dry-run", action="store_true", help="show where each file would go")
+    p.add_argument("--progress", action="store_true", help="print '@progress <0-1> <what>' lines (for the app)")
+    p.set_defaults(func=cmd_ingest)
 
     p = sub.add_parser("drive-signin", help="sign Google Drive in with your own OAuth client "
                                             f"(<state>/{GOOGLE_CLIENT_JSON}, from Google Cloud Console)")
