@@ -15,7 +15,12 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 VERSION="${VERSION:-$(git describe --tags --match 'prfect-v*' --always --dirty 2>/dev/null | sed 's/^prfect-v//' || echo dev)}"
-SIGN_ID="${PRFECT_SIGN_ID:--}"
+# With no PRFECT_SIGN_ID, an "Apple Development" certificate in your keychain
+# signs it if there is one (else ad hoc). A certificate keeps the signature's
+# identity the same across rebuilds, so the login item, and macOS's OK to
+# script your browser, survive a rebuild; an ad-hoc one changes every time.
+DEV_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ {print $2; exit}')"
+SIGN_ID="${PRFECT_SIGN_ID:-${DEV_ID:--}}"
 APP=build/prfect.app
 C="$APP/Contents"
 
@@ -47,7 +52,8 @@ plutil -lint "$C/Info.plist" "$C/Library/LaunchAgents/"*.plist >/dev/null
 
 echo "· signing ($([ "$SIGN_ID" = - ] && echo ad-hoc || echo "$SIGN_ID"))"
 opts=(--force --sign "$SIGN_ID")
-[ "$SIGN_ID" != - ] && opts+=(--options runtime --timestamp)
+# Hardened runtime and a timestamp: what notarizing needs (Developer ID).
+[[ "$SIGN_ID" == "Developer ID"* || "$SIGN_ID" =~ ^[0-9A-F]{40}$ ]] && opts+=(--options runtime --timestamp)
 [ -n "${PRFECT_SIGN_KEYCHAIN:-}" ] && opts+=(--keychain "$PRFECT_SIGN_KEYCHAIN")
 codesign "${opts[@]}" --identifier sh.cvp.prfect.se "$C/Resources/prfect-se"
 codesign "${opts[@]}" --identifier sh.cvp.prfect "$C/Resources/prfect"
