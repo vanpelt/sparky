@@ -1,0 +1,5 @@
+results/
+.venv/
+r2.json
+*.conf
+.state/

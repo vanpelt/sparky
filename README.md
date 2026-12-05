@@ -6,6 +6,7 @@ A repository of experiments for the OpenClaw instance running on a DGX Spark. It
 
 | Tool | Description |
 |------|-------------|
+| [dailies](tools/dailies/) | Edit DJI, iPhone and Sony footage in DaVinci Resolve while the originals stay in Google Drive: a day's clips lined up by when they were shot, log proxies, and a timeline that never reads an original until render. |
 | [dial](tools/dial/) | How broadcast television works, and what the networks and their local affiliates are worth now &mdash; the 6 MHz channel, the money flow, and twenty years of retransmission fees. |
 | [futr](tools/futr/) | Password-encrypt a static HTML page so it can be hosted publicly but read only by people with the key. |
 | [klozar](tools/klozar/) | Turn a week of Clozemaster practice into a Serbian lesson sheet, weighted by what actually went wrong. |

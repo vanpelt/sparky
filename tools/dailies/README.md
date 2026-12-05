@@ -1,0 +1,108 @@
+# Dailies
+
+Edit multi-camera footage in DaVinci Resolve while the originals stay in Google Drive.
+
+The DJI Pocket 4, iPhone (Apple Log ProRes) and Sony a7 V upload to Drive. Dailies reads the
+Drive for desktop mount, lines up a day's clips by when they were shot, makes small proxies that
+stay in log, and builds a Resolve project whose timeline plays from the proxies. Resolve only
+reads an original when it renders. See [DESIGN.md](DESIGN.md) for the design and the M0
+measurements behind it.
+
+## Use
+
+Needs macOS 27, Xcode, Google Drive for desktop (streaming), uv, and DaVinci Resolve Studio with
+external scripting set to Local.
+
+### The app
+
+```bash
+cd tools/dailies
+./bundle.sh          # builds .build/Dailies.app (and dailies-cli) and opens it
+```
+
+- **Sidebar:** every shoot day in the catalogue. Dailies scans Drive on launch (headers only;
+  ⌘R scans again).
+- **Player:** plays a clip's local proxy, never the original. It shows a preview grade: log →
+  Rec.709 with tone mapping, close to the Resolve project's look. ⌘G toggles it, Space plays
+  and pauses, ←/→ step a frame and ⇧←/→ a second.
+- **Scenes:** each scene's clips laid out in time, one lane per camera, with graded
+  filmstrips. Long pauses are squeezed and labelled. Green bars are picks. Click a clip to
+  play it from there.
+- **Selects:** finds the best moments, or searches for something ("smokestacks"), with a
+  preset and a length. Click a pick to watch it loop, trim its ends by ½ s, or drop it.
+  Edits are saved to `selects.json` straight away.
+- **Send Shoot to Resolve** writes the manifest and runs `resolve.py import-shoot`.
+- **Send Selects** also runs `resolve.py selects --show`. That adds a new `Selects <day>`
+  timeline of the kept picks and shows it in Resolve.
+- **Make Proxies** and **Free Local Copies** run the same steps as the CLI.
+- **R2 Drive** (top of the sidebar, ⌘3; `open .build/Dailies.app --args --storage` opens
+  straight to it) fronts the `dailies-cloud` rclone mount: mount state, Mount / Unmount /
+  Remount (all run `dailies-cloud`; an unmount refused because Resolve has files open says so),
+  the cache's use against its cap and the disk's free space, the fetch rate over the last two
+  minutes and the files rclone is fetching, polled from rclone's rc API once a second while the
+  pane is open. Its settings (profile, cache cap, space to keep free, cache folder) are saved
+  and apply on the next mount. **Warm** runs `dailies-cloud warm` on a list; **Open Benchmark
+  Report** runs `dailies-cloud report` over a results folder and opens it.
+  **Mount at login** (off by default) registers a launch agent (SMAppService, from
+  `Contents/Library/LaunchAgents`; a plist in `~/Library/LaunchAgents` if that's refused) that
+  runs `dailies-cli mount-r2` at login: the same mount with the saved settings, `--if-needed`
+  (a live mount is left alone, one left dead by a logout is cleared first) and `--wait 180`
+  for the network. Log: `~/.config/dailies-cloud/logs/login-mount.log`. The agent points into
+  this `Dailies.app`, so rebuild or move the app and toggle it again. `dailies-cli login-item
+  on|off|status` (the copy inside the app) is the same switch.
+
+Only one step runs at a time. Its progress and log are in the bar at the bottom. If Resolve
+has another project open, the bar asks before saving it and switching.
+`bundle.sh` records the `tools/` folder and the path to `uv` in the app's Info.plist so the
+app can run `resolve.py`.
+
+### The CLI
+
+```bash
+cd tools/dailies
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift build
+.build/debug/dailies-cli shoot 2026-11-29        # clips by scene, proxy and cache state
+.build/debug/dailies-cli proxy 2026-11-29        # DJI: re-timed LRFs; iPhone: download, transcode, evict
+.build/debug/dailies-cli manifest 2026-11-29     # ~/Movies/Dailies/2026-11-29/manifest.json
+.build/debug/dailies-cli selects 2026-11-29      # best moments -> ~/Movies/Dailies/2026-11-29/selects.json
+.build/debug/dailies-cli still 2026-11-29 IMG_1048 21 out.jpg   # a proxy frame with the app's preview grade
+cd ../resolve
+uv run resolve.py import-shoot ~/Movies/Dailies/2026-11-29/manifest.json --switch
+uv run resolve.py selects ~/Movies/Dailies/2026-11-29/selects.json
+```
+
+`import-shoot` opens (or creates) the project `Dailies <day>`, sets Playback › Proxy Handling to
+Prefer Proxies, imports the originals from the Drive mount into `Dailies/<day>/<camera>` bins,
+links the proxies, sets each clip's input colour space, and creates a timeline with the clips
+in shooting order and a marker per scene. It never changes an existing timeline. `--switch` lets
+it save and leave the project Resolve has open.
+
+`selects` analyses each clip's proxy (audio events, faces, camera shake and pans, focus, and
+MobileCLIP's sense of what's worth keeping), suggests 2.5–10 s moments per clip and keeps the
+best across the shoot until the target length, skipping near-duplicates and keeping a moment
+two cameras caught only once. `resolve.py selects` adds them as a new timeline `Selects <day>`
+(numbered if one exists) with a marker per pick saying why, and leaves Resolve showing the
+timeline it had (`--show` switches to the new one). Picks dropped in the app are left out.
+A search (`--query`) keeps every moment that scores at least 40% of the best match, up to
+5 min, instead of padding out to a length. MobileCLIP comes from Reframe's models (`reframe-cli models install`).
+
+| Command | Does |
+|---|---|
+| `dailies-cli scan [--day D]` | Probe new files in the camera folders (headers only, a few MB each) into `~/Library/Application Support/Dailies/catalog.json`. |
+| `dailies-cli shoot D [--gap MIN]` | The day's clips grouped into scenes (a gap of more than `MIN`, default 5, starts a new one). |
+| `dailies-cli proxy D [--camera dji\|iphone] [--force]` | Make missing proxies into `~/Movies/Dailies/D/<camera>/`. |
+| `dailies-cli manifest D [--fps R]` | Write the manifest `import-shoot` reads. The timeline rate defaults to the main camera's (59.94 halves to 29.97). |
+| `dailies-cli selects D [--length SEC] [--preset blend\|people\|action\|scenery] [--query TEXT]` | Pick the shoot's best moments into `selects.json` (default length 15% of the footage). `--query` searches ("sunset over the river"); `--verbose` lists every clip's candidates; `--reanalyze` ignores the cache. |
+| `dailies-cli still D NAME SEC OUT.jpg` | A frame of a clip's proxy with the app's preview grade. |
+| `dailies-cli evict D` | Remove the day's originals and LRFs from Drive's local cache. Fails for files Resolve has open. |
+
+Camera folders (relative to My Drive) are `DJI Device/OsmoPocket4JP` and `IPhone ProRes`; the
+Drive mount is found under `~/Library/CloudStorage`, or set `DAILIES_DRIVE`.
+
+## Keep originals in Drive
+
+- Leave Resolve on **Prefer Proxies**. New Resolve projects default to camera originals, and in
+  that mode Resolve downloads every original in full as soon as it is on a timeline.
+- Smart Cache, transcription and AI analysis probably read originals too; leave them for after
+  the edit.
+- `du -h <file>` on the Drive mount shows how much of an original is on disk.

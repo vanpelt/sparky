@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- "Mount at login": registered by Dailies.app with SMAppService (bundle.sh copies this into
+       Contents/Library/LaunchAgents). dailies-cli mount-r2 mounts the R2 drive with the app's saved
+       settings unless it's already up, waiting for the network; it logs to
+       ~/.config/dailies-cloud/logs/login-mount.log. -->
+  <key>Label</key><string>dev.sparky.dailies.r2mount</string>
+  <key>BundleProgram</key><string>Contents/MacOS/dailies-cli</string>
+  <key>ProgramArguments</key>
+  <array><string>dailies-cli</string><string>mount-r2</string></array>
+  <key>RunAtLoad</key><true/>
+  <!-- dailies-cloud starts rclone in its own session and exits; rclone must outlive the job. -->
+  <key>AbandonProcessGroup</key><true/>
+  <key>ProcessType</key><string>Background</string>
+</dict>
+</plist>

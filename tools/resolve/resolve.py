@@ -15,6 +15,8 @@ music swap, place) need --timeline "<its name>" and refuse if Resolve is showing
     uv run resolve.py music swap <old song> <new file> --timeline T [--in SEC ...] [--snap] [--gain DB] [--dry-run] [--no-backup]
     uv run resolve.py render --from SEC --to SEC [--out DIR] [--name N] [--frames 0,24,48]
     uv run resolve.py place <audio file> --timeline T --at SEC --in SEC (--length SEC | --until SEC) [--track N] [--db DB] [--fade-in SEC] [--fade-out SEC]
+    uv run resolve.py import-shoot <manifest.json> [--project P] [--name TIMELINE] [--switch]
+    uv run resolve.py selects <selects.json> [--name TIMELINE] [--show]
 
 Clips are numbered by the "NNN " prefix conform puts on each file (so numbers survive edits), else by position on video track 1. SPEC is like "1-20,24,31".
 Timeline positions are seconds from the start of the timeline.
@@ -553,6 +555,223 @@ def cmd_render(a) -> None:
         print(sheet)
 
 
+# ---------- dailies: a shoot from tools/dailies into its own project ----------
+
+PROXY_WHEN_AVAILABLE = "1"   # perfProxyMediaMode: 0 off, 1 use proxies when available, 2 camera originals
+CAMERA_COLOR = {"dji": "Orange", "iphone": "Teal", "sony": "Yellow"}
+# Input colour spaces to try for each log curve the catalog reports (first one Resolve accepts wins).
+INPUT_COLOR = {"Apple Log": ["Apple Log"], "D-Log": ["DJI D-Gamut/D-Log", "DJI D-Log"],
+               "D-Log M": ["DJI D-Log M", "DJI D-Gamut/D-Log"],
+               "S-Log3": ["S-Gamut3.Cine/S-Log3", "Sony S-Gamut3.Cine/S-Log3"]}
+
+
+def ensure_proxy_mode(project) -> None:
+    """New projects default to camera originals (2), which makes Resolve read every original in full
+    from the Drive mount as soon as it is on a timeline (measured in Dailies M0). Use proxies."""
+    if str(project.GetSetting("perfProxyMediaMode")) != PROXY_WHEN_AVAILABLE:
+        project.SetSetting("perfProxyMediaMode", PROXY_WHEN_AVAILABLE)
+    if str(project.GetSetting("perfProxyMediaMode")) != PROXY_WHEN_AVAILABLE:
+        die("could not set Playback › Proxy Handling to Prefer Proxies; stopping before Resolve reads the originals")
+
+
+def sub_folder(mp, parent, name: str):
+    for f in parent.GetSubFolderList() or []:
+        if f.GetName() == name:
+            return f
+    return mp.AddSubFolder(parent, name)
+
+
+def cmd_import_shoot(a) -> None:
+    import DaVinciResolveScript as dvr  # noqa: E402
+    m = json.load(open(a.manifest))
+    resolve = dvr.scriptapp("Resolve")
+    if not resolve:
+        die("Resolve isn't answering (Studio, External scripting: Local).")
+    pm = resolve.GetProjectManager()
+    target = a.project or m["project"]
+    cur = pm.GetCurrentProject()
+    created = False
+    if not cur or cur.GetName() != target:
+        # Resolve's empty default project needs no saving, and SaveProject on it opens a modal
+        # "name this project" dialog that blocks the script until someone answers it.
+        scratch = cur and cur.GetName() == "Untitled Project" and cur.GetTimelineCount() == 0 \
+            and not (cur.GetMediaPool().GetRootFolder().GetClipList() or [])
+        if cur and not scratch and not a.switch:
+            die(f"Resolve has project \"{cur.GetName()}\" open; pass --switch to save it and open \"{target}\"")
+        if cur and not scratch:
+            pm.SaveProject()
+        project = pm.LoadProject(target)
+        if not project:
+            project = pm.CreateProject(target)
+            created = True
+        if not project:
+            die(f"could not open or create project \"{target}\"")
+        print(f"project: {target}{' (new)' if created else ''}")
+    else:
+        project = cur
+        print(f"project: {target}")
+    ensure_proxy_mode(project)
+    if created:
+        for k, v in [("timelineFrameRate", m["frameRate"]), ("timelineResolutionWidth", str(m["width"])),
+                     ("timelineResolutionHeight", str(m["height"])),
+                     ("colorScienceMode", "davinciYRGBColorManagedv2"),
+                     # Log footage in DaVinci Wide Gamut, tone-mapped to Rec.709 Gamma 2.4: without
+                     # the DRT, Apple Log and D-Log highlights (skies, sun, faces) clip on output.
+                     ("colorSpaceTimeline", "DaVinci WG/Intermediate"), ("colorSpaceOutput", "Rec.709 Gamma 2.4"),
+                     ("inputDRT", "DaVinci"), ("outputDRT", "DaVinci"), ("timelineWorkingLuminanceMode", "SDR 100")]:
+            if not project.SetSetting(k, v):
+                print(f"  could not set {k} = {v}")
+        print(f"  {m['frameRate']} fps, {m['width']}x{m['height']}, colour science {project.GetSetting('colorScienceMode')}")
+
+    name = a.name or m["timeline"]
+    existing = next((project.GetTimelineByIndex(i) for i in range(1, project.GetTimelineCount() + 1)
+                     if project.GetTimelineByIndex(i).GetName() == name), None)
+
+    mp = project.GetMediaPool()
+    shoot_bin = sub_folder(mp, sub_folder(mp, mp.GetRootFolder(), "Dailies"), m["shoot"])
+    items = {}
+    for cam in sorted({c["camera"] for c in m["clips"]}):
+        b = sub_folder(mp, shoot_bin, {"dji": "DJI", "iphone": "iPhone", "sony": "Sony"}.get(cam, cam))
+        have = {it.GetClipProperty("File Path"): it for it in b.GetClipList() or []}
+        clips = [c for c in m["clips"] if c["camera"] == cam]
+        new = [c["original"] for c in clips if c["original"] not in have]
+        if new:
+            mp.SetCurrentFolder(b)
+            for it in mp.ImportMedia(new) or []:
+                have[it.GetClipProperty("File Path")] = it
+        linked = colored = 0
+        spaces = set()
+        for c in clips:
+            it = have.get(c["original"])
+            if not it:
+                die(f"Resolve did not import {c['original']}")
+            items[c["id"]] = it
+            if c.get("proxy") and it.GetClipProperty("Proxy Media Path") != c["proxy"]:
+                if it.LinkProxyMedia(c["proxy"]):
+                    linked += 1
+                else:
+                    print(f"  could not link proxy for {c['name']}: {c['proxy']}")
+            it.SetClipColor(CAMERA_COLOR.get(cam, "Blue"))
+            want = INPUT_COLOR.get(c.get("log") or "", [])
+            have_space = it.GetClipProperty("Input Color Space")
+            if want and have_space not in want:
+                for space in want:
+                    it.SetClipProperty("Input Color Space", space)
+                    if it.GetClipProperty("Input Color Space") == space:
+                        colored += 1
+                        break
+            spaces.add(it.GetClipProperty("Input Color Space") or "?")
+        print(f"  {cam}: {len(clips)} clips ({len(new)} imported), {linked} proxies linked, "
+              f"input colour {', '.join(sorted(spaces))}" + (f", set on {colored}" if colored else ""))
+    missing = [c["name"] for c in m["clips"] if not items[c["id"]].GetClipProperty("Proxy Media Path")]
+    if missing:
+        print(f"  WARNING: no proxy on {len(missing)} clip(s), Resolve will read their originals from Drive: {', '.join(missing)}")
+
+    if existing:
+        # Re-running after new proxies: media and links are updated above; the timeline is the
+        # user's now and stays as it is.
+        print(f"timeline \"{name}\" already exists; left unchanged (pass --name to build another)")
+        ensure_proxy_mode(project)
+        return
+    mp.SetCurrentFolder(shoot_bin)
+    order = [items[c["id"]] for c in sorted(m["clips"], key=lambda c: c["start"])]
+    tl = mp.CreateTimelineFromClips(name, order)
+    if not tl:
+        die("CreateTimelineFromClips failed")
+    ensure_proxy_mode(project)
+    placed = tl.GetItemListInTrack("video", 1) or []
+    by_path = {}
+    for ti in placed:
+        mpi = ti.GetMediaPoolItem()
+        if mpi:
+            by_path.setdefault(mpi.GetClipProperty("File Path"), ti)
+            ti.SetClipColor(mpi.GetClipColor())
+    base = tl.GetStartFrame()
+    for sc in m["scenes"]:
+        first = next(c for c in m["clips"] if c["id"] == sc["clips"][0])
+        ti = by_path.get(first["original"])
+        if ti:
+            tl.AddMarker(ti.GetStart() - base, "Blue", f"Scene {sc['index']}",
+                         f"{sc['start']}–{sc['end']} · {len(sc['clips'])} clips", 1)
+    print(f"timeline: {name} · {len(placed)} clips on V1 in shooting order · {len(m['scenes'])} scene markers · "
+          f"{tl.GetSetting('timelineFrameRate')} fps")
+    print("Resolve now shows this timeline. Proxy handling: Prefer Proxies.")
+
+
+def cmd_selects(a) -> None:
+    """A timeline of a shoot's best moments (tools/dailies `dailies-cli selects`), next to the
+    Dailies timeline in the shoot's project. Adds a timeline, never changes or removes one."""
+    import DaVinciResolveScript as dvr  # noqa: E402
+    sel = json.load(open(a.selects))
+    # Picks the Dailies app marked as dropped stay in the file but not on the timeline.
+    sel["picks"] = [p for p in sel["picks"] if not p.get("dropped")]
+    resolve = dvr.scriptapp("Resolve")
+    if not resolve:
+        die("Resolve isn't answering (Studio, External scripting: Local).")
+    project = resolve.GetProjectManager().GetCurrentProject()
+    if not project or project.GetName() != sel["project"]:
+        die(f"open project \"{sel['project']}\" first (resolve.py import-shoot builds it)")
+    mp = project.GetMediaPool()
+
+    def walk(f):
+        for c in f.GetClipList() or []:
+            yield c
+        for sub in f.GetSubFolderList() or []:
+            yield from walk(sub)
+    items = {c.GetClipProperty("File Path"): c for c in walk(mp.GetRootFolder())}
+    missing = sorted({p["name"] for p in sel["picks"] if p["original"] not in items})
+    if missing:
+        die(f"not in the media pool: {', '.join(missing)} (run resolve.py import-shoot first)")
+    if not sel["picks"]:
+        die("no picks in " + a.selects)
+
+    names = {project.GetTimelineByIndex(i).GetName() for i in range(1, project.GetTimelineCount() + 1)}
+    name = a.name or sel["timeline"]
+    if name in names:
+        k = 2
+        while f"{name} ({k})" in names:
+            k += 1
+        name = f"{name} ({k})"
+    previous = project.GetCurrentTimeline()
+    shoot_bin = sub_folder(mp, sub_folder(mp, mp.GetRootFolder(), "Dailies"), sel["shoot"])
+    mp.SetCurrentFolder(shoot_bin)
+    # startFrame/endFrame are frame indexes in the clip's own rate (not timecode); endFrame is inclusive.
+    infos = [{"mediaPoolItem": items[p["original"]], "startFrame": p["inFrame"], "endFrame": p["outFrame"] - 1}
+             for p in sel["picks"]]
+    # CreateTimelineFromClips drops a media item's second appearance, so append picks one at a time.
+    tl = mp.CreateEmptyTimeline(name)
+    if not tl:
+        die("CreateEmptyTimeline failed")
+    project.SetCurrentTimeline(tl)
+    for info in infos:
+        if not mp.AppendToTimeline([info]):
+            print(f"  could not place {info['mediaPoolItem'].GetName()} {info['startFrame']}–{info['endFrame']}")
+    ensure_proxy_mode(project)
+    placed = tl.GetItemListInTrack("video", 1) or []
+    if len(placed) != len(sel["picks"]):
+        print(f"  WARNING: {len(placed)} clips placed for {len(sel['picks'])} picks")
+    base, scene = tl.GetStartFrame(), None
+    for ti, p in zip(placed, sel["picks"]):
+        ti.SetClipColor(CAMERA_COLOR.get(p["camera"], "Blue"))
+        note = (f"Scene {p['scene']} · {p['localTime']} · {p['name']} {p['inTime']:.1f}–{p['outTime']:.1f} s · "
+                f"score {p['score']:.2f} · {', '.join(p['reasons'])}")
+        if p["alternates"]:
+            note += " · also: " + "; ".join(p["alternates"])
+        # One marker per frame: a scene's first pick gets a blue one, the rest green.
+        first = p["scene"] != scene
+        scene = p["scene"]
+        tl.AddMarker(ti.GetStart() - base, "Blue" if first else "Green",
+                     (f"Scene {scene}: " if first else "") + p["summary"], note, 1)
+    secs = sum(p["outTime"] - p["inTime"] for p in sel["picks"])
+    print(f"timeline: {name} · {len(placed)} picks · {secs / 60:.1f} min of {sel['footage'] / 60:.1f} min · "
+          f"preset {sel['preset']}" + (f" · search \"{sel['query']}\"" if sel.get("query") else ""))
+    if a.show:
+        print("Resolve now shows it.")
+    elif previous:
+        project.SetCurrentTimeline(previous)
+        print(f"Resolve still shows \"{previous.GetName()}\"; the selects are in the media pool's {sel['shoot']} bin.")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -585,12 +804,19 @@ def main() -> None:
     p.add_argument("--until", type=float); p.add_argument("--track", type=int); p.add_argument("--db", type=float, default=0.0)
     p.add_argument("--fade-in", type=float, default=0.0); p.add_argument("--fade-out", type=float, default=0.0)
     p.add_argument("--timeline")
+    p = sub.add_parser("import-shoot", help="build a Dailies shoot (tools/dailies manifest) in its own project")
+    p.add_argument("manifest"); p.add_argument("--project"); p.add_argument("--name", help="timeline name")
+    p.add_argument("--switch", action="store_true", help="save and leave the project Resolve has open")
+    p = sub.add_parser("selects", help="a timeline of a shoot's best moments (tools/dailies selects.json)")
+    p.add_argument("selects"); p.add_argument("--name", help="timeline name")
+    p.add_argument("--show", action="store_true", help="leave Resolve showing the new timeline")
     a = ap.parse_args()
     if a.cmd == "music":
         {"list": cmd_music_list, None: cmd_music_list, "fades": cmd_music_fades, "swap": cmd_music_swap}[a.mcmd](a)
     else:
         {"status": cmd_status, "dump": cmd_dump, "sheet": cmd_sheet, "frame": cmd_frame,
-         "lut": cmd_lut, "place": cmd_place, "render": cmd_render}[a.cmd](a)
+         "lut": cmd_lut, "place": cmd_place, "render": cmd_render, "import-shoot": cmd_import_shoot,
+         "selects": cmd_selects}[a.cmd](a)
 
 
 if __name__ == "__main__":
