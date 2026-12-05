@@ -20,6 +20,7 @@ import (
 type guideItem struct {
 	done bool
 	wait bool   // in progress: neither done nor yours to do
+	opt  bool   // a suggestion: it doesn't keep the guide open
 	text string // what's true now
 	do   string // the command or step that would finish it
 	note string // where to run it, or why
@@ -38,13 +39,14 @@ type guideFacts struct {
 	at        time.Time
 	clients   []rexClient
 	claude    bool // the Claude Code hook (prfect rex hook claude --install)
+	starts    bool // ...and it opens the prfect pane by itself (--start)
 	shell     bool // a shell hook in ~/.zshrc or ~/.bashrc
 	skill     bool // the agent skill in ~/.claude/skills/prfect
 	shellName string
 }
 
 func readGuideFacts(session string) guideFacts {
-	f := guideFacts{at: time.Now(), claude: claudeHookInstalled(), shellName: filepath.Base(os.Getenv("SHELL"))}
+	f := guideFacts{at: time.Now(), claude: claudeHookInstalled(), starts: claudeHookStarts(), shellName: filepath.Base(os.Getenv("SHELL"))}
 	home, _ := os.UserHomeDir()
 	for _, rc := range []string{".zshrc", ".bashrc", ".bash_profile", ".zprofile"} {
 		if b, err := os.ReadFile(filepath.Join(home, rc)); err == nil && strings.Contains(string(b), "prfect rex hook") {
@@ -156,6 +158,12 @@ func (b *broker) guide(f guideFacts) []guideItem {
 		items = append(items, guideItem{text: "Claude Code doesn't pick this up by itself", do: "prfect rex hook claude --install", note: "then restart Claude (claude --continue)"})
 	} else {
 		items = append(items, guideItem{done: true, tag: "Claude hook", text: "Claude Code's commands use this broker (Claude hook)"})
+		if f.starts {
+			items = append(items, guideItem{done: true, tag: "opens by itself", text: "new Claude sessions open this pane by themselves"})
+		} else {
+			items = append(items, guideItem{opt: true, text: "optional: open this pane by itself in new Claude sessions (in a background window)",
+				do: "prfect rex hook claude --install --start" + b.serverFlagLocal()})
+		}
 	}
 	if !f.shell {
 		sh := cmp.Or(f.shellName, "zsh")
@@ -189,11 +197,21 @@ func (b *broker) guide(f guideFacts) []guideItem {
 // guideOpen says whether the guide has something left for you to do.
 func guideOpen(items []guideItem) bool {
 	for _, it := range items {
-		if !it.done && !it.wait {
+		if !it.done && !it.wait && !it.opt {
 			return true
 		}
 	}
 	return false
+}
+
+// serverFlagLocal is --server for a command run on this machine, if the
+// vault isn't the default one.
+func (b *broker) serverFlagLocal() string {
+	t, ok := b.ask.(tabAsker)
+	if !ok || t.srv == "" || t.srv == strings.TrimRight(defaultServer(), "/") {
+		return ""
+	}
+	return " --server " + t.srv
 }
 
 // serverFlag is --server for a command run on another machine, if this

@@ -53,6 +53,8 @@ prfect rex up        # opens the prfect pane; approve sharing your credential li
 
 That's all. Every pane in the session, including ones already open, picks up the broker at its next prompt. A Claude Code session started before or after picks it up at its next Bash command. When an agent first needs a credential, its pane shows blocked and your tab asks. Close the prfect pane, or the session, and everything it lent is gone, and the panes drop the variables.
 
+**Or let Claude Code open it.** `prfect rex hook claude --install --start` makes the hook also open the prfect pane when a Claude Code session starts in Rex. It opens in a background window of its own, not beside you, and only if the session has no broker yet. The hook doesn't wait for your tab, so Claude starts at once, and its commands pick up the broker once you've shared the catalog. Each new session asks your tab for the catalog once. Run the install again without `--start` to turn it off. `prfect rex up --window` does the same by hand. (Rex can't run a pane without showing it, so a background window is as hidden as it gets until prfect runs as a per-machine daemon.)
+
 **The pane walks you through it.** Until everything is in place, the prfect pane shows a SETUP checklist. It covers your tab sharing the list, whether Touch ID can approve, the Claude hook, the shell hook, the agent skill, and a first request. Anything missing comes with the exact command to run, and for Touch ID it says which machine to run it on: it reads `rex client ls` to see which Mac you're attached from. The list hides itself once nothing's left for you to do or a request is waiting, and `g` brings it back.
 
 **Without the hooks,** run `eval "$(prfect rex env)"` in a pane and start the agent from that pane. `eval "$(prfect rex up)"` does both steps in the pane you start in.
@@ -170,6 +172,24 @@ prfect follows Rex's [Program Status Protocol](https://www.superlogical.com/rex/
 - **Its own pane:** the root record, set through Bubble Tea's `View.ProgramStatus`. It's `blocked`/`auth` while something waits, with `progress` showing how much of the 3-minute wait has passed. Otherwise it's `idle`, with a message like "2 lent". It's cleared on exit.
 - **The asking pane:** a child record per request, `prfect/<request>`, beside that program's own root record, never in place of it. Rex lists both: claude-code `working`, prfect `blocked`. Approval clears the record. Denial or timeout leaves it as `error` until you've seen it; Rex decides when that is. A blocked record goes away by itself if the program exits or the shell prompts again.
 - **Reading, not just writing:** the broker reads the asking pane's root record through Rex's API (`com.superlogical.terminal.program_status`). That's how the dialog shows "claude-code" and what it said it was doing.
+
+## What's already on the machine (prfect audit)
+
+prfect only protects what's in the vault. An agent runs as you, so anything else on the machine is still within its reach. `prfect audit` lists what it can find:
+
+- **Secrets in the environment and in shell startup files:** known token shapes (`ghp_`, `sk-ant-`, `AKIA`, …), and secret-looking names with literal values. It skips values computed at startup, such as `$(security …)`, and the terminal's and agent's own session tokens.
+- **The files tools keep credentials in:** `~/.netrc`, `~/.git-credentials`, gh's `hosts.yml` when gh stores its token there in plain text, `~/.npmrc`, `~/.aws/credentials`, gcloud's credentials, Docker's `config.json`, `~/.kube/config`, and package-registry tokens. It also checks `.env` files under the current folder (`--dir`).
+- **SSH private keys with no passphrase.**
+- **Keychain items an agent could read without a prompt.** It reads `security dump-keychain -a`, which shows names and access lists, never secrets. An item counts when its access list lets a command-line tool decrypt it without asking (`/usr/bin/security`, git's credential helper) and its partition list admits that tool. gh's token is one. Wi-Fi passwords and other items that only macOS's own daemons can read don't count.
+- **prfect's own device key, if it's a software file.**
+
+It never prints a secret, only its kind and length, and it changes nothing. Each finding comes with the `prfect add …` that moves it, or a note on why prfect can't lend it yet.
+
+What it can't do:
+
+- **Lend everything.** AWS keys sign each request instead of sending a header. Google Cloud, Docker registries and Kubernetes have their own credential protocols. SSH keys need an agent. For these the audit points at the better local practice (SSO, credential stores, Secure Enclave keys) until prfect has a helper for each.
+- **Know every tool.** Browser sessions, a password manager's unlocked CLI, and tools it doesn't know about are still yours, and so the agent's too.
+- **Fence the agent in.** Moving secrets out takes them off the machine. Keeping an agent from reading your home folder takes a sandbox: Claude Code's sandbox, another user account, or a container.
 
 ## Only the tokens prfect lends (strict)
 

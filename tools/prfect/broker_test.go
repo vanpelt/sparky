@@ -461,3 +461,27 @@ func TestBrokerPinsGitHubTokenToRepo(t *testing.T) {
 		t.Fatalf("another repository didn't ask again (asks %d, last %q)", n, r.tab.last.Repo)
 	}
 }
+
+func TestInstallClaudeHookStartUpdatesInPlace(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	settings := filepath.Join(home, ".claude", "settings.json")
+	os.MkdirAll(filepath.Dir(settings), 0o700)
+	os.WriteFile(settings, []byte(`{"model":"opus","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"other-tool"}]}]}}`), 0o600)
+	read := func() string { b, _ := os.ReadFile(settings); return string(b) }
+
+	if err := installClaudeHook("/bin/prfect", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := installClaudeHook("/bin/prfect", "http://localhost:8787"); err != nil {
+		t.Fatal(err)
+	}
+	s := read()
+	if strings.Count(s, "rex hook claude --session-start") != 1 || !strings.Contains(s, "--start --server") || !strings.Contains(s, "other-tool") || !strings.Contains(s, `"model": "opus"`) {
+		t.Fatalf("--start didn't update prfect's hook in place, keeping the rest:\n%s", s)
+	}
+	installClaudeHook("/bin/prfect", "")
+	if s := read(); strings.Contains(s, "--start") || strings.Count(s, "--session-start") != 1 {
+		t.Fatalf("installing without --start didn't switch it back:\n%s", s)
+	}
+}

@@ -294,7 +294,7 @@ func (m *tuiModel) View() tea.View {
 		if h-len(out)-len(bottom)-len(foot) < 5 {
 			left := 0
 			for _, it := range m.b.guide(m.facts) {
-				if !it.done && !it.wait {
+				if !it.done && !it.wait && !it.opt {
 					left++
 				}
 			}
@@ -410,6 +410,8 @@ func (m *tuiModel) renderGuide(w int) []string {
 			mark = okStyle.Render("✓")
 		case it.wait:
 			mark = tuiWarn.Render("…")
+		case it.opt:
+			mark = dimStyle.Render("◇")
 		}
 		text := it.text
 		if it.done {

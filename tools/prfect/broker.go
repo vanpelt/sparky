@@ -1353,6 +1353,7 @@ print the variables for this shell once it's ready:
 		Args: cobra.NoArgs,
 	}
 	server := serverFlag(c)
+	window := c.Flags().Bool("window", false, "open the pane in a window of its own, in the background, instead of beside this one")
 	c.Run = func(*cobra.Command, []string) {
 		w, err := rexWho()
 		if err != nil {
@@ -1363,28 +1364,18 @@ print the variables for this shell once it's ready:
 			log.Fatal(err)
 		}
 		if !brokerUp(sock) {
-			self, err := os.Executable()
+			block, err := startBrokerPane(w, *server, *window)
 			if err != nil {
 				log.Fatal(err)
 			}
-			args := []string{"split", "-b", w.BlockID, "--split=right", "--ratio", "36", "--label", "prfect", "--focus=false", "--json", "--",
-				self, "rex", "serve", "--session", w.SessionID, "--server", strings.TrimRight(*server, "/")}
-			out, err := rexCLI(args...)
-			if err != nil {
-				log.Fatalf("rex split: %v %s", err, out)
-			}
-			var split struct {
-				Blocks []string `json:"block_ids"`
-			}
-			json.Unmarshal(out, &split)
 			notef("Opened the prfect pane. Approve sharing your credential list in your prfect tab: the one you used last (the pane says which browser)…")
 			for i := 0; !brokerUp(sock); i++ {
 				if i > 600 {
 					log.Fatal("the broker didn't start: see the prfect pane")
 				}
 				// The pane reports a failure as its Rex status: say it here too.
-				if i%4 == 3 && len(split.Blocks) > 0 {
-					if msg := paneError(split.Blocks[0]); msg != "" {
+				if i%4 == 3 && block != "" {
+					if msg := paneError(block); msg != "" {
 						log.Fatalf("prfect pane: %s", msg)
 					}
 				}
@@ -1665,6 +1656,57 @@ _prfect_rex_prompt() {
 PROMPT_COMMAND="_prfect_rex_prompt${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
 `
 
+// startBrokerPane opens the prfect pane running the session's broker:
+// beside the caller's pane, or in a window of its own, in the background.
+// It returns the pane's block id.
+func startBrokerPane(w *rexWhoami, server string, window bool) (string, error) {
+	self, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	serve := []string{self, "rex", "serve", "--session", w.SessionID, "--server", strings.TrimRight(server, "/")}
+	var args []string
+	if window {
+		args = append([]string{"run", "-s", w.SessionID, "--label", "prfect", "--focus=false", "--json", "--"}, serve...)
+	} else {
+		args = append([]string{"split", "-b", w.BlockID, "--split=right", "--ratio", "36", "--label", "prfect", "--focus=false", "--json", "--"}, serve...)
+	}
+	out, err := rexCLI(args...)
+	if err != nil {
+		return "", fmt.Errorf("opening the prfect pane: %v %s", err, out)
+	}
+	var made struct {
+		Blocks []string `json:"block_ids"`
+		Block  string   `json:"block_id"`
+	}
+	json.Unmarshal(out, &made)
+	if len(made.Blocks) > 0 {
+		return made.Blocks[0], nil
+	}
+	return made.Block, nil
+}
+
+// sessionHasPrfectPane says whether a pane labeled prfect is open in the
+// session: a broker that may still be waiting for its catalog.
+func sessionHasPrfectPane(session string) bool {
+	out, err := rexCLI("block", "ls", "-s", session, "--json")
+	if err != nil {
+		return false
+	}
+	var ls struct {
+		Blocks []struct {
+			Label string `json:"label"`
+		} `json:"blocks"`
+	}
+	json.Unmarshal(out, &ls)
+	for _, b := range ls.Blocks {
+		if b.Label == "prfect" {
+			return true
+		}
+	}
+	return false
+}
+
 func rexHookCommand() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "hook zsh|bash|claude",
@@ -1687,6 +1729,8 @@ it's up, and stops when it closes. Print the line, or add it to
 		ValidArgs: []string{"zsh", "bash", "claude"},
 	}
 	install := c.Flags().Bool("install", false, "claude: add the SessionStart hook to ~/.claude/settings.json")
+	start := c.Flags().Bool("start", false, "claude: the hook also opens the session's prfect pane, in a background window, if none is running")
+	server := serverFlag(c)
 	sessionStart := c.Flags().Bool("session-start", false, "claude: run as the hook itself (writes to $CLAUDE_ENV_FILE)")
 	c.Flags().MarkHidden("session-start")
 	c.Run = func(_ *cobra.Command, args []string) {
@@ -1700,15 +1744,19 @@ it's up, and stops when it closes. Print the line, or add it to
 		case "bash":
 			fmt.Printf(bashHook, shellQuote(self))
 		case "claude":
+			srv := ""
+			if *start {
+				srv = strings.TrimRight(*server, "/")
+			}
 			switch {
 			case *sessionStart:
-				claudeSessionStart(self)
+				claudeSessionStart(self, srv)
 			case *install:
-				if err := installClaudeHook(self); err != nil {
+				if err := installClaudeHook(self, srv); err != nil {
 					log.Fatal(err)
 				}
 			default:
-				fmt.Printf("Add to ~/.claude/settings.json (or run with --install):\n\n%s\n", claudeHookJSON(self))
+				fmt.Printf("Add to ~/.claude/settings.json (or run with --install):\n\n%s\n", claudeHookJSON(self, srv))
 			}
 		default:
 			log.Fatalf("unknown shell %q: zsh, bash or claude", args[0])
@@ -1720,7 +1768,12 @@ it's up, and stops when it closes. Print the line, or add it to
 // claudeSessionStart writes one line to Claude Code's env file, which it
 // runs before each Bash command: while this session's broker is up, the
 // command gets its variables (one quick prfect call); otherwise nothing.
-func claudeSessionStart(self string) {
+//
+// With startServer, it also opens the session's prfect pane, in a window of
+// its own, unless a broker or a prfect pane is there already. It doesn't
+// wait for your tab: Claude starts now, and its commands pick the broker up
+// once you've shared the catalog.
+func claudeSessionStart(self, startServer string) {
 	f := os.Getenv("CLAUDE_ENV_FILE")
 	if f == "" || !inRex() {
 		return
@@ -1740,22 +1793,31 @@ func claudeSessionStart(self string) {
 	}
 	defer fh.Close()
 	fh.WriteString(line)
+	if startServer != "" && !brokerUp(sock) && !sessionHasPrfectPane(w.SessionID) {
+		startBrokerPane(w, startServer, true)
+	}
 }
 
-func claudeHookCommand(self string) string {
-	return shellQuote(self) + " rex hook claude --session-start"
+func claudeHookCommand(self, startServer string) string {
+	cmd := shellQuote(self) + " rex hook claude --session-start"
+	if startServer != "" {
+		cmd += " --start --server " + shellQuote(startServer)
+	}
+	return cmd
 }
 
-func claudeHookJSON(self string) string {
+func claudeHookJSON(self, startServer string) string {
 	b, _ := json.MarshalIndent(map[string]any{"hooks": map[string]any{"SessionStart": []any{map[string]any{
-		"hooks": []any{map[string]any{"type": "command", "command": claudeHookCommand(self)}},
+		"hooks": []any{map[string]any{"type": "command", "command": claudeHookCommand(self, startServer)}},
 	}}}}, "", "  ")
 	return string(b)
 }
 
 // installClaudeHook adds the SessionStart hook to ~/.claude/settings.json,
 // keeping everything else in it.
-func installClaudeHook(self string) error {
+//
+// An existing prfect hook is updated in place: to start the pane, or not.
+func installClaudeHook(self, startServer string) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
@@ -1774,18 +1836,24 @@ func installClaudeHook(self string) error {
 		hooks = map[string]any{}
 	}
 	starts, _ := hooks["SessionStart"].([]any)
-	cmd := claudeHookCommand(self)
+	cmd := claudeHookCommand(self, startServer)
+	found := false
 	for _, s := range starts {
 		m, _ := s.(map[string]any)
 		hs, _ := m["hooks"].([]any)
 		for _, h := range hs {
 			if hm, _ := h.(map[string]any); hm != nil && strings.Contains(fmt.Sprint(hm["command"]), "rex hook claude --session-start") {
-				okf("Claude Code already has prfect's SessionStart hook (%s)", path)
-				return nil
+				if hm["command"] == cmd {
+					okf("Claude Code already has prfect's SessionStart hook (%s)", path)
+					return nil
+				}
+				hm["command"], found = cmd, true
 			}
 		}
 	}
-	hooks["SessionStart"] = append(starts, map[string]any{"hooks": []any{map[string]any{"type": "command", "command": cmd}}})
+	if !found {
+		hooks["SessionStart"] = append(starts, map[string]any{"hooks": []any{map[string]any{"type": "command", "command": cmd}}})
+	}
 	settings["hooks"] = hooks
 	b, err := json.MarshalIndent(settings, "", "  ")
 	if err != nil {
@@ -1797,7 +1865,11 @@ func installClaudeHook(self string) error {
 	if err := os.WriteFile(path, append(b, '\n'), 0o600); err != nil {
 		return err
 	}
-	okf("added prfect's SessionStart hook to %s: new Claude Code sessions in Rex use the session's broker", path)
+	if startServer != "" {
+		okf("prfect's SessionStart hook in %s now opens the prfect pane by itself: new Claude Code sessions in Rex get a broker, in a background window", path)
+	} else {
+		okf("added prfect's SessionStart hook to %s: new Claude Code sessions in Rex use the session's broker", path)
+	}
 	return nil
 }
 
@@ -2064,4 +2136,11 @@ func claudeHookInstalled() bool {
 	}
 	b, err := os.ReadFile(filepath.Join(home, ".claude", "settings.json"))
 	return err == nil && strings.Contains(string(b), "rex hook claude --session-start")
+}
+
+// claudeHookStarts says whether the Claude hook also opens the prfect pane.
+func claudeHookStarts() bool {
+	home, _ := os.UserHomeDir()
+	b, err := os.ReadFile(filepath.Join(home, ".claude", "settings.json"))
+	return err == nil && strings.Contains(string(b), "rex hook claude --session-start --start")
 }
