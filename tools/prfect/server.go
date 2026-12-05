@@ -131,6 +131,7 @@ func (s *Server) Routes() http.Handler {
 	s.settingsRoutes(mux)
 	s.runRoutes(mux)
 	s.teamRoutes(mux) // teams.go: team vaults and shared items
+	mux.HandleFunc("GET /.well-known/apple-app-site-association", serveAppSiteAssociation)
 	mux.HandleFunc("GET /install", serveInstall)
 	mux.HandleFunc("GET /install.sh", serveInstall)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
@@ -1067,6 +1068,18 @@ func (s *Server) rawRows(w http.ResponseWriter, r *http.Request, u *User) {
 	}
 	rows["blobStore"] = s.blobs.String()
 	writeJSON(w, 200, rows)
+}
+
+// appleApp is the prfect Mac app: Dolores Labs' team id, then its bundle id.
+const appleApp = "QCUUU7QVF7.sh.cvp.prfect.app"
+
+// serveAppSiteAssociation lets the prfect Mac app use this site's passkeys
+// (docs/VAULT-APP.md, "Signing in natively"). Apple fetches it through its
+// CDN when the app is installed: JSON, at this exact path, no redirect.
+// Only an app signed by that team, with this domain in its entitlement, is
+// let in, so it names nobody else's app.
+func serveAppSiteAssociation(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]any{"webcredentials": map[string]any{"apps": []string{appleApp}}})
 }
 
 func serveInstall(w http.ResponseWriter, r *http.Request) {

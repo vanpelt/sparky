@@ -635,3 +635,18 @@ func TestPairStaleTabStepsAside(t *testing.T) {
 		t.Fatalf("the current tab couldn't claim past a stale leader: %v", err)
 	}
 }
+
+// The Mac app may use this site's passkeys: Apple reads this file.
+func TestAppSiteAssociation(t *testing.T) {
+	s := newTestServer(t)
+	res, err := http.Get(s.ts.URL + "/.well-known/apple-app-site-association")
+	must(t, err)
+	defer res.Body.Close()
+	var aasa struct {
+		Webcredentials struct{ Apps []string } `json:"webcredentials"`
+	}
+	must(t, json.NewDecoder(res.Body).Decode(&aasa))
+	if res.StatusCode != 200 || res.Header.Get("Content-Type") != "application/json" || len(aasa.Webcredentials.Apps) != 1 || aasa.Webcredentials.Apps[0] != "QCUUU7QVF7.sh.cvp.prfect.app" {
+		t.Fatalf("%d %q %+v", res.StatusCode, res.Header.Get("Content-Type"), aasa)
+	}
+}
