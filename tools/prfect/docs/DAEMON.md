@@ -148,7 +148,7 @@ Phases 1–4 are built, with the notes above; phase 5 isn't.
    - The setup guide's checklist moves into the app.
 5. **The app unlocks the vault.**
    - Passkey sign-in with the PRF extension through `ASAuthorization` (macOS 15+). The app then decrypts and releases secrets itself, and the tab becomes optional.
-   - This is the big trust change: the app holds the account key while unlocked. It needs its own review.
+   - This is the big trust change. The design is in [VAULT-APP.md](VAULT-APP.md), for review: the Mac keeps its own copy of each credential sealed to Secure Enclave keys, so day to day no usable vault key is in memory, and the master key exists only for milliseconds at a refresh.
 
 ## Decisions, and what's still open
 
