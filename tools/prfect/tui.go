@@ -27,6 +27,16 @@ type tuiModel struct {
 	flash    string
 	flashAt  time.Time
 	quitting bool
+
+	facts     guideFacts
+	showGuide *bool // nil: shown while something's left to do and nothing waits
+}
+
+type tuiFacts guideFacts
+
+func (m *tuiModel) loadFacts() tea.Cmd {
+	session := m.b.session.SessionID
+	return func() tea.Msg { return tuiFacts(readGuideFacts(session)) }
 }
 
 // tuiRow is one selectable line: a waiting request or a live lease.
@@ -55,7 +65,7 @@ func (m *tuiModel) rows() (waiting, live []tuiRow) {
 	return waiting, live
 }
 
-func (m *tuiModel) Init() tea.Cmd { return tick() }
+func (m *tuiModel) Init() tea.Cmd { return tea.Batch(tick(), m.loadFacts()) }
 
 func tick() tea.Cmd {
 	return tea.Tick(time.Second, func(t time.Time) tea.Msg { return tuiTick(t) })
@@ -79,7 +89,13 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.w, m.h = msg.Width, msg.Height
 	case tuiTick:
+		if time.Since(m.facts.at) > 10*time.Second {
+			m.facts.at = time.Now() // one refresh at a time
+			return m, tea.Batch(tick(), m.loadFacts())
+		}
 		return m, tick()
+	case tuiFacts:
+		m.facts = guideFacts(msg)
 	case tuiChanged:
 		if len(waiting) > 0 && !strings.HasPrefix(m.sel, "w:") {
 			m.sel = waiting[0].id
@@ -110,6 +126,9 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.confirm = true
 		case "?":
 			m.help = true
+		case "g":
+			on := !m.guideVisible(len(waiting) > 0)
+			m.showGuide = &on
 		case "up", "k":
 			if pos > 0 {
 				m.sel = all[pos-1].id
@@ -234,6 +253,10 @@ func (m *tuiModel) View() tea.View {
 	}
 	add(tuiHead.Render(" CAN ASK FOR ")+dimStyle.Render(strings.Join(names, " · ")), "")
 
+	if m.guideVisible(len(waiting) > 0) {
+		add(m.renderGuide(w)...)
+	}
+
 	// The selected row, in full.
 	var sel *tuiRow
 	for _, rr := range append(append([]tuiRow{}, waiting...), live...) {
@@ -285,6 +308,52 @@ func (m *tuiModel) View() tea.View {
 	}
 	v.ProgramStatus = st
 	return v
+}
+
+func (m *tuiModel) guideVisible(waiting bool) bool {
+	if m.showGuide != nil {
+		return *m.showGuide
+	}
+	return !waiting && guideOpen(m.b.guide(m.facts))
+}
+
+func (m *tuiModel) renderGuide(w int) []string {
+	items := m.b.guide(m.facts)
+	out := []string{tuiHead.Render(" SETUP") + dimStyle.Render("  (g hides this)")}
+	wrap := func(s string, indent int) []string {
+		return strings.Split(lipgloss.NewStyle().Width(max(w-indent, 20)).Render(s), "\n")
+	}
+	for _, it := range items {
+		mark := tuiWarn.Render("○")
+		switch {
+		case it.done:
+			mark = okStyle.Render("✓")
+		case it.wait:
+			mark = tuiWarn.Render("…")
+		}
+		text := it.text
+		if it.done {
+			text = dimStyle.Render(text)
+		}
+		for i, l := range wrap(text, 4) {
+			if i == 0 {
+				out = append(out, " "+mark+" "+l)
+			} else {
+				out = append(out, "   "+l)
+			}
+		}
+		if it.do != "" {
+			for _, l := range wrap(it.do, 5) {
+				out = append(out, "   "+tuiKey.Render("$ ")+cmdStyle.Render(l))
+			}
+		}
+		if it.note != "" && !it.done {
+			for _, l := range wrap(it.note, 5) {
+				out = append(out, "     "+dimStyle.Render(l))
+			}
+		}
+	}
+	return append(out, "")
 }
 
 func (m *tuiModel) detail(r *tuiRow, w int) string {
@@ -359,9 +428,9 @@ func (m *tuiModel) footer(sel *tuiRow) []string {
 	case sel != nil && sel.p != nil:
 		line = " " + strings.Join([]string{dimStyle.Render("approve in your prfect tab"), k("d", "deny"), k("?", "help")}, "  ")
 	case sel != nil && sel.l != nil:
-		line = " " + strings.Join([]string{k("x", "revoke"), k("X", "revoke all"), k("↑↓", "select"), k("q", "quit"), k("?", "help")}, "  ")
+		line = " " + strings.Join([]string{k("x", "revoke"), k("X", "revoke all"), k("↑↓", "select"), k("g", "setup"), k("q", "quit"), k("?", "help")}, "  ")
 	default:
-		line = " " + strings.Join([]string{k("q", "quit and end every credential"), k("?", "help")}, "  ")
+		line = " " + strings.Join([]string{k("g", "setup"), k("q", "quit and end every credential"), k("?", "help")}, "  ")
 	}
 	// Wrapped, not cut: a pane beside your work is often narrow.
 	out := strings.Split(lipgloss.NewStyle().Width(max(m.w, 20)).Render(line), "\n")
@@ -373,6 +442,7 @@ func (m *tuiModel) footer(sel *tuiRow) []string {
 			"  " + k("f h s", "approve the selected request for 15 minutes, an hour, or the session; Touch ID signs it"),
 			"  " + k("d", "deny it (no Touch ID: denying can't hurt you)"),
 			"  " + k("x", "revoke the selected credential now   ") + k("X", "revoke all"),
+			"  " + k("g", "show or hide the setup guide: what's left to do, with the commands"),
 			"  " + k("q", "end every credential and close (or close the pane)"),
 			"  " + dimStyle.Render("A keypress alone never approves: agents can type into panes. Your tab checks the Touch ID signature."),
 			dimStyle.Render("  any key closes this"),

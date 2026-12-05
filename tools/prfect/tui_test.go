@@ -94,3 +94,39 @@ func TestTUINarrowPane(t *testing.T) {
 		fmt.Println(ansi.Strip(m.View().Content))
 	}
 }
+
+func TestTUIGuide(t *testing.T) {
+	r := newBrokerRig(t, githubCatalog)
+	r.b.strict, r.b.session.Session, r.b.session.Host = true, "sparky", "home-lab-m6"
+	fake := r.b.ask
+	r.b.ask = tabAsker{srv: "http://localhost:8787"}
+	if got := r.b.serverFlag(); !strings.HasSuffix(got, ":8787") || strings.Contains(got, "localhost") {
+		t.Errorf("--server for another machine still says localhost: %q", got)
+	}
+	r.b.ask = fake
+	m := &tuiModel{b: r.b}
+	m.Update(tea.WindowSizeMsg{Width: 72, Height: 44})
+	m.Update(tuiFacts{at: time.Now(), shellName: "zsh", clients: []rexClient{{Label: "Home Lab M6", Local: true}, {Label: "CW-LD4GQL399M-L"}}})
+	screen := func() string { return ansi.Strip(m.View().Content) }
+	v := screen()
+	for _, want := range []string{"SETUP", "prfect rex approve --host home-lab-m6", "on CW-LD4GQL399M-L", "prfect rex hook claude --install", "prfect rex hook zsh"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("the guide doesn't say %q:\n%s", want, v)
+		}
+	}
+	if os.Getenv("TUI_PREVIEW") != "" {
+		fmt.Println(v)
+	}
+	// With Touch ID, the hooks and a first request done, it gets out of the
+	// way; g brings it back.
+	r.b.session.Approver, r.b.session.ApproverLabel = "x", "CW-LD4GQL399M-L"
+	m.facts.claude, m.facts.shell, m.facts.skill = true, true, true
+	r.get(t, r.client("rex-01a2"), "api.example.test", "/user", map[string]string{"Authorization": "token " + r.ph(7)})
+	if strings.Contains(screen(), "SETUP") {
+		t.Errorf("the guide stays up with nothing left to do:\n%s", screen())
+	}
+	key(m, "g")
+	if s := screen(); !strings.Contains(s, "SETUP") || !strings.Contains(s, "✓ Touch ID on CW-LD4GQL399M-L") {
+		t.Errorf("g didn't bring the guide back:\n%s", s)
+	}
+}

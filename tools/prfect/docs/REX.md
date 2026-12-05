@@ -53,6 +53,8 @@ prfect rex up        # opens the prfect pane; approve sharing your credential li
 
 That's all. Every pane in the session, including ones already open, picks up the broker at its next prompt. A Claude Code session started before or after picks it up at its next Bash command. When an agent first needs a credential, its pane shows blocked and your tab asks. Close the prfect pane, or the session, and everything it lent is gone, and the panes drop the variables.
 
+**The pane walks you through it.** Until everything is in place, the prfect pane shows a SETUP checklist. It covers your tab sharing the list, whether Touch ID can approve, the Claude hook, the shell hook, the agent skill, and a first request. Anything missing comes with the exact command to run, and for Touch ID it says which machine to run it on: it reads `rex client ls` to see which Mac you're attached from. The list hides itself once nothing's left for you to do or a request is waiting, and `g` brings it back.
+
 **Without the hooks,** run `eval "$(prfect rex env)"` in a pane and start the agent from that pane. `eval "$(prfect rex up)"` does both steps in the pane you start in.
 
 | Command | What it does |
