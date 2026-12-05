@@ -185,6 +185,20 @@ func pairNonce(n uint64) []byte {
 	return nonce
 }
 
+// browserHint is what a tab said its browser is, kept short and printable.
+func browserHint(b string) string {
+	b = strings.Map(func(r rune) rune {
+		if r < ' ' || r == 0x7f || r == 0x1b {
+			return -1
+		}
+		return r
+	}, b)
+	if b == "" || len(b) > 24 {
+		return "your browser"
+	}
+	return b
+}
+
 type pairWire struct {
 	T   string `json:"t"`
 	N   uint64 `json:"n,omitempty"`
@@ -200,6 +214,9 @@ type pairWire struct {
 	// "pin" (confirmPin). It isn't authenticated; a relay that strips it only
 	// costs the device a hand-off key, never a wrong pin.
 	Caps []string `json:"caps,omitempty"`
+	// Browser (hello only) names the tab's browser ("Safari"), so the
+	// terminal can say where to look. A hint, unauthenticated like Caps.
+	Browser string `json:"browser,omitempty"`
 }
 
 func (c *pairCipher) seal(v any) pairWire {
@@ -466,7 +483,7 @@ func startPairingWith(srv, cmd string, ids []int64, o pairOpts) (*tabLink, error
 	case o.online && !created.TabOnline:
 		return fail(errNoTab)
 	case created.TabOnline:
-		notef("Waiting for your prfect tab to answer: one is open and unlocked at %s", srv)
+		notef("Waiting for your prfect tab: the one you used last answers")
 	case o.browser && launchBrowser(srv+"/") == nil:
 		notef("Opened prfect in your browser: sign in or unlock it to answer.")
 	default:
@@ -515,7 +532,7 @@ func startPairingWith(srv, cmd string, ids []int64, o pairOpts) (*tabLink, error
 	}
 	s.out, s.in = newPairCipher(keys.cliToTab, keys.th), newPairCipher(keys.tabToCli, keys.th)
 	notef("%s", dimStyle.Render("connected to your browser over an end-to-end encrypted channel"))
-	notef("Answer in the prfect tab at %s: its title starts with ● while it waits for you", srv)
+	notef("Answer in your prfect tab in %s: it shows a notification, and its title starts with ● while it waits", browserHint(w.Browser))
 	if err := s.send(pairMsg{Type: "info", Cmd: cmd, IDs: ids, Purpose: o.purpose, Rex: o.rex}); err != nil {
 		return fail(err)
 	}

@@ -1808,7 +1808,8 @@ function modal({ tone = "", title, body, actions, cancel = false, onOpen, skip }
     // Flag the tab while it waits for you: a CLI or agent may have opened this dialog in a background tab.
     const tabTitle = document.title.replace(/^● /, "");
     document.title = "● " + tabTitle;
-    dlg.addEventListener("close", () => { if (!dlg.open) document.title = tabTitle; }, { once: true });
+    const note = notifyDialog(typeof title === "string" ? title : "A request is waiting in this tab");
+    dlg.addEventListener("close", () => { if (!dlg.open) document.title = tabTitle; note?.close(); }, { once: true });
     dlg.oncancel = (e) => { e.preventDefault(); done(cancel); };
     dlg.dismiss = () => done(cancel);
     dlg.showModal();
@@ -1981,6 +1982,36 @@ document.addEventListener("click", (e) => {
 
 // ---- pairing: trusted devices ask this tab to open files (pair.go, pair.js) ----
 
+// ---- which tab answers: the one you used last (relay.go) ----
+// Each tab reports when it last had focus; the server lets that tab claim a
+// new pairing first, across browsers. A random id per page load names it.
+const TAB_ID = b64u.encode(crypto.getRandomValues(new Uint8Array(9)));
+let lastFocus = document.hasFocus() ? Date.now() : 0;
+let presenceSent = 0;
+function focused() {
+  lastFocus = Date.now();
+  if (!state.priv || lastFocus - presenceSent < 2000) return;
+  presenceSent = lastFocus;
+  fetch("/api/pair/presence", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tab: TAB_ID, focus: lastFocus }) }).catch(() => {});
+}
+window.addEventListener("focus", focused);
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") focused(); });
+document.addEventListener("pointerdown", focused, { passive: true });
+
+/** A system notification that brings you to this tab, for a dialog opened while you were elsewhere. */
+function notifyDialog(title) {
+  if (document.hasFocus() || !("Notification" in window) || Notification.permission !== "granted") return null;
+  try {
+    const n = new Notification("prfect needs you", { body: title, tag: "prfect-dialog", requireInteraction: true });
+    n.onclick = () => { window.focus(); n.close(); };
+    return n;
+  } catch { return null; }
+}
+/** Ask once, from a click, so later dialogs can reach you in whichever browser has them. */
+function offerNotifications() {
+  if ("Notification" in window && Notification.permission === "default") Notification.requestPermission().catch(() => {});
+}
+
 /** While unlocked, listen for CLIs; trusted ones connect without a click. */
 async function listen() {
   if (state.listening) return;
@@ -1988,7 +2019,7 @@ async function listen() {
   const seen = new Set();
   try {
     while (state.priv && state.me) {
-      const r = await fetch("/api/pair/incoming").catch(() => null);
+      const r = await fetch(`/api/pair/incoming?tab=${TAB_ID}&focus=${lastFocus}`).catch(() => null);
       if (!r?.ok) { await sleep(3000); continue; }
       for (const raw of await r.json()) {
         if (seen.has(raw.id)) continue;
@@ -2019,13 +2050,13 @@ async function accept(x) {
     // The handshake needs the post-quantum key the device pinned at enrollment (pair.go).
     const reason = "this vault doesn't hold the post-quantum key that device pinned: unlock with your passkey, or run prfect login --force there";
     trace(`“${x.device.label}” tried to connect: ${reason}`, "bad");
-    await new P.Pairing(x, account).decline(reason).catch(() => {});
+    await new P.Pairing(x, account).decline(reason, TAB_ID).catch(() => {});
     return;
   }
   const pair = new P.Pairing(x, { ...account, pqPriv: pq.priv, pqPub: pq.pub });
   pair.reqs = [];
-  try { await pair.connect(); }
-  catch (e) { if (e.status === 409) return; throw e; } // another tab got it
+  try { await pair.connect(TAB_ID); }
+  catch (e) { if (e.status === 409) return; throw e; } // another tab got it: the one you used last, most likely
   state.pairs.set(pair.id, pair);
   trace(`“${x.device.label}” connected: its signature checked out, and only your account keys (P-256 and post-quantum) could answer it`, "key");
   renderDevices();
@@ -2220,6 +2251,7 @@ async function pairCatalog(pair) {
     skip: () => pair.closed,
   });
   if (!ok) return deny("you said no");
+  offerNotifications(); // agents will ask later, likely while you're in the terminal
   await pair.send({ type: "catalog", catalog: list });
   trace(`Shared the names and hosts of ${list.length} credential${list.length === 1 ? "" : "s"} (no secrets) with Rex session “${rex.session}” on “${pair.device.label}”`, "key");
 }

@@ -17,7 +17,11 @@ import (
 // (see pair.go), so the relay sees only sealed JSON envelopes.
 //
 // Signed-in, unlocked tabs long-poll /api/pair/incoming, so a CLI doesn't need
-// a link: it creates a pairing and whichever open tab claims it first answers.
+// a link: it creates a pairing and an open tab claims it. With several tabs
+// open (in several browsers, even), the one you used last answers: each tab
+// reports when it last had focus, and for pairLeaderGrace only that tab may
+// claim a new pairing. Then any may, so a leader that went quiet costs a few
+// seconds, never the pairing.
 //
 // The relay enforces what the cryptography can't:
 //   - Both ends belong to the same account: the CLI side needs that account's
@@ -32,6 +36,10 @@ const (
 	pairMaxMsg   = 64 << 10
 	pairMaxQueue = 64
 	pairPerUser  = 8
+	// pairLeaderGrace is how long only the most recently focused tab may
+	// claim a new pairing.
+	pairLeaderGrace = 4 * time.Second
+	pairMaxTabs     = 32
 )
 
 const (
@@ -64,10 +72,60 @@ type pairHub struct {
 	sessions map[string]*pairSession
 	incoming map[int64]chan struct{} // closed when a user gets a new pairing
 	tabSeen  map[int64]time.Time     // last time a tab of this user listened
+	tabs     map[int64]map[string]*tabPresence
+}
+
+// tabPresence is what one listening tab last reported: when it last had
+// focus (its own clock, in ms) and when the server last heard from it.
+type tabPresence struct {
+	focus int64
+	seen  time.Time
 }
 
 func newPairHub() *pairHub {
-	return &pairHub{sessions: map[string]*pairSession{}, incoming: map[int64]chan struct{}{}, tabSeen: map[int64]time.Time{}}
+	return &pairHub{sessions: map[string]*pairSession{}, incoming: map[int64]chan struct{}{}, tabSeen: map[int64]time.Time{},
+		tabs: map[int64]map[string]*tabPresence{}}
+}
+
+// present records a tab's report. Callers hold mu.
+func (h *pairHub) present(userID int64, tab string, focus int64) {
+	if tab == "" || len(tab) > 64 {
+		return
+	}
+	m := h.tabs[userID]
+	if m == nil {
+		m = map[string]*tabPresence{}
+		h.tabs[userID] = m
+	}
+	for id, t := range m { // tabs that stopped listening
+		if time.Since(t.seen) > pairPoll+5*time.Second {
+			delete(m, id)
+		}
+	}
+	if m[tab] == nil && len(m) >= pairMaxTabs {
+		return
+	}
+	if now := time.Now().UnixMilli(); focus > now {
+		focus = now
+	}
+	m[tab] = &tabPresence{focus: focus, seen: time.Now()}
+}
+
+// leader is the listening tab focused most recently. Callers hold mu.
+func (h *pairHub) leader(userID int64) string {
+	best, at := "", int64(-1)
+	for id, t := range h.tabs[userID] {
+		if time.Since(t.seen) <= pairPoll+5*time.Second && t.focus > at {
+			best, at = id, t.focus
+		}
+	}
+	return best
+}
+
+func (h *pairHub) presence(userID int64, tab string, focus int64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.present(userID, tab, focus)
 }
 
 // wakeUser tells a user's listening tabs to look again. Callers hold mu.
@@ -114,6 +172,8 @@ func (h *pairHub) pending(r *http.Request, userID int64) []*pairSession {
 	for {
 		h.mu.Lock()
 		h.tabSeen[userID] = time.Now()
+		focus, _ := strconv.ParseInt(r.URL.Query().Get("focus"), 10, 64)
+		h.present(userID, r.URL.Query().Get("tab"), focus)
 		var out []*pairSession
 		for _, p := range h.sessions {
 			if p.userID == userID && !p.claimed && !p.closed && time.Since(p.seen) < pairTTL {
@@ -140,15 +200,22 @@ func (h *pairHub) pending(r *http.Request, userID int64) []*pairSession {
 	}
 }
 
-func (h *pairHub) claim(p *pairSession) bool {
+var errNotLeader = errors.New("another tab was used more recently: it answers first")
+
+func (h *pairHub) claim(p *pairSession, tab string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if p.claimed || p.closed {
-		return false
+		return errClaimed
+	}
+	if lead := h.leader(p.userID); lead != "" && tab != lead && time.Since(p.created) < pairLeaderGrace {
+		return errNotLeader
 	}
 	p.claimed = true
-	return true
+	return nil
 }
+
+var errClaimed = errors.New("another tab already answered")
 
 // endDevice closes every pairing of a removed device.
 func (h *pairHub) endDevice(deviceID string) {
@@ -258,6 +325,7 @@ func (s *Server) pairRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/pair/{id}/cli", s.cliSide(s.pairEnd))
 
 	mux.HandleFunc("GET /api/pair/incoming", s.authed(s.pairIncoming))
+	mux.HandleFunc("POST /api/pair/presence", s.authed(s.pairPresence))
 	mux.HandleFunc("POST /api/pair/{id}/claim", s.authed(s.pairSide(sideTab, s.pairClaim)))
 	mux.HandleFunc("GET /api/pair/{id}/tab", s.authed(s.pairSide(sideTab, s.pairRecv)))
 	mux.HandleFunc("POST /api/pair/{id}/tab", s.authed(s.pairSide(sideTab, s.pairSend)))
@@ -352,6 +420,21 @@ func (s *Server) pairCreate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"id": p.id, "tabOnline": s.pairs.tabOnline(t.userID)})
 }
 
+// pairPresence is a tab saying it has focus now, so that it, and not a tab
+// you left in another browser, answers the next CLI.
+func (s *Server) pairPresence(w http.ResponseWriter, r *http.Request, u *User) {
+	var req struct {
+		Tab   string `json:"tab"`
+		Focus int64  `json:"focus"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		fail(w, 400, "bad request")
+		return
+	}
+	s.pairs.presence(u.ID, req.Tab, req.Focus)
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
 // pairIncoming is what an unlocked tab listens on. Each entry carries the
 // device record (with its MAC, which the tab checks) and what the server saw.
 func (s *Server) pairIncoming(w http.ResponseWriter, r *http.Request, u *User) {
@@ -369,8 +452,14 @@ func (s *Server) pairIncoming(w http.ResponseWriter, r *http.Request, u *User) {
 }
 
 func (s *Server) pairClaim(w http.ResponseWriter, r *http.Request, p *pairSession, _ int) {
-	if !s.pairs.claim(p) {
-		fail(w, 409, "another tab already answered")
+	switch err := s.pairs.claim(p, r.URL.Query().Get("tab")); err {
+	case nil:
+	case errNotLeader:
+		w.Header().Set("Retry-After", strconv.Itoa(int(pairLeaderGrace/time.Second)))
+		fail(w, 425, err.Error()) // Too Early: try again once the grace is over
+		return
+	default:
+		fail(w, 409, err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]bool{"ok": true})

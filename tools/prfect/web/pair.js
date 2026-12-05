@@ -11,6 +11,14 @@ const concat = (...a) => {
   for (const x of a) { out.set(x, i); i += x.length; }
   return out;
 };
+/** "Safari", "Chrome", …: what the terminal calls this tab's browser. */
+export function browserName(ua = navigator.userAgent) {
+  for (const [re, name] of [[/Edg\//, "Edge"], [/OPR\//, "Opera"], [/Firefox\//, "Firefox"], [/Chrome\//, "Chrome"], [/Safari\//, "Safari"]]) {
+    if (re.test(ua)) return name;
+  }
+  return "your browser";
+}
+
 const ecdh = (raw) => subtle.importKey("raw", raw, { name: "ECDH", namedCurve: "P-256" }, false, []);
 
 // The post-quantum halves: HPKE base mode with X-Wing, used only for its
@@ -135,9 +143,19 @@ export class Pairing {
     return r.json();
   }
 
-  /** Claim it (first tab wins), then answer with a hello only the account's two private keys can produce. */
-  async connect() {
-    await this.call("POST", "claim");
+  /**
+   * Claim it, then answer with a hello only the account's two private keys can
+   * produce. The server lets the tab used last claim first (relay.go): any
+   * other waits out the grace and tries once more.
+   */
+  async connect(tab) {
+    const claim = () => this.call("POST", `claim?tab=${encodeURIComponent(tab || "")}`);
+    try { await claim(); }
+    catch (e) {
+      if (e.status !== 425) throw e;
+      await new Promise((r) => setTimeout(r, 4500));
+      await claim();
+    }
     const kp = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
     const tabPub = new Uint8Array(await subtle.exportKey("raw", kp.publicKey));
     const cli = await ecdh(this.cliPub);
@@ -150,12 +168,15 @@ export class Pairing {
         cliPQ: this.cliPQ, accountPQ: this.account.pqPub, acctEnc: this.cliPQEnc, ephEnc: eph.enc },
       { ephemeral, statik, pqEphemeral: eph.secret, pqAccount });
     // caps: "pin", this tab answers {type:"pin"} with the current key and the device's rotation hand-off key (pair.go confirmPin).
-    await this.call("POST", "tab", { t: "hello", pub: b64u.encode(tabPub), pqEnc: b64u.encode(eph.enc), mac: b64u.encode(this.keys.proof), caps: ["pin"] });
+    // browser: which browser this tab is in, so the terminal can say where to look. A hint only, like caps.
+    await this.call("POST", "tab", { t: "hello", pub: b64u.encode(tabPub), pqEnc: b64u.encode(eph.enc), mac: b64u.encode(this.keys.proof), caps: ["pin"], browser: browserName() });
   }
 
   /** Claim it and say no, so the CLI stops waiting and shows why. */
-  async decline(reason) {
-    await this.call("POST", "claim");
+  async decline(reason, tab) {
+    try { await this.call("POST", `claim?tab=${encodeURIComponent(tab || "")}`); }
+    catch (e) { if (e.status !== 425) throw e; return; } // the tab used last will answer it
+
     await this.call("POST", "tab", { t: "decline", reason });
     this.closed = true;
   }
