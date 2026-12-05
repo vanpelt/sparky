@@ -179,7 +179,7 @@ func TestEnvPrefersTheApp(t *testing.T) {
 	r, _ := appRig(t)
 	r.b.sock, r.b.bundle, r.b.caFile = "/s", "/b", "/c"
 	env := strings.Join(r.b.env("", false), "\n")
-	if !strings.Contains(env, "GH_TOKEN="+r.ph(20)) || strings.Contains(env, r.ph(7)) {
+	if !strings.Contains(env, "GH_TOKEN="+r.ph(20)) || strings.Contains(env, r.ph(7)) || !strings.Contains(env, "GH_NO_UPDATE_NOTIFIER=1") {
 		t.Fatalf("GH_TOKEN should be the App's placeholder:\n%s", env)
 	}
 }

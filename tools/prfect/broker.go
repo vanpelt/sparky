@@ -759,6 +759,11 @@ func (b *broker) env(block string, all bool) []string {
 	for _, k := range b.known {
 		if k.Env != "" && owner[k.Env] == k && (all || !agentOwned(k.Env)) {
 			env = append(env, k.Env+"="+k.placeholder())
+			if k.isApp() && k.Env == "GH_TOKEN" {
+				// gh checks its own releases (cli/cli) in the background:
+				// with an App that would ask you for a cli/cli token.
+				env = append(env, "GH_NO_UPDATE_NOTIFIER=1")
+			}
 		}
 		if k.BaseURLEnv != "" && (all || !agentOwned(k.BaseURLEnv)) {
 			u, _ := url.Parse(k.BaseURL)
