@@ -185,7 +185,13 @@ struct Sidebar: View {
             }
         }
         .listStyle(.sidebar)
-        .task { library.storage.refreshFileTiers(library.tierKeys) }
+        .task {
+            library.storage.refreshFileTiers(library.tierKeys)
+            library.projects.readOpenQuietly { if $0 != nil { library.storage.refreshFileTiers(library.tierKeys) } }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            library.projects.readOpenQuietly { if $0 != nil { library.storage.refreshFileTiers(library.tierKeys) } }
+        }
         .task {
             // The drive's row: mount state only (the pane polls rclone itself while it's open).
             while !Task.isCancelled {
