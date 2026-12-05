@@ -10,9 +10,12 @@
 //   prfect-se sign  < {"key": b64, "msg": b64[, "reason": text]}  -> {"sig": b64} (raw r||s, ECDSA P-256 / SHA-256)
 //   prfect-se check                 -> exit 0 if this Mac has a Secure Enclave
 //   prfect-se biometry              -> exit 0 if Touch ID is available now
+//   prfect-se peer  < {"token": b64, "requirement": text}  -> {"identifier": id}, exit 1 if the
+//                                     process with that audit token isn't validly signed to the requirement
 import CryptoKit
 import Foundation
 import LocalAuthentication
+import Security
 
 func fail(_ msg: String) -> Never {
   FileHandle.standardError.write(Data((msg + "\n").utf8))
@@ -67,6 +70,29 @@ case "sign":
     emit(["sig": sig.rawRepresentation.base64EncodedString()])
   } catch { fail("sign: \(error)") }
 
+case "peer":
+  // Who's on the other end of prfectd's socket (vault.go): the kernel's
+  // audit token for the peer (LOCAL_PEERTOKEN), so a reused pid can't stand
+  // in for it; its code is checked live, as running, against the requirement.
+  let input = FileHandle.standardInput.readDataToEndOfFile()
+  guard let obj = try? JSONSerialization.jsonObject(with: input) as? [String: String],
+        let token = Data(base64Encoded: obj["token"] ?? ""), token.count == 32,
+        let reqText = obj["requirement"] else { fail("peer: bad input") }
+  var code: SecCode?
+  guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributeAudit: token] as CFDictionary, [], &code) == errSecSuccess,
+        let code else { fail("peer: no such process") }
+  var req: SecRequirement?
+  guard SecRequirementCreateWithString(reqText as CFString, [], &req) == errSecSuccess, let req else { fail("peer: bad requirement") }
+  let st = SecCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate), req)
+  guard st == errSecSuccess else { fail("peer: not signed as required (\(st))") }
+  var stat: SecStaticCode?
+  var info: CFDictionary?
+  var id = "?"
+  if SecCodeCopyStaticCode(code, [], &stat) == errSecSuccess, let stat,
+     SecCodeCopySigningInformation(stat, [], &info) == errSecSuccess,
+     let d = info as? [String: Any], let i = d[kSecCodeInfoIdentifier as String] as? String { id = i }
+  emit(["identifier": id])
+
 default:
-  fail("usage: prfect-se create [--touchid] | sign | check | biometry")
+  fail("usage: prfect-se create [--touchid] | sign | check | biometry | peer")
 }

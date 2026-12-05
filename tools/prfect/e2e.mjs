@@ -1,5 +1,6 @@
 // End-to-end test of the real UI: headless Chrome + a PRF-capable virtual authenticator.
-//   go build -o /tmp/prfect . && node e2e.mjs /tmp/prfect
+//   go build -tags prfecttest -o /tmp/prfect . && node e2e.mjs /tmp/prfect
+// (-tags prfecttest: prfectd lets this script stand in for the signed Mac app on its socket, vault_testpeer.go)
 // E2E_SHOTS=dir saves screenshots of key screens; add E2E_WIDTH=390 to see them at phone size.
 // Starts its own server (temp DB, :8799) and Chrome (:9333), and cleans up after.
 // E2E_PORT and E2E_CHROME_PORT pick other ports, to run beside a server already on them.
@@ -405,7 +406,7 @@ console.log("3b. trusted device: prfect login, then prfect download through this
         return r;
       };
       const dstatus = () => JSON.parse(execFileSync(BIN, ["daemon", "status", "--json"], { encoding: "utf8", env: denv, stdio: ["ignore", "pipe", "ignore"] }));
-      const daemon = drun(["daemon", "--server", ORIGIN, "--touchid=false"]);
+      const daemon = drun(["daemon", "--server", ORIGIN, "--touchid=false"], { PRFECT_TEST_VAULT_PEER: "1" });
       for (let i = 0; ; i++) {
         try { if (dstatus().ready) break; } catch {}
         if (i > 150) throw new Error("prfectd never got the credential list: " + daemon.stderr);

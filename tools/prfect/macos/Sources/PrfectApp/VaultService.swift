@@ -11,13 +11,17 @@ import PrfectVault
 ///
 /// Its parts:
 ///   - refresh(): your tab seals every credential to the enclave's keys and
-///     prfectd hands the boxes over (`prfect daemon vault refresh`). The
-///     secrets are never in plaintext on the way.
-///   - every minute, it tells prfectd what it holds (`... vault register`);
+///     prfectd hands the boxes over (POST /v1/vault/refresh). The secrets
+///     are never in plaintext on the way.
+///   - every minute, it tells prfectd what it holds (POST /v1/vault);
 ///     while it does, prfectd holds requests for those for the app.
 ///   - approve(): one Touch ID unlocks that session for the period you
-///     chose; the box opens and its contents go to prfectd on stdin
-///     (`prfect daemon answer --secret-stdin`), then the buffer is wiped.
+///     chose; the box opens and its contents go to prfectd (POST
+///     /v1/answer), then every copy is wiped.
+///
+/// Those go straight to prfectd's socket (DaemonSocket), not through the
+/// `prfect` CLI: prfectd takes them only from this app, by its code
+/// signature, and the app sends them only to a prfectd signed by our team.
 ///   - a request from a session that's unlocked is answered at once, with
 ///     no prompt, unless its credential always asks.
 @MainActor @Observable
@@ -93,19 +97,23 @@ final class VaultService {
         count = ids.count
         if ids.isEmpty {
             ready = false
-            _ = await CLI.run(["daemon", "vault", "leave"])
+            _ = try? await DaemonSocket.call("DELETE", "/v1/vault")
             return
         }
         let body = try! JSONSerialization.data(withJSONObject: ["pub": pub, "ids": ids])
-        let r = await CLI.run(["daemon", "vault", "register"], stdin: body)
-        ready = r.ok
-        if !r.ok { problem = r.message }
+        do {
+            try await DaemonSocket.expectOK("POST", "/v1/vault", body: body)
+            ready = true
+        } catch {
+            ready = false
+            problem = "\(error)"
+        }
     }
 
     /// Steps aside, when the app quits: your tab answers again.
     func leave() {
         guard ready else { return }
-        _ = CLI.runSync(["daemon", "vault", "leave"])
+        _ = try? DaemonSocket.callSync("DELETE", "/v1/vault")
     }
 
     /// Your tab seals every credential to this Mac's enclave keys.
@@ -115,14 +123,19 @@ final class VaultService {
         problem = nil
         defer { refreshing = false }
         let body = try! JSONSerialization.data(withJSONObject: ["pub": pub])
-        let r = await CLI.run(["daemon", "vault", "refresh"], stdin: body)
-        guard r.ok else { problem = r.message; return }
+        let out: Data
+        do {
+            out = try await DaemonSocket.expectOK("POST", "/v1/vault/refresh", body: body)
+        } catch {
+            problem = "\(error)"
+            return
+        }
         struct Reply: Decodable {
             struct Box: Decodable { var id: Int64; var name: String; var hosts: [String]; var env: String?; var box: String }
             var boxes: [Box]
         }
         do {
-            let reply = try JSONDecoder().decode(Reply.self, from: Data(r.out.utf8))
+            let reply = try JSONDecoder().decode(Reply.self, from: out)
             try v.store(try reply.boxes.map { b in
                 guard let d = Data(base64URL: b.box) else { throw VaultError.box("credential \(b.id): not base64url") }
                 return (CatalogItem(id: b.id, name: b.name, hosts: b.hosts, env: b.env ?? ""), d)
@@ -172,13 +185,18 @@ final class VaultService {
         if ttl == nil, let g = v.covering(r.id, session: s.key) {
             lease = max(60, Int(g.until.timeIntervalSinceNow))
         }
-        let how = lease < 0 ? "session" : "\(max(lease, 60))s"
+        let seconds = lease < 0 ? -1 : max(lease, 60)
         do {
             let plain = try await v.open(r.id, session: s.key, reason: "lend \(r.name) to \(s.label.isEmpty ? s.key : s.label)")
-            var data = plain.withUnsafeBytes { Data($0) }
-            let result = await CLI.run(["daemon", "answer", "--secret-stdin", s.key, r.key, how], stdin: data)
-            data.resetBytes(in: 0 ..< data.count)
-            if !result.ok { problem = result.message }
+            // The body's only copy of the secret is this Data, wiped once
+            // sent (DaemonSocket.call): no String along the way.
+            let head = try! JSONSerialization.data(withJSONObject: ["session": s.key, "key": r.key, "ttl": seconds])
+            var body = Data(head.dropLast())
+            body.append(Data(#","secret":""#.utf8))
+            plain.appendBase64URL(to: &body)
+            body.append(Data(#""}"#.utf8))
+            defer { body.resetBytes(in: 0 ..< body.count) }
+            try await DaemonSocket.expectOK("POST", "/v1/answer", body: body)
         } catch {
             problem = "\(error)"
         }

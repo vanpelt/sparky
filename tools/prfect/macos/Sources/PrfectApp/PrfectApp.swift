@@ -12,6 +12,17 @@ struct PrfectApp: App {
             if #available(macOS 26.0, *) { exit(VaultSelfTest.run() ? 0 : 1) }
             print("FAIL: the vault needs macOS 26"); exit(1)
         }
+        // Both ends of prfectd's socket checking each other (DaemonSocket,
+        // vault.go): one harmless call that only the app may make.
+        if CommandLine.arguments.contains("--socket-selftest") {
+            do {
+                let (status, body) = try DaemonSocket.callSync("DELETE", "/v1/vault")
+                print("prfectd (\(DaemonSocket.path)) is signed by our team; it answered \(status): \(String(decoding: body, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))")
+                exit(status == 200 ? 0 : 1)
+            } catch {
+                print("refused: \(error)"); exit(1)
+            }
+        }
     }
 
     var body: some Scene {

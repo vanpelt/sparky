@@ -15,21 +15,31 @@ package main
 //     tab seals them (web/crypto.js sealDeviceBox), so prfectd only ever
 //     carries them sealed.
 //
-// The app is trusted the way the pane's approvals are: it's a process of
-// yours on this socket (0600, peer uid checked). A same-user process could
-// also answer a request with a secret of its own choosing; checking the
-// caller's code signature is the next step (VAULT-APP.md).
+// Only the app may do these. Any process of yours can reach the socket
+// (0600, peer uid checked), so each of these calls is checked against the
+// caller's code signature, by its kernel audit token: the prfect app,
+// signed by our team (vaultAppRequirement). Otherwise another process of
+// yours could register keys of its own (and your tab would seal your
+// credentials to them), or answer a held request with a secret of its
+// choosing. The app checks prfectd's signature the same way in return
+// (DaemonSocket.swift), so it hands secrets only to the real prfectd.
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -39,6 +49,90 @@ import (
 // (the app renews every minute), so an app that quit stops holding
 // requests and your tab answers them again.
 const vaultHeartbeat = 150 * time.Second
+
+// vaultAppRequirement is who may register a vault and answer for it: the
+// prfect app, signed by Dolores Labs (a Developer ID or Apple Development
+// certificate: the team is the leaf's OU either way).
+const vaultAppRequirement = `identifier "sh.cvp.prfect.app" and anchor apple generic and certificate leaf[subject.OU] = "QCUUU7QVF7"`
+
+// vaultPeerCheck checks the process with this audit token against
+// vaultAppRequirement. Tests swap it.
+var vaultPeerCheck = checkPeerSignature
+
+// checkPeerSignature asks prfect-se, which can use the Security framework
+// (prfectd is built without cgo). Only the helper shipped next to prfectd,
+// inside the signed app, is asked: one compiled on first use lives in your
+// config folder, where any process of yours could swap it for one that
+// always says yes.
+func checkPeerSignature(token []byte) error {
+	exe, err := os.Executable()
+	if err == nil {
+		exe, err = filepath.EvalSymlinks(exe)
+	}
+	if err != nil {
+		return err
+	}
+	bin := filepath.Join(filepath.Dir(exe), "prfect-se")
+	if !isFile(bin) || !strings.Contains(exe, ".app/Contents/") {
+		return errors.New("only prfectd inside the prfect app can check who's asking: start it from the app")
+	}
+	in, _ := json.Marshal(map[string]string{"token": base64.StdEncoding.EncodeToString(token), "requirement": vaultAppRequirement})
+	cmd := exec.Command(bin, "peer")
+	cmd.Stdin = bytes.NewReader(in)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("not the prfect app: %s", strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// peerConnKey carries the connection into a request's context, so a
+// handler can ask who's on the other end.
+type peerConnKey struct{}
+
+func withPeerConn(ctx context.Context, c net.Conn) context.Context {
+	return context.WithValue(ctx, peerConnKey{}, c)
+}
+
+// peerChecks remembers a verdict per connection's audit token for a minute:
+// the app's registration comes every minute, and a check runs a process.
+var peerChecks = struct {
+	sync.Mutex
+	m map[string]peerVerdict
+}{m: map[string]peerVerdict{}}
+
+type peerVerdict struct {
+	err error
+	at  time.Time
+}
+
+// vaultPeer says whether r comes from the prfect app.
+func vaultPeer(r *http.Request) error {
+	uc, ok := r.Context().Value(peerConnKey{}).(*net.UnixConn)
+	if !ok {
+		return errors.New("not on prfectd's socket")
+	}
+	tok, err := peerToken(uc)
+	if err != nil {
+		return err
+	}
+	peerChecks.Lock()
+	v, ok := peerChecks.m[string(tok)]
+	peerChecks.Unlock()
+	if ok && time.Since(v.at) < time.Minute {
+		return v.err
+	}
+	err = vaultPeerCheck(tok)
+	peerChecks.Lock()
+	for k, old := range peerChecks.m {
+		if time.Since(old.at) >= time.Minute {
+			delete(peerChecks.m, k)
+		}
+	}
+	peerChecks.m[string(tok)] = peerVerdict{err, time.Now()}
+	peerChecks.Unlock()
+	return err
+}
 
 // vaultBox is one sealed credential, as the tab sends it and the app keeps
 // it: the box, and what the catalog needs to list it (no secret).
@@ -123,11 +217,22 @@ func (t tabAsker) sealForVault(pub []byte, info *rexInfo) ([]vaultBox, error) {
 	}
 }
 
+// refusePeer answers a caller that isn't the prfect app, and says so in
+// prfectd's log, where the app shows it.
+func (d *daemon) refusePeer(w http.ResponseWriter, what string, err error) {
+	d.logf(false, "refused a process that tried to %s: %v", what, err)
+	http.Error(w, "only the prfect app may "+what+": "+err.Error(), http.StatusForbidden)
+}
+
 // vaultRoutes adds the vault's endpoints to the control socket.
 func (d *daemon) vaultRoutes(mux *http.ServeMux) {
 	fail := func(w http.ResponseWriter, code int, err error) { http.Error(w, err.Error(), code) }
 	// The app's registration, renewed every minute.
 	mux.HandleFunc("POST /v1/vault", func(w http.ResponseWriter, r *http.Request) {
+		if err := vaultPeer(r); err != nil {
+			d.refusePeer(w, "register a vault", err)
+			return
+		}
 		var q struct {
 			Pub string  `json:"pub"`
 			IDs []int64 `json:"ids"`
@@ -157,6 +262,10 @@ func (d *daemon) vaultRoutes(mux *http.ServeMux) {
 	})
 	// The app quit, or forgot its vault.
 	mux.HandleFunc("DELETE /v1/vault", func(w http.ResponseWriter, r *http.Request) {
+		if err := vaultPeer(r); err != nil {
+			d.refusePeer(w, "unregister the vault", err)
+			return
+		}
 		d.mu.Lock()
 		had := d.vault != nil
 		d.vault = nil
@@ -169,6 +278,10 @@ func (d *daemon) vaultRoutes(mux *http.ServeMux) {
 	})
 	// A refresh: your tab seals every credential to the app's keys.
 	mux.HandleFunc("POST /v1/vault/refresh", func(w http.ResponseWriter, r *http.Request) {
+		if err := vaultPeer(r); err != nil {
+			d.refusePeer(w, "ask your tab to seal credentials", err)
+			return
+		}
 		var q struct {
 			Pub string `json:"pub"`
 		}

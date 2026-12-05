@@ -91,3 +91,29 @@ public enum Hardening {
         setrlimit(RLIMIT_CORE, &none)
     }
 }
+
+extension SecureBuffer {
+    /// Appends the contents as base64url without padding, straight from the
+    /// locked pages: no String copy of a secret along the way (a String
+    /// can't be wiped). The caller wipes `out` once it's sent.
+    public func appendBase64URL(to out: inout Data) {
+        let a = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".utf8)
+        withUnsafeBytes { src in
+            var i = 0
+            while i + 3 <= src.count {
+                let n = UInt32(src[i]) << 16 | UInt32(src[i + 1]) << 8 | UInt32(src[i + 2])
+                out.append(contentsOf: [a[Int(n >> 18 & 63)], a[Int(n >> 12 & 63)], a[Int(n >> 6 & 63)], a[Int(n & 63)]])
+                i += 3
+            }
+            switch src.count - i {
+            case 1:
+                let n = UInt32(src[i]) << 16
+                out.append(contentsOf: [a[Int(n >> 18 & 63)], a[Int(n >> 12 & 63)]])
+            case 2:
+                let n = UInt32(src[i]) << 16 | UInt32(src[i + 1]) << 8
+                out.append(contentsOf: [a[Int(n >> 18 & 63)], a[Int(n >> 12 & 63)], a[Int(n >> 6 & 63)]])
+            default: break
+            }
+        }
+    }
+}

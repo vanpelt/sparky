@@ -83,7 +83,7 @@ func newDaemonRig(t *testing.T) *daemonRig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go (&http.Server{Handler: d.control()}).Serve(ln)
+	go (&http.Server{Handler: d.control(), ConnContext: withPeerConn}).Serve(ln)
 	r.d, r.tab, r.up, r.port, r.ctl = d, tab, up, port, brokerClient(d.sock)
 	return r
 }
