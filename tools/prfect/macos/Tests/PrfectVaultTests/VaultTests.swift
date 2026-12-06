@@ -39,6 +39,17 @@ final class SecureBufferTests: XCTestCase {
         XCTAssertEqual(b.count, 11)
     }
 
+    func testBase64URLMatchesFoundation() throws {
+        for n in 0 ..< 70 {
+            let bytes = Data((0 ..< n).map { UInt8(($0 * 37 + n) & 255) })
+            var out = Data()
+            try SecureBuffer(copying: bytes).appendBase64URL(to: &out)
+            let want = bytes.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+            XCTAssertEqual(String(decoding: out, as: UTF8.self), want, "\(n) bytes")
+        }
+    }
+
     func testEmptyAndLarge() throws {
         XCTAssertEqual(try SecureBuffer(count: 0).count, 0)
         let big = try SecureBuffer(count: 3 * Int(getpagesize()) + 5) // spans pages, still one locked region

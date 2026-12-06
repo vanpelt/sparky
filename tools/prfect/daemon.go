@@ -982,6 +982,7 @@ func (d *daemon) control() http.Handler {
 			Session, Key string
 			TTL          int64  // seconds; -1: the session; 0: deny
 			Secret       string // for a request the app's vault answers: what its box opened to (vault.go), base64url
+			Unlocked     bool   // the vault opened it under an unlock you'd given the session, without asking
 		}
 		json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&q)
 		s := d.session(q.Session)
@@ -1001,8 +1002,16 @@ func (d *daemon) control() http.Handler {
 			ttl = -1
 		}
 		if p.vault {
-			// The app's vault answers it: the secret, or a deny.
-			a := vaultAnswer{ttl: ttl}
+			// The app's vault answers it: the secret, or a deny. A secret
+			// only from the app itself (vault.go): any process of yours
+			// may deny, none but the app may supply what's lent.
+			if q.TTL != 0 {
+				if err := vaultPeer(r); err != nil {
+					d.refusePeer(w, "answer for the vault", err)
+					return
+				}
+			}
+			a := vaultAnswer{ttl: ttl, unlocked: q.Unlocked}
 			switch plain, err := base64.RawURLEncoding.DecodeString(q.Secret); {
 			case q.TTL == 0:
 				a.err = errDenied{"in the prfect app"}
@@ -1196,7 +1205,7 @@ Restarting it ends every lease, as closing a prfect pane does.`,
 				log.Printf("no Touch ID approver here (%v): approve in your tab, or forward one (prfect rex approve)", err)
 			}
 		}
-		go (&http.Server{Handler: d.control(), ErrorLog: log.New(io.Discard, "", 0)}).Serve(ln)
+		go (&http.Server{Handler: d.control(), ConnContext: withPeerConn, ErrorLog: log.New(io.Discard, "", 0)}).Serve(ln)
 		d.logf(true, "prfectd %s listening on %s (vault %s)", version, d.sock, srv)
 		// The catalog: from a tab that's open now, else again every minute
 		// until one is (prfect daemon connect asks with the browser).

@@ -9,14 +9,18 @@ import (
 	"crypto/mlkem"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -25,8 +29,12 @@ import (
 // While the Mac app's vault holds a credential, its requests wait for the
 // app, which answers with the secret; the tab isn't asked.
 func TestDaemonVaultAnswers(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("the Mac app's vault is macOS-only (its callers are checked by audit token)")
+	}
 	r := newDaemonRig(t)
 	r.tab.allow = "nobody" // the tab would deny: only the vault can lend
+	asApp(t)
 	post := func(path string, body any) (int, string) {
 		b, _ := json.Marshal(body)
 		resp, err := r.ctl.Post("http://d"+path, "application/json", strings.NewReader(string(b)))
@@ -212,5 +220,138 @@ func TestDeviceBoxFromTheTab(t *testing.T) {
 	out, _ = exec.Command("node", "--input-type=module", "-e", sealDeviceBoxJS, hex.EncodeToString(otherPub), secret, "42").CombinedOutput()
 	if _, err := openDeviceBox(xPriv, mPriv, unhex(strings.TrimSpace(string(out))), []byte("prfect/v1/credential/42")); err == nil {
 		t.Fatal("opened a box sealed to other keys")
+	}
+}
+
+// asApp makes every caller pass as the signed prfect app.
+func asApp(t *testing.T) {
+	old := vaultPeerCheck
+	vaultPeerCheck = func([]byte) error { return nil }
+	peerChecks.Lock()
+	clear(peerChecks.m)
+	peerChecks.Unlock()
+	t.Cleanup(func() {
+		vaultPeerCheck = old
+		peerChecks.Lock()
+		clear(peerChecks.m)
+		peerChecks.Unlock()
+	})
+}
+
+// A process that isn't the signed prfect app can't register a vault, ask
+// for a refresh, or answer a held request with a secret; it can still deny.
+func TestDaemonVaultRefusesOtherProcesses(t *testing.T) {
+	r := newDaemonRig(t)
+	var asked [][]byte
+	old := vaultPeerCheck
+	vaultPeerCheck = func(tok []byte) error { asked = append(asked, tok); return errors.New("not the prfect app") }
+	peerChecks.Lock()
+	clear(peerChecks.m)
+	peerChecks.Unlock()
+	t.Cleanup(func() { vaultPeerCheck = old; peerChecks.Lock(); clear(peerChecks.m); peerChecks.Unlock() })
+
+	call := func(method, path string, body any) (int, string) {
+		b, _ := json.Marshal(body)
+		req, _ := http.NewRequest(method, "http://d"+path, strings.NewReader(string(b)))
+		resp, err := r.ctl.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		out, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(out)
+	}
+	pub := make([]byte, 1+65+1184)
+	pub[0] = 1
+	for _, c := range []struct{ method, path string }{{"POST", "/v1/vault"}, {"DELETE", "/v1/vault"}, {"POST", "/v1/vault/refresh"}} {
+		if code, out := call(c.method, c.path, map[string]any{"pub": b64u(pub), "ids": []int64{7}}); code != 403 || !strings.Contains(out, "only the prfect app") {
+			t.Fatalf("%s %s from another process: %d %s", c.method, c.path, code, out)
+		}
+	}
+	if r.d.vaultHas(7) {
+		t.Fatal("registered anyway")
+	}
+	if runtime.GOOS == "darwin" && (len(asked) == 0 || len(asked[0]) != 32) {
+		t.Fatalf("the check wasn't given an audit token: %x", asked)
+	}
+
+	// A request held for the vault (registered by the app, then the app's
+	// gone from the socket): a secret from elsewhere is refused, a deny isn't.
+	r.d.mu.Lock()
+	r.d.vault = &macVault{pub: pub, ids: map[int64]bool{7: true}, seen: time.Now()}
+	r.d.mu.Unlock()
+	e := r.env(t, "session:x")
+	ua, _ := url.Parse(e["HTTPS_PROXY"])
+	pw, _ := ua.User.Password()
+	done := make(chan int, 1)
+	go func() {
+		code, _ := r.get(t, r.client(t, "rex-01a2", pw), "api.example.test", "token "+e["GH_TOKEN"])
+		done <- code
+	}()
+	var key string
+	for i := 0; i < 100 && key == ""; i++ {
+		for _, s := range r.d.snapshot("session:x", 10).Sessions {
+			for _, w := range s.Waiting {
+				if w.Vault {
+					key = w.Key
+				}
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if key == "" {
+		t.Fatal("not held for the vault")
+	}
+	if code, out := call("POST", "/v1/answer", map[string]any{"session": "session:x", "key": key, "ttl": 60, "secret": b64u([]byte(`{"name":"x"}`))}); code != 403 {
+		t.Fatalf("a secret from another process: %d %s", code, out)
+	}
+	if code, out := call("POST", "/v1/answer", map[string]any{"session": "session:x", "key": key, "ttl": 0}); code != 200 {
+		t.Fatalf("deny: %d %s", code, out)
+	}
+	select {
+	case code := <-done:
+		if code == 200 {
+			t.Fatal("lent after a deny")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the deny didn't end the request")
+	}
+}
+
+// The audit token is this process's own when it talks to itself: the
+// kernel's, not something the peer says.
+func TestPeerTokenIsTheKernels(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("LOCAL_PEERTOKEN is macOS's")
+	}
+	dir := t.TempDir()
+	ln, err := net.Listen("unix", filepath.Join(dir, "s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := net.Dial("unix", filepath.Join(dir, "s"))
+		if err == nil {
+			time.Sleep(time.Second)
+			c.Close()
+		}
+	}()
+	c, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	tok, err := peerToken(c.(*net.UnixConn))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// audit_token_t: val[5] is the pid.
+	if pid := binary.LittleEndian.Uint32(tok[20:24]); int(pid) != os.Getpid() {
+		t.Fatalf("token pid %d, want %d", pid, os.Getpid())
+	}
+	// Outside the app bundle, the real check refuses: no bundled helper.
+	if err := checkPeerSignature(tok); err == nil || !strings.Contains(err.Error(), "inside the prfect app") {
+		t.Fatalf("checked outside the app: %v", err)
 	}
 }
