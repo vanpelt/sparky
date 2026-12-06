@@ -26,12 +26,17 @@ Run the library's tests:
 cd tools/rig/RigKit && swift test
 ```
 
-Build the app, sign it, and install it on the plugged-in iPhone (unlock it so it launches). The
+Build the app, sign it, and install it on every plugged-in iPhone (unlock them so it launches). The
 first run also builds libssh2 and Mbed TLS for iPhone into `App/deps/`:
 
 ```bash
-cd tools/rig/App && DEVELOPMENT_TEAM=QCUUU7QVF7 BUNDLE_ID=com.vanpelt.rig ./build-iphone.sh
+cd tools/rig/App && ./build-iphone.sh            # DEVICE=Duo ./build-iphone.sh for just one phone
 ```
+
+It signs for the repo's team (Dolores Labs, `QCUUU7QVF7`) as `com.vanpelt.rig` with the keychain's
+Apple Development certificate; `DEVELOPMENT_TEAM` and `BUNDLE_ID` pick others. The Developer ID
+certificate and the `sparky` notary profile are for the repo's Mac apps: an iPhone app isn't
+notarized. A new phone is added to the team's profile on its first build (Developer Mode on).
 
 Or run `xcodegen generate` in `App/` and open `Rig.xcodeproj` to run it on the phone from Xcode.
 The cameras need a real iPhone: the simulator has no Bluetooth.
@@ -39,7 +44,9 @@ The cameras need a real iPhone: the simulator has no Bluetooth.
 To look at the UI in the simulator, build the libraries for it once (`SIMULATOR=1 ./build-deps.sh`),
 then launch with a made-up rig: `--demo` (both rolling, frame rates differ), `--demo-calm` (standing
 by, matched) or `--demo-waking` (the Pocket just powered on); add `--demo-bottom` to start scrolled
-down:
+down. The headless simulator can't unfold an iPhone Duo, so to see the opened layout run an iPad
+simulator with `--demo-size=669x951` (opened, upright), `951x669` (opened, sideways) or `466x678`
+(closed):
 
 ```bash
 xcrun simctl launch booted com.vanpelt.rig --demo

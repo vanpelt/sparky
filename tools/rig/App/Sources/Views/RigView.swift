@@ -3,22 +3,32 @@ import SwiftUI
 
 /// The rig at a glance: the a7 V's picture, the record button, the two cameras, then what they
 /// disagree on, then zoom. Turned sideways, the picture fills the screen.
+///
+/// On a wide portrait screen (iPhone Duo opened and stood upright on the rig) everything you
+/// work with fits in one screen: the picture across the top, then one row with the take,
+/// zoom and record, then the two cameras stacked beside what they disagree on.
 struct RigView: View {
     @ObservedObject var rig: Rig
     @ObservedObject var wifi: SonyWiFi
     @ObservedObject var pocketWiFi: PocketWiFi
     @State private var finding = false
-    @Environment(\.verticalSizeClass) private var verticalSize
+    @State private var size = CGSize.zero
+
+    /// Sideways, whatever the size class: the opened Duo reports a regular height in landscape.
+    private var landscape: Bool { size.width > size.height }
+    /// Portrait with room for two columns: the opened Duo (669 pt wide), not a phone (≤ 440).
+    private var wide: Bool { !landscape && size.width >= 560 }
 
     var body: some View {
         ZStack {
             portrait
-            if verticalSize == .compact {
+            if landscape {
                 LandscapeMonitor(rig: rig, wifi: wifi, pocketWiFi: pocketWiFi)
                     .transition(.opacity)
             }
         }
-        .animation(.easeInOut(duration: 0.25), value: verticalSize)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0 }
+        .animation(.easeInOut(duration: 0.25), value: landscape)
         .sensoryFeedback(trigger: rig.rolling) { _, rolling in rolling ? .start : .stop }
         .sensoryFeedback(trigger: rig.driftIDs) { old, new in new.count > old.count ? .warning : nil }
     }
@@ -26,43 +36,14 @@ struct RigView: View {
     private var portrait: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 28) {
-                    if let alert = rig.alert {
-                        AlertBanner(text: alert) { withAnimation { rig.dismissAlert() } }
-                            .transition(.move(edge: .top).combined(with: .opacity))
-                    }
-                    VStack(spacing: 14) {
-                        Monitor(rig: rig, wifi: wifi, feed: wifi.feed, pocketWiFi: pocketWiFi)
-                            .aspectRatio(16 / 9, contentMode: .fit)
-                        if wifi.connected { ExposureStrip(wifi: wifi) }
-                        RollBar(rig: rig)
-                    }
-                    .padding(.top, 8)
-                    .animation(.smooth, value: wifi.connected)
-                    GlassEffectContainer(spacing: 12) {
-                        HStack(alignment: .top, spacing: 12) {
-                            NavigationLink { SonySettingsView(wifi: wifi) } label: {
-                                CameraCard(camera: .sony(rig: rig, wifi: wifi))
-                            }
-                            .contextMenu { sonyMenu }
-                            NavigationLink { PocketWiFiSettingsView(rig: rig, pocketWiFi: pocketWiFi) } label: {
-                                CameraCard(camera: .pocket(rig: rig, wifi: pocketWiFi))
-                            }
-                            .contextMenu { pocketMenu }
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    SyncPanel(rig: rig, wifi: wifi)
-                    if rig.sonyReady {
-                        ZoomRockerView { rig.zoom($0) } onRelease: { rig.zoomRelease() }
-                            .frame(height: 64)
-                    }
-                    footer
+                Group {
+                    if wide { opened } else { phone }
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, wide ? 20 : 16)
                 .padding(.bottom, 24)
                 .animation(.smooth, value: rig.alert)
                 .animation(.smooth, value: rig.sonyReady)
+                .animation(.smooth, value: wifi.connected)
             }
             .defaultScrollAnchor(ProcessInfo.processInfo.arguments.contains("--demo-bottom") ? .bottom : .top)
             .background(Ambient(rolling: rig.rolling))
@@ -81,6 +62,85 @@ struct RigView: View {
                     .presentationDetents([.medium, .large])
             }
         }
+    }
+
+    /// An iPhone in portrait: one column, scrolled.
+    private var phone: some View {
+        VStack(spacing: 28) {
+            alertBanner
+            VStack(spacing: 14) {
+                monitor
+                if wifi.connected { ExposureStrip(wifi: wifi) }
+                RollBar(rig: rig)
+            }
+            .padding(.top, 8)
+            GlassEffectContainer(spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
+                    sonyCard
+                    pocketCard
+                }
+                .buttonStyle(.plain)
+            }
+            SyncPanel(rig: rig, wifi: wifi)
+            if rig.sonyReady {
+                ZoomRockerView { rig.zoom($0) } onRelease: { rig.zoomRelease() }
+                    .frame(height: 64)
+            }
+            footer
+        }
+    }
+
+    /// The opened Duo, upright: the picture full width, take · zoom · record in one row within
+    /// reach, then the cameras beside what they disagree on. The footer is the only thing below.
+    private var opened: some View {
+        VStack(spacing: 14) {
+            alertBanner
+            VStack(spacing: 10) {
+                monitor
+                if wifi.connected { ExposureStrip(wifi: wifi) }
+            }
+            .padding(.top, 8)
+            RollBar(rig: rig, wide: true)
+            HStack(alignment: .top, spacing: 12) {
+                GlassEffectContainer(spacing: 12) {
+                    VStack(spacing: 12) {
+                        sonyCard
+                        pocketCard
+                    }
+                    .buttonStyle(.plain)
+                }
+                .containerRelativeFrame(.horizontal) { width, _ in (width - 52) * 0.42 }
+                SyncPanel(rig: rig, wifi: wifi)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            footer
+        }
+    }
+
+    @ViewBuilder private var alertBanner: some View {
+        if let alert = rig.alert {
+            AlertBanner(text: alert) { withAnimation { rig.dismissAlert() } }
+                .transition(.move(edge: .top).combined(with: .opacity))
+        }
+    }
+
+    private var monitor: some View {
+        Monitor(rig: rig, wifi: wifi, feed: wifi.feed, pocketWiFi: pocketWiFi)
+            .aspectRatio(16 / 9, contentMode: .fit)
+    }
+
+    private var sonyCard: some View {
+        NavigationLink { SonySettingsView(wifi: wifi) } label: {
+            CameraCard(camera: .sony(rig: rig, wifi: wifi), compact: wide)
+        }
+        .contextMenu { sonyMenu }
+    }
+
+    private var pocketCard: some View {
+        NavigationLink { PocketWiFiSettingsView(rig: rig, pocketWiFi: pocketWiFi) } label: {
+            CameraCard(camera: .pocket(rig: rig, wifi: pocketWiFi), compact: wide)
+        }
+        .contextMenu { pocketMenu }
     }
 
     @ViewBuilder private var sonyMenu: some View {
@@ -128,32 +188,43 @@ struct RigView: View {
 /// The take clock and what the record button will do, beside the button.
 struct RollBar: View {
     @ObservedObject var rig: Rig
+    /// The opened Duo: a bigger clock and button, read and hit from behind the rig, with the
+    /// zoom rocker between them.
+    var wide = false
 
     var body: some View {
-        HStack(alignment: .center, spacing: 16) {
+        HStack(alignment: .center, spacing: wide ? 20 : 16) {
             VStack(alignment: .leading, spacing: 4) {
                 clock
                 caption
             }
+            .fixedSize()
             Spacer(minLength: 0)
-            RecordButton(rolling: rig.rolling, enabled: rig.canRoll) { rig.roll() }
+            if wide, rig.sonyReady {
+                ZoomRockerView { rig.zoom($0) } onRelease: { rig.zoomRelease() }
+                    .frame(height: 64)
+                    .frame(maxWidth: 300)
+            }
+            RecordButton(rolling: rig.rolling, enabled: rig.canRoll, size: wide ? 96 : 76) { rig.roll() }
                 .accessibilityHint(rig.sonyReady ? "Records on the a7 V; the Pocket follows." : "")
         }
         .padding(.horizontal, 6)
     }
 
+    private var clockSize: CGFloat { wide ? 40 : 34 }
+
     @ViewBuilder private var clock: some View {
         if let started = rig.rollStarted {
             TimelineView(.periodic(from: started, by: 1)) { context in
                 Text(Self.clock(context.date.timeIntervalSince(started)))
-                    .font(.readout(34))
+                    .font(.readout(clockSize))
                     .foregroundStyle(Color.tally)
                     .contentTransition(.numericText())
             }
             .accessibilityLabel("Rolling")
         } else {
             Text("00:00:00")
-                .font(.readout(34))
+                .font(.readout(clockSize))
                 .foregroundStyle(.quaternary)
                 .accessibilityHidden(true)
         }
@@ -275,45 +346,68 @@ struct CameraState {
 
 struct CameraCard: View {
     let camera: CameraState
+    /// Short, for the opened Duo where two cards stack: the links and battery share the
+    /// readout's row instead of a row of their own.
+    var compact = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: compact ? 8 : 10) {
             HStack(spacing: 8) {
                 Text(camera.name).font(.headline)
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
             }
             Tally(text: camera.status, color: camera.lamp)
-            HStack(spacing: 10) {
-                if camera.readout.isEmpty { Text("--").foregroundStyle(.quaternary) }
-                ForEach(camera.readout, id: \.text) { part in
-                    Text(part.text).foregroundStyle(part.differs ? Color.drift : .primary)
+            if compact {
+                HStack(alignment: .lastTextBaseline, spacing: 10) {
+                    readout
+                    Spacer(minLength: 0)
+                    links
                 }
+            } else {
+                readout
             }
-            .font(.readout(22))
-            .lineLimit(1)
-            .minimumScaleFactor(0.7)
             if let note = camera.note {
                 Text(note).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: 0)
-            HStack(spacing: 10) {
-                link("dot.radiowaves.left.and.right", on: camera.bluetooth, label: "Bluetooth")
-                link("wifi", on: camera.wifi, label: "Wi-Fi")
+            if !compact {
                 Spacer(minLength: 0)
-                if let battery = camera.battery {
-                    Label("\(battery)%", systemImage: Self.battery(battery))
-                        .labelStyle(.titleAndIcon)
-                        .foregroundStyle(battery < 15 ? Color.tally : .secondary)
-                        .accessibilityLabel("Battery \(battery) percent")
-                }
+                links
             }
-            .font(.footnote)
         }
         .padding(14)
-        .frame(maxWidth: .infinity, minHeight: 168, alignment: .topLeading)
+        .frame(maxWidth: .infinity, minHeight: compact ? 0 : 168, alignment: .topLeading)
         .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22))
         .accessibilityElement(children: .combine)
+    }
+
+    private var readout: some View {
+        HStack(spacing: 10) {
+            if camera.readout.isEmpty { Text("--").foregroundStyle(.quaternary) }
+            ForEach(camera.readout, id: \.text) { part in
+                Text(part.text).foregroundStyle(part.differs ? Color.drift : .primary)
+            }
+        }
+        .font(.readout(22))
+        .lineLimit(1)
+        .minimumScaleFactor(0.7)
+    }
+
+    /// Bluetooth, Wi-Fi, then the battery: on their own row, or after the readout when compact.
+    private var links: some View {
+        HStack(spacing: 10) {
+            link("dot.radiowaves.left.and.right", on: camera.bluetooth, label: "Bluetooth")
+            link("wifi", on: camera.wifi, label: "Wi-Fi")
+            if !compact { Spacer(minLength: 0) }
+            if let battery = camera.battery {
+                Label("\(battery)%", systemImage: Self.battery(battery))
+                    .labelStyle(.titleAndIcon)
+                    .foregroundStyle(battery < 15 ? Color.tally : .secondary)
+                    .accessibilityLabel("Battery \(battery) percent")
+            }
+        }
+        .font(.footnote)
+        .fixedSize()
     }
 
     private func link(_ symbol: String, on: Bool, label: String) -> some View {
