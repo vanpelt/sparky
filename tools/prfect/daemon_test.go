@@ -335,3 +335,38 @@ func TestDaemonControlNeedsASession(t *testing.T) {
 		t.Fatalf("register without a catalog: %v", err)
 	}
 }
+
+// A prfectd whose file is replaced under it (an upgrade) stops for launchd
+// to start the new one, but not while something is lent.
+func TestDaemonStopsWhenReplaced(t *testing.T) {
+	r := newDaemonRig(t)
+	r.env(t, "session:u")
+	exe := filepath.Join(t.TempDir(), "prfect")
+	os.WriteFile(exe, []byte("old"), 0o755)
+	s := r.d.session("session:u")
+	s.b.mu.Lock()
+	s.b.leases["k"] = &lease{until: time.Now().Add(time.Hour)}
+	s.b.mu.Unlock()
+	stop := make(chan os.Signal, 1)
+	go r.d.watchExecutable(stop, exe, true, 10*time.Millisecond)
+
+	time.Sleep(50 * time.Millisecond)
+	os.Remove(exe)
+	os.WriteFile(exe, []byte("new"), 0o755)
+	select {
+	case <-stop:
+		t.Fatal("stopped while a lease was lent")
+	case <-time.After(100 * time.Millisecond):
+	}
+	s.b.mu.Lock()
+	delete(s.b.leases, "k")
+	s.b.mu.Unlock()
+	select {
+	case sig := <-stop:
+		if _, ok := sig.(replacedSignal); !ok {
+			t.Fatalf("stopped with %v", sig)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("didn't stop once nothing was lent")
+	}
+}

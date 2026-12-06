@@ -95,7 +95,12 @@ enum DaemonSocket {
         let tokenData = withUnsafeBytes(of: &token) { Data($0) }
         var code: SecCode?
         guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributeAudit: tokenData] as CFDictionary, [], &code) == errSecSuccess,
-              let code else { throw Failure(description: "can't find the process listening as prfectd") }
+              let code else {
+            // Most often prfect's file was replaced (an upgrade, a rebuild)
+            // under a prfectd still running the old one; it restarts itself
+            // once nothing is lent (daemon.go, watchExecutable).
+            throw Failure(description: "can't check prfectd: was prfect upgraded while it ran? It restarts once nothing is lent")
+        }
         var req: SecRequirement?
         SecRequirementCreateWithString(serverRequirement as CFString, [], &req)
         guard let req, SecCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate), req) == errSecSuccess else {

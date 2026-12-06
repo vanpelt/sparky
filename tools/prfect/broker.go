@@ -358,6 +358,42 @@ func (b *broker) knownFor(hostport string) []*known {
 	return out
 }
 
+// wantWhere asks the broker where a want for q would wait; an older
+// broker doesn't say (an error).
+func wantWhere(sock, q string, session any) (string, error) {
+	v := url.Values{"q": {q}}
+	if s, ok := session.(string); ok && s != "" {
+		v.Set("session", s)
+	}
+	resp, err := brokerClient(sock).Get("http://broker/v1/want/where?" + v.Encode())
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	if resp.StatusCode != http.StatusOK {
+		return "", errors.New(resp.Status)
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
+// waitsOn says where a request for k waits for you: this Mac's vault
+// (the prfect app asks for Touch ID), a pane's Touch ID approver, or the tab.
+func (b *broker) waitsOn(k *known) string {
+	b.mu.Lock()
+	vault, approver, label := b.vault, b.approver, b.session.ApproverLabel
+	b.mu.Unlock()
+	switch {
+	case k.isApp():
+		return "in the prfect tab"
+	case vault != nil && vault(k.ID):
+		return "with Touch ID on this Mac (the prfect app asks)"
+	case approver != nil && label != "":
+		return "in the prfect pane, with Touch ID on " + label
+	}
+	return "in the prfect tab"
+}
+
 // find resolves what an agent typed: an id, a name (any case, or a unique
 // prefix), or a host.
 func (b *broker) find(q string) (*known, error) {
@@ -859,6 +895,16 @@ func (b *broker) control() http.Handler {
 	})
 	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(b.status())
+	})
+	// Where a want for the query will wait, so prfect want can say so
+	// before it blocks.
+	mux.HandleFunc("GET /v1/want/where", func(w http.ResponseWriter, r *http.Request) {
+		k, err := b.find(r.URL.Query().Get("q"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		fmt.Fprint(w, b.waitsOn(k))
 	})
 	mux.HandleFunc("POST /v1/want", func(w http.ResponseWriter, r *http.Request) {
 		var q struct {
@@ -2149,7 +2195,11 @@ prfect want api.openai.com --why "run the eval suite" --for 1h`,
 		}
 		body, _ := json.Marshal(q)
 		if !*asJSON {
-			notef("%s", dimStyle.Render("prfect: asking for "+args[0]+"; waiting for approval in the prfect tab…"))
+			where := "in the prfect tab"
+			if s, err := wantWhere(sock, args[0], q["session"]); err == nil && s != "" {
+				where = s
+			}
+			notef("%s", dimStyle.Render("prfect: asking for "+args[0]+"; waiting for approval "+where+"…"))
 		}
 		resp, err := brokerClient(sock).Post("http://broker/v1/want", "application/json", strings.NewReader(string(body)))
 		if err != nil {
