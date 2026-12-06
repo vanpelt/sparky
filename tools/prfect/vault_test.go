@@ -355,3 +355,62 @@ func TestPeerTokenIsTheKernels(t *testing.T) {
 		t.Fatalf("checked outside the app: %v", err)
 	}
 }
+
+// prfect want says where it waits, and status who answers: this Mac's
+// vault for what it holds, the approver or the tab for the rest.
+func TestWhereRequestsWait(t *testing.T) {
+	r := newDaemonRig(t)
+	r.env(t, "session:w")
+	where := func() string {
+		resp, err := r.ctl.Get("http://d/v1/want/where?session=session:w&q=7")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return string(b)
+	}
+	if got := where(); got != "in the prfect tab" {
+		t.Fatalf("no vault: %q", got)
+	}
+	st := r.d.snapshot("", 0)
+	if len(st.Vault) != 0 || st.approvedBy() != "approve in your tab" {
+		t.Fatalf("no vault: %v %q", st.Vault, st.approvedBy())
+	}
+	r.d.mu.Lock()
+	r.d.vault = &macVault{ids: map[int64]bool{7: true}, seen: time.Now()}
+	r.d.mu.Unlock()
+	if got := where(); !strings.Contains(got, "Touch ID on this Mac") {
+		t.Fatalf("vault: %q", got)
+	}
+	st = r.d.snapshot("", 0)
+	if len(st.Vault) != 1 || !strings.Contains(st.approvedBy(), "Touch ID on this Mac") {
+		t.Fatalf("vault: %v %q", st.Vault, st.approvedBy())
+	}
+	st.Approver = "Touch ID on far-away"
+	st.Catalog = append(st.Catalog, catalogEntry{Name: "other"})
+	if got := st.approvedBy(); !strings.Contains(got, "for "+st.Vault[0]+"; the rest: Touch ID on far-away") {
+		t.Fatalf("mixed: %q", got)
+	}
+}
+
+func TestBusyCountsLiveLeases(t *testing.T) {
+	r := newDaemonRig(t)
+	r.env(t, "session:b")
+	if r.d.busy() {
+		t.Fatal("busy with nothing lent")
+	}
+	s := r.d.session("session:b")
+	s.b.mu.Lock()
+	s.b.leases["old"] = &lease{until: time.Now().Add(-time.Minute)}
+	s.b.mu.Unlock()
+	if r.d.busy() {
+		t.Fatal("an expired lease kept it busy")
+	}
+	s.b.mu.Lock()
+	s.b.leases["now"] = &lease{until: time.Now().Add(time.Hour)}
+	s.b.mu.Unlock()
+	if !r.d.busy() {
+		t.Fatal("a live lease didn't")
+	}
+}

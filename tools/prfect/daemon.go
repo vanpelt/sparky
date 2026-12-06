@@ -693,11 +693,26 @@ type daemonSnapshot struct {
 	Waiting   string         `json:"waiting,omitempty"`   // why there's no catalog
 	Approver  string         `json:"approver,omitempty"`  // "Touch ID on <Mac>", when allowed
 	Approving string         `json:"approving,omitempty"` // one the tab hasn't allowed (yet)
+	Vault     []string       `json:"vault,omitempty"`     // the credentials the Mac app's vault answers for, with Touch ID there
 	Tab       string         `json:"tab,omitempty"`       // the browser your prfect tab answered from last: "Chrome", "Safari"…
 	Strict    bool           `json:"strict"`
 	Catalog   []catalogEntry `json:"catalog"`
 	Sessions  []sessionSnap  `json:"sessions"`
 	Events    []eventSnap    `json:"events"`
+}
+
+// approvedBy says who answers requests: this Mac's vault for what it
+// holds (Touch ID here), then the approver or your tab for the rest.
+func (st daemonSnapshot) approvedBy() string {
+	rest := cmp.Or(st.Approver, "approve in your tab")
+	switch n := len(st.Vault); {
+	case n == 0:
+		return rest
+	case n == len(st.Catalog):
+		return "Touch ID on this Mac (the prfect app's vault)"
+	default:
+		return "Touch ID on this Mac for " + strings.Join(st.Vault, ", ") + "; the rest: " + rest
+	}
 }
 
 type sessionSnap struct {
@@ -827,8 +842,12 @@ func (d *daemon) snapshot(only string, events int) daemonSnapshot {
 			st.Approving = "Touch ID on " + d.approverID.Label
 		}
 	}
+	vault := d.vault != nil && time.Since(d.vault.seen) < vaultHeartbeat
 	for _, k := range d.known {
 		st.Catalog = append(st.Catalog, k.catalogEntry)
+		if vault && d.vault.ids[k.ID] && !k.isApp() {
+			st.Vault = append(st.Vault, k.Name)
+		}
 	}
 	sessions := d.sessionList()
 	st.Events = eventSnaps(d.events, 50)
@@ -873,6 +892,14 @@ func (d *daemon) control() http.Handler {
 			// Nothing to export yet: the shell hooks try again later.
 			w.WriteHeader(http.StatusServiceUnavailable)
 			fmt.Fprintf(w, "# prfectd: %v\n", err)
+			return
+		}
+		s.ctl.ServeHTTP(w, r)
+	})
+	mux.HandleFunc("GET /v1/want/where", func(w http.ResponseWriter, r *http.Request) {
+		s, err := d.register(sessionOf(r))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
 			return
 		}
 		s.ctl.ServeHTTP(w, r)
@@ -1129,6 +1156,75 @@ func loadDaemonConfig() daemonConfig {
 	return c
 }
 
+// replacedSignal stops prfectd for its own upgrade (watchExecutable).
+type replacedSignal struct{}
+
+func (replacedSignal) String() string { return "prfect was replaced" }
+func (replacedSignal) Signal()        {}
+
+// watchExecutable: an upgrade or a rebuild replaces prfect's file under a
+// running prfectd, which then runs the old code, and macOS can no longer
+// vouch for it (the app refuses to talk to a process it can't check). Once
+// nothing is lent or waiting, a prfectd that launchd or systemd runs stops,
+// so they start the new one; one started by hand only says so.
+func (d *daemon) watchExecutable(stop chan<- os.Signal, exe string, managed bool, every time.Duration) {
+	start, err := os.Stat(exe)
+	if err != nil {
+		return
+	}
+	said := false
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for range t.C {
+		now, err := os.Stat(exe)
+		if err == nil && os.SameFile(start, now) && now.ModTime().Equal(start.ModTime()) {
+			continue
+		}
+		busy := d.busy()
+		switch {
+		case managed && !busy:
+			d.logf(true, "%s was replaced (an upgrade?): restarting with the new one", exe)
+			stop <- replacedSignal{}
+			return
+		case !said && managed:
+			d.logf(false, "%s was replaced (an upgrade?): prfectd restarts with it once nothing is lent or waiting", exe)
+		case !said:
+			d.logf(false, "%s was replaced (an upgrade?): restart prfectd to run it", exe)
+		}
+		said = true
+	}
+}
+
+// underServiceManager says whether launchd or systemd runs this process,
+// and starts it again when it exits with a failure.
+func underServiceManager() bool {
+	if s := os.Getenv("XPC_SERVICE_NAME"); s != "" && s != "0" {
+		return true // launchd: the job's label
+	}
+	return os.Getenv("INVOCATION_ID") != "" // systemd
+}
+
+// busy says whether any session holds a lease or waits for an answer.
+func (d *daemon) busy() bool {
+	d.mu.Lock()
+	sessions := d.sessionList()
+	d.mu.Unlock()
+	for _, s := range sessions {
+		s.b.mu.Lock()
+		n := len(s.b.pending)
+		for _, l := range s.b.leases {
+			if l.live(s.b.now()) {
+				n++
+			}
+		}
+		s.b.mu.Unlock()
+		if n > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // ensureRexOnPath: under launchd, PATH is short. Rex installs its CLI in
 // its server app.
 func ensureRexOnPath() {
@@ -1227,7 +1323,15 @@ Restarting it ends every lease, as closing a prfect pane does.`,
 		}()
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-		<-sig
+		if exe, err := os.Executable(); err == nil {
+			go d.watchExecutable(sig, exe, underServiceManager(), 30*time.Second)
+		}
+		if _, ok := (<-sig).(replacedSignal); ok {
+			// A failed exit: launchd (KeepAlive) or systemd (on-failure)
+			// starts the new prfect in its place.
+			d.close()
+			os.Exit(75)
+		}
 		log.Print("stopping: every lease ends")
 	}
 	c.AddCommand(daemonInstallCommand(), daemonUninstallCommand(), daemonStatusCommand(), daemonEventsCommand(),
@@ -1275,7 +1379,7 @@ func daemonStatusCommand() *cobra.Command {
 		fmt.Fprintln(stdout, boldStyle.Render(head))
 		switch {
 		case st.Ready:
-			fmt.Fprintf(stdout, "  %d credential%s · %s\n", len(st.Catalog), pluralS(len(st.Catalog)), cmp.Or(st.Approver, "approve in your tab"))
+			fmt.Fprintf(stdout, "  %d credential%s · %s\n", len(st.Catalog), pluralS(len(st.Catalog)), st.approvedBy())
 		case st.Fetching:
 			fmt.Fprintln(stdout, "  "+warnStyle.Render("asking your prfect tab for your credential list…"))
 		default:
