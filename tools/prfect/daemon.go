@@ -982,6 +982,7 @@ func (d *daemon) control() http.Handler {
 			Session, Key string
 			TTL          int64  // seconds; -1: the session; 0: deny
 			Secret       string // for a request the app's vault answers: what its box opened to (vault.go), base64url
+			Unlocked     bool   // the vault opened it under an unlock you'd given the session, without asking
 		}
 		json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&q)
 		s := d.session(q.Session)
@@ -1010,7 +1011,7 @@ func (d *daemon) control() http.Handler {
 					return
 				}
 			}
-			a := vaultAnswer{ttl: ttl}
+			a := vaultAnswer{ttl: ttl, unlocked: q.Unlocked}
 			switch plain, err := base64.RawURLEncoding.DecodeString(q.Secret); {
 			case q.TTL == 0:
 				a.err = errDenied{"in the prfect app"}

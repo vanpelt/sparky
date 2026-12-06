@@ -68,6 +68,9 @@ final class Daemon {
     private func take(_ s: Snapshot) {
         connected = true
         problem = nil
+        // A prfectd that just started knows nothing of the vault: tell it
+        // now, not at the vault's next minute.
+        if snapshot?.pid != s.pid, let v = vault { Task { await v.register() } }
         if snapshot != s { snapshot = s }
         var now = Set<String>()
         for (session, r) in s.requests {

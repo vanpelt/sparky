@@ -512,8 +512,10 @@ func (b *broker) resolve(k *known, key string, p *pendingGrant) {
 	var c *credential
 	var ttl time.Duration
 	var err error
+	from := "from your prfect tab" // where the secret came from: in the log
 	switch {
 	case k.isApp():
+		from = "minted by prfect, signed by your tab"
 		c, ttl, err = b.mintLease(k, l, &info, "")
 	case p.vault:
 		// The prfect app opens its box for it, after Touch ID or under an
@@ -524,6 +526,10 @@ func (b *broker) resolve(k *known, key string, p *pendingGrant) {
 			if err = a.err; err == nil {
 				c, err = vaultCredential(k.ID, a.plain)
 				ttl = a.ttl
+			}
+			from = "from this Mac's vault, after Touch ID"
+			if a.unlocked {
+				from = "from this Mac's vault, under the unlock you gave this session"
 			}
 		case <-t.C:
 			err = errAskTimeout
@@ -568,7 +574,7 @@ func (b *broker) resolve(k *known, key string, p *pendingGrant) {
 		if k.isApp() {
 			extra = " (" + permsText(l.perms) + ")"
 		}
-		b.logf(true, "%s approved %s%s ← %s", name, untilText(ttl), extra, who)
+		b.logf(true, "%s approved %s%s, %s ← %s", name, untilText(ttl), extra, from, who)
 		if k.isApp() {
 			go b.renewLoop(l)
 		}

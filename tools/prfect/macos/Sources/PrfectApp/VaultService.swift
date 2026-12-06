@@ -69,10 +69,13 @@ final class VaultService {
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.lockAll() }
         }
+        // Every minute; every few seconds until prfectd takes it (it may
+        // still be starting, as at login or after a restart), so requests
+        // don't go to your tab meanwhile.
         Task { [weak self] in
             while let self {
                 await self.register()
-                try? await Task.sleep(for: .seconds(60))
+                try? await Task.sleep(for: .seconds(self.ready || self.count == 0 ? 60 : 3))
             }
         }
     }
@@ -104,6 +107,7 @@ final class VaultService {
         do {
             try await DaemonSocket.expectOK("POST", "/v1/vault", body: body)
             ready = true
+            problem = nil
         } catch {
             ready = false
             problem = "\(error)"
@@ -190,7 +194,7 @@ final class VaultService {
             let plain = try await v.open(r.id, session: s.key, reason: "lend \(r.name) to \(s.label.isEmpty ? s.key : s.label)")
             // The body's only copy of the secret is this Data, wiped once
             // sent (DaemonSocket.call): no String along the way.
-            let head = try! JSONSerialization.data(withJSONObject: ["session": s.key, "key": r.key, "ttl": seconds])
+            let head = try! JSONSerialization.data(withJSONObject: ["session": s.key, "key": r.key, "ttl": seconds, "unlocked": ttl == nil] as [String: Any])
             var body = Data(head.dropLast())
             body.append(Data(#","secret":""#.utf8))
             plain.appendBase64URL(to: &body)

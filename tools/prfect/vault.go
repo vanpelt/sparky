@@ -161,9 +161,10 @@ type macVault struct {
 
 // vaultAnswer is the app's answer to a request that waits for its vault.
 type vaultAnswer struct {
-	plain []byte
-	ttl   time.Duration
-	err   error
+	plain    []byte
+	ttl      time.Duration
+	err      error
+	unlocked bool // opened under an unlock, with no prompt
 }
 
 // vaultHas says whether the app's vault holds credential id now.
