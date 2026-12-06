@@ -35,9 +35,14 @@ for sz in 16 32 128 256 512; do
 done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
 
-# The app runs tools/resolve/resolve.py with uv: remember where both are.
-tools=$(cd .. && pwd)
-uv=$(command -v uv || true)
+# The app runs tools/resolve/resolve.py with uv: remember where both are. Not in CI, whose paths mean
+# nothing on another Mac: a release build uses the checkout the last local build recorded (ToolPaths).
+paths=""
+if [[ -z "${CI:-}" ]]; then
+  paths="  <key>DailiesTools</key><string>$(cd .. && pwd)</string>
+  <key>DailiesUV</key><string>$(command -v uv || true)</string>"
+fi
+version="${DAILIES_VERSION:-0.1}"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -49,13 +54,12 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>Dailies</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>${DAILIES_BUILD:-1}</string>
   <key>LSMinimumSystemVersion</key><string>27.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
-  <key>DailiesTools</key><string>$tools</string>
-  <key>DailiesUV</key><string>$uv</string>
+$paths
 </dict>
 </plist>
 PLIST

@@ -3,6 +3,10 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
+    '.github/workflows/dailies-release.yml':
+        - 'actions/attest-build-provenance@v4'
+        - 'actions/checkout@v7'
+        - 'actions/upload-artifact@v7'
     '.github/workflows/pages.yml':
         - 'actions/checkout@v7'
         - 'actions/configure-pages@v6'
