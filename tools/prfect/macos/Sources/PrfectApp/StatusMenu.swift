@@ -6,9 +6,14 @@ struct StatusMenu: View {
     @Environment(Daemon.self) private var daemon
     @Environment(Router.self) private var router
     @Environment(VaultService.self) private var vault
+    @Environment(Notifier.self) private var notifier
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
+        if notifier.off {
+            Button("Notifications Are Off — Turn On…") { Notifier.openSettings() }
+            Divider()
+        }
         if let s = daemon.snapshot, daemon.connected {
             if !s.ready && s.fetching == true {
                 Button("Approve Sharing in Your prfect Tab…") { daemon.showTab() }
@@ -89,6 +94,7 @@ struct StatusMenu: View {
         Divider()
         Button("Open prfect") { openMain() }
             .keyboardShortcut("o")
+            .onAppear { notifier.check() } // the menu opened: still allowed?
         Button("New Credential…") {
             router.section = .credentials
             router.adding = true

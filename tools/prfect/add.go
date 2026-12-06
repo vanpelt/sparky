@@ -50,7 +50,7 @@ func addCommand() *cobra.Command {
 	}
 	slices.Sort(names)
 	c := &cobra.Command{
-		Use:   "add <" + strings.Join(names, "|") + "|custom>",
+		Use:   "add <" + strings.Join(names, "|") + "|custom|netrc>",
 		Short: "Seal a credential into your vault",
 		Long: `Seal an API key or token into your vault as a credential: which hosts its
 secret may be sent to, and the variable tools read it from. Agents in a Rex
@@ -59,6 +59,12 @@ once you approve (prfect rex up).
 
 The secret comes from --from-gh, --from-env, or a hidden prompt (or stdin).
 It's sealed on this machine and never printed.
+
+netrc moves every password in ~/.netrc (or --host's) into the vault, as
+HTTP Basic auth to its host (GitHub's as a GitHub token), and leaves a
+placeholder of the same shape in its place (ghp_prfect_placeholderxx…), so
+tools keep working: in a session prfect swaps in the real one (--keep
+leaves the passwords).
 
 github --from-gh moves your gh login into the vault. A GitHub token is lent
 one repository at a time: prfect holds REST and git requests to that
@@ -69,6 +75,7 @@ it from your keychain: your own gh then goes through prfect too, in a
 session with a broker.`,
 		Example: `  prfect add github --from-gh --logout-gh
   prfect add openai --from-env OPENAI_API_KEY
+  prfect add netrc
   prfect add custom --name "Linear" --hosts api.linear.app --env LINEAR_API_KEY --header "Authorization: {secret}"`,
 		GroupID: "vault",
 		Args:    cobra.ExactArgs(1),
@@ -81,10 +88,14 @@ session with a broker.`,
 	hosts := c.Flags().String("hosts", "", "custom: hosts the secret may go to, comma separated")
 	env := c.Flags().String("env", "", "custom: the variable tools read it from")
 	header := c.Flags().String("header", "", `custom: the header it goes in, e.g. "Authorization: Bearer {secret}"`)
+	onlyHosts, keep := addNetrcFlags(c)
 	c.Run = func(_ *cobra.Command, args []string) {
 		kind := strings.ToLower(args[0])
 		p, ok := credPresets[kind]
 		switch {
+		case kind == "netrc":
+			addNetrc(*server, *onlyHosts, *keep)
+			return
 		case kind == "custom":
 			p = credPreset{Name: *name, Env: *env, Header: *header}
 			for _, h := range strings.Split(*hosts, ",") {
@@ -96,7 +107,7 @@ session with a broker.`,
 				log.Fatal("custom: give --name and --hosts, and --env or --header")
 			}
 		case !ok:
-			log.Fatalf("no preset %q: use one of %s, or custom", kind, strings.Join(names, ", "))
+			log.Fatalf("no preset %q: use one of %s, custom or netrc", kind, strings.Join(names, ", "))
 		}
 		if (*fromGH || *logoutGH) && kind != "github" {
 			log.Fatal("--from-gh and --logout-gh are for github")
@@ -136,15 +147,8 @@ session with a broker.`,
 		if p.Header != "" {
 			cred["header"] = p.Header
 		}
-		content, _ := json.Marshal(cred)
-		defer clear(content)
 		title := cmp.Or(*name, p.Name)
-		if _, err := parseCredential(0, SealMeta{Kind: credentialKind, Name: title}, content); err != nil {
-			log.Fatal(err) // the same checks the broker and the tab make
-		}
-		sl := newSealer(strings.TrimRight(*server, "/"), "", "", "")
-		id, _, err := sl.put(SealMeta{Name: title, Type: credentialType, Kind: credentialKind, Size: len(content), Source: "prfect add"},
-			ItemLabel{Title: title, Kind: credentialKind}, content)
+		id, err := sealCredential(*server, title, cred)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -156,15 +160,7 @@ session with a broker.`,
 		if kind == "github" {
 			notef("%s", dimStyle.Render("  Lent one repository at a time: REST and git requests are held to it; GraphQL isn't pinned."))
 		}
-		// prfectd fetches the list again, from your open tab, so its sessions
-		// can ask for this one now.
-		if daemonUp() {
-			if _, err := daemonCall("POST", "/v1/connect", map[string]any{"online": true}); err == nil {
-				notef("%s", dimStyle.Render("  prfectd has it: every session can ask for it now."))
-			} else {
-				notef("%s", dimStyle.Render("  prfectd will have it after "+cmdStyle.Render("prfect daemon connect")+"."))
-			}
-		}
+		refreshDaemonCatalog()
 		if !*fromGH {
 			return
 		}
@@ -182,6 +178,33 @@ session with a broker.`,
 		notef("  Your own gh now needs a session with a broker (prfect rex up), or %s again.", cmdStyle.Render("gh auth login"))
 	}
 	return c
+}
+
+// sealCredential checks cred as the broker and the tab will, then seals it
+// into your vault as title.
+func sealCredential(server, title string, cred map[string]any) (int64, error) {
+	content, _ := json.Marshal(cred)
+	defer clear(content)
+	if _, err := parseCredential(0, SealMeta{Kind: credentialKind, Name: title}, content); err != nil {
+		return 0, err // the same checks the broker and the tab make
+	}
+	sl := newSealer(strings.TrimRight(server, "/"), "", "", "")
+	id, _, err := sl.put(SealMeta{Name: title, Type: credentialType, Kind: credentialKind, Size: len(content), Source: "prfect add"},
+		ItemLabel{Title: title, Kind: credentialKind}, content)
+	return id, err
+}
+
+// refreshDaemonCatalog has prfectd fetch the list again, from your open
+// tab, so its sessions can ask for what was just added.
+func refreshDaemonCatalog() {
+	if !daemonUp() {
+		return
+	}
+	if _, err := daemonCall("POST", "/v1/connect", map[string]any{"online": true}); err == nil {
+		notef("%s", dimStyle.Render("  prfectd has it: every session can ask for it now."))
+	} else {
+		notef("%s", dimStyle.Render("  prfectd will have it after "+cmdStyle.Render("prfect daemon connect")+"."))
+	}
 }
 
 // ghEnv is the environment for asking gh about your own login: no token in

@@ -97,6 +97,8 @@ prfect add github --from-gh --logout-gh
 
 `prfect add` takes other services too: `openai`, `anthropic`, `cloudflare`, `huggingface`, `npm`, or `custom --hosts … --env … --header …`. The secret comes from `--from-env VAR` or a hidden prompt. These are the same presets as the tab's "new credential" form.
 
+`prfect add netrc` moves the passwords in `~/.netrc` (curl `-n`, git over https, pip and others read it) into the vault. Each becomes HTTP Basic auth to its host; GitHub's becomes a GitHub token. The file keeps each entry, with a placeholder of the same shape in place of the password (`ghp_prfect_placeholderxx…`), so tools still find it and send Basic auth. In a session the proxy replaces that header with the real one. Such a stand-in belongs to no session: any request to the credential's host that carries one gets the credential's header. `--host` moves one entry; `--keep` seals without touching the file.
+
 ## GitHub: a token per repository, from an App
 
 For GitHub's own scoping instead of prfect's, use a GitHub App. A user token (`gh auth`'s `gho_…`, or a classic PAT) can do everything you can, and GitHub has no API to narrow one. A **GitHub App** can be narrowed: with its private key, `POST /app/installations/{id}/access_tokens` mints a `ghs_…` token for the repositories and permissions you name, and it expires within an hour. So prfect keeps an App instead of your token:
@@ -185,7 +187,7 @@ prfect only protects what's in the vault. An agent runs as you, so anything else
 - **Keychain items an agent could read without a prompt.** It reads `security dump-keychain -a`, which shows names and access lists, never secrets. An item counts when its access list lets a command-line tool decrypt it without asking (`/usr/bin/security`, git's credential helper) and its partition list admits that tool. gh's token is one. Wi-Fi passwords and other items that only macOS's own daemons can read don't count.
 - **prfect's own device key, if it's a software file.**
 
-It never prints a secret, only its kind and length, and it changes nothing. Each finding comes with the `prfect add …` that moves it, or a note on why prfect can't lend it yet.
+It never prints a secret, only its kind and length, and it changes nothing. The Mac app keeps the last findings, shows them at once, and checks again in the background once they're a day old (or when you ask). Each finding comes with the `prfect add …` that moves it, or a note on why prfect can't lend it yet.
 
 What it can't do:
 

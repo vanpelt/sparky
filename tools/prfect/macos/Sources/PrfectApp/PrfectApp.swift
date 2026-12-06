@@ -32,6 +32,7 @@ struct PrfectApp: App {
                 .environment(delegate.daemon)
                 .environment(delegate.router)
                 .environment(delegate.vault)
+                .environment(delegate.notifier)
         } label: {
             MenuBarIcon()
                 .environment(delegate.daemon)

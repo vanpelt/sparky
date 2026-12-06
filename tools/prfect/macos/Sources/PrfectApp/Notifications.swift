@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import Observation
 import UserNotifications
 
 /// A notification per waiting request. One this Mac can approve (its vault
@@ -6,13 +8,16 @@ import UserNotifications
 /// Approve 15 min / 1 hour / session / Deny: approving asks for Touch ID, so
 /// a click alone approves nothing. One only your tab can answer has Open
 /// prfect Tab, and a click on it brings the tab forward.
-@MainActor
+@MainActor @Observable
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
+    /// You turned prfect's notifications off (or never allowed them): the
+    /// menu says so, since requests would otherwise wait unseen.
+    private(set) var off = false
     static let category = "prfect.request"
     static let tabCategory = "prfect.tab"
-    let daemon: Daemon
+    @ObservationIgnored let daemon: Daemon
     /// Opens the request's window (the detail), for a click on the body.
-    var show: ((String, String) -> Void)?
+    @ObservationIgnored var show: ((String, String) -> Void)?
 
     init(daemon: Daemon) {
         self.daemon = daemon
@@ -29,34 +34,53 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         guard let center else { return }
         center.delegate = self
         let actions = [
-            UNNotificationAction(identifier: "900", title: "Approve 15 min"),
-            UNNotificationAction(identifier: "3600", title: "Approve 1 hour"),
-            UNNotificationAction(identifier: "-1", title: "Approve for the session"),
+            UNNotificationAction(identifier: "900", title: "15 Minutes"),
+            UNNotificationAction(identifier: "3600", title: "1 Hour"),
+            UNNotificationAction(identifier: "-1", title: "This Session"),
             UNNotificationAction(identifier: "0", title: "Deny", options: [.destructive]),
         ]
         let tab = [
-            UNNotificationAction(identifier: "tab", title: "Open prfect Tab", options: [.foreground]),
+            UNNotificationAction(identifier: "tab", title: "Open Tab", options: [.foreground]),
             UNNotificationAction(identifier: "0", title: "Deny", options: [.destructive]),
         ]
         center.setNotificationCategories([
             UNNotificationCategory(identifier: Self.category, actions: actions, intentIdentifiers: []),
             UNNotificationCategory(identifier: Self.tabCategory, actions: tab, intentIdentifiers: []),
         ])
-        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        center.requestAuthorization(options: [.alert, .sound]) { _, _ in
+            Task { @MainActor in self.check() }
+        }
+    }
+
+    /// Whether macOS will show them: at launch, when the menu opens, and
+    /// before each one.
+    func check() {
+        guard let center else { return }
+        center.getNotificationSettings { s in
+            let off = s.authorizationStatus == .denied || s.alertSetting == .disabled
+            Task { @MainActor in if self.off != off { self.off = off } }
+        }
+    }
+
+    /// System Settings → Notifications → prfect.
+    static func openSettings() {
+        let id = Bundle.main.bundleIdentifier ?? "sh.cvp.prfect.app"
+        if let u = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(id)") {
+            NSWorkspace.shared.open(u)
+        }
     }
 
     func post(_ s: Session, _ r: Request) {
         guard let center else { return }
+        check()
         let c = UNMutableNotificationContent()
-        c.title = "\(r.who) wants \(r.label)"
-        var body = [String]()
-        if let why = r.why, !why.isEmpty { body.append("“\(why)”") }
-        body.append(r.command)
-        body.append("in \(s.title)")
+        // Short: what, then who and why on one line. The menu and window
+        // have the rest (the command, the session).
+        c.title = r.label
+        let why = (r.why?.isEmpty == false ? r.why : nil) ?? r.command
         let here = r.vault == true || (s.approver ?? daemon.snapshot?.approver) != nil
+        c.body = "\(r.who): \(why)" + (here ? "" : "\nAnswer in your prfect tab")
         c.categoryIdentifier = here ? Self.category : Self.tabCategory
-        if !here { body.append("Answer in your prfect tab") }
-        c.body = body.joined(separator: "\n")
         c.sound = .default
         c.userInfo = ["session": s.key, "request": r.key, "tab": !here]
         c.interruptionLevel = .timeSensitive
@@ -76,10 +100,11 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         let info = response.notification.request.content.userInfo
         guard let session = info["session"] as? String, let request = info["request"] as? String else { return }
         let action = response.actionIdentifier
+        let tabOnly = info["tab"] as? Bool == true
         await MainActor.run {
             if let ttl = Int(action) {
                 Task { await self.daemon.answer(session: session, request: request, ttl: ttl) }
-            } else if action == "tab" || (action == UNNotificationDefaultActionIdentifier && info["tab"] as? Bool == true) {
+            } else if action == "tab" || (action == UNNotificationDefaultActionIdentifier && tabOnly) {
                 // Only the tab can answer it: bring it forward.
                 self.daemon.showTab()
             } else {

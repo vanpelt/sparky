@@ -168,15 +168,15 @@ func auditFiles(home string) []auditFinding {
 
 	if b, where := read(".netrc"); b != nil {
 		var hosts []string
-		for _, m := range regexp.MustCompile(`machine\s+(\S+)[^\n]*?(?:\n\s*[^\n]*?)*?password\s+\S+`).FindAllStringSubmatch(string(b), -1) {
-			hosts = append(hosts, m[1])
-		}
-		if len(hosts) > 0 {
-			f := auditFinding{Area: "file", Where: where, What: "passwords for " + strings.Join(hosts, ", "), Note: "move each with prfect add custom --hosts <host>, then delete its entry"}
-			if slices.ContainsFunc(hosts, func(h string) bool { return strings.HasSuffix(h, "github.com") }) {
-				f.Move, f.Lends = "prfect add github", true
+		for _, e := range parseNetrc(b) {
+			if !isStandIn(e.Password) {
+				hosts = append(hosts, e.Host)
 			}
-			add(f)
+		}
+		clear(b)
+		if len(hosts) > 0 {
+			add(auditFinding{Area: "file", Where: where, What: "passwords for " + strings.Join(hosts, ", "), Move: "prfect add netrc", Lends: true,
+				Note: "each becomes HTTP Basic auth to its host (GitHub's a GitHub token); the file keeps a placeholder so tools still work"})
 		}
 	}
 	if b, where := read(".git-credentials"); b != nil {
