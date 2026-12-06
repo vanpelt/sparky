@@ -91,6 +91,7 @@ type daemon struct {
 	approverID    approverIdentity // the current one, allowed or not
 	localApprover approverKey
 	localID       approverIdentity
+	forwarded     bool // the approver came over a forward (prfect rex approve on another Mac)
 	allowed       map[string]bool
 	refused       map[string]bool
 
@@ -116,6 +117,9 @@ func newDaemon(srv string, ask asker, sock string) *daemon {
 // daemonSock is where prfectd listens: $PRFECT_DAEMON_SOCK, or in the
 // config folder.
 func daemonSock() string {
+	if daemonHost != "" {
+		return remoteDaemonSock(daemonHost)
+	}
 	if s := os.Getenv("PRFECT_DAEMON_SOCK"); s != "" {
 		return s
 	}
@@ -616,8 +620,9 @@ func (d *daemon) watchApprover() {
 		cur := d.approverID.Pub
 		allowed, refused := d.allowed[id.Pub], d.refused[id.Pub]
 		hasCatalog := d.proxy != nil
+		forwarded := id.Pub != "" && id.Pub != d.localID.Pub
 		if id.Pub != cur {
-			d.approver, d.approverID = k, id
+			d.approver, d.approverID, d.forwarded = k, id, forwarded
 		}
 		d.mu.Unlock()
 		switch {
@@ -627,7 +632,7 @@ func (d *daemon) watchApprover() {
 			d.logf(false, "no Touch ID approver now: answer in your prfect tab")
 		case allowed:
 			d.applyApprover()
-			d.logf(true, "Touch ID on %s approves", id.Label)
+			d.logf(true, "Touch ID on %s approves%s", id.Label, stepAside(forwarded))
 		}
 		if id.Pub != "" && !allowed && !refused && !asked[id.Pub] && hasCatalog {
 			asked[id.Pub] = true
@@ -646,7 +651,7 @@ func (d *daemon) watchApprover() {
 				if err != nil {
 					d.logf(false, "Touch ID on %s wasn't allowed (%v)", id.Label, err)
 				} else {
-					d.logf(true, "Touch ID on %s approves", id.Label)
+					d.logf(true, "Touch ID on %s approves%s", id.Label, stepAside(forwarded))
 				}
 				d.applyApprover()
 			}()
@@ -685,20 +690,24 @@ func (d *daemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // daemonSnapshot is everything the app and the panes show: /v1/events.
 type daemonSnapshot struct {
-	Version   string         `json:"version"`
-	PID       int            `json:"pid"`
-	Server    string         `json:"server"`
-	Ready     bool           `json:"ready"`               // the catalog is here
-	Fetching  bool           `json:"fetching,omitempty"`  // asking your tab for it now
-	Waiting   string         `json:"waiting,omitempty"`   // why there's no catalog
-	Approver  string         `json:"approver,omitempty"`  // "Touch ID on <Mac>", when allowed
-	Approving string         `json:"approving,omitempty"` // one the tab hasn't allowed (yet)
-	Vault     []string       `json:"vault,omitempty"`     // the credentials the Mac app's vault answers for, with Touch ID there
-	Tab       string         `json:"tab,omitempty"`       // the browser your prfect tab answered from last: "Chrome", "Safari"…
-	Strict    bool           `json:"strict"`
-	Catalog   []catalogEntry `json:"catalog"`
-	Sessions  []sessionSnap  `json:"sessions"`
-	Events    []eventSnap    `json:"events"`
+	Version   string `json:"version"`
+	PID       int    `json:"pid"`
+	Server    string `json:"server"`
+	Ready     bool   `json:"ready"`               // the catalog is here
+	Fetching  bool   `json:"fetching,omitempty"`  // asking your tab for it now
+	Waiting   string `json:"waiting,omitempty"`   // why there's no catalog
+	Approver  string `json:"approver,omitempty"`  // "Touch ID on <Mac>", when allowed
+	Approving string `json:"approving,omitempty"` // one the tab hasn't allowed (yet)
+	// ControlledFrom names the Mac whose Touch ID is forwarded here and
+	// allowed (prfect rex approve --host): requests go there, and this
+	// Mac's vault steps aside while it's connected (remote.go).
+	ControlledFrom string         `json:"controlled_from,omitempty"`
+	Vault          []string       `json:"vault,omitempty"` // the credentials the Mac app's vault answers for, with Touch ID there
+	Tab            string         `json:"tab,omitempty"`   // the browser your prfect tab answered from last: "Chrome", "Safari"…
+	Strict         bool           `json:"strict"`
+	Catalog        []catalogEntry `json:"catalog"`
+	Sessions       []sessionSnap  `json:"sessions"`
+	Events         []eventSnap    `json:"events"`
 }
 
 // approvedBy says who answers requests: this Mac's vault for what it
@@ -838,11 +847,14 @@ func (d *daemon) snapshot(only string, events int) daemonSnapshot {
 	if d.approverID.Pub != "" {
 		if d.allowed[d.approverID.Pub] {
 			st.Approver = "Touch ID on " + d.approverID.Label
+			if d.forwarded {
+				st.ControlledFrom = d.approverID.Label
+			}
 		} else {
 			st.Approving = "Touch ID on " + d.approverID.Label
 		}
 	}
-	vault := d.vault != nil && time.Since(d.vault.seen) < vaultHeartbeat
+	vault := d.vault != nil && time.Since(d.vault.seen) < vaultHeartbeat && !d.remoteInControl()
 	for _, k := range d.known {
 		st.Catalog = append(st.Catalog, k.catalogEntry)
 		if vault && d.vault.ids[k.ID] && !k.isApp() {
@@ -1264,7 +1276,11 @@ Restarting it ends every lease, as closing a prfect pane does.`,
 	strict := c.Flags().Bool("strict", true, "refuse requests to a lent credential's hosts that carry some other token")
 	touchID := c.Flags().Bool("touchid", true, "approve with this Mac's Touch ID (your tab must allow it once)")
 	idle := c.Flags().Duration("idle", 8*time.Hour, "end a session outside Rex after this long without a request")
+	c.PersistentFlags().StringVar(&daemonHost, "host", "", "act on this Rex host's prfectd, through the forward prfect rex approve --host keeps")
 	c.Run = func(cmd *cobra.Command, _ []string) {
+		if daemonHost != "" {
+			log.Fatal("--host is for the daemon's subcommands (status, events, answer…): prfectd itself runs on the host")
+		}
 		cfg := loadDaemonConfig()
 		if !cmd.Flags().Changed("server") && cfg.Server != "" {
 			*server = cfg.Server

@@ -172,7 +172,7 @@ func (d *daemon) vaultHas(id int64) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	v := d.vault
-	return v != nil && time.Since(v.seen) < vaultHeartbeat && v.ids[id]
+	return v != nil && time.Since(v.seen) < vaultHeartbeat && v.ids[id] && !d.remoteInControl()
 }
 
 // vaultCredential reads what the app opened into a credential.

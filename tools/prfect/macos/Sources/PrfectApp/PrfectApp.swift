@@ -30,6 +30,7 @@ struct PrfectApp: App {
         MenuBarExtra {
             StatusMenu()
                 .environment(delegate.daemon)
+                .environment(delegate.remotes)
                 .environment(delegate.router)
                 .environment(delegate.vault)
                 .environment(delegate.notifier)
@@ -37,6 +38,7 @@ struct PrfectApp: App {
             MenuBarIcon()
                 .environment(delegate.daemon)
                 .environment(delegate.router)
+                .environment(delegate.remotes)
         }
         .menuBarExtraStyle(.menu)
 
@@ -62,12 +64,13 @@ struct PrfectApp: App {
 /// of requests waiting for you.
 struct MenuBarIcon: View {
     @Environment(Daemon.self) private var daemon
+    @Environment(Remotes.self) private var remotes
     @Environment(Router.self) private var router
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         let s = daemon.snapshot
-        let waiting = s?.requests.count ?? 0
+        let waiting = (s?.requests.count ?? 0) + remotes.following.reduce(0) { $0 + ($1.snapshot?.requests.count ?? 0) }
         let lent = (s?.leaseCount ?? 0) > 0
         HStack(spacing: 3) {
             Image(systemName: !daemon.connected ? "key.horizontal.slash" : (lent || waiting > 0) ? "key.horizontal.fill" : "key.horizontal")
@@ -133,6 +136,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.notifier.post(s, r)
         }
         daemon.onRequestGone = { [weak self] id in self?.notifier.remove(id) }
+        // A remote host's prfectd (through its forward): its requests notify
+        // here too, and their answers go back to it (remote.go).
+        notifier.remote = { [weak self] host in self?.remotes.daemon(host) }
+        remotes.configure = { [weak self] d in
+            d.onNewRequest = { s, r in self?.notifier.post(s, r, from: d) }
+            d.onRequestGone = { id in self?.notifier.remove(id) }
+        }
         daemon.start()
         vault.start()
         remotes.startEnabled()

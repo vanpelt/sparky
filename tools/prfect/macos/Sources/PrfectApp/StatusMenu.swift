@@ -4,6 +4,7 @@ import SwiftUI
 /// answers; then the sessions and what they hold; then the window.
 struct StatusMenu: View {
     @Environment(Daemon.self) private var daemon
+    @Environment(Remotes.self) private var remotes
     @Environment(Router.self) private var router
     @Environment(VaultService.self) private var vault
     @Environment(Notifier.self) private var notifier
@@ -23,23 +24,24 @@ struct StatusMenu: View {
             if !s.ready && s.fetching != true {
                 Button("Share Credential List from Your Tab…") { Task { await daemon.connect() } }
             }
-            let reqs = s.requests
+            // This Mac's requests, then each remote host's (remote.go).
+            let reqs = ([daemon] + remotes.following).flatMap { d in (d.snapshot?.requests ?? []).map { (d, $0.0, $0.1) } }
             if !reqs.isEmpty {
                 Divider()
                 Section("Waiting for You") {
-                    ForEach(reqs, id: \.1.key) { session, r in
-                        Menu("\(r.label) — \(r.who)") {
+                    ForEach(reqs, id: \.2.key) { d, session, r in
+                        Menu("\(r.label) — \(r.who)" + (d.host.map { " on \($0)" } ?? "")) {
                             Text(r.why.map { "“\($0)”" } ?? r.command)
-                            Text("in \(session.title)")
+                            Text("in \(session.title)" + (d.host.map { " on \($0)" } ?? ""))
                             Divider()
-                            if r.vault == true || (session.approver ?? s.approver) != nil {
-                                Button("Approve for 15 Minutes") { answer(session, r, 900) }
-                                Button("Approve for 1 Hour") { answer(session, r, 3600) }
-                                Button("Approve for This Session") { answer(session, r, -1) }
+                            if r.vault == true || (session.approver ?? d.snapshot?.approver) != nil {
+                                Button("Approve for 15 Minutes") { answer(d, session, r, 900) }
+                                Button("Approve for 1 Hour") { answer(d, session, r, 3600) }
+                                Button("Approve for This Session") { answer(d, session, r, -1) }
                             } else {
-                                Button("Approve in Your prfect Tab…") { daemon.showTab() }
+                                Button("Approve in Your prfect Tab…") { d.showTab() }
                             }
-                            Button("Deny") { answer(session, r, 0) }
+                            Button("Deny") { answer(d, session, r, 0) }
                             Divider()
                             Button("Show Details…") {
                                 router.show(session: session.key, request: r.key)
@@ -48,6 +50,10 @@ struct StatusMenu: View {
                         }
                     }
                 }
+            }
+            if let from = s.controlled_from {
+                Divider()
+                Text("Controlled from \(from): requests go there")
             }
             if VaultService.supported && s.ready {
                 Divider()
@@ -113,8 +119,8 @@ struct StatusMenu: View {
         return n == 0 ? "Nothing lent · \(s.catalog.count) credentials" : "\(n) lent · \(s.catalog.count) credentials"
     }
 
-    private func answer(_ s: Session, _ r: Request, _ ttl: Int) {
-        Task { await daemon.answer(session: s.key, request: r.key, ttl: ttl) }
+    private func answer(_ d: Daemon, _ s: Session, _ r: Request, _ ttl: Int) {
+        Task { await d.answer(session: s.key, request: r.key, ttl: ttl) }
     }
 
     private func openMain() {

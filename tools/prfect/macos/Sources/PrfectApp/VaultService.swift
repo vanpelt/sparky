@@ -122,7 +122,19 @@ final class VaultService {
 
     /// Your tab seals every credential to this Mac's enclave keys.
     func refresh() async {
-        guard #available(macOS 26.0, *), let v = vault, let pub = publicKey() else { return }
+        // Say why, rather than doing nothing: the vault needs the signed
+        // app (its keys live under prfect's keychain group), and macOS 26.
+        guard #available(macOS 26.0, *), let v = vault else {
+            problem = Bundle.main.bundleIdentifier == nil
+                ? "Keeping credentials needs the signed prfect app; this build can't."
+                : "Keeping credentials needs macOS 26 and a Secure Enclave."
+            return
+        }
+        let pub: String
+        do { pub = try v.publicKeys(.secrets).rawRepresentation.base64URL } catch {
+            problem = "This Mac's vault keys aren't available: \(error)"
+            return
+        }
         refreshing = true
         problem = nil
         defer { refreshing = false }

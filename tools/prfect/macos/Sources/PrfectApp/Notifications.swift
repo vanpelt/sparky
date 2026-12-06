@@ -18,6 +18,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     @ObservationIgnored let daemon: Daemon
     /// Opens the request's window (the detail), for a click on the body.
     @ObservationIgnored var show: ((String, String) -> Void)?
+    /// A remote host's Daemon, by name (Remotes), for answering its requests.
+    @ObservationIgnored var remote: ((String) -> Daemon?)?
 
     init(daemon: Daemon) {
         self.daemon = daemon
@@ -70,19 +72,20 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    func post(_ s: Session, _ r: Request) {
+    func post(_ s: Session, _ r: Request, from d: Daemon? = nil) {
         guard let center else { return }
+        let daemon = d ?? self.daemon
         check()
         let c = UNMutableNotificationContent()
         // Short: what, then who and why on one line. The menu and window
         // have the rest (the command, the session).
-        c.title = r.label
+        c.title = daemon.host.map { "\(r.label) · \($0)" } ?? r.label
         let why = (r.why?.isEmpty == false ? r.why : nil) ?? r.command
         let here = r.vault == true || (s.approver ?? daemon.snapshot?.approver) != nil
         c.body = "\(r.who): \(why)" + (here ? "" : "\nAnswer in your prfect tab")
         c.categoryIdentifier = here ? Self.category : Self.tabCategory
         c.sound = .default
-        c.userInfo = ["session": s.key, "request": r.key, "tab": !here]
+        c.userInfo = ["session": s.key, "request": r.key, "tab": !here, "host": daemon.host ?? ""]
         c.interruptionLevel = .timeSensitive
         let id = Daemon.requestID(s, r)
         center.add(UNNotificationRequest(identifier: id, content: c, trigger: nil))
@@ -101,12 +104,14 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         guard let session = info["session"] as? String, let request = info["request"] as? String else { return }
         let action = response.actionIdentifier
         let tabOnly = info["tab"] as? Bool == true
+        let host = info["host"] as? String ?? ""
         await MainActor.run {
+            let daemon = host.isEmpty ? self.daemon : (self.remote?(host) ?? self.daemon)
             if let ttl = Int(action) {
-                Task { await self.daemon.answer(session: session, request: request, ttl: ttl) }
+                Task { await daemon.answer(session: session, request: request, ttl: ttl) }
             } else if action == "tab" || (action == UNNotificationDefaultActionIdentifier && tabOnly) {
                 // Only the tab can answer it: bring it forward.
-                self.daemon.showTab()
+                daemon.showTab()
             } else {
                 self.show?(session, request)
             }

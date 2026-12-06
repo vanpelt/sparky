@@ -111,7 +111,7 @@ A SwiftUI menu-bar app (`MenuBarExtra`, macOS 14+) that bundles the `prfect` bin
 - **Approval:** a notification, with actions, for the quick case. A window for the detail: the request, the agent's reason, the repository and what pinning covers. Touch ID via `LAContext` before the Enclave key signs. The key's access control requires biometry, so a click alone can't approve.
 - **Add a credential:** the `prfect add` presets as a form, sealed by the bundled binary.
 - **Audit:** `prfect audit --json`, shown as a checklist with a Move button per finding. Moving runs the suggested command in your login shell after you confirm.
-- **Remote hosts:** a list of Rex hosts to approve for. The app keeps `rex forward` running for each, replacing `prfect rex approve` in a terminal.
+- **Remote hosts:** a list of Rex hosts to approve for. The app keeps `rex forward` running for each, replacing `prfect rex approve` in a terminal. The same forward brings the host's prfectd socket back (`-L`, to `remote/<host>/prfectd.sock` in prfect's config folder), so the host's sessions and requests show in this Mac's menu, window and notifications, and answering one goes back to that prfectd, which signs it with Touch ID here. `prfect daemon status --host <host>` (and `events`, `answer`, `revoke`, `end`) does the same from a terminal. See "Controlled from another Mac" below.
 - **Settings:** the vault server and strict mode (`prfect daemon config`), prfectd at login (`SMAppService`; left alone if `prfect daemon install` made one), restart, and the Claude hook and agent skill. Not built: a default lease length.
 
 Distribution needs a Developer ID-signed, notarized app, which `SMAppService`, notifications and the Keychain all want. Homebrew cask, or a download from the vault server.
@@ -158,3 +158,12 @@ Phases 1–4 are built, with the notes above; phase 5 isn't.
 - **Still open: the tab during phases 1–4.** It must stay open and unlocked for secrets. The app says when prfectd has no catalog, and offers to open the tab; it doesn't yet say when a request is waiting on a closed tab.
 - **Still open: where approval policy lives.** Defaults like "always 1 hour for this repository" could live in the daemon, the app or the tab. The tab is the only place that can't be changed by something running as you.
 - **Not built:** the app in the release workflow (it needs the Developer ID secrets: `build.sh` takes `PRFECT_SIGN_ID` and `PRFECT_NOTARY_PROFILE`), and notifications from a Linux prfectd.
+
+## Controlled from another Mac
+
+A machine can be both: the Mac you sit at some days, and a Rex host you reach from your laptop on others (a Mac mini with the app and its vault). Its requests should go to wherever you are.
+
+- **A forwarded approver means you're elsewhere.** While a Touch ID approver your tab has allowed is forwarded in (`prfect rex approve --host`, or Remote hosts in the app on the Mac you're at), prfectd sends requests to that Mac: its Touch ID, the secret from your tab. This machine's own vault app steps aside until the forward goes, since its prompt would appear on a screen nobody's looking at. That is what went wrong before: a Mac mini's app held every request for its own vault while you were on your laptop, and each one waited three minutes and failed.
+- **Each side says so.** The snapshot carries `controlled_from`; the app on the controlled machine shows "Controlled from <Mac>" in its menu and under Remote Hosts, and the Mac in control lists the host with its prfectd's sessions, leases and requests.
+- **Still to do.** Presence: the controlled machine can't yet tell you've come back to it while the forward is still up (Rex knows which client typed last, but doesn't say; the Mac's idle time is a stand-in). And this Mac's vault answering a remote host's requests itself, without the tab: the secret would be sealed to the host's enrolled device key and signed by this Mac's approver key, since over a forward the vault's code-signature check sees Rex, not the app.
+

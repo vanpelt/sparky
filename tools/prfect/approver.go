@@ -320,6 +320,13 @@ Touch ID on this Mac may approve for it.`,
 			args = append(args, "-s", sess)
 		}
 		args = append(args, "-R", "~/.prfect-approver.sock:"+local)
+		// And the host's prfectd back here, so the app shows its sessions
+		// (remote.go). Same forward, same lifetime.
+		back := remoteDaemonSock(*host)
+		os.MkdirAll(filepath.Dir(back), 0o700)
+		os.Remove(back)
+		args = append(args, "-L", back+":"+remotePrfectdPath(*host))
+		defer os.Remove(back)
 		fwd := exec.Command("rex", args...)
 		fwd.Stdout, fwd.Stderr = os.Stdout, os.Stderr
 		if err := fwd.Start(); err != nil {
@@ -338,6 +345,7 @@ Touch ID on this Mac may approve for it.`,
 		}
 		where := cmp.Or(*host, "the Rex server")
 		okf("Touch ID on %s now approves prfect requests from %s", boldStyle.Render(id.Label), where)
+		notef("  Its prfectd is reachable here too: prfect daemon status --host %s", cmp.Or(*host, `""`))
 		notef("  Every session there can use it (the tunnel's block is in %q). A session's prfect pane", sess)
 		notef("  switches to it within seconds; your prfect tab asks once whether it may.")
 		notef("  Leave this running. Ctrl-C stops it.")

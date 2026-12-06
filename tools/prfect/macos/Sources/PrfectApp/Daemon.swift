@@ -21,16 +21,29 @@ final class Daemon {
     /// The vault on this Mac: requests prfectd holds for it are answered there.
     var vault: VaultService?
 
+    /// A Rex host whose prfectd this is (through the forward `prfect rex
+    /// approve --host` keeps, remote.go), or nil for this Mac's own.
+    let host: String?
+    private var stopped = false
+
+    init(host: String? = nil) { self.host = host }
+
+    /// --host, for every prfect daemon command this runs.
+    private var hostArgs: [String] { host.map { ["--host", $0] } ?? [] }
+
     private var seen = Set<String>()
     private var process: Process?
 
     static func requestID(_ s: Session, _ r: Request) -> String { s.key + "\u{1f}" + r.key }
 
+    /// Where it runs, for people: "This Mac" or the Rex host.
+    var place: String { host ?? "This Mac" }
+
     func start() {
-        guard process == nil else { return }
+        guard process == nil, !stopped else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: CLI.path)
-        p.arguments = ["daemon", "events"]
+        p.arguments = ["daemon", "events"] + hostArgs
         var env = ProcessInfo.processInfo.environment
         env["NO_COLOR"] = "1"
         p.environment = env
@@ -42,6 +55,7 @@ final class Daemon {
                 guard let self else { return }
                 self.process = nil
                 self.connected = false
+                if self.stopped { return }
                 try? await Task.sleep(for: .seconds(2))
                 self.start()
             }
@@ -55,17 +69,32 @@ final class Daemon {
         process = p
         let handle = out.fileHandleForReading
         Task.detached { [weak self] in
-            do {
-                for try await line in handle.bytes.lines {
-                    guard let data = line.data(using: .utf8),
-                          let snap = try? JSONDecoder.prfect.decode(Snapshot.self, from: data) else { continue }
-                    await self?.take(snap)
+            for await line in lines(of: handle) {
+                guard let data = line.data(using: .utf8) else { continue }
+                let snap: Snapshot
+                do { snap = try JSONDecoder.prfect.decode(Snapshot.self, from: data) } catch {
+                    NSLog("prfect: a snapshot didn't decode: %@", "\(error)")
+                    continue
                 }
-            } catch {}
+                await self?.take(snap)
+            }
         }
     }
 
+    /// Stops following it (a remote host was turned off or removed).
+    func stop() {
+        stopped = true
+        process?.terminate()
+        process = nil
+        connected = false
+        for gone in seen { onRequestGone?(gone) }
+        seen = []
+    }
+
     private func take(_ s: Snapshot) {
+        if ProcessInfo.processInfo.environment["PRFECT_APP_DEBUG"] != nil {
+            NSLog("prfect: snapshot from %@: %d sessions, %d waiting", place, s.sessions.count, s.requests.count)
+        }
         connected = true
         problem = nil
         // A prfectd that just started knows nothing of the vault: tell it
@@ -86,7 +115,7 @@ final class Daemon {
 
     private func act(_ what: String, _ args: [String], stdin: Data? = nil) async -> CLI.Result {
         busy = what
-        let r = await CLI.run(args, stdin: stdin)
+        let r = await CLI.run(args + hostArgs, stdin: stdin)
         busy = nil
         flash = r.ok ? nil : r.message
         return r
