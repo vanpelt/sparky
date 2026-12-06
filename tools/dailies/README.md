@@ -41,6 +41,15 @@ xcrun notarytool store-credentials sparky --key ~/.appstoreconnect/private_keys/
 `DAILIES_SIGN_KEYCHAIN` names another keychain, as in CI. Rebuilding with a different kind of signature
 (ad hoc, Apple Development, Developer ID) changes the app's identity: toggle Mount at login once after.
 
+**Releases from CI.** Pushing a tag `dailies-v<version>` runs `.github/workflows/dailies-release.yml` on GitHub's
+`xcode-27` runner. Each run waits for your approval of the `apple` environment, which holds the repo's
+Apple secrets (`APPLE_DEVELOPER_ID_P12`, `APPLE_DEVELOPER_ID_P12_PASSWORD`, `APPLE_NOTARY_KEY_P8`) and IDs (variables
+`APPLE_TEAM_ID`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID`); only `main` and `*-v*` tags may use it.
+The workflow builds with `./bundle.sh --notarize` and attaches the notarized, stapled `Dailies-<version>.zip` to a GitHub
+Release. Run it by hand from Actions for an artifact without a release. A CI build doesn't know where your
+checkout is: the app uses the `tools/` folder it last found (a local `bundle.sh` build records it), or
+`defaults write dev.sparky.dailies DailiesTools <checkout>/tools`. It still needs uv and the checkout.
+
 - **Sidebar:** every shoot day in the catalogue. Dailies scans Drive on launch (headers only;
   ⌘R scans again).
 - **Player:** plays a clip's local proxy, never the original. It shows a preview grade: log →

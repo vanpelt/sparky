@@ -1,0 +1,118 @@
+# Signed, notarized Dailies.app builds (tools/dailies/README.md, "Signing").
+#
+#   git tag dailies-v0.2.0 && git push origin dailies-v0.2.0   -> GitHub Release
+#   Actions > dailies release > Run workflow (on main)          -> build artifact only
+#
+# The Apple secrets live in the "apple" environment, shared by the repo's Mac and iOS apps: you approve each
+# run, and only main and *-v* tags may use it. Without them it still builds, ad-hoc signed.
+name: dailies release
+
+on:
+  push:
+    tags: ["dailies-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write # create the release
+  id-token: write # sign attestations with this workflow's identity (Sigstore)
+  attestations: write # record them on GitHub
+
+concurrency:
+  group: dailies-release-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: xcode-27 # macOS 27 SDK: Dailies needs it
+    environment: apple
+    defaults:
+      run:
+        working-directory: tools/dailies
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Version
+        id: v
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/dailies-v* ]]; then v="${GITHUB_REF#refs/tags/dailies-v}"; else v="0.0.0-${GITHUB_SHA::7}"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Import the Developer ID certificate
+        id: cert
+        env:
+          P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+        run: |
+          if [ -z "$P12" ]; then echo "::warning::No APPLE_DEVELOPER_ID_P12 secret: building ad-hoc signed"; exit 0; fi
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          kcpw=$(openssl rand -hex 24)
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$kcpw" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kcpw" "$kc"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          # the Developer ID G2 intermediate, in case the runner image lacks it
+          curl -fsSL https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "$RUNNER_TEMP/g2.cer"
+          security import "$RUNNER_TEMP/g2.cer" -k "$kc" > /dev/null || true
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kcpw" "$kc" > /dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+          id=$(security find-identity -v -p codesigning "$kc" | awk '/Developer ID Application/ {print $2; exit}')
+          if [ -z "$id" ]; then echo "::error::No 'Developer ID Application' identity in the .p12"; exit 1; fi
+          echo "identity=$id" >> "$GITHUB_OUTPUT"
+          echo "keychain=$kc" >> "$GITHUB_OUTPUT"
+
+      - name: Build, sign and notarize Dailies.app
+        env:
+          DAILIES_VERSION: ${{ steps.v.outputs.version }}
+          DAILIES_BUILD: ${{ github.run_number }}
+          DAILIES_SIGN_ID: ${{ steps.cert.outputs.identity }}
+          DAILIES_SIGN_KEYCHAIN: ${{ steps.cert.outputs.keychain }}
+          KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          if [ -n "$DAILIES_SIGN_ID" ]; then
+            export NOTARY_KEY="$RUNNER_TEMP/AuthKey.p8"
+            echo "$KEY_P8" | base64 --decode > "$NOTARY_KEY"
+            ./bundle.sh --no-open --notarize
+            rm -f "$NOTARY_KEY"
+          else
+            unset DAILIES_SIGN_ID
+            ./bundle.sh --no-open
+          fi
+          mkdir -p dist
+          ditto -c -k --keepParent .build/Dailies.app "dist/Dailies-$DAILIES_VERSION.zip"
+          (cd dist && shasum -a 256 *.zip > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Check what Gatekeeper will say
+        if: steps.cert.outputs.identity != ''
+        run: |
+          codesign -dv --verbose=2 .build/Dailies.app 2>&1 | grep -E "Authority|TeamIdentifier|flags"
+          spctl --assess --type execute --verbose .build/Dailies.app
+          xcrun stapler validate .build/Dailies.app
+
+      - name: Attest build provenance
+        if: startsWith(github.ref, 'refs/tags/dailies-v')
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: tools/dailies/dist/*.zip
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dailies-${{ steps.v.outputs.version }}
+          path: |
+            tools/dailies/dist/*.zip
+            tools/dailies/dist/SHA256SUMS
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/dailies-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS \
+            --title "Dailies ${{ steps.v.outputs.version }}" \
+            --notes "Developer ID signed and notarized. Dailies runs the repo's Python tools (resolve.py, dailies-cloud) with uv from a local checkout of this repo: it uses the one a local ./bundle.sh build recorded, or set it with \`defaults write dev.sparky.dailies DailiesTools <checkout>/tools\`. See tools/dailies/README.md."
+
+      - name: Clean up the keychain
+        if: always() && steps.cert.outputs.keychain != ''
+        run: security delete-keychain "${{ steps.cert.outputs.keychain }}"
