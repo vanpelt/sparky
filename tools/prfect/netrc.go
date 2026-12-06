@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/base64"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -160,54 +161,105 @@ func addNetrc(server string, only []string, keep bool) {
 	if p := os.Getenv("NETRC"); p != "" {
 		path = p
 	}
+	moveFileEntries(server, "netrc", path, parseNetrc, only, keep)
+}
+
+// moveFileEntries seals each host's password from a credentials file
+// (.netrc, .git-credentials), then leaves a stand-in in its place and
+// records the move. Entries already holding one are skipped.
+func moveFileEntries(server, kind, path string, parse func([]byte) []netrcEntry, only []string, keep bool) {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		log.Fatalf("no .netrc to move: %v", err)
+		log.Fatalf("no %s to move: %v", tildePath(path), err)
 	}
 	defer clear(b)
-	entries := slices.DeleteFunc(parseNetrc(b), func(e netrcEntry) bool { return isStandIn(e.Password) })
+	entries := slices.DeleteFunc(parse(b), func(e netrcEntry) bool { return isStandIn(e.Password) })
 	if len(only) > 0 {
 		entries = slices.DeleteFunc(entries, func(e netrcEntry) bool { return !slices.Contains(only, e.Host) })
 	}
 	if len(entries) == 0 {
-		log.Fatalf("%s has no passwords to move (moved ones hold %s)", path, standIn)
+		log.Fatalf("%s has no passwords to move (moved ones hold %s…)", tildePath(path), standIn)
 	}
-	var moved []netrcEntry
+	var sealed []netrcEntry
+	var moves []movedSecret
 	for _, e := range entries {
 		title, cred := netrcCredential(e)
+		m := newMove(kind, path, e.Host)
+		m.StandIn, m.Count = standInFor(e.Password), 1
+		if h, _ := cred["header"].(string); strings.HasPrefix(h, "Authorization: Basic") {
+			m.Encoding = "basic"
+		}
+		if !keep {
+			cred["from"] = origins([]movedSecret{m})
+		}
 		id, err := sealCredential(server, title, cred)
 		if err != nil {
-			warnf("%s: %v (left in %s)", e.Host, err, path)
+			warnf("%s: %v (left in %s)", e.Host, err, tildePath(path))
 			continue
 		}
 		okf("sealed %s as #%d: sent only to %s, as %s", boldStyle.Render(title), id, strings.Join(cred["hosts"].([]string), ", "), authKind(cred))
-		moved = append(moved, e)
+		m.Credential, m.Name = id, title
+		sealed, moves = append(sealed, e), append(moves, m)
 	}
-	if len(moved) == 0 {
+	if len(sealed) == 0 {
 		os.Exit(1)
 	}
 	if keep {
-		warnf("%s still has them: anything running as you can read it. Run this again without --keep once tools work through prfect.", path)
+		warnf("%s still has them (--keep): anything running as you can read it.", tildePath(path))
 	} else {
-		info, err := os.Stat(path)
-		mode := os.FileMode(0o600)
-		if err == nil {
-			mode = info.Mode().Perm()
-		}
-		rest := withStandIns(b, moved)
+		rest := withStandIns(b, sealed)
 		defer clear(rest)
-		tmp := path + ".prfect-tmp"
-		if err := os.WriteFile(tmp, rest, mode); err != nil {
-			log.Fatalf("sealed, but couldn't rewrite %s: %v: delete those entries yourself", path, err)
+		if err := writeFileAtomic(path, rest, 0o600); err != nil {
+			log.Fatalf("sealed, but couldn't rewrite %s: %v: replace those passwords yourself", tildePath(path), err)
 		}
-		if err := os.Rename(tmp, path); err != nil {
-			os.Remove(tmp)
-			log.Fatalf("sealed, but couldn't rewrite %s: %v: delete those entries yourself", path, err)
+		if err := recordMoves(moves...); err != nil {
+			warnf("couldn't record the moves in %s: %v", tildePath(movedPath()), err)
 		}
-		okf("%s now holds a placeholder (%s…) in place of %s: tools still send Basic auth, and prfect fills it in", path, standIn, map[bool]string{true: "that password", false: "those passwords"}[len(moved) == 1])
+		okf("left %s in %s: tools still send Basic auth, and prfect fills in the real %s", map[bool]string{true: "a placeholder", false: "placeholders"}[len(sealed) == 1], tildePath(path), map[bool]string{true: "one", false: "ones"}[len(sealed) == 1])
 	}
 	notef("%s", dimStyle.Render("  In a session (prfect rex up) each request to those hosts asks you first, as any credential does."))
 	refreshDaemonCatalog()
+}
+
+// parseGitCredentials reads git's store helper file: one URL a line,
+// https://login:password@host, the password percent-encoded.
+func parseGitCredentials(b []byte) []netrcEntry {
+	var out []netrcEntry
+	off := 0
+	for _, line := range strings.SplitAfter(string(b), "\n") {
+		start := off
+		off += len(line)
+		raw := strings.TrimRight(line, "\r\n")
+		u, err := url.Parse(raw)
+		if err != nil || u.User == nil || u.Host == "" {
+			continue
+		}
+		pw, ok := u.User.Password()
+		if !ok || pw == "" {
+			continue
+		}
+		// The password's bytes as written: between the first ":" after the
+		// scheme's "//" and the last "@" before the host.
+		at := strings.LastIndex(raw, "@")
+		auth := strings.Index(raw, "//") + 2
+		colon := strings.Index(raw[auth:at], ":")
+		if at < 0 || colon < 0 {
+			continue
+		}
+		out = append(out, netrcEntry{Host: strings.ToLower(u.Host), Login: u.User.Username(), Password: pw,
+			start: start, end: off, pwStart: start + auth + colon + 1, pwEnd: start + at})
+	}
+	return out
+}
+
+func addGitCredentials(server string, only []string, keep bool) {
+	home, _ := os.UserHomeDir()
+	moveFileEntries(server, "git-credentials", filepath.Join(home, ".git-credentials"), parseGitCredentials, only, keep)
+}
+
+func addNetrcFlags(c *cobra.Command) (only *[]string, keep *bool) {
+	return c.Flags().StringSlice("host", nil, "netrc, git-credentials: move only this host's entry (repeatable)"),
+		c.Flags().Bool("keep", false, "seal it, but leave the original where it was (no placeholder)")
 }
 
 func authKind(cred map[string]any) string {
@@ -215,9 +267,4 @@ func authKind(cred map[string]any) string {
 		return "HTTP Basic auth"
 	}
 	return "a bearer token"
-}
-
-func addNetrcFlags(c *cobra.Command) (only *[]string, keep *bool) {
-	return c.Flags().StringSlice("host", nil, "netrc: move only this host's entry (repeatable)"),
-		c.Flags().Bool("keep", false, "netrc: seal the passwords but leave them in the file")
 }

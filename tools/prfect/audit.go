@@ -146,7 +146,7 @@ func auditShell(home string) []auditFinding {
 			}
 			if kind, preset, ok := looksSecret(m[1], m[2]); ok {
 				out = append(out, auditFinding{Area: "shell", Where: fmt.Sprintf("~/%s:%d", rc, n), What: "$" + m[1] + ": " + kind + ", " + shape(m[2]),
-					Move: moveFromEnv(m[1], preset), Note: "then delete the line: every shell, and every agent, starts with it", Lends: true})
+					Move: moveFromEnv(m[1], preset), Note: "every shell, and every agent, starts with it; the line keeps a placeholder of the same shape", Lends: true})
 			}
 		}
 		f.Close()
@@ -181,18 +181,20 @@ func auditFiles(home string) []auditFinding {
 	}
 	if b, where := read(".git-credentials"); b != nil {
 		var hosts []string
-		for _, line := range strings.Split(string(b), "\n") {
-			if i := strings.Index(line, "@"); i > 0 {
-				hosts = append(hosts, strings.TrimSpace(line[i+1:]))
+		for _, e := range parseGitCredentials(b) {
+			if !isStandIn(e.Password) {
+				hosts = append(hosts, e.Host)
 			}
 		}
+		clear(b)
 		if len(hosts) > 0 {
-			add(auditFinding{Area: "file", Where: where, What: "git passwords in plain text for " + strings.Join(hosts, ", "), Move: "prfect add github", Lends: true,
-				Note: "then delete the file, and `git config --global --unset credential.helper` if it's store"})
+			add(auditFinding{Area: "file", Where: where, What: "git passwords in plain text for " + strings.Join(hosts, ", "), Move: "prfect add git-credentials", Lends: true,
+				Note: "each becomes HTTP Basic auth to its host (GitHub's a GitHub token); the file keeps a placeholder so git still works"})
 		}
 	}
-	if b, where := read(".config/gh/hosts.yml"); b != nil && bytes.Contains(b, []byte("oauth_token:")) {
-		add(auditFinding{Area: "file", Where: where, What: "gh's token in plain text (gh was told not to use the keychain)", Move: "prfect add github --from-gh --logout-gh", Lends: true})
+	if b, where := read(".config/gh/hosts.yml"); b != nil && ghHostsHasToken(b) {
+		add(auditFinding{Area: "file", Where: where, What: "gh's token in plain text (gh was told not to use the keychain)", Move: "prfect add github --from-gh", Lends: true,
+			Note: "gh keeps a placeholder of the same shape: in a session prfect fills in the real one"})
 	}
 	if b, where := read(".npmrc"); b != nil && bytes.Contains(b, []byte("_authToken=")) && !bytes.Contains(b, []byte("_authToken=${")) {
 		add(auditFinding{Area: "file", Where: where, What: "an npm registry token", Note: "prfect add npm (paste it), then set _authToken=${NPM_TOKEN} in .npmrc", Lends: true})
@@ -487,11 +489,25 @@ func auditKeychain() ([]auditFinding, error) {
 		f := auditFinding{Area: "keychain", Where: where, What: "readable without a prompt by " + strings.Join(slices.Compact(it.Silent), ", ")}
 		switch {
 		case strings.HasPrefix(it.Service, "gh:"):
-			f.Move, f.Lends = "prfect add github --from-gh --logout-gh", true
+			// Only when security reads it without asking (gh writes it that
+			// way): an audit never brings up a keychain prompt.
+			if slices.Contains(it.Silent, "/usr/bin/security") || slices.Contains(it.Silent, "any app") {
+				if tok, _, err := ghKeychainToken(it.Account); err == nil && isStandIn(tok) {
+					continue // a placeholder already: moved
+				}
+			}
+			f.Move, f.Lends = "prfect add github --from-gh", true
+			f.Note = "gh keeps a placeholder of the same shape: in a session prfect fills in the real one"
 		case strings.HasPrefix(strings.ToLower(it.Service), "claude"):
 			f.Note = "Claude Code's own login: the agent needs it"
 		case it.Class == "inet" && strings.Contains(it.Service, "github"):
-			f.Move, f.Lends, f.Note = "prfect add github", true, "git's keychain helper stores it: any process can ask git for it (git credential fill)"
+			// Asked of git only when its helper reads it without asking.
+			if slices.ContainsFunc(it.Silent, func(t string) bool { return strings.Contains(t, "git-credential-osxkeychain") || t == "any app" }) {
+				if _, pw, err := gitCredential("github.com"); err == nil && isStandIn(pw) {
+					continue // a placeholder already: moved
+				}
+			}
+			f.Move, f.Lends, f.Note = "prfect add github --from-git", true, "git's keychain helper stores it: any process can ask git for it (git credential fill). It keeps a placeholder of the same shape"
 		default:
 			f.Note = "move it with prfect add if prfect knows its API; otherwise sign that tool out where agents run"
 			for key := range credPresets {
@@ -614,4 +630,17 @@ including browser sessions and anything this audit doesn't know about.
 Moving secrets into prfect removes them from the machine; the stronger
 fence is running agents where your home folder isn't readable (Claude
 Code's sandbox, another user account, or a container).`))
+}
+
+// ghHostsHasToken says whether gh's hosts.yml holds a token that isn't a
+// placeholder already.
+func ghHostsHasToken(b []byte) bool {
+	for _, line := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "oauth_token:"); ok {
+			if v = strings.Trim(strings.TrimSpace(v), `"'`); v != "" && !isStandIn(v) {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -86,18 +86,27 @@ That's all. Every pane in the session, including ones already open, picks up the
 The simplest setup moves your `gh` login into the vault, so agents never hold it:
 
 ```sh
-prfect add github --from-gh --logout-gh
+prfect add github --from-gh
 ```
 
-- **It seals `gh auth token`'s token** into the vault, checked with GitHub first. With `--logout-gh` it then runs `gh auth logout --no-revoke`, which removes gh's own copy from this machine. Without that copy in your keychain, an agent here can't fetch it with `gh auth token`. Recent gh versions *revoke* the token on a plain logout, which would kill the vault's copy too. prfect passes `--no-revoke`, and refuses to log out with a gh that might revoke and has no such flag.
+- **It seals `gh auth token`'s token** into the vault, checked with GitHub first. Then it leaves a placeholder of the same shape wherever the token was: gh's keychain item (in gh's own encoding), gh's `hosts.yml`, and git's stored login if git has the same token. An agent here then gets only `gho_prfect_placeholder…` from `gh auth token`. gh isn't logged out, so nothing is revoked. `--from-git` starts from git's stored login (`git credential fill`) instead. `--keep` leaves the originals.
 - **Work is yours.** PRs, comments and pushes are you, with no bot and no app badge.
 - **Leases are per repository.** A request whose path names a repository must match an approved one: `/repos/owner/name/…` on the API, `owner/name.git` for git. A request for another repository is another question in your tab. Requests that name none, such as GraphQL, `/user` and search, ride the lease for the pane's folder's repository. The lease counts them, and the pane shows "not pinned: N requests".
 - **The pinning is prfect's, not GitHub's.** GraphQL can reach any repository your token can, and `gh pr create` uses GraphQL. So this keeps the broad token out of the agent's environment and holds REST and git to one repository. It doesn't stop a determined agent from using GraphQL to reach another repository during a live lease. Strict mode still refuses any token prfect didn't lend.
-- **Your own `gh` changes too.** Once gh is logged out, gh in your own terminal works where a broker runs (the shell hook) and nowhere else. Run `gh auth login` again if you'd rather keep a local copy, and accept that agents running as you can read it.
+- **Your own `gh` changes too.** With a placeholder in its keychain, gh in your own terminal works where a broker runs (the shell hook), and outside one GitHub refuses it. Run `gh auth login` again if you'd rather keep a local copy, and accept that agents running as you can read it.
 
-`prfect add` takes other services too: `openai`, `anthropic`, `cloudflare`, `huggingface`, `npm`, or `custom --hosts … --env … --header …`. The secret comes from `--from-env VAR` or a hidden prompt. These are the same presets as the tab's "new credential" form.
+`prfect add` takes other services too: `openai`, `anthropic`, `cloudflare`, `huggingface`, `npm`, or `custom --hosts … --env … --header …`. The secret comes from `--from-env VAR` or a hidden prompt. These are the same presets as the tab's "new credential" form. With `--from-env`, each shell startup file that has the secret written in it keeps a placeholder of the same shape in its place.
 
-`prfect add netrc` moves the passwords in `~/.netrc` (curl `-n`, git over https, pip and others read it) into the vault. Each becomes HTTP Basic auth to its host; GitHub's becomes a GitHub token. The file keeps each entry, with a placeholder of the same shape in place of the password (`ghp_prfect_placeholderxx…`), so tools still find it and send Basic auth. In a session the proxy replaces that header with the real one. Such a stand-in belongs to no session: any request to the credential's host that carries one gets the credential's header. `--host` moves one entry; `--keep` seals without touching the file.
+`prfect add netrc` moves the passwords in `~/.netrc` (curl `-n`, git over https, pip and others read it) into the vault. Each becomes HTTP Basic auth to its host; GitHub's becomes a GitHub token. The file keeps each entry, with a placeholder of the same shape in place of the password (`ghp_prfect_placeholderxx…`), so tools still find it and send Basic auth. In a session the proxy replaces that header with the real one. Such a stand-in belongs to no session: any request to the credential's host that carries one gets the credential's header. `--host` moves one entry; `--keep` seals without touching the file. `prfect add git-credentials` does the same for git's store helper file, `~/.git-credentials`.
+
+### Moves leave placeholders, and are recorded
+
+Every move leaves a value of the secret's own shape where the secret was: its well-known prefix if it has one (never the secret's own characters), then `prfect_placeholder`, then `x`s to the original length. Tools that check a token's form still find one. In a session the proxy replaces any header carrying such a stand-in with the credential's own, on that credential's hosts. A session's placeholders (`prfect_placeholder_<hex>`) are never stand-ins.
+
+Each move is written down, so a later `prfect restore` can put the secret back:
+
+- **`moved.json`** in prfect's config folder (mode 0600) records the vault item, where the secret was (file and variable, host, or keychain item), how the vault's form maps back (`basic`: the password inside `login:password`), the stand-in left there, the machine and the time. It holds no secret.
+- **The sealed credential's `from`** keeps the same, without the stand-in, so the vault knows too, even from another machine.
 
 ## GitHub: a token per repository, from an App
 
