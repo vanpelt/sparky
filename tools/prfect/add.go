@@ -50,7 +50,7 @@ func addCommand() *cobra.Command {
 	}
 	slices.Sort(names)
 	c := &cobra.Command{
-		Use:   "add <" + strings.Join(names, "|") + "|custom|netrc>",
+		Use:   "add <" + strings.Join(names, "|") + "|custom|netrc|git-credentials>",
 		Short: "Seal a credential into your vault",
 		Long: `Seal an API key or token into your vault as a credential: which hosts its
 secret may be sent to, and the variable tools read it from. Agents in a Rex
@@ -60,20 +60,25 @@ once you approve (prfect rex up).
 The secret comes from --from-gh, --from-env, or a hidden prompt (or stdin).
 It's sealed on this machine and never printed.
 
+Moving a secret leaves a placeholder of the same shape where it was
+(ghp_prfect_placeholderxx…), never a hole, so tools still find one: in a
+session prfect swaps in the real one. --from-env does this in your shell
+startup files, --from-gh in gh's keychain item or hosts.yml. Each move is
+recorded (moved.json, and in the sealed credential) so it can be put back.
+--keep leaves the original where it was.
+
 netrc moves every password in ~/.netrc (or --host's) into the vault, as
 HTTP Basic auth to its host (GitHub's as a GitHub token), and leaves a
-placeholder of the same shape in its place (ghp_prfect_placeholderxx…), so
-tools keep working: in a session prfect swaps in the real one (--keep
-leaves the passwords).
+placeholder of the same shape in its place. git-credentials does the same
+for git's store helper file, ~/.git-credentials.
 
 github --from-gh moves your gh login into the vault. A GitHub token is lent
 one repository at a time: prfect holds REST and git requests to that
 repository. GraphQL (gh uses it for pull requests) isn't pinned, so the
-token can still do there what you can. --logout-gh then removes gh's own
-copy from this machine (without revoking it), so an agent here can't take
-it from your keychain: your own gh then goes through prfect too, in a
-session with a broker.`,
-		Example: `  prfect add github --from-gh --logout-gh
+token can still do there what you can. gh keeps a placeholder, so an
+agent here can't take the token from your keychain: your own gh then goes
+through prfect too, in a session with a broker.`,
+		Example: `  prfect add github --from-gh
   prfect add openai --from-env OPENAI_API_KEY
   prfect add netrc
   prfect add custom --name "Linear" --hosts api.linear.app --env LINEAR_API_KEY --header "Authorization: {secret}"`,
@@ -83,8 +88,10 @@ session with a broker.`,
 	server := serverFlag(c)
 	name := c.Flags().String("name", "", "the name in your vault (default: the service's)")
 	fromGH := c.Flags().Bool("from-gh", false, "github: your gh login's token (gh auth token)")
-	logoutGH := c.Flags().Bool("logout-gh", false, "github, with --from-gh: then remove gh's copy from this machine (gh auth logout --no-revoke)")
+	logoutGH := c.Flags().Bool("logout-gh", false, "")
+	c.Flags().MarkHidden("logout-gh") // what --from-gh does now: gh keeps a placeholder
 	fromEnv := c.Flags().String("from-env", "", "read the secret from this environment variable")
+	fromGit := c.Flags().Bool("from-git", false, "github: git's stored login for github.com (its credential helper: the keychain, …)")
 	hosts := c.Flags().String("hosts", "", "custom: hosts the secret may go to, comma separated")
 	env := c.Flags().String("env", "", "custom: the variable tools read it from")
 	header := c.Flags().String("header", "", `custom: the header it goes in, e.g. "Authorization: Bearer {secret}"`)
@@ -95,6 +102,9 @@ session with a broker.`,
 		switch {
 		case kind == "netrc":
 			addNetrc(*server, *onlyHosts, *keep)
+			return
+		case kind == "git-credentials":
+			addGitCredentials(*server, *onlyHosts, *keep)
 			return
 		case kind == "custom":
 			p = credPreset{Name: *name, Env: *env, Header: *header}
@@ -107,13 +117,13 @@ session with a broker.`,
 				log.Fatal("custom: give --name and --hosts, and --env or --header")
 			}
 		case !ok:
-			log.Fatalf("no preset %q: use one of %s, custom or netrc", kind, strings.Join(names, ", "))
+			log.Fatalf("no preset %q: use one of %s, custom, netrc or git-credentials", kind, strings.Join(names, ", "))
 		}
-		if (*fromGH || *logoutGH) && kind != "github" {
-			log.Fatal("--from-gh and --logout-gh are for github")
+		if (*fromGH || *logoutGH || *fromGit) && kind != "github" {
+			log.Fatal("--from-gh and --from-git are for github")
 		}
 		if *logoutGH && !*fromGH {
-			log.Fatal("--logout-gh goes with --from-gh: it removes the copy you just moved")
+			log.Fatal("--logout-gh goes with --from-gh")
 		}
 
 		var secret, login string
@@ -124,6 +134,8 @@ session with a broker.`,
 			if err == nil {
 				login, err = githubLogin(secret)
 			}
+		case *fromGit:
+			login, secret, err = gitCredential("github.com")
 		case *fromEnv != "":
 			secret = strings.TrimSpace(os.Getenv(*fromEnv))
 			if secret == "" {
@@ -147,6 +159,22 @@ session with a broker.`,
 		if p.Header != "" {
 			cred["header"] = p.Header
 		}
+		// Where it was: replaced by a placeholder once it's sealed.
+		var moves []movedSecret
+		if !*keep {
+			switch {
+			case *fromGH:
+				// gh's token is often git's too (gh auth setup-git): both.
+				moves = append(findGH(secret, login), findGit("github.com", secret)...)
+			case *fromGit:
+				moves = append(findGit("github.com", secret), findGH(secret, login)...)
+			case *fromEnv != "":
+				moves = findShell(*fromEnv, secret)
+			}
+		}
+		if len(moves) > 0 {
+			cred["from"] = origins(moves)
+		}
 		title := cmp.Or(*name, p.Name)
 		id, err := sealCredential(*server, title, cred)
 		if err != nil {
@@ -160,22 +188,22 @@ session with a broker.`,
 		if kind == "github" {
 			notef("%s", dimStyle.Render("  Lent one repository at a time: REST and git requests are held to it; GraphQL isn't pinned."))
 		}
+		applyMoves(id, title, secret, moves)
+		switch {
+		case *keep:
+			if *fromGH || *fromGit || *fromEnv != "" {
+				warnf("the original is still where it was (--keep): anything running as you can read it.")
+			}
+		case (*fromGH || *fromGit) && len(moves) == 0:
+			warnf("found the token in none of gh's keychain item, gh's hosts.yml or git's helper: it's still wherever it is.")
+		case *fromEnv != "" && len(moves) == 0:
+			warnf("$%s isn't written in your shell startup files: if it's set elsewhere (a .env, a secrets manager), put a placeholder there yourself.", *fromEnv)
+		case *fromGH || *fromGit:
+			notef("  Your own gh and git now need a session with a broker (prfect rex up) for GitHub: outside one, GitHub refuses the placeholder.")
+		case *fromEnv != "":
+			notef("  Shells already open still have the real $%s: open a new one.", *fromEnv)
+		}
 		refreshDaemonCatalog()
-		if !*fromGH {
-			return
-		}
-		if !*logoutGH {
-			warnf("gh still has its own copy in your keychain, and anything running as you can read it (gh auth token).")
-			notef("  To remove it from this machine, without revoking the copy you just sealed:\n    %s",
-				cmdStyle.Render("gh auth logout --hostname github.com --user "+cmp.Or(login, "<you>")+" --no-revoke"))
-			return
-		}
-		if err := ghLogoutLocal(login); err != nil {
-			warnf("couldn't remove gh's copy: %v", err)
-			return
-		}
-		okf("removed gh's copy from this machine (not revoked: the vault's copy still works)")
-		notef("  Your own gh now needs a session with a broker (prfect rex up), or %s again.", cmdStyle.Render("gh auth login"))
 	}
 	return c
 }
@@ -251,31 +279,6 @@ func githubLogin(tok string) (string, error) {
 	var u struct{ Login string }
 	json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&u)
 	return u.Login, nil
-}
-
-// ghLogoutLocal removes gh's stored token without revoking it. gh 2.10x
-// revokes on logout unless told not to; a gh that doesn't mention revoking
-// never did. One that might revoke without the flag is left alone.
-func ghLogoutLocal(login string) error {
-	help := exec.Command("gh", "auth", "logout", "--help")
-	help.Env = ghEnv()
-	out, _ := help.CombinedOutput()
-	args := []string{"auth", "logout", "--hostname", "github.com"}
-	if login != "" {
-		args = append(args, "--user", login)
-	}
-	switch {
-	case strings.Contains(string(out), "--no-revoke"):
-		args = append(args, "--no-revoke")
-	case strings.Contains(strings.ToLower(string(out)), "revok"):
-		return errors.New("this gh revokes on logout and has no --no-revoke: update gh, or remove its token from your keychain by hand")
-	}
-	cmd := exec.Command("gh", args...)
-	cmd.Env = ghEnv()
-	if b, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(b)))
-	}
-	return nil
 }
 
 func readSecret(prompt string) (string, error) {

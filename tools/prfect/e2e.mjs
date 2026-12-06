@@ -262,6 +262,33 @@ console.log("3b. trusted device: prfect login, then prfect download through this
   ok(lines[1] === "0" && lines[2] === "proxied" && lines[3] === "ca", "the secret is nowhere in its environment; HTTPS_PROXY and a CA bundle are set");
   ok(cm.includes("until the command exits") && r1.stderr.includes("usable until the command exits"), "a wrapped command can use the credential until it exits");
 
+  console.log("3b2b. moves: prfect add netrc leaves a placeholder of the same shape; prfect restore puts the password back");
+  {
+    const netrc = join(env.HOME, ".netrc");
+    const NETRC_PW = "netrc-e2e-pass-0123456789";
+    const before = `machine files.example.test login alice password ${NETRC_PW}\n`;
+    writeFileSync(netrc, before, { mode: 0o600 });
+    const add = run(["add", "netrc", "--server", ORIGIN]);
+    ok((await add.exited) === 0, "prfect add netrc sealed it: " + add.stderr.trim().split("\n")[0]);
+    const after = readFileSync(netrc, "utf8");
+    ok(!after.includes(NETRC_PW) && after.includes("login alice password prfect_placeholder") && after.length === before.length,
+      "~/.netrc keeps the entry, with a placeholder of the password's length");
+    const listed = run(["restore", "--json"]);
+    await listed.exited;
+    const moved = JSON.parse(listed.stdout).moved;
+    ok(moved.length === 1 && moved[0].kind === "netrc" && moved[0].key === "files.example.test" && moved[0].encoding === "basic" && !listed.stdout.includes(NETRC_PW),
+      "the move is recorded (moved.json), without the secret");
+    const back = run(["restore", "files.example.test", "--server", ORIGIN, "--browser=false"]);
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('prfect restore')`, "restore request");
+    await click("Allow once");
+    ok((await back.exited) === 0 && readFileSync(netrc, "utf8") === before, "prfect restore, approved in the tab, put the password back exactly");
+    const relisted = run(["restore", "--json"]);
+    await relisted.exited;
+    ok(JSON.parse(relisted.stdout).moved.length === 0, "and forgot the move");
+    // The steps below count the vault's credentials: this one goes.
+    ok(await js(`fetch('/api/blobs/${moved[0].credential}', { method: 'DELETE' }).then(r => r.ok)`), "(the moved credential is deleted again)");
+  }
+
   console.log("3b3. credential sets: one approval, a length to pick, and --docker");
   await js(`document.querySelector('#btn-newcred').click()`);
   await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('New credential')`, "credential form");
