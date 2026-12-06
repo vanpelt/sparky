@@ -23,21 +23,23 @@ cd tools/dailies
 **Signing.** `bundle.sh` signs with an "Apple Development" certificate from your keychain when there is
 one (hardened runtime), else ad hoc. A certificate keeps the app's identity the same across rebuilds,
 so "Mount at login" and macOS's privacy OKs survive a rebuild; after switching from an ad-hoc build,
-toggle Mount at login once. A **notarized** build (opens on any Mac, stapled, works offline) needs a
-Developer ID Application certificate and notary credentials, the same ones prfect's release uses
-([../prfect/docs/RELEASING.md](../prfect/docs/RELEASING.md)), set up once on this Mac:
+toggle Mount at login once.
+
+`./bundle.sh --notarize` makes a **notarized** build (opens on any Mac, ticket stapled, works offline):
+it signs with the keychain's "Developer ID Application" certificate and notarizes with the `notarytool`
+profile `sparky`, the repo's shared App Store Connect API key (Team Key "sparky", Developer role; the
+`.p8` is in `~/.appstoreconnect/private_keys/`, where `altool` and `xcodebuild` uploads find it too). To
+set up another Mac: import a Developer ID Application certificate with its key, then
 
 ```bash
-# 1. install the Developer ID .p12 (double-click it, or:)
-security import DeveloperID.p12 -k ~/Library/Keychains/login.keychain-db -T /usr/bin/codesign
-# 2. store the notary key in the keychain as a profile
-xcrun notarytool store-credentials dailies --key AuthKey_XXXXXXXXXX.p8 --key-id XXXXXXXXXX --issuer <issuer-id>
-# 3. build, sign, notarize and staple
-DAILIES_SIGN_ID="Developer ID Application: <name> (<team>)" DAILIES_NOTARY_PROFILE=dailies ./bundle.sh
+xcrun notarytool store-credentials sparky --key ~/.appstoreconnect/private_keys/AuthKey_<KEYID>.p8 \
+  --key-id <KEYID> --issuer <issuer-id>
 ```
 
-`NOTARY_KEY` / `NOTARY_KEY_ID` / `NOTARY_ISSUER` (as prfect's `release/notarize.sh` takes them) work
-instead of a profile, and `DAILIES_SIGN_KEYCHAIN` names another keychain, as in CI.
+`DAILIES_SIGN_ID` and `DAILIES_NOTARY_PROFILE` pick others; `NOTARY_KEY` / `NOTARY_KEY_ID` /
+`NOTARY_ISSUER` (as prfect's `release/notarize.sh` takes them) work instead of a profile, and
+`DAILIES_SIGN_KEYCHAIN` names another keychain, as in CI. Rebuilding with a different kind of signature
+(ad hoc, Apple Development, Developer ID) changes the app's identity: toggle Mount at login once after.
 
 - **Sidebar:** every shoot day in the catalogue. Dailies scans Drive on launch (headers only;
   ⌘R scans again).

@@ -2,7 +2,16 @@
 # Build Dailies.app (release) from the Swift package and open it.
 #   ./bundle.sh          build + open
 #   ./bundle.sh --no-open
+#   ./bundle.sh --notarize   Developer ID signed, notarized and stapled (see "Signing" below)
 set -euo pipefail
+open_app=1 notarize=0
+for a in "$@"; do
+  case "$a" in
+    --no-open) open_app=0 ;;
+    --notarize) notarize=1 ;;
+    *) echo "unknown option: $a" >&2; exit 2 ;;
+  esac
+done
 cd "$(dirname "$0")"
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 
@@ -59,10 +68,20 @@ plutil -lint "$app/Contents/Info.plist" "$app/Contents/Library/LaunchAgents/"*.p
 #   DAILIES_SIGN_ID="Developer ID Application: …"   signed for distribution (hardened runtime, timestamp)
 #   DAILIES_NOTARY_PROFILE=dailies  …and notarized + stapled (xcrun notarytool store-credentials dailies)
 #   NOTARY_KEY, NOTARY_KEY_ID, NOTARY_ISSUER        notarize with an App Store Connect API key instead
+#   --notarize                      both at once: the keychain's "Developer ID Application" certificate and the
+#                                   notary profile "sparky" (the repo's shared App Store Connect key), unless set
+if (( notarize )); then
+  if [[ -z "${DAILIES_SIGN_ID:-}" ]]; then
+    DAILIES_SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Developer ID Application:/ {print $2; exit}')"
+    [[ -n "$DAILIES_SIGN_ID" ]] || { echo "--notarize: no Developer ID Application certificate in the keychain" >&2; exit 1; }
+  fi
+  [[ -n "${NOTARY_KEY:-}" ]] || DAILIES_NOTARY_PROFILE="${DAILIES_NOTARY_PROFILE:-sparky}"
+fi
 dev_id="$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development:/ {print $2; exit}')"
 sign_id="${DAILIES_SIGN_ID:-${dev_id:--}}"
 kind=release
 [[ "$sign_id" == - ]] && kind=adhoc
+[[ -n "${DAILIES_SIGN_ID:-}" ]] && security find-identity -v -p codesigning | grep -q "$sign_id.*Developer ID Application" && kind=release
 [[ -n "$dev_id" && "$sign_id" == "$dev_id" || "$sign_id" == "Apple Development"* ]] && kind=dev
 opts=(--force --sign "$sign_id")
 if [[ "$sign_id" != - ]]; then
@@ -100,4 +119,5 @@ if [[ -n "${DAILIES_NOTARY_PROFILE:-}" || -n "${NOTARY_KEY:-}" ]]; then
   spctl -a -vv -t exec "$app"
 fi
 echo "built $app"
-[[ "${1:-}" == "--no-open" ]] || open "$app"
+(( open_app )) && open "$app"
+true
