@@ -69,19 +69,28 @@ public struct CloudSettings: Codable, Equatable, Sendable {
 
 /// Where the repo's Python tools and uv are.
 public enum ToolPaths {
-    /// `tools/` in the repo: from the bundle's Info.plist (bundle.sh writes it), $DAILIES_TOOLS, or
-    /// found by walking up from the executable.
+    /// `tools/` in the repo: $DAILIES_TOOLS, the bundle's Info.plist (a local bundle.sh build writes it), the
+    /// folder found last time (so a release build from CI, which can't know it, finds the checkout a local
+    /// build used; or `defaults write dev.sparky.dailies DailiesTools <repo>/tools`), or found by walking up
+    /// from the executable.
     public static var toolsDirectory: URL? {
         let fm = FileManager.default
-        if let p = Bundle.main.object(forInfoDictionaryKey: "DailiesTools") as? String,
-           fm.fileExists(atPath: p + "/resolve/resolve.py") { return URL(fileURLWithPath: p) }
+        let valid = { (p: String) in fm.fileExists(atPath: p + "/resolve/resolve.py") }
         if let p = ProcessInfo.processInfo.environment["DAILIES_TOOLS"] { return URL(fileURLWithPath: p) }
-        var dir = Bundle.main.executableURL?.deletingLastPathComponent()
-        while let d = dir, d.path != "/" {
-            if fm.fileExists(atPath: d.appendingPathComponent("resolve/resolve.py").path) { return d }
-            dir = d.deletingLastPathComponent()
+        var found = [Bundle.main.object(forInfoDictionaryKey: "DailiesTools") as? String,
+                     UserDefaults.standard.string(forKey: "DailiesTools")].compactMap { $0 }.first(where: valid)
+        if found == nil {
+            var dir = Bundle.main.executableURL?.deletingLastPathComponent()
+            while let d = dir, d.path != "/", found == nil {
+                if valid(d.path) { found = d.path }
+                dir = d.deletingLastPathComponent()
+            }
         }
-        return nil
+        guard let found else { return nil }
+        if UserDefaults.standard.string(forKey: "DailiesTools") != found {
+            UserDefaults.standard.set(found, forKey: "DailiesTools")
+        }
+        return URL(fileURLWithPath: found)
     }
 
     public static var uv: String? {
