@@ -29,6 +29,7 @@ struct PrfectApp: App {
         // The menu bar: a native menu, like any other status item.
         MenuBarExtra {
             StatusMenu()
+                .environment(delegate.updater)
                 .environment(delegate.daemon)
                 .environment(delegate.remotes)
                 .environment(delegate.router)
@@ -55,6 +56,7 @@ struct PrfectApp: App {
 
         Settings {
             SettingsView()
+                .environment(delegate.updater)
                 .environment(delegate.daemon)
         }
     }
@@ -114,6 +116,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let daemon = Daemon()
     let vault = VaultService()
     let remotes = Remotes()
+    let updater = Updater()
     let router = Router()
     lazy var notifier = Notifier(daemon: daemon)
 
@@ -146,6 +149,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         daemon.start()
         vault.start()
         remotes.startEnabled()
+        // Updates install on their own only while nothing waits for you.
+        updater.idle = { [weak self] in
+            guard let self else { return false }
+            return (self.daemon.snapshot?.requests.isEmpty ?? true)
+                && self.remotes.following.allSatisfy { $0.snapshot?.requests.isEmpty ?? true }
+                && !self.vault.refreshing
+        }
+        updater.start()
         // prfectd should be running but isn't reachable (a rebuilt app's
         // agent can fail to spawn): register its agent again, at most every
         // 30 seconds.
