@@ -121,7 +121,8 @@ func (k *known) needs(r *http.Request) bool {
 	}
 	if k.Header != "" {
 		name, _, _ := strings.Cut(k.Header, ":")
-		return r.Header.Get(name) == ""
+		v := r.Header.Get(name)
+		return v == "" || holdsStandIn(v)
 	}
 	return false
 }
@@ -764,7 +765,7 @@ func foreignAuth(r *http.Request, ks []*known) string {
 		}
 		ours := false
 		for _, k := range ks {
-			if k.needs(r) && (strings.Contains(v, k.placeholder()) || name == "Authorization" && basicHolds(v, k.placeholder())) {
+			if k.needs(r) && (strings.Contains(v, k.placeholder()) || name == "Authorization" && basicHolds(v, k.placeholder()) || k.headerName() == name && holdsStandIn(v)) {
 				ours = true
 			}
 		}
@@ -773,6 +774,12 @@ func foreignAuth(r *http.Request, ks []*known) string {
 		}
 	}
 	return ""
+}
+
+// headerName is the header the credential adds, canonical ("" if none).
+func (k *known) headerName() string {
+	name, _, _ := strings.Cut(k.Header, ":")
+	return http.CanonicalHeaderKey(strings.TrimSpace(name))
 }
 
 func basicHolds(v, ph string) bool {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net"
@@ -142,6 +143,31 @@ func TestRunAddsHeader(t *testing.T) {
 	_, got, _ := r.get(t, r.client(r.p.nonce), "https://api.example.test:"+r.port+"/", nil)
 	if got["key"] != testSecret {
 		t.Fatalf("header not added: %v", got)
+	}
+}
+
+// A tool's own config holds the stand-in (prfect add netrc): the credential's
+// header replaces the Basic auth the tool built from it.
+func TestRunReplacesTheStandIn(t *testing.T) {
+	basic := base64.StdEncoding.EncodeToString([]byte("alice:hunter2"))
+	r := newRig(t, func(c *credential) { c.Secret, c.Header = basic, "Authorization: Basic {secret}" })
+	req, _ := http.NewRequest("GET", "https://api.example.test:"+r.port+"/", nil)
+	req.SetBasicAuth("alice", standIn)
+	resp, err := r.client(r.p.nonce).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]string
+	json.NewDecoder(resp.Body).Decode(&got)
+	if u, pw, _ := parseBasic(got["auth"]); u != "alice" || pw != "hunter2" {
+		t.Fatalf("upstream got basic %q:%q", u, pw)
+	}
+	// Someone else's Basic auth is left alone (and isn't a stand-in).
+	if holdsStandIn("Basic "+base64.StdEncoding.EncodeToString([]byte("bob:pw"))) || holdsStandIn("token prfect_placeholder_ab12") {
+		t.Fatal("not a stand-in")
+	}
+	if !holdsStandIn("Bearer prfect_placeholder") {
+		t.Fatal("a stand-in as is")
 	}
 }
 

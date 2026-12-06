@@ -318,6 +318,47 @@ func (p *credProxy) authorized(r *http.Request) bool {
 	return ok && user == "prfect" && subtle.ConstantTimeCompare([]byte(pass), []byte(p.nonce)) == 1
 }
 
+// standIn is the placeholder a tool's own config holds in place of a secret
+// prfect took over (prfect add netrc writes it). It belongs to no session,
+// so the credential for the request's host fills in its header, replacing
+// the header the tool built around the stand-in. standInFor keeps the
+// secret's shape. A session's own placeholders (prfect_placeholder_<hex>)
+// aren't stand-ins: a stand-in never has "_" after the marker.
+const standIn = "prfect_placeholder"
+
+var standInRe = regexp.MustCompile(`prfect_placeholder(?:[^_]|$)`)
+
+// standInFor is the stand-in shaped like secret, for tools that check a
+// token's form: its well-known prefix (keyPrefixes, never the secret's own
+// characters), the marker, then x's to the secret's length.
+func standInFor(secret string) string {
+	s := ""
+	for _, p := range keyPrefixes {
+		if strings.HasPrefix(secret, p) {
+			s = p
+			break
+		}
+	}
+	s += standIn
+	if n := len(secret) - len(s); n > 0 {
+		s += strings.Repeat("x", n)
+	}
+	return s
+}
+
+// isStandIn says whether v is a whole stand-in (one standInFor made).
+func isStandIn(v string) bool { return standInRe.MatchString(v) }
+
+// holdsStandIn says whether a header value carries the stand-in, as is or
+// inside Basic auth.
+func holdsStandIn(v string) bool {
+	if standInRe.MatchString(v) {
+		return true
+	}
+	u, pw, ok := parseBasic(v)
+	return ok && standInRe.MatchString(u+":"+pw)
+}
+
 func parseBasic(h string) (user, pass string, ok bool) {
 	scheme, val, _ := strings.Cut(h, " ")
 	if !strings.EqualFold(scheme, "Basic") {
@@ -432,7 +473,7 @@ func (p *credProxy) inject(r *http.Request, creds []*credential) {
 		}
 		if c.Header != "" {
 			name, tmpl, _ := strings.Cut(c.Header, ":")
-			if r.Header.Get(name) == "" {
+			if v := r.Header.Get(name); v == "" || holdsStandIn(v) {
 				r.Header.Set(name, strings.TrimSpace(strings.ReplaceAll(tmpl, "{secret}", c.Secret)))
 				used = true
 			}
@@ -1215,6 +1256,10 @@ eval "$(prfect run --cred 12 --for 6h)"              # no command: print exports
 
 // shortDur: 1h, 15m, 1h30m rather than 1h0m0s.
 func shortDur(d time.Duration) string {
+	// To the minute past one: "11h57m", not "11h56m44s".
+	if d >= time.Minute {
+		d = d.Round(time.Minute)
+	}
 	s := d.String()
 	if strings.HasSuffix(s, "m0s") {
 		s = strings.TrimSuffix(s, "0s")
