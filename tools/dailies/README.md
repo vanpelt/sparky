@@ -20,6 +20,27 @@ cd tools/dailies
 ./bundle.sh          # builds .build/Dailies.app (and dailies-cli) and opens it
 ```
 
+**Signing.** `bundle.sh` signs with an "Apple Development" certificate from your keychain when there is
+one (hardened runtime), else ad hoc. A certificate keeps the app's identity the same across rebuilds,
+so "Mount at login" and macOS's privacy OKs survive a rebuild; after switching from an ad-hoc build,
+toggle Mount at login once.
+
+`./bundle.sh --notarize` makes a **notarized** build (opens on any Mac, ticket stapled, works offline):
+it signs with the keychain's "Developer ID Application" certificate and notarizes with the `notarytool`
+profile `sparky`, the repo's shared App Store Connect API key (Team Key "sparky", Developer role; the
+`.p8` is in `~/.appstoreconnect/private_keys/`, where `altool` and `xcodebuild` uploads find it too). To
+set up another Mac: import a Developer ID Application certificate with its key, then
+
+```bash
+xcrun notarytool store-credentials sparky --key ~/.appstoreconnect/private_keys/AuthKey_<KEYID>.p8 \
+  --key-id <KEYID> --issuer <issuer-id>
+```
+
+`DAILIES_SIGN_ID` and `DAILIES_NOTARY_PROFILE` pick others; `NOTARY_KEY` / `NOTARY_KEY_ID` /
+`NOTARY_ISSUER` (as prfect's `release/notarize.sh` takes them) work instead of a profile, and
+`DAILIES_SIGN_KEYCHAIN` names another keychain, as in CI. Rebuilding with a different kind of signature
+(ad hoc, Apple Development, Developer ID) changes the app's identity: toggle Mount at login once after.
+
 - **Sidebar:** every shoot day in the catalogue. Dailies scans Drive on launch (headers only;
   ⌘R scans again).
 - **Player:** plays a clip's local proxy, never the original. It shows a preview grade: log →
