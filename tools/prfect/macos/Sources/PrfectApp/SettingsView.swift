@@ -15,6 +15,7 @@ struct SettingsView: View {
 
 struct GeneralSettings: View {
     @Environment(Daemon.self) private var daemon
+    @Environment(Updater.self) private var updater
     @State private var loginOn = LoginItem.enabled
     @State private var loginStatus = LoginItem.status
     @State private var failure: String?
@@ -40,9 +41,49 @@ struct GeneralSettings: View {
                     Text("\(a) is waiting for your prfect tab to allow it.").font(.caption).foregroundStyle(.secondary)
                 }
             }
+            UpdateSettings(updater: updater)
             if let failure { Text(failure).foregroundStyle(.red) }
         }
         .formStyle(.grouped)
+    }
+}
+
+/// Updates: automatic by default, checked with prfect upgrade's checks.
+struct UpdateSettings: View {
+    @Bindable var updater: Updater
+
+    var body: some View {
+        Section {
+            if updater.supported {
+                Toggle("Install updates automatically", isOn: $updater.automatic)
+                LabeledContent("Version \(updater.current)") {
+                    if updater.installing {
+                        ProgressView().controlSize(.small)
+                    } else if updater.available, let v = updater.latest {
+                        Button("Update to \(v)") { Task { await updater.install() } }
+                    } else {
+                        Button("Check Now") { Task { await updater.check() } }
+                    }
+                }
+            } else {
+                LabeledContent("Version", value: updater.current)
+            }
+        } header: {
+            Text("Updates")
+        } footer: {
+            Group {
+                if !updater.supported {
+                    Text("A development build doesn't update itself.")
+                } else if let p = updater.problem {
+                    Text(p)
+                } else if updater.available, let v = updater.latest {
+                    Text("prfect \(v) is out. " + (updater.automatic ? "It installs when nothing's waiting for you." : ""))
+                } else if let c = updater.checked {
+                    Text("Up to date, checked \(c.formatted(.relative(presentation: .named))). Each update is checked like prfect upgrade: checksum, build provenance, signature and notarization.")
+                }
+            }
+            .foregroundStyle(.secondary)
+        }
     }
 }
 

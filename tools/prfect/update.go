@@ -249,7 +249,8 @@ func upgradeCommand() *cobra.Command {
 Developer ID signature and notarization, then replace this binary.`,
 		Example: `prfect upgrade
 prfect upgrade --check
-prfect upgrade --version 0.1.0`,
+prfect upgrade --version 0.1.0
+prfect upgrade --app /Applications/prfect.app`,
 		GroupID: "maint",
 		Args:    cobra.NoArgs,
 	}
@@ -257,7 +258,22 @@ prfect upgrade --version 0.1.0`,
 	want := f.String("version", "", "install this version instead of the latest")
 	checkOnly := f.Bool("check", false, "only report whether a newer release exists")
 	force := f.Bool("force", false, "reinstall even if up to date, or replace a development build")
+	appFlag := f.String("app", "", "update this prfect.app bundle (the menu bar app) instead of this binary")
+	asJSON := f.Bool("json", false, "with --check: print {current, latest, newer} as JSON (for the app)")
 	c.Run = func(*cobra.Command, []string) {
+		// What's being updated, and its version: this binary, or the app.
+		current, what := version, "prfect"
+		app := ""
+		if *appFlag != "" {
+			var err error
+			if app, err = checkAppPath(*appFlag); err != nil {
+				fatalf("%v", err)
+			}
+			if current, err = appVersion(app); err != nil {
+				fatalf("%v", err)
+			}
+			what = "prfect.app"
+		}
 
 		exe, err := os.Executable()
 		check(err)
@@ -279,25 +295,43 @@ prfect upgrade --version 0.1.0`,
 		}
 
 		switch {
+		case *checkOnly && *asJSON:
+			json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"current": current, "latest": target,
+				"newer": parseable(current) && newer(target, current), "development": !parseable(current),
+			})
+			return
 		case *checkOnly:
-			if newer(target, version) {
-				warnf("prfect %s is out (you have %s). Run %s", target, version, cmdStyle.Render("prfect upgrade"))
+			if newer(target, current) {
+				warnf("%s %s is out (you have %s). Run %s", what, target, current, cmdStyle.Render("prfect upgrade"))
 			} else {
-				okf("prfect %s is up to date", version)
+				okf("%s %s is up to date", what, current)
 			}
 			return
-		case !parseable(version) && !*force:
+		case !parseable(current) && !*force:
+			where := exe
+			if app != "" {
+				where = app
+			}
 			fatalf("this is a development build (%s), at %s.\n"+
 				"Install a release with: curl -fsSL %s | sh\n"+
-				"or replace this binary anyway: prfect upgrade --force", version, exe, installURL)
-		case target == version && !*force:
-			okf("prfect %s is up to date", version)
+				"or replace it anyway: prfect upgrade --force", current, where, installURL)
+		case target == current && !*force:
+			okf("%s %s is up to date", what, current)
 			return
-		case *want == "" && !newer(target, version) && !*force:
-			okf("prfect %s is newer than the latest release (%s); nothing to do", version, target)
+		case *want == "" && !newer(target, current) && !*force:
+			okf("%s %s is newer than the latest release (%s); nothing to do", what, current, target)
 			return
 		}
 
+		if app != "" {
+			notef("upgrading %s: %s → %s", app, current, target)
+			if err := upgradeApp(ctx, target, app); err != nil {
+				fatalf("upgrade failed, nothing was changed: %v", err)
+			}
+			okf("prfect.app %s installed", target)
+			return
+		}
 		notef("upgrading %s: %s → %s", exe, version, target)
 		if err := upgradeTo(ctx, target, filepath.Dir(exe), filepath.Base(exe)); err != nil {
 			fatalf("upgrade failed, nothing was changed: %v", err)

@@ -8,6 +8,7 @@ struct StatusMenu: View {
     @Environment(Router.self) private var router
     @Environment(VaultService.self) private var vault
     @Environment(Notifier.self) private var notifier
+    @Environment(Updater.self) private var updater
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -98,6 +99,12 @@ struct StatusMenu: View {
             SettingsLink { Text("Start It at Login…") }
         }
         Divider()
+        if updater.installing {
+            Text("Updating to prfect \(updater.latest ?? "")…")
+        } else if updater.available, let v = updater.latest {
+            Button("Update to prfect \(v) and Relaunch") { Task { await updater.install() } }
+        }
+        if let p = updater.problem, updater.available { Text("Update failed: \(p)").foregroundStyle(.secondary) }
         Button("Open prfect") { openMain() }
             .keyboardShortcut("o")
             .onAppear { notifier.check() } // the menu opened: still allowed?
