@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -98,7 +99,7 @@ func latestRelease(ctx context.Context) (string, error) {
 	req, _ := http.NewRequestWithContext(ctx, "GET", releasesAPI, nil)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "prfect/"+version)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := releaseClient.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -387,7 +388,7 @@ func upgradeTo(ctx context.Context, v, dir, exeName string) error {
 func fetch(ctx context.Context, url string, limit int64) ([]byte, error) {
 	req, _ := http.NewRequestWithContext(ctx, "GET", url, nil)
 	req.Header.Set("User-Agent", "prfect/"+version)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := releaseClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -537,3 +538,18 @@ func fatalf(format string, a ...any) {
 	fmt.Fprintln(stderr, errStyle.Render("error:")+" "+fmt.Sprintf(format, a...))
 	os.Exit(1)
 }
+
+// releaseClient fetches public releases. Inside a prfect pane (or Claude
+// session) the proxy variables point at prfect's own broker, which would
+// ask you to lend a GitHub credential for a check that needs none: go
+// direct there. Any other proxy (a company's) is still used.
+var releaseClient = &http.Client{Transport: func() http.RoundTripper {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = func(r *http.Request) (*url.URL, error) {
+		if os.Getenv("PRFECT_BROKER") != "" || os.Getenv("PRFECT_SESSION") != "" {
+			return nil, nil
+		}
+		return http.ProxyFromEnvironment(r)
+	}
+	return t
+}()}

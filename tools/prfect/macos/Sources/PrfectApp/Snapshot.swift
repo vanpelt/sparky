@@ -12,6 +12,9 @@ struct Snapshot: Decodable, Equatable {
     var waiting: String?
     var approver: String?
     var approving: String?
+    /// The Mac whose Touch ID is forwarded here (prfect rex approve --host):
+    /// requests go there, and this Mac's vault steps aside meanwhile.
+    var controlled_from: String?
     var tab: String?        // the browser your prfect tab answered from last
     var strict: Bool
     var catalog: [CatalogEntry]
@@ -24,7 +27,7 @@ struct Snapshot: Decodable, Equatable {
     var leaseCount: Int { sessions.reduce(0) { $0 + $1.leases.count } }
 
     static func == (a: Snapshot, b: Snapshot) -> Bool {
-        a.pid == b.pid && a.ready == b.ready && a.sessions == b.sessions && a.approver == b.approver
+        a.pid == b.pid && a.ready == b.ready && a.controlled_from == b.controlled_from && a.sessions == b.sessions && a.approver == b.approver
             && a.events == b.events && a.catalog == b.catalog && a.fetching == b.fetching && a.waiting == b.waiting
     }
 }

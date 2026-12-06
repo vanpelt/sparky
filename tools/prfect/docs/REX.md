@@ -171,7 +171,7 @@ One rule covers every setup: **the broker runs where the agents run, and the app
 
 - **The approver forwards like ssh-agent.** `prfect rex approve` holds a Secure Enclave key that needs Touch ID for every signature. It has Rex forward its socket into the server (`rex forward new -R ~/.prfect-approver.sock:…`) and stays running until Ctrl-C.
 - **The broker picks an approver in order:**
-  1. a forwarded approver, which wins when present;
+  1. a forwarded approver, which wins when present (over prfectd's own vault app too: see DAEMON.md, "Controlled from another Mac");
   2. the server's own, only if that Mac can do Touch ID now. A Mac mini has a Secure Enclave but no sensor, so it would ask for the login password on its own screen, where nobody is looking. prfect checks first.
   3. none, and you approve in the tab.
 

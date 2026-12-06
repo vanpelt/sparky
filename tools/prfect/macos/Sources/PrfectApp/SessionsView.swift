@@ -3,15 +3,31 @@ import SwiftUI
 /// Every session prfectd serves, and what each holds.
 struct SessionsView: View {
     @Environment(Daemon.self) private var daemon
+    @Environment(Remotes.self) private var remotes
     @Environment(Router.self) private var router
+
+    /// This Mac's prfectd, then each remote host's (remote.go). Session keys
+    /// are Rex session ids, so they don't collide across hosts.
+    private var daemons: [Daemon] { [daemon] + remotes.following }
 
     var body: some View {
         @Bindable var router = router
-        let sessions = daemon.snapshot?.sessions ?? []
+        let all = daemons.flatMap { d in (d.snapshot?.sessions ?? []).map { (d, $0) } }
+        let sessions = all.map(\.1)
         HSplitView {
             List(selection: $router.session) {
-                ForEach(sessions) { s in
-                    SessionListRow(session: s).tag(s.key)
+                ForEach(daemons, id: \.place) { d in
+                    let ss = d.snapshot?.sessions ?? []
+                    if !ss.isEmpty || d.host != nil {
+                        Section(d.place) {
+                            if d.host != nil && !d.connected {
+                                Text("Not reachable").foregroundStyle(.secondary)
+                            }
+                            ForEach(ss) { s in
+                                SessionListRow(session: s).tag(s.key)
+                            }
+                        }
+                    }
                 }
             }
             .frame(minWidth: 220, idealWidth: 240, maxWidth: 320)
@@ -22,8 +38,8 @@ struct SessionsView: View {
                 }
             }
             Group {
-                if let key = router.session, let s = sessions.first(where: { $0.key == key }) {
-                    SessionDetail(session: s)
+                if let key = router.session, let (d, s) = all.first(where: { $0.1.key == key }) {
+                    SessionDetail(session: s).environment(d)
                 } else if !sessions.isEmpty {
                     ContentUnavailableView("Select a Session", systemImage: "sidebar.left")
                 }

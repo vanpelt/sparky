@@ -1013,9 +1013,10 @@ func (b *broker) env(block string, all bool) []string {
 	for _, k := range b.catalog() {
 		if k.Env != "" && owner[k.Env] == k && (all || !agentOwned(k.Env)) {
 			env = append(env, k.Env+"="+k.placeholder())
-			if k.isApp() && k.Env == "GH_TOKEN" {
-				// gh checks its own releases (cli/cli) in the background:
-				// with an App that would ask you for a cli/cli token.
+			if k.Env == "GH_TOKEN" {
+				// gh checks its own releases (cli/cli) in the background,
+				// with the placeholder: that would ask you for a cli/cli
+				// token, from a pane that never asked for one.
 				env = append(env, "GH_NO_UPDATE_NOTIFIER=1")
 			}
 		}

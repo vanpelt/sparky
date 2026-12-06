@@ -4,6 +4,7 @@ import SwiftUI
 struct MainWindow: View {
     static let id = "main"
     @Environment(Daemon.self) private var daemon
+    @Environment(Remotes.self) private var remotes
     @Environment(Router.self) private var router
 
     var body: some View {
@@ -52,8 +53,9 @@ struct MainWindow: View {
     }
 
     private func row(_ item: SidebarItem) -> some View {
-        let count = item == .requests ? daemon.snapshot?.requests.count ?? 0
-            : item == .sessions ? daemon.snapshot?.sessions.count ?? 0 : 0
+        let ds = [daemon] + remotes.following
+        let count = item == .requests ? ds.reduce(0) { $0 + ($1.snapshot?.requests.count ?? 0) }
+            : item == .sessions ? ds.reduce(0) { $0 + ($1.snapshot?.sessions.count ?? 0) } : 0
         return Label(item.title, systemImage: item.symbol)
             .badge(count)
             .tag(item)
@@ -135,10 +137,14 @@ struct NoCatalogView: View {
 
 struct RequestsView: View {
     @Environment(Daemon.self) private var daemon
+    @Environment(Remotes.self) private var remotes
     @Environment(Router.self) private var router
 
     var body: some View {
-        let reqs = daemon.snapshot?.requests ?? []
+        // This Mac's, then each remote host's (remote.go); each card answers
+        // through its own prfectd.
+        let all = ([daemon] + remotes.following).flatMap { d in (d.snapshot?.requests ?? []).map { (d, $0.0, $0.1) } }
+        let reqs = all.map { ($0.1, $0.2) }
         Group {
             if reqs.isEmpty {
                 ContentUnavailableView("Nothing Waiting", systemImage: "hand.raised",
@@ -152,6 +158,7 @@ struct RequestsView: View {
                             // Return and Escape answer the selected request, else the oldest.
                             RequestCard(session: session, request: r, selected: selected,
                                         primary: router.request.map { $0.request == r.key } ?? (i == 0))
+                                .environment(all[i].0)
                         }
                     }
                     .padding(20)
@@ -180,7 +187,7 @@ struct RequestCard: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("\(request.who) wants \(request.label)")
                         .font(.title3.weight(.semibold))
-                    Text(session.title).foregroundStyle(.secondary)
+                    Text(session.title + (daemon.host.map { " on \($0)" } ?? "")).foregroundStyle(.secondary)
                 }
                 Spacer()
                 TimelineView(.periodic(from: .now, by: 1)) { ctx in
@@ -239,7 +246,8 @@ struct RequestCard: View {
             if canApprove {
                 Label(request.vault == true
                       ? "This Mac's vault answers it. One Touch ID unlocks this session for the time you choose."
-                      : "Approving asks for Touch ID. Your tab checks the signature, so a click alone can't approve.",
+                      : daemon.snapshot?.controlled_from.map { "Approving asks for Touch ID on \($0). Your tab checks the signature, so a click alone can't approve." }
+                        ?? "Approving asks for Touch ID. Your tab checks the signature, so a click alone can't approve.",
                       systemImage: "touchid")
                     .font(.caption).foregroundStyle(.secondary)
             }

@@ -15,7 +15,18 @@ final class Remotes {
 
     var hosts: [Host] = [] { didSet { save() } }
     var state: [String: String] = [:] // host -> what its forward is doing
+    /// Each enabled host's prfectd, through that forward: its sessions and
+    /// requests show here next to this Mac's (remote.go).
+    var daemons: [String: Daemon] = [:]
+    /// Wires a new host's Daemon up (notifications), as the app's own is.
+    @ObservationIgnored var configure: ((Daemon) -> Void)?
     private var procs: [String: Process] = [:]
+
+    /// The hosts being followed, in the order you added them.
+    var following: [Daemon] { hosts.compactMap { daemons[$0.name] } }
+
+    /// The Daemon a request or session belongs to: nil host is this Mac's.
+    func daemon(_ host: String?) -> Daemon? { host.flatMap { daemons[$0] } }
     private let key = "remoteHosts"
 
     init() {
@@ -50,6 +61,12 @@ final class Remotes {
     }
 
     func start(_ name: String) {
+        if daemons[name] == nil {
+            let d = Daemon(host: name)
+            configure?(d)
+            daemons[name] = d
+            d.start()
+        }
         guard procs[name] == nil else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: CLI.path)
@@ -83,19 +100,19 @@ final class Remotes {
         state[name] = "connecting…"
         let h = out.fileHandleForReading
         Task.detached { [weak self] in
-            do {
-                for try await line in h.bytes.lines {
-                    let l = line.trimmingCharacters(in: .whitespaces)
-                    guard !l.isEmpty else { continue }
-                    await self?.note(name, l)
-                }
-            } catch {}
+            for await line in lines(of: h) {
+                let l = line.trimmingCharacters(in: .whitespaces)
+                guard !l.isEmpty else { continue }
+                await self?.note(name, l)
+            }
         }
     }
 
     private func note(_ name: String, _ line: String) { state[name] = line }
 
     func stop(_ name: String) {
+        daemons[name]?.stop()
+        daemons[name] = nil
         procs[name]?.interrupt()
         procs[name] = nil
         state[name] = "off"

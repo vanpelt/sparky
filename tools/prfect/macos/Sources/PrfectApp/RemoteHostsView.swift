@@ -3,6 +3,7 @@ import SwiftUI
 /// Rex hosts this Mac approves for, with Touch ID (prfect rex approve).
 struct RemoteHostsView: View {
     @Environment(Remotes.self) private var remotes
+    @Environment(Daemon.self) private var daemon
     @State private var adding = false
     @State private var newHost = ""
 
@@ -15,6 +16,9 @@ struct RemoteHostsView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(h.name)
                             Text(remotes.state[h.name] ?? "Off").font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                            if h.enabled, let d = remotes.daemons[h.name] {
+                                Text(hostSummary(d)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
                         }
                         Spacer()
                         Toggle("Approve for \(h.name)", isOn: Binding(get: { h.enabled }, set: { remotes.set(h.name, enabled: $0) }))
@@ -28,10 +32,31 @@ struct RemoteHostsView: View {
                     Text("No hosts yet").foregroundStyle(.secondary)
                 }
             } header: {
-                Text("Approve with This Mac's Touch ID")
+                Text("Controls")
             } footer: {
-                Text("For Rex sessions that run on another machine, like a Mac mini or a Linux box: prfect forwards this Mac's Touch ID there, so requests from it are approved here. Your prfect tab allows each Mac once.")
+                Text("For Rex sessions that run on another machine, like a Mac mini or a Linux box: prfect forwards this Mac's Touch ID there, so its requests show and are approved here. Your prfect tab allows each Mac once.")
                     .foregroundStyle(.secondary)
+            }
+            // The other direction: a Mac you're at forwards its Touch ID
+            // here, so this Mac's requests go to it (remote.go).
+            Section {
+                if let from = daemon.snapshot?.controlled_from {
+                    HStack {
+                        Image(systemName: "laptopcomputer.and.arrow.down").foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(from)
+                            Text("Its Touch ID approves this Mac's requests, and it shows this Mac's sessions. This Mac's vault steps aside while it's connected.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                } else if let pending = daemon.snapshot?.approving {
+                    Text("\(pending) is connected: allow it in your prfect tab").foregroundStyle(.secondary)
+                } else {
+                    Text("No other Mac. On the Mac you're at, add \(Host.current().localizedName ?? "this Mac") above, there.")
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Controlled From")
             }
         }
         .formStyle(.grouped)
@@ -99,4 +124,16 @@ struct ActivityView: View {
             Row(id: $0.offset, at: $0.element.e.at, ok: $0.element.e.ok, text: $0.element.e.text, session: $0.element.session)
         }
     }
+}
+
+/// One line about a remote host's prfectd, as its forward shows it.
+@MainActor
+private func hostSummary(_ d: Daemon) -> String {
+    guard d.connected, let s = d.snapshot else { return "prfectd not reachable yet" }
+    let waiting = s.requests.count
+    let lent = s.leaseCount
+    var parts = ["prfectd \(s.version)", "\(s.sessions.count) session\(s.sessions.count == 1 ? "" : "s")"]
+    if lent > 0 { parts.append("\(lent) lent") }
+    if waiting > 0 { parts.append("\(waiting) waiting") }
+    return parts.joined(separator: " · ")
 }
