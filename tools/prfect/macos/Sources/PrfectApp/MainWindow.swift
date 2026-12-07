@@ -3,6 +3,27 @@ import SwiftUI
 /// The app's window: a sidebar of what prfect does, and its content.
 struct MainWindow: View {
     static let id = "main"
+
+    /// Opens the window and brings it in front of every other app's.
+    /// openWindow alone leaves a window that's already open where it is
+    /// (behind other apps, or minimized), and NSApp.activate() is only a
+    /// request on macOS 14+, which the system turns down while the menu bar
+    /// menu that asked is still closing. So: become a regular app, open,
+    /// then on the next turn of the run loop (the menu gone) activate and
+    /// order the window front ourselves.
+    @MainActor static func bringForward(_ openWindow: OpenWindowAction) {
+        NSApp.setActivationPolicy(.regular)
+        openWindow(id: id)
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            // SwiftUI names the window after its id (sometimes with a suffix).
+            guard let w = NSApp.windows.first(where: { $0.identifier?.rawValue.hasPrefix(id) == true })
+                ?? NSApp.windows.first(where: { $0.canBecomeMain }) else { return }
+            if w.isMiniaturized { w.deminiaturize(nil) }
+            w.makeKeyAndOrderFront(nil)
+            w.orderFrontRegardless()
+        }
+    }
     @Environment(Daemon.self) private var daemon
     @Environment(Remotes.self) private var remotes
     @Environment(Router.self) private var router

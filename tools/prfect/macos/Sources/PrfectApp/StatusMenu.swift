@@ -136,7 +136,6 @@ struct StatusMenu: View {
     }
 
     private func openMain() {
-        openWindow(id: MainWindow.id)
-        NSApp.activate()
+        MainWindow.bringForward(openWindow)
     }
 }

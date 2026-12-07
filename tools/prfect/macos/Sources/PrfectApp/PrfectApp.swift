@@ -85,8 +85,7 @@ struct MenuBarIcon: View {
         .onChange(of: router.wantsWindow) { _, want in
             guard want else { return }
             router.wantsWindow = false
-            openWindow(id: MainWindow.id)
-            NSApp.activate()
+            MainWindow.bringForward(openWindow)
         }
     }
 }
