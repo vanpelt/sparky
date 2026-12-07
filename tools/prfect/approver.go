@@ -328,6 +328,12 @@ Touch ID on this Mac may approve for it.`,
 		// (remote.go). Same forward, same lifetime.
 		back := remoteDaemonSock(*host)
 		os.MkdirAll(filepath.Dir(back), 0o700)
+		// A live one is another approver on this Mac forwarding to the same
+		// host (a second copy of the app): removing it cut that one off
+		// from the host's prfectd, and its answers went nowhere.
+		if !socketDead(back) {
+			log.Fatalf("this Mac already approves for %s (another prfect rex approve, or a second copy of the prfect app): stop that one first", cmp.Or(*host, "the Rex server"))
+		}
 		os.Remove(back)
 		args = append(args, "-L", back+":"+remotePrfectdPath(*host))
 		defer os.Remove(back)
@@ -411,6 +417,19 @@ func serveApprover(conn net.Conn, k approverKey, id approverIdentity, mu *sync.M
 	}
 }
 
+// approverAskRetry is how long after a failed question (not a no) the tab
+// is asked again whether a forwarded approver may approve.
+var approverAskRetry = 30 * time.Second
+
+// refusedApprover says whether the tab's answer about an approver was a
+// no. Anything else is a question that didn't get through (a locked Mac's
+// device key can't sign, no tab, a timeout) and is asked again: making it
+// a refusal held a locked Mac mini's requests for itself until a restart.
+func refusedApprover(err error) bool {
+	var no errDenied
+	return errors.As(err, &no)
+}
+
 // watchApprover follows the approver as it comes and goes: a forwarded one
 // (prfect rex approve on the Mac you're at) takes over from this machine's
 // own; the tab is asked once about each new key; one that's gone hands back.
@@ -426,6 +445,10 @@ func (b *broker) watchApprover() {
 		}
 		b.mu.Lock()
 		cur, allowed, refused := b.session.Approver, b.allowed[id.Pub], b.refused[id.Pub]
+		if t, ok := b.askAgain[id.Pub]; ok && time.Now().After(t) {
+			delete(b.askAgain, id.Pub)
+			delete(asked, id.Pub)
+		}
 		b.mu.Unlock()
 		switch {
 		case id.Pub == cur:
@@ -446,14 +469,21 @@ func (b *broker) watchApprover() {
 			go func() {
 				err := b.ask.allowApprover(&info)
 				b.mu.Lock()
-				if err == nil {
+				switch {
+				case err == nil:
 					b.allowed[id.Pub] = true
-				} else {
+				case refusedApprover(err):
 					b.refused[id.Pub] = true
+				default:
+					b.askAgain[id.Pub] = time.Now().Add(approverAskRetry)
 				}
 				b.mu.Unlock()
-				if err != nil {
+				switch {
+				case err == nil:
+				case refusedApprover(err):
 					b.logf(false, "Touch ID on %s wasn't allowed (%v)", id.Label, err)
+				default:
+					b.logf(false, "couldn't ask your tab about Touch ID on %s (%v): asking again in %s", id.Label, err, approverAskRetry)
 				}
 				b.poke()
 			}()

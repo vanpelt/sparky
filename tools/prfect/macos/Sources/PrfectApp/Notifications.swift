@@ -81,11 +81,13 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         // have the rest (the command, the session).
         c.title = daemon.host.map { "\(r.label) · \($0)" } ?? r.label
         let why = (r.why?.isEmpty == false ? r.why : nil) ?? r.command
-        let here = r.vault == true || (s.approver ?? daemon.snapshot?.approver) != nil
-        c.body = "\(r.who): \(why)" + (here ? "" : "\nAnswer in your prfect tab")
-        c.categoryIdentifier = here ? Self.category : Self.tabCategory
+        // A remote host's vault request is for the app there: no actions here.
+        let theirs = r.vault == true && daemon.host != nil
+        let here = !theirs && (r.vault == true || (s.approver ?? daemon.snapshot?.approver) != nil)
+        c.body = "\(r.who): \(why)" + (theirs ? "\nWaiting for the prfect app on \(daemon.host ?? "")" : here ? "" : "\nAnswer in your prfect tab")
+        c.categoryIdentifier = theirs ? "" : here ? Self.category : Self.tabCategory
         c.sound = .default
-        c.userInfo = ["session": s.key, "request": r.key, "tab": !here, "host": daemon.host ?? ""]
+        c.userInfo = ["session": s.key, "request": r.key, "tab": !here && !theirs, "host": daemon.host ?? ""]
         c.interruptionLevel = .timeSensitive
         let id = Daemon.requestID(s, r)
         center.add(UNNotificationRequest(identifier: id, content: c, trigger: nil))

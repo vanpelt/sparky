@@ -40,7 +40,9 @@ struct StatusMenu: View {
                         Text(r.why.map { "“\($0)”" } ?? r.command)
                         Text("in \(session.title)" + (d.host.map { " on \($0)" } ?? ""))
                         Divider()
-                        if r.vault == true || (session.approver ?? d.snapshot?.approver) != nil {
+                        if r.vault == true && d.host != nil {
+                            Text("Waiting for the prfect app on \(d.host ?? "")")
+                        } else if r.vault == true || (session.approver ?? d.snapshot?.approver) != nil {
                             Button("Approve for 15 Minutes") { answer(d, session, r, 900) }
                             Button("Approve for 1 Hour") { answer(d, session, r, 3600) }
                             Button("Approve for This Session") { answer(d, session, r, -1) }

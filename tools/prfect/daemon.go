@@ -94,6 +94,7 @@ type daemon struct {
 	forwarded     bool // the approver came over a forward (prfect rex approve on another Mac)
 	allowed       map[string]bool
 	refused       map[string]bool
+	askAgain      map[string]time.Time // approvers to ask the tab about again, and when (refusedApprover)
 
 	vault *macVault // the Mac app's vault, while it's registered (vault.go)
 }
@@ -110,7 +111,7 @@ func newDaemon(srv string, ask asker, sock string) *daemon {
 	return &daemon{
 		srv: srv, ask: ask, sock: sock, now: time.Now, strict: true, idle: 8 * time.Hour,
 		sessions: map[string]*dsession{}, passes: map[string]string{}, subs: map[chan struct{}]bool{},
-		allowed: map[string]bool{}, refused: map[string]bool{},
+		allowed: map[string]bool{}, refused: map[string]bool{}, askAgain: map[string]time.Time{},
 	}
 }
 
@@ -619,6 +620,10 @@ func (d *daemon) watchApprover() {
 		d.mu.Lock()
 		cur := d.approverID.Pub
 		allowed, refused := d.allowed[id.Pub], d.refused[id.Pub]
+		if t, ok := d.askAgain[id.Pub]; ok && time.Now().After(t) {
+			delete(d.askAgain, id.Pub)
+			delete(asked, id.Pub)
+		}
 		hasCatalog := d.proxy != nil
 		forwarded := id.Pub != "" && id.Pub != d.localID.Pub
 		if id.Pub != cur {
@@ -642,13 +647,18 @@ func (d *daemon) watchApprover() {
 			go func() {
 				err := d.ask.allowApprover(&info)
 				d.mu.Lock()
-				if err == nil {
+				switch {
+				case err == nil:
 					d.allowed[id.Pub] = true
-				} else {
+				case refusedApprover(err):
 					d.refused[id.Pub] = true
+				default:
+					d.askAgain[id.Pub] = time.Now().Add(approverAskRetry)
 				}
 				d.mu.Unlock()
-				if err != nil {
+				if err != nil && !refusedApprover(err) {
+					d.logf(false, "couldn't ask your tab about Touch ID on %s (%v): asking again in %s", id.Label, err, approverAskRetry)
+				} else if err != nil {
 					d.logf(false, "Touch ID on %s wasn't allowed (%v)", id.Label, err)
 				} else {
 					d.logf(true, "Touch ID on %s approves%s", id.Label, stepAside(forwarded))

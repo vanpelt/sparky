@@ -124,6 +124,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     lazy var notifier = Notifier(daemon: daemon)
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        // One copy at a time. Two (say /Applications and a build, both
+        // sh.cvp.prfect.app, the second launched by a notification's click)
+        // each forward to the same remote hosts, and cut each other off.
+        if let id = Bundle.main.bundleIdentifier,
+           let other = NSRunningApplication.runningApplications(withBundleIdentifier: id)
+               .first(where: { $0 != .current && !$0.isTerminated }) {
+            other.activate()
+            NSApp.terminate(nil)
+            return
+        }
         // A menu bar app: in the Dock only while its window is open.
         NSApp.setActivationPolicy(.accessory)
         // prfectd at login, the first time: the app is its home on a Mac.

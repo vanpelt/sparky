@@ -184,7 +184,10 @@ struct RequestCard: View {
     var primary = false
 
     var body: some View {
-        let canApprove = request.vault == true || (session.approver ?? daemon.snapshot?.approver) != nil
+        // A remote host's vault request waits for the prfect app there:
+        // only it can supply the secret (vault.go), so it isn't ours to approve.
+        let theirVault = request.vault == true && daemon.host != nil
+        let canApprove = !theirVault && (request.vault == true || (session.approver ?? daemon.snapshot?.approver) != nil)
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -233,7 +236,9 @@ struct RequestCard: View {
                 if let t = request.touch, !t.isEmpty {
                     Text(t).font(.callout).foregroundStyle(.secondary)
                 }
-                if canApprove {
+                if theirVault {
+                    Text("Waiting for the prfect app on \(daemon.host ?? "")").foregroundStyle(.secondary)
+                } else if canApprove {
                     Menu("Approve for 15 Minutes") {
                         Button("Approve for 1 Hour") { answer(3600) }
                         Button("Approve for This Session") { answer(-1) }
@@ -245,6 +250,18 @@ struct RequestCard: View {
                     Button("Approve in Your prfect Tab…") { daemon.showTab() }
                         .keyboardShortcut(primary ? .defaultAction : nil)
                 }
+            }
+            if let busy = daemon.busy {
+                Label(busy, systemImage: "hourglass").font(.caption).foregroundStyle(.secondary)
+            } else if let flash = daemon.flash {
+                // An answer that failed said nothing before: Approve seemed dead.
+                Label(flash, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.red).textSelection(.enabled)
+            }
+            if theirVault {
+                Label("\(daemon.host ?? "That host")'s own prfect vault holds this credential, so only Touch ID there can approve it. It hands requests to this Mac once your prfect tab has allowed Touch ID on this Mac for it.",
+                      systemImage: "touchid")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             if canApprove {
                 Label(request.vault == true

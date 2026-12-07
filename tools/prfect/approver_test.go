@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 )
@@ -51,5 +52,23 @@ func TestParseRexHosts(t *testing.T) {
 	}
 	if got := fmt.Sprint(hosts); got != "[{home-lab-m6 ssh://home-lab-m6} {devbox }]" {
 		t.Fatalf("got %s", got)
+	}
+}
+
+// Only the tab's no refuses an approver for good. A question that didn't
+// get through is asked again: a locked Mac mini's device key failing to
+// sign (-25308) once refused the laptop's approver until a restart, and
+// the mini's own vault kept every request.
+func TestRefusedApprover(t *testing.T) {
+	if !refusedApprover(errDenied{"no"}) || !refusedApprover(fmt.Errorf("asking: %w", errDenied{})) {
+		t.Fatal("a no from the tab should refuse")
+	}
+	for _, err := range []error{
+		errors.New("signing: unable to sign digest (-25308)"),
+		errors.New("no tab answered"),
+	} {
+		if refusedApprover(err) {
+			t.Fatalf("%v should be asked again, not refused", err)
+		}
 	}
 }
