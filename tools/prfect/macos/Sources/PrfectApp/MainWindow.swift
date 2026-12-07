@@ -26,7 +26,10 @@ struct MainWindow: View {
             .safeAreaInset(edge: .bottom) { DaemonStatus().padding(10) }
         } detail: {
             Group {
-                if !daemon.connected {
+                // Requests and sessions include the remote hosts', so with
+                // one followed they work without this Mac's prfectd.
+                if !daemon.connected && !(router.section == .remotes
+                    || (!remotes.following.isEmpty && [.requests, .sessions].contains(router.section))) {
                     NotRunningView()
                 } else if let s = daemon.snapshot, !s.ready, router.section != .audit, router.section != .remotes {
                     NoCatalogView(snapshot: s)
@@ -97,7 +100,7 @@ struct NotRunningView: View {
         ContentUnavailableView {
             Label("prfectd Isn't Running", systemImage: "bolt.horizontal.circle")
         } description: {
-            Text("prfectd lends your credentials to agents and shells on this Mac, one approval at a time.")
+            Text("prfectd lends your credentials to agents and shells on this Mac, one approval at a time. To only approve for other machines, add them under Remote Hosts instead.")
         } actions: {
             Button("Start prfectd") {
                 try? LoginItem.set(true)

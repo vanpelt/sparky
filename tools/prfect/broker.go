@@ -1445,7 +1445,7 @@ an hour, or the rest of the session. Agents can ask ahead, with a reason:
 Closing the pane, or the session, ends every credential it lent.`,
 		GroupID: "vault",
 	}
-	c.AddCommand(rexUpCommand(), rexServeCommand(), rexEnvCommand(), wantCommand("want"), rexStatusCommand(), rexRevokeCommand(), rexSkillCommand(), rexHookCommand(), rexSockCommand(), rexApproveCommand(), rexPaneCommand())
+	c.AddCommand(rexUpCommand(), rexServeCommand(), rexEnvCommand(), wantCommand("want"), rexStatusCommand(), rexRevokeCommand(), rexSkillCommand(), rexHookCommand(), rexSockCommand(), rexApproveCommand(), rexHostsCommand(), rexPaneCommand())
 	return c
 }
 

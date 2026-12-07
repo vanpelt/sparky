@@ -31,6 +31,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -319,6 +320,9 @@ Touch ID on this Mac may approve for it.`,
 		if sess != "" {
 			args = append(args, "-s", sess)
 		}
+		// A forward whose client went away (an approver killed, an app
+		// quit) keeps the socket bound, and every new one fails to listen.
+		closeOrphanedApprovers(*host)
 		args = append(args, "-R", "~/.prfect-approver.sock:"+local)
 		// And the host's prfectd back here, so the app shows its sessions
 		// (remote.go). Same forward, same lifetime.
@@ -328,7 +332,9 @@ Touch ID on this Mac may approve for it.`,
 		args = append(args, "-L", back+":"+remotePrfectdPath(*host))
 		defer os.Remove(back)
 		fwd := exec.Command("rex", args...)
-		fwd.Stdout, fwd.Stderr = os.Stdout, os.Stderr
+		// Keep rex's last word: "exit status 1" alone says nothing.
+		var why lastLine
+		fwd.Stdout, fwd.Stderr = os.Stdout, io.MultiWriter(os.Stderr, &why)
 		if err := fwd.Start(); err != nil {
 			log.Fatalf("rex forward: %v", err)
 		}
@@ -337,7 +343,7 @@ Touch ID on this Mac may approve for it.`,
 		// rex forward prints nothing once it's up: give it a moment to fail.
 		select {
 		case err := <-done:
-			log.Fatalf("rex forward ended before it started: %v", err)
+			log.Fatalf("rex forward ended before it started: %v", cmp.Or(why.String(), fmt.Sprint(err)))
 		case <-sig:
 			fwd.Process.Signal(os.Interrupt)
 			return
@@ -355,7 +361,7 @@ Touch ID on this Mac may approve for it.`,
 			<-done
 		case err := <-done:
 			if err != nil {
-				log.Fatalf("rex forward ended: %v", err)
+				log.Fatalf("rex forward ended: %v", cmp.Or(why.String(), fmt.Sprint(err)))
 			}
 		}
 	}
@@ -500,4 +506,163 @@ func forwardSession(host string) string {
 		}
 	}
 	return ls.Sessions[0].ID
+}
+
+// approverSockName is the end of the forwarded approver's path on any host.
+const approverSockName = ".prfect-approver.sock"
+
+// staleApprovers picks, from `rex forward ls --json`, the approver
+// forwards nothing will carry again, as session and block:
+//   - orphaned: no client at all;
+//   - away (its client gone, held for a reconnect) when the client is this
+//     machine (self) and the socket it connects to here is dead: an
+//     approver that was killed. Another Mac's, asleep, is left alone.
+func staleApprovers(out []byte, self string, dead func(path string) bool) [][2]string {
+	var ls struct {
+		Forwards []struct {
+			Session string `json:"session_id"`
+			Block   string `json:"block_id"`
+			State   string `json:"state"`
+			Client  string `json:"client_label"`
+			Listen  string `json:"listen"`
+			Connect string `json:"connect"`
+		} `json:"forwards"`
+	}
+	if json.Unmarshal(out, &ls) != nil {
+		return nil
+	}
+	var o [][2]string
+	for _, f := range ls.Forwards {
+		if f.Block == "" || !strings.HasSuffix(f.Listen, "/"+approverSockName) {
+			continue
+		}
+		mine := self != "" && strings.EqualFold(f.Client, self) && dead(f.Connect)
+		if f.State == "orphaned" || (f.State == "away" && mine) {
+			o = append(o, [2]string{f.Session, f.Block})
+		}
+	}
+	return o
+}
+
+// shortHostname is this machine's name as Rex labels its client.
+func shortHostname() string {
+	h, _ := os.Hostname()
+	h, _, _ = strings.Cut(h, ".")
+	return h
+}
+
+// socketDead says whether nothing answers on a Unix socket here.
+func socketDead(path string) bool {
+	c, err := net.DialTimeout("unix", path, time.Second)
+	if err != nil {
+		return true
+	}
+	c.Close()
+	return false
+}
+
+// closeOrphanedApprovers closes approver forwards on host that nothing
+// will carry again (staleApprovers). A live one is another Mac's approver.
+func closeOrphanedApprovers(host string) {
+	rex := func(args ...string) *exec.Cmd {
+		if host != "" {
+			args = append([]string{"-S", host}, args...)
+		}
+		return exec.Command("rex", args...)
+	}
+	out, _ := rex("forward", "ls", "--json").Output()
+	for _, f := range staleApprovers(out, shortHostname(), socketDead) {
+		if rex("forward", "close", "-s", f[0], f[1]).Run() == nil {
+			notef("  closed a forward left from an earlier approver (%s)", f[1])
+		}
+	}
+}
+
+// lastLine keeps the last non-empty line written to it.
+type lastLine struct {
+	mu   sync.Mutex
+	line string
+	part string
+}
+
+func (l *lastLine) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	lines := strings.Split(l.part+string(p), "\n")
+	l.part = lines[len(lines)-1]
+	for _, ln := range lines[:len(lines)-1] {
+		if t := strings.TrimSpace(ln); t != "" {
+			l.line = t
+		}
+	}
+	return len(p), nil
+}
+
+func (l *lastLine) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return cmp.Or(strings.TrimSpace(l.part), l.line)
+}
+
+// rexHost is a host Rex knows, which `prfect rex approve --host` can take.
+type rexHost struct {
+	Name     string `json:"name"`
+	Endpoint string `json:"endpoint,omitempty"`
+}
+
+// parseRexHosts reads `rex hosts --json`: every host but this machine.
+func parseRexHosts(out []byte) ([]rexHost, error) {
+	var ls struct {
+		Hosts []struct {
+			Host struct {
+				Label     string   `json:"label"`
+				Endpoints []string `json:"endpoints"`
+			} `json:"host"`
+		} `json:"hosts"`
+	}
+	if err := json.Unmarshal(out, &ls); err != nil {
+		return nil, fmt.Errorf("reading rex hosts: %w", err)
+	}
+	hosts := []rexHost{}
+	for _, h := range ls.Hosts {
+		if h.Host.Label == "" {
+			continue
+		}
+		r := rexHost{Name: h.Host.Label}
+		if len(h.Host.Endpoints) > 0 {
+			r.Endpoint = h.Host.Endpoints[0]
+		}
+		hosts = append(hosts, r)
+	}
+	return hosts, nil
+}
+
+func rexHostsCommand() *cobra.Command {
+	var asJSON bool
+	c := &cobra.Command{
+		Use:   "hosts",
+		Short: "List the Rex hosts this Mac's Touch ID can approve for",
+		Long: `List the hosts Rex knows (rex hosts), by the name prfect rex approve --host
+takes. The prfect app offers them under Remote Hosts.`,
+		Args: cobra.NoArgs,
+		RunE: func(c *cobra.Command, _ []string) error {
+			out, err := rexCLI("hosts", "--json")
+			if err != nil {
+				return fmt.Errorf("rex hosts: %w", err)
+			}
+			hosts, err := parseRexHosts(out)
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return json.NewEncoder(os.Stdout).Encode(hosts)
+			}
+			for _, h := range hosts {
+				fmt.Printf("%s\t%s\n", h.Name, h.Endpoint)
+			}
+			return nil
+		},
+	}
+	c.Flags().BoolVar(&asJSON, "json", false, "print JSON")
+	return c
 }

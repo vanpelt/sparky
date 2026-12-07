@@ -74,8 +74,11 @@ struct MenuBarIcon: View {
         let s = daemon.snapshot
         let waiting = (s?.requests.count ?? 0) + remotes.following.reduce(0) { $0 + ($1.snapshot?.requests.count ?? 0) }
         let lent = (s?.leaseCount ?? 0) > 0
+        // Up if this Mac's prfectd is, or a remote host's this Mac approves for.
+        let up = daemon.connected || remotes.following.contains { $0.connected }
         HStack(spacing: 3) {
-            Image(systemName: !daemon.connected ? "key.horizontal.slash" : (lent || waiting > 0) ? "key.horizontal.fill" : "key.horizontal")
+            // "key.horizontal.slash" isn't an SF Symbol: it drew nothing.
+            Image(systemName: !up ? "key.slash" : (lent || waiting > 0) ? "key.horizontal.fill" : "key.horizontal")
             if waiting > 0 { Text("\(waiting)").monospacedDigit() }
         }
         // A notification's body was clicked (Notifier): show its request.

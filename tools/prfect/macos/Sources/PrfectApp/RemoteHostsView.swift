@@ -5,7 +5,6 @@ struct RemoteHostsView: View {
     @Environment(Remotes.self) private var remotes
     @Environment(Daemon.self) private var daemon
     @State private var adding = false
-    @State private var newHost = ""
 
     var body: some View {
         Form {
@@ -66,16 +65,89 @@ struct RemoteHostsView: View {
                 Button("Add Host", systemImage: "plus") { adding = true }
             }
         }
-        .alert("Add a Rex Host", isPresented: $adding) {
-            TextField("Host", text: $newHost, prompt: Text("home-lab-m6"))
-            Button("Cancel", role: .cancel) { newHost = "" }
-            Button("Add") {
-                remotes.add(newHost)
-                newHost = ""
+        .sheet(isPresented: $adding) { AddHostSheet() }
+    }
+}
+
+/// Adding a host: the ones Rex knows (prfect rex hosts), or any name
+/// rex -S takes.
+struct AddHostSheet: View {
+    @Environment(Remotes.self) private var remotes
+    @Environment(\.dismiss) private var dismiss
+    @State private var known: [RexHost]?
+    @State private var problem: String?
+    @State private var typed = ""
+
+    struct RexHost: Decodable, Identifiable {
+        var name: String
+        var endpoint: String?
+        var id: String { name }
+    }
+
+    var body: some View {
+        let added = Set(remotes.hosts.map(\.name))
+        Form {
+            Section {
+                if let known {
+                    let fresh = known.filter { !added.contains($0.name) }
+                    if fresh.isEmpty {
+                        Text(known.isEmpty ? "Rex knows no other hosts yet" : "You've added every host Rex knows")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(fresh) { h in
+                        Button { add(h.name) } label: {
+                            HStack {
+                                Image(systemName: "server.rack").foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(h.name)
+                                    if let e = h.endpoint { Text(e).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                                }
+                                Spacer()
+                                Image(systemName: "plus.circle").foregroundStyle(.secondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } else if let problem {
+                    Text(problem).foregroundStyle(.secondary)
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+            } header: {
+                Text("Hosts Rex Knows")
             }
-        } message: {
-            Text("The name rex -S takes for it.")
+            Section {
+                TextField("Host", text: $typed, prompt: Text("home-lab-m6"))
+                    .onSubmit { add(typed) }
+            } header: {
+                Text("Another Host")
+            } footer: {
+                Text("Any name or address rex -S takes.").foregroundStyle(.secondary)
+            }
         }
+        .formStyle(.grouped)
+        .frame(width: 420, height: 380)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Add") { add(typed) }.disabled(typed.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .task {
+            let r = await CLI.run(["rex", "hosts", "--json"])
+            if r.ok, let h = try? JSONDecoder().decode([RexHost].self, from: Data(r.out.utf8)) {
+                known = h
+            } else {
+                problem = r.ok ? "Couldn't read Rex's hosts" : r.message
+            }
+        }
+    }
+
+    private func add(_ name: String) {
+        guard !name.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        remotes.add(name)
+        dismiss()
     }
 }
 

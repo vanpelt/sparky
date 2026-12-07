@@ -25,33 +25,39 @@ struct StatusMenu: View {
             if !s.ready && s.fetching != true {
                 Button("Share Credential List from Your Tab…") { Task { await daemon.connect() } }
             }
-            // This Mac's requests, then each remote host's (remote.go).
-            let reqs = ([daemon] + remotes.following).flatMap { d in (d.snapshot?.requests ?? []).map { (d, $0.0, $0.1) } }
-            if !reqs.isEmpty {
-                Divider()
-                Section("Waiting for You") {
-                    ForEach(reqs, id: \.2.key) { d, session, r in
-                        Menu("\(r.label) — \(r.who)" + (d.host.map { " on \($0)" } ?? "")) {
-                            Text(r.why.map { "“\($0)”" } ?? r.command)
-                            Text("in \(session.title)" + (d.host.map { " on \($0)" } ?? ""))
-                            Divider()
-                            if r.vault == true || (session.approver ?? d.snapshot?.approver) != nil {
-                                Button("Approve for 15 Minutes") { answer(d, session, r, 900) }
-                                Button("Approve for 1 Hour") { answer(d, session, r, 3600) }
-                                Button("Approve for This Session") { answer(d, session, r, -1) }
-                            } else {
-                                Button("Approve in Your prfect Tab…") { d.showTab() }
-                            }
-                            Button("Deny") { answer(d, session, r, 0) }
-                            Divider()
-                            Button("Show Details…") {
-                                router.show(session: session.key, request: r.key)
-                                openMain()
-                            }
+        } else {
+            Text("prfectd isn't running on this Mac")
+            // Following remote hosts, this Mac can be only their approver.
+            if remotes.following.isEmpty { SettingsLink { Text("Start It at Login…") } }
+        }
+        // This Mac's requests, then each remote host's (remote.go).
+        let reqs = ((daemon.connected ? [daemon] : []) + remotes.following).flatMap { d in (d.snapshot?.requests ?? []).map { (d, $0.0, $0.1) } }
+        if !reqs.isEmpty {
+            Divider()
+            Section("Waiting for You") {
+                ForEach(reqs, id: \.2.key) { d, session, r in
+                    Menu("\(r.label) — \(r.who)" + (d.host.map { " on \($0)" } ?? "")) {
+                        Text(r.why.map { "“\($0)”" } ?? r.command)
+                        Text("in \(session.title)" + (d.host.map { " on \($0)" } ?? ""))
+                        Divider()
+                        if r.vault == true || (session.approver ?? d.snapshot?.approver) != nil {
+                            Button("Approve for 15 Minutes") { answer(d, session, r, 900) }
+                            Button("Approve for 1 Hour") { answer(d, session, r, 3600) }
+                            Button("Approve for This Session") { answer(d, session, r, -1) }
+                        } else {
+                            Button("Approve in Your prfect Tab…") { d.showTab() }
+                        }
+                        Button("Deny") { answer(d, session, r, 0) }
+                        Divider()
+                        Button("Show Details…") {
+                            router.show(session: session.key, request: r.key)
+                            openMain()
                         }
                     }
                 }
             }
+        }
+        if let s = daemon.snapshot, daemon.connected {
             if let from = s.controlled_from {
                 Divider()
                 Text("Controlled from \(from): requests go there")
@@ -94,9 +100,6 @@ struct StatusMenu: View {
                     Button("Revoke Everything") { Task { await daemon.revokeAll() } }
                 }
             }
-        } else {
-            Text("prfectd isn't running")
-            SettingsLink { Text("Start It at Login…") }
         }
         Divider()
         if updater.installing {
