@@ -3,6 +3,27 @@ import SwiftUI
 /// The app's window: a sidebar of what prfect does, and its content.
 struct MainWindow: View {
     static let id = "main"
+
+    /// Opens the window and brings it in front of every other app's.
+    /// openWindow alone leaves a window that's already open where it is
+    /// (behind other apps, or minimized), and NSApp.activate() is only a
+    /// request on macOS 14+, which the system turns down while the menu bar
+    /// menu that asked is still closing. So: become a regular app, open,
+    /// then on the next turn of the run loop (the menu gone) activate and
+    /// order the window front ourselves.
+    @MainActor static func bringForward(_ openWindow: OpenWindowAction) {
+        NSApp.setActivationPolicy(.regular)
+        openWindow(id: id)
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            // SwiftUI names the window after its id (sometimes with a suffix).
+            guard let w = NSApp.windows.first(where: { $0.identifier?.rawValue.hasPrefix(id) == true })
+                ?? NSApp.windows.first(where: { $0.canBecomeMain }) else { return }
+            if w.isMiniaturized { w.deminiaturize(nil) }
+            w.makeKeyAndOrderFront(nil)
+            w.orderFrontRegardless()
+        }
+    }
     @Environment(Daemon.self) private var daemon
     @Environment(Remotes.self) private var remotes
     @Environment(Router.self) private var router
@@ -26,7 +47,10 @@ struct MainWindow: View {
             .safeAreaInset(edge: .bottom) { DaemonStatus().padding(10) }
         } detail: {
             Group {
-                if !daemon.connected {
+                // Requests and sessions include the remote hosts', so with
+                // one followed they work without this Mac's prfectd.
+                if !daemon.connected && !(router.section == .remotes
+                    || (!remotes.following.isEmpty && [.requests, .sessions].contains(router.section))) {
                     NotRunningView()
                 } else if let s = daemon.snapshot, !s.ready, router.section != .audit, router.section != .remotes {
                     NoCatalogView(snapshot: s)
@@ -97,7 +121,7 @@ struct NotRunningView: View {
         ContentUnavailableView {
             Label("prfectd Isn't Running", systemImage: "bolt.horizontal.circle")
         } description: {
-            Text("prfectd lends your credentials to agents and shells on this Mac, one approval at a time.")
+            Text("prfectd lends your credentials to agents and shells on this Mac, one approval at a time. To only approve for other machines, add them under Remote Hosts instead.")
         } actions: {
             Button("Start prfectd") {
                 try? LoginItem.set(true)
@@ -181,7 +205,10 @@ struct RequestCard: View {
     var primary = false
 
     var body: some View {
-        let canApprove = request.vault == true || (session.approver ?? daemon.snapshot?.approver) != nil
+        // A remote host's vault request waits for the prfect app there:
+        // only it can supply the secret (vault.go), so it isn't ours to approve.
+        let theirVault = request.vault == true && daemon.host != nil
+        let canApprove = !theirVault && (request.vault == true || (session.approver ?? daemon.snapshot?.approver) != nil)
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -230,7 +257,9 @@ struct RequestCard: View {
                 if let t = request.touch, !t.isEmpty {
                     Text(t).font(.callout).foregroundStyle(.secondary)
                 }
-                if canApprove {
+                if theirVault {
+                    Text("Waiting for the prfect app on \(daemon.host ?? "")").foregroundStyle(.secondary)
+                } else if canApprove {
                     Menu("Approve for 15 Minutes") {
                         Button("Approve for 1 Hour") { answer(3600) }
                         Button("Approve for This Session") { answer(-1) }
@@ -242,6 +271,18 @@ struct RequestCard: View {
                     Button("Approve in Your prfect Tab…") { daemon.showTab() }
                         .keyboardShortcut(primary ? .defaultAction : nil)
                 }
+            }
+            if let busy = daemon.busy {
+                Label(busy, systemImage: "hourglass").font(.caption).foregroundStyle(.secondary)
+            } else if let flash = daemon.flash {
+                // An answer that failed said nothing before: Approve seemed dead.
+                Label(flash, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.red).textSelection(.enabled)
+            }
+            if theirVault {
+                Label("\(daemon.host ?? "That host")'s own prfect vault holds this credential, so only Touch ID there can approve it. It hands requests to this Mac once your prfect tab has allowed Touch ID on this Mac for it.",
+                      systemImage: "touchid")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             if canApprove {
                 Label(request.vault == true

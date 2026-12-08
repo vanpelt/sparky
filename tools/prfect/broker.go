@@ -281,6 +281,7 @@ type broker struct {
 	localID       approverIdentity
 	allowed       map[string]bool
 	refused       map[string]bool
+	askAgain      map[string]time.Time // approvers to ask the tab about again, and when (refusedApprover)
 }
 
 func newBroker(session rexInfo, ask asker, entries []catalogEntry) (*broker, error) {
@@ -316,7 +317,7 @@ func newSessionBroker(session rexInfo, ask asker, p *credProxy, pass string) *br
 		session: session, ask: ask, proxy: p, pass: pass,
 		leases: map[string]*lease{}, pending: map[string]*pendingGrant{}, denied: map[string]time.Time{},
 		changed: make(chan struct{}, 1), now: time.Now, done: make(chan struct{}),
-		allowed: map[string]bool{}, refused: map[string]bool{},
+		allowed: map[string]bool{}, refused: map[string]bool{}, askAgain: map[string]time.Time{},
 	}
 }
 
@@ -1445,7 +1446,7 @@ an hour, or the rest of the session. Agents can ask ahead, with a reason:
 Closing the pane, or the session, ends every credential it lent.`,
 		GroupID: "vault",
 	}
-	c.AddCommand(rexUpCommand(), rexServeCommand(), rexEnvCommand(), wantCommand("want"), rexStatusCommand(), rexRevokeCommand(), rexSkillCommand(), rexHookCommand(), rexSockCommand(), rexApproveCommand(), rexPaneCommand())
+	c.AddCommand(rexUpCommand(), rexServeCommand(), rexEnvCommand(), wantCommand("want"), rexStatusCommand(), rexRevokeCommand(), rexSkillCommand(), rexHookCommand(), rexSockCommand(), rexApproveCommand(), rexHostsCommand(), rexPaneCommand())
 	return c
 }
 
