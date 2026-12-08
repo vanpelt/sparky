@@ -17,6 +17,10 @@ final class Daemon {
     var onNewRequest: ((Session, Request) -> Void)?
     /// Called with each request that stops waiting.
     var onRequestGone: ((String) -> Void)?
+    /// Called once a lock (locked_since) has something waiting on it, and
+    /// with false when the host is unlocked or nothing waits any more.
+    var onNeedsUnlock: ((Bool) -> Void)?
+    private var unlockNoticed: Date?
 
     /// The vault on this Mac: requests prfectd holds for it are answered there.
     var vault: VaultService?
@@ -109,6 +113,13 @@ final class Daemon {
         }
         for gone in seen.subtracting(now) { onRequestGone?(gone) }
         seen = now
+        if s.needsUnlock, let since = s.locked_since, unlockNoticed != since {
+            unlockNoticed = since
+            onNeedsUnlock?(true)
+        } else if !s.needsUnlock, unlockNoticed != nil {
+            unlockNoticed = nil
+            onNeedsUnlock?(false)
+        }
     }
 
     // ---- actions ----

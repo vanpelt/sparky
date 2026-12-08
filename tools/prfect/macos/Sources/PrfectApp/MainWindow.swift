@@ -224,6 +224,11 @@ struct RequestCard: View {
                         .help("The request gives up after this long without an answer")
                 }
             }
+            if let host = daemon.host, daemon.snapshot?.locked_since != nil {
+                Label("\(host) is locked. It can't reach your prfect tab until someone unlocks it, so this waits.",
+                      systemImage: "lock.fill")
+                    .font(.callout).foregroundStyle(.orange)
+            }
             if let why = request.why, !why.isEmpty {
                 Text("“\(why)”")
                     .font(.body)

@@ -94,7 +94,8 @@ type daemon struct {
 	forwarded     bool // the approver came over a forward (prfect rex approve on another Mac)
 	allowed       map[string]bool
 	refused       map[string]bool
-	askAgain      map[string]time.Time // approvers to ask the tab about again, and when (refusedApprover)
+	askAgain      map[string]time.Time
+	lock          lockWatch // this Mac's screen lock (lock.go) // approvers to ask the tab about again, and when (refusedApprover)
 
 	vault *macVault // the Mac app's vault, while it's registered (vault.go)
 }
@@ -711,13 +712,16 @@ type daemonSnapshot struct {
 	// ControlledFrom names the Mac whose Touch ID is forwarded here and
 	// allowed (prfect rex approve --host): requests go there, and this
 	// Mac's vault steps aside while it's connected (remote.go).
-	ControlledFrom string         `json:"controlled_from,omitempty"`
-	Vault          []string       `json:"vault,omitempty"` // the credentials the Mac app's vault answers for, with Touch ID there
-	Tab            string         `json:"tab,omitempty"`   // the browser your prfect tab answered from last: "Chrome", "Safari"…
-	Strict         bool           `json:"strict"`
-	Catalog        []catalogEntry `json:"catalog"`
-	Sessions       []sessionSnap  `json:"sessions"`
-	Events         []eventSnap    `json:"events"`
+	ControlledFrom string `json:"controlled_from,omitempty"`
+	// LockedSince: this Mac's screen is locked, so nothing can be asked of
+	// your tab until someone unlocks it (lock.go). Questions wait for it.
+	LockedSince *time.Time     `json:"locked_since,omitempty"`
+	Vault       []string       `json:"vault,omitempty"` // the credentials the Mac app's vault answers for, with Touch ID there
+	Tab         string         `json:"tab,omitempty"`   // the browser your prfect tab answered from last: "Chrome", "Safari"…
+	Strict      bool           `json:"strict"`
+	Catalog     []catalogEntry `json:"catalog"`
+	Sessions    []sessionSnap  `json:"sessions"`
+	Events      []eventSnap    `json:"events"`
 }
 
 // approvedBy says who answers requests: this Mac's vault for what it
@@ -854,6 +858,9 @@ func (d *daemon) snapshot(only string, events int) daemonSnapshot {
 	d.mu.Lock()
 	st := daemonSnapshot{Version: version, PID: os.Getpid(), Server: d.srv, Ready: d.proxy != nil, Fetching: d.fetching,
 		Waiting: d.catErr, Strict: d.strict, Tab: d.tab, Catalog: []catalogEntry{}, Sessions: []sessionSnap{}}
+	if locked, since := d.lock.state(); locked {
+		st.LockedSince = &since
+	}
 	if d.approverID.Pub != "" {
 		if d.allowed[d.approverID.Pub] {
 			st.Approver = "Touch ID on " + d.approverID.Label
@@ -1342,6 +1349,14 @@ Restarting it ends every lease, as closing a prfect pane does.`,
 		if *touchID {
 			go d.watchApprover()
 		}
+		go d.lock.run(func(locked bool) {
+			if locked {
+				d.logf(false, "this Mac's screen is locked: requests wait until someone unlocks it")
+			} else {
+				d.logf(true, "this Mac's screen is unlocked")
+			}
+			d.notify()
+		})
 		go func() {
 			for range time.Tick(15 * time.Second) {
 				d.reap()

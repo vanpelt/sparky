@@ -30,6 +30,14 @@ struct StatusMenu: View {
             // Following remote hosts, this Mac can be only their approver.
             if remotes.following.isEmpty { SettingsLink { Text("Start It at Login…") } }
         }
+        // A host nobody's at, locked while something waits on it.
+        let locked = remotes.following.filter { $0.snapshot?.needsUnlock == true }
+        if !locked.isEmpty {
+            Divider()
+            ForEach(locked, id: \.place) { d in
+                Label("Unlock \(d.host ?? "") so its requests can go through", systemImage: "lock.fill")
+            }
+        }
         // This Mac's requests, then each remote host's (remote.go).
         let reqs = ((daemon.connected ? [daemon] : []) + remotes.following).flatMap { d in (d.snapshot?.requests ?? []).map { (d, $0.0, $0.1) } }
         if !reqs.isEmpty {

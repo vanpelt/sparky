@@ -15,6 +15,9 @@ struct Snapshot: Decodable, Equatable {
     /// The Mac whose Touch ID is forwarded here (prfect rex approve --host):
     /// requests go there, and this Mac's vault steps aside meanwhile.
     var controlled_from: String?
+    /// The host's screen is locked: its device key can't sign, so nothing
+    /// can be asked of your tab, and its requests wait for an unlock (lock.go).
+    var locked_since: Date?
     var tab: String?        // the browser your prfect tab answered from last
     var strict: Bool
     var catalog: [CatalogEntry]
@@ -25,9 +28,11 @@ struct Snapshot: Decodable, Equatable {
         sessions.flatMap { s in s.waiting.map { (s, $0) } }.sorted { $0.1.since < $1.1.since }
     }
     var leaseCount: Int { sessions.reduce(0) { $0 + $1.leases.count } }
+    /// Locked while something waits on it: someone has to go unlock it.
+    var needsUnlock: Bool { locked_since != nil && (!requests.isEmpty || approving != nil) }
 
     static func == (a: Snapshot, b: Snapshot) -> Bool {
-        a.pid == b.pid && a.ready == b.ready && a.controlled_from == b.controlled_from && a.sessions == b.sessions && a.approver == b.approver
+        a.pid == b.pid && a.ready == b.ready && a.controlled_from == b.controlled_from && a.locked_since == b.locked_since && a.sessions == b.sessions && a.approver == b.approver
             && a.events == b.events && a.catalog == b.catalog && a.fetching == b.fetching && a.waiting == b.waiting
     }
 }
