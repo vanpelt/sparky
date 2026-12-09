@@ -48,8 +48,10 @@ struct MainWindow: View {
         } detail: {
             Group {
                 // Requests and sessions include the remote hosts', so with
-                // one followed they work without this Mac's prfectd.
-                if !daemon.connected && !(router.section == .remotes
+                // one followed they work without this Mac's prfectd. The
+                // audit only reads this Mac; it says itself what needs
+                // prfectd (moving a secret).
+                if !daemon.connected && !([.remotes, .audit].contains(router.section)
                     || (!remotes.following.isEmpty && [.requests, .sessions].contains(router.section))) {
                     NotRunningView()
                 } else if let s = daemon.snapshot, !s.ready, router.section != .audit, router.section != .remotes {
