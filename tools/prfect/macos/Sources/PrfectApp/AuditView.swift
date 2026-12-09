@@ -144,6 +144,7 @@ final class AuditStore {
 /// where they are, with Move for the ones prfect can take over.
 struct AuditView: View {
     typealias Finding = AuditStore.Finding
+    @Environment(Daemon.self) private var daemon
     @State private var store = AuditStore.shared
     @State private var confirm: Finding?
     @State private var confirmBack: Int64?
@@ -165,6 +166,9 @@ struct AuditView: View {
                                            description: Text("Nothing in your environment, shell files, keychain or the usual config files."))
                 } else {
                     List {
+                        if !daemon.connected, findings.contains(where: { $0.move != nil }) {
+                            noDaemonNote
+                        }
                         if let f = store.failure {
                             Label("Couldn't check again: \(f)", systemImage: "exclamationmark.triangle")
                                 .font(.callout).foregroundStyle(.secondary)
@@ -233,11 +237,32 @@ struct AuditView: View {
         }
     }
 
+    /// Why Move is off: what a move leaves behind is a stand-in, and only
+    /// prfectd puts the real secret back in a request.
+    private var noDaemonNote: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: "bolt.horizontal.circle").foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Moving a secret needs prfectd running on this Mac")
+                Text("A move leaves a stand-in where the secret was, and prfectd is what lends the real one to the shells and agents that need it. Without it, whatever used the secret here would stop working. This list is only a look: nothing has changed.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Start prfectd") {
+                    try? LoginItem.set(true)
+                    LoginItem.restart()
+                }
+                .controlSize(.small)
+                .padding(.top, 2)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
     private var subtitle: String {
         guard let f = store.findings else { return "" }
         var parts = ["\(f.count) found"]
         let movable = f.filter { $0.move != nil && store.results[$0.id]?.ok != true }.count
-        if movable > 0 { parts.append("\(movable) can move into prfect") }
+        if movable > 0 { parts.append(daemon.connected ? "\(movable) can move into prfect" : "\(movable) could move into prfect with prfectd running") }
         if store.checking {
             parts.append("checking…")
         } else if let c = store.checked {
@@ -287,6 +312,8 @@ struct AuditView: View {
             Spacer()
             if f.move != nil, store.results[f.id]?.ok != true {
                 Button("Move…") { confirm = f }
+                    .disabled(!daemon.connected)
+                    .help(daemon.connected ? "" : "Moving needs prfectd running on this Mac")
             }
         }
         .padding(.vertical, 3)
