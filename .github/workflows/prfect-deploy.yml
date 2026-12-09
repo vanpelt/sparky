@@ -4,6 +4,13 @@
 #   pull request touching prfect  -> tests + a dry-run deploy, no secrets
 #   push to main touching prfect  -> tests, deploy, then wait for the new build
 #
+# Only what reaches Cloudflare starts a deploy: the server image (Dockerfile,
+# .dockerignore: the Go package, se.swift, install.sh, web/), the Worker
+# (cloud/) and the web build check. The Mac app (macos/), docs, tests and the
+# release scripts never ship there, so changing only them asks for no deploy.
+# Pull requests run the check for anything under tools/prfect but the Mac
+# app, since the Go tests cover the CLI and prfectd too.
+#
 # The deploy job reads CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID from the
 # `cloudflare` environment: only main may use it, and each deploy waits for a
 # required reviewer to approve it. Pull requests (forks included) never get
@@ -14,13 +21,24 @@ on:
   push:
     branches: [main]
     paths:
-      - "tools/prfect/**"
+      - "tools/prfect/*.go"
+      - "!tools/prfect/*_test.go"
+      - "tools/prfect/go.mod"
+      - "tools/prfect/go.sum"
+      - "tools/prfect/se.swift"
+      - "tools/prfect/install.sh"
+      - "tools/prfect/Dockerfile"
+      - "tools/prfect/.dockerignore"
+      - "tools/prfect/web/**"
+      - "tools/prfect/cloud/**"
+      - "tools/prfect/release/web-build.py"
       - "!tools/prfect/**/*.md"
       - ".github/workflows/prfect-deploy.yml"
       - ".github/workflows/actions.lock"
   pull_request:
     paths:
       - "tools/prfect/**"
+      - "!tools/prfect/macos/**"
       - "!tools/prfect/**/*.md"
       - ".github/workflows/prfect-deploy.yml"
       - ".github/workflows/actions.lock"
