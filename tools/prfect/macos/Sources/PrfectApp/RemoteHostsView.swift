@@ -17,6 +17,11 @@ struct RemoteHostsView: View {
                             Text(remotes.state[h.name] ?? "Off").font(.caption).foregroundStyle(.secondary).lineLimit(2)
                             if h.enabled, let d = remotes.daemons[h.name] {
                                 Text(hostSummary(d)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                if let since = d.snapshot?.locked_since {
+                                    Label("Locked since \(since.formatted(date: .omitted, time: .shortened)): its requests wait until someone unlocks it",
+                                          systemImage: "lock.fill")
+                                        .font(.caption).foregroundStyle(d.snapshot?.needsUnlock == true ? .orange : .secondary)
+                                }
                             }
                         }
                         Spacer()

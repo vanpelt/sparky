@@ -157,6 +157,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         remotes.configure = { [weak self] d in
             d.onNewRequest = { s, r in self?.notifier.post(s, r, from: d) }
             d.onRequestGone = { id in self?.notifier.remove(id) }
+            d.onNeedsUnlock = { [weak d] needs in
+                guard let d, let host = d.host else { return }
+                if needs { self?.notifier.postUnlock(d) } else { self?.notifier.remove(Notifier.unlockID(host)) }
+            }
         }
         daemon.start()
         vault.start()

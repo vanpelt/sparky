@@ -93,6 +93,23 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         center.add(UNNotificationRequest(identifier: id, content: c, trigger: nil))
     }
 
+    /// A remote host is locked while its requests wait: someone has to go
+    /// and unlock it. No actions: there's nothing to answer from here.
+    func postUnlock(_ d: Daemon) {
+        guard let center, let host = d.host, let s = d.snapshot else { return }
+        let c = UNMutableNotificationContent()
+        c.title = "Unlock \(host)"
+        let n = s.requests.count
+        c.body = (n > 0 ? "\(n) request\(n == 1 ? "" : "s") from it can't" : "It can't")
+            + " reach your prfect tab while its screen is locked. They wait until someone unlocks it."
+        c.sound = .default
+        c.userInfo = ["host": host]
+        c.interruptionLevel = .timeSensitive
+        center.add(UNNotificationRequest(identifier: Self.unlockID(host), content: c, trigger: nil))
+    }
+
+    static func unlockID(_ host: String) -> String { "unlock:" + host }
+
     func remove(_ id: String) {
         center?.removeDeliveredNotifications(withIdentifiers: [id])
     }

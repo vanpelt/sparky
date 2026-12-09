@@ -439,6 +439,13 @@ var errNoTab = errors.New("no unlocked prfect tab is open")
 var errNoPQPin = errors.New("this device hasn't pinned your account's post-quantum key, which pairing now needs: run `prfect login --force` once to enroll it again (unlock your vault with your passkey first, so the account has that key)")
 
 func startPairingWith(srv, cmd string, ids []int64, o pairOpts) (*tabLink, error) {
+	// The device key can't sign while the screen is locked (lock.go):
+	// wait for someone to unlock it, rather than fail with -25308.
+	if err := waitUnlocked(o.wait, func() {
+		notef("This Mac's screen is locked: waiting for someone to unlock it, so its device key can sign…")
+	}); err != nil {
+		return nil, err
+	}
 	dev, key, token, err := deviceSession(srv)
 	var moved *errPinMoved
 	if errors.As(err, &moved) {
