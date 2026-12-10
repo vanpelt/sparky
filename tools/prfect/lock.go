@@ -7,7 +7,8 @@ package main
 // (startPairingWith). A Mac mini nobody is sitting at is locked most of
 // the time: prfectd says so in its snapshot, so the Mac you're at can tell
 // you to go unlock it, and a question waits for the unlock instead of
-// failing.
+// failing (waitSigner). Its remote key, if it has one, signs meanwhile
+// while another Mac is in control (remotekey.go).
 
 import (
 	"errors"
@@ -56,24 +57,6 @@ func consoleLocked(ioreg string, uid int) bool {
 
 // lockPoll is how often a wait or a watch looks again.
 var lockPoll = 2 * time.Second
-
-// waitUnlocked returns once the screen is unlocked, or errLocked after
-// wait (0: don't wait). waiting, if set, is told once that it's waiting.
-func waitUnlocked(wait time.Duration, waiting func()) error {
-	if !screenLocked() {
-		return nil
-	}
-	if waiting != nil {
-		waiting()
-	}
-	for deadline := time.Now().Add(wait); time.Now().Before(deadline); {
-		time.Sleep(lockPoll)
-		if !screenLocked() {
-			return nil
-		}
-	}
-	return errLocked
-}
 
 // lockWatch follows the lock for prfectd: changed runs on each change.
 type lockWatch struct {

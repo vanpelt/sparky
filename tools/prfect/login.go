@@ -57,6 +57,12 @@ type deviceConfig struct {
 	// pairing channel: it verifies the statements that let the pin follow a
 	// key rotation (follow.go). Empty until the first pairing.
 	Follow string `json:"follow,omitempty"`
+	// Remote is this Mac's remote key, a device of its own (remotekey.go):
+	// it signs while the screen is locked, and prfect uses it only then,
+	// while a forwarded approver is in control.
+	Remote *deviceConfig `json:"remote,omitempty"`
+
+	isRemote bool // this is a Remote: saveDevice puts it back there
 }
 
 func devicesPath() string { return filepath.Join(configDir(), "devices.json") }
@@ -139,13 +145,19 @@ func runSE(bin string, stdin any, args ...string) (map[string]string, error) {
 }
 
 type seKey struct {
-	bin  string
-	pub  []byte
-	blob string // CryptoKit dataRepresentation, base64: useless off this Mac
+	bin    string
+	pub    []byte
+	blob   string // CryptoKit dataRepresentation, base64: useless off this Mac
+	remote bool   // signs while the screen is locked (remotekey.go)
 }
 
-func (k *seKey) Public() []byte                  { return k.pub }
-func (k *seKey) Storage() string                 { return "secure-enclave" }
+func (k *seKey) Public() []byte { return k.pub }
+func (k *seKey) Storage() string {
+	if k.remote {
+		return storageRemote
+	}
+	return "secure-enclave"
+}
 func (k *seKey) Sign(msg []byte) ([]byte, error) { return k.SignFor(msg, "") }
 
 // SignFor signs with reason as the Touch ID prompt's text, for a key that asks.
@@ -199,7 +211,7 @@ func newDeviceKey(keystore string, touchID bool) (deviceKey, keyFile, error) {
 			}
 			pub, _ := base64.StdEncoding.DecodeString(r["pub"])
 			blob, _ := base64.StdEncoding.DecodeString(r["key"])
-			return &seKey{bin, pub, r["key"]}, keyFile{"secure-enclave", pub, blob}, nil
+			return &seKey{bin, pub, r["key"], false}, keyFile{"secure-enclave", pub, blob}, nil
 		}
 		if keystore == "secure-enclave" {
 			return nil, keyFile{}, err
@@ -230,12 +242,12 @@ func loadDeviceKey(path string) (deviceKey, error) {
 		return nil, err
 	}
 	switch kf.Storage {
-	case "secure-enclave":
+	case "secure-enclave", storageRemote:
 		bin, err := seHelper()
 		if err != nil {
 			return nil, err
 		}
-		return &seKey{bin, kf.Pub, base64.StdEncoding.EncodeToString(kf.Key)}, nil
+		return &seKey{bin, kf.Pub, base64.StdEncoding.EncodeToString(kf.Key), kf.Storage == storageRemote}, nil
 	case "file":
 		k, err := x509.ParsePKCS8PrivateKey(kf.Key)
 		if err != nil {
@@ -323,9 +335,17 @@ func loginCommand() *cobra.Command {
 		Use:   "login",
 		Short: "Make this machine a trusted device",
 		Long: `Create a device key (in the Secure Enclave on Macs) and approve it in your
-browser. After that, upload and download work from this machine.`,
+browser. After that, upload and download work from this machine.
+
+--remote adds a remote key to a Mac that's enrolled already: a second Secure
+Enclave key that signs while the screen is locked. prfect uses it only then,
+and only while another Mac's Touch ID is forwarded here and in control
+(prfect rex approve --host this-mac), so a Mac mini nobody sits at can ask
+your tab for things without someone unlocking it. Your tab labels the key,
+and never auto-approves for it.`,
 		Example: `prfect login
-prfect login --touchid`,
+prfect login --touchid
+prfect login --remote`,
 		GroupID: "vault",
 		Args:    cobra.NoArgs,
 	}
@@ -335,17 +355,31 @@ prfect login --touchid`,
 	touchID := f.Bool("touchid", false, "require Touch ID each time the key is used (Secure Enclave only)")
 	browser := f.Bool("browser", true, "open the approval page in your browser")
 	force := f.Bool("force", false, "enroll again, even if already enrolled")
+	remote := f.Bool("remote", false, "add a remote key: it signs while the screen is locked, only while another Mac is in control")
 	c.Run = func(*cobra.Command, []string) {
 		srv := strings.TrimRight(*server, "/")
 
 		devs := loadDevices()
-		if d := devs[srv]; d != nil && !*force {
-			okf("already enrolled with %s as %q (%s key, account %s)", srv, d.Label, d.Storage, d.User)
-			notef("%s", dimStyle.Render("To enroll again: "+cmdLine("login --force", srv)))
-			return
+		var key deviceKey
+		var kf keyFile
+		var err error
+		if *remote {
+			if err := remoteLogin(devs, srv, *force); errors.Is(err, errAlreadyRemote) {
+				okf("this Mac's remote key is enrolled with %s as %q", srv, devs[srv].Remote.Label)
+				notef("%s", dimStyle.Render("To enroll it again: "+cmdLine("login --remote --force", srv)))
+				return
+			} else if err != nil {
+				log.Fatal(err)
+			}
+			key, kf, err = newRemoteKey()
+		} else {
+			if d := devs[srv]; d != nil && !*force {
+				okf("already enrolled with %s as %q (%s key, account %s)", srv, d.Label, d.Storage, d.User)
+				notef("%s", dimStyle.Render("To enroll again: "+cmdLine("login --force", srv)))
+				return
+			}
+			key, kf, err = newDeviceKey(*keystore, *touchID)
 		}
-
-		key, kf, err := newDeviceKey(*keystore, *touchID)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -362,7 +396,7 @@ prfect login --touchid`,
 		pinSecret := make([]byte, 16)
 		rand.Read(pinSecret)
 		link := fmt.Sprintf("%s/#enroll=%s.%s.%s", srv, started.ID, fp, b64u(pinSecret))
-		where := map[string]string{"secure-enclave": "in the Secure Enclave", "file": "in a software key file"}[key.Storage()]
+		where := map[string]string{"secure-enclave": "in the Secure Enclave", storageRemote: "in the Secure Enclave (a remote key: it signs while the screen is locked)", "file": "in a software key file"}[key.Storage()]
 		notef("Device key created %s.\n\n  fingerprint  %s\n\nApprove this device in your browser, and check it shows the same fingerprint.", where, boldStyle.Render(spaced(fp)))
 		if *browser && launchBrowser(link) == nil {
 			notef("If no tab opened, visit:\n  %s", link)
@@ -409,25 +443,41 @@ prfect login --touchid`,
 		if err := os.WriteFile(keyPath, b, 0o600); err != nil {
 			log.Fatal(err)
 		}
-		devs[srv] = &deviceConfig{ID: st.DeviceID, User: st.User, Label: deviceInfo().Host, Storage: key.Storage(),
-			KeyFile: keyPath, AccountPub: b64u(pin.Pub), Suite: pin.Suite, PQPub: b64u(pin.PQPub)}
+		dc := &deviceConfig{ID: st.DeviceID, User: st.User, Label: deviceInfo().Host, Storage: key.Storage(),
+			KeyFile: keyPath, AccountPub: b64u(pin.Pub), Suite: pin.Suite, PQPub: b64u(pin.PQPub), isRemote: *remote}
 		if len(pin.PQPub) == 0 {
-			devs[srv].PQPub = ""
+			dc.PQPub = ""
 		}
-		if err := saveDevices(devs); err != nil {
+		var replaced *deviceConfig // the remote key this one replaces (--remote --force)
+		if *remote {
+			dc.Label += " (remote key)"
+			replaced = devs[srv].Remote
+		}
+		if err := saveDevice(srv, dc); err != nil {
 			log.Fatal(err)
 		}
-		okf("enrolled: this machine is a trusted device of %s %s", st.User, dimStyle.Render("(account key "+fingerprint(pin.Pub)+", confirmed by your vault tab)"))
+		if replaced != nil {
+			os.Remove(replaced.KeyFile)
+			notef("Remove the old %q under Trusted devices in the web vault.", replaced.Label)
+		}
+		if *remote {
+			okf("enrolled this Mac's remote key with %s %s", st.User, dimStyle.Render("(account key "+fingerprint(pin.Pub)+", confirmed by your vault tab)"))
+			notef("It signs only while the screen is locked and another Mac's Touch ID is in control: run %s there.", cmdStyle.Render("prfect rex approve --host <this Mac>"))
+		} else {
+			okf("enrolled: this machine is a trusted device of %s %s", st.User, dimStyle.Render("(account key "+fingerprint(pin.Pub)+", confirmed by your vault tab)"))
+		}
 		// The tab that approved is still listening: get this device's rotation
 		// hand-off key from it now, so a later key rotation needs no tab
 		// (follow.go). Best effort: the first download gets it otherwise.
-		if link, err := startPairingWith(srv, "prfect login (fetching the rotation hand-off key)", nil, pairOpts{wait: 20 * time.Second, online: true}); err == nil {
+		if link, err := startPairingWith(srv, "prfect login (fetching the rotation hand-off key)", nil, pairOpts{wait: 20 * time.Second, online: true, as: dc}); err == nil {
 			link.close()
 			notef("%s", dimStyle.Render("got this device's rotation hand-off key from your tab"))
 		} else {
 			notef("%s", dimStyle.Render("no rotation hand-off key yet ("+err.Error()+"); the first `prfect download` fetches it"))
 		}
-		notef("Next: %s or %s", cmdStyle.Render(cmdLine("upload <file>", srv)), cmdStyle.Render(cmdLine("download <id>", srv)))
+		if !*remote {
+			notef("Next: %s or %s", cmdStyle.Render(cmdLine("upload <file>", srv)), cmdStyle.Render(cmdLine("download <id>", srv)))
+		}
 	}
 	return c
 }
@@ -442,8 +492,18 @@ Trusted devices in the web vault.`,
 		Args:    cobra.NoArgs,
 	}
 	server := serverFlag(c)
+	remote := c.Flags().Bool("remote", false, "forget only this Mac's remote key (prfect login --remote)")
 	c.Run = func(*cobra.Command, []string) {
 		srv := strings.TrimRight(*server, "/")
+		if *remote {
+			r, err := forgetRemote(srv)
+			if err != nil {
+				log.Fatal(err)
+			}
+			okf("forgot this Mac's remote key for %s", srv)
+			notef("To revoke it, also remove %q under Trusted devices in the web vault.", r.Label)
+			return
+		}
 		devs := loadDevices()
 		d := devs[srv]
 		if d == nil {
@@ -451,6 +511,10 @@ Trusted devices in the web vault.`,
 			return
 		}
 		os.Remove(d.KeyFile)
+		if d.Remote != nil {
+			os.Remove(d.Remote.KeyFile)
+			notef("Also remove %q under Trusted devices in the web vault.", d.Remote.Label)
+		}
 		delete(devs, srv)
 		saveDevices(devs)
 		okf("forgot this device's key for %s", srv)
@@ -461,7 +525,11 @@ Trusted devices in the web vault.`,
 
 // deviceSession signs in with the device key and returns a short-lived token.
 func deviceSession(srv string) (*deviceConfig, deviceKey, string, error) {
-	d := loadDevices()[srv]
+	return deviceSessionAs(srv, pickDevice(srv))
+}
+
+// deviceSessionAs signs in as d: srv's device or its remote key.
+func deviceSessionAs(srv string, d *deviceConfig) (*deviceConfig, deviceKey, string, error) {
 	if d == nil {
 		return nil, nil, "", fmt.Errorf("this machine isn't a trusted device of %s yet: run `%s`", srv, cmdLine("login", srv))
 	}

@@ -18,6 +18,9 @@ struct Snapshot: Decodable, Equatable {
     /// The host's screen is locked: its device key can't sign, so nothing
     /// can be asked of your tab, and its requests wait for an unlock (lock.go).
     var locked_since: Date?
+    /// Locked, but its remote key signs while this Mac is in control
+    /// (remotekey.go): nothing waits on an unlock.
+    var remote_key: Bool?
     var tab: String?        // the browser your prfect tab answered from last
     var strict: Bool
     var catalog: [CatalogEntry]
@@ -32,7 +35,7 @@ struct Snapshot: Decodable, Equatable {
     var needsUnlock: Bool { locked_since != nil && (!requests.isEmpty || approving != nil) }
 
     static func == (a: Snapshot, b: Snapshot) -> Bool {
-        a.pid == b.pid && a.ready == b.ready && a.controlled_from == b.controlled_from && a.locked_since == b.locked_since && a.sessions == b.sessions && a.approver == b.approver
+        a.pid == b.pid && a.ready == b.ready && a.controlled_from == b.controlled_from && a.locked_since == b.locked_since && a.remote_key == b.remote_key && a.sessions == b.sessions && a.approver == b.approver
             && a.events == b.events && a.catalog == b.catalog && a.fetching == b.fetching && a.waiting == b.waiting
     }
 }

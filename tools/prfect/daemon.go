@@ -715,9 +715,12 @@ type daemonSnapshot struct {
 	ControlledFrom string `json:"controlled_from,omitempty"`
 	// LockedSince: this Mac's screen is locked, so nothing can be asked of
 	// your tab until someone unlocks it (lock.go). Questions wait for it.
+	// While its remote key signs instead (remotekey.go), the lock is no
+	// one's problem: LockedSince is left out, and RemoteKey says why.
 	LockedSince *time.Time     `json:"locked_since,omitempty"`
-	Vault       []string       `json:"vault,omitempty"` // the credentials the Mac app's vault answers for, with Touch ID there
-	Tab         string         `json:"tab,omitempty"`   // the browser your prfect tab answered from last: "Chrome", "Safari"…
+	RemoteKey   bool           `json:"remote_key,omitempty"` // locked, and the remote key signs for another Mac in control
+	Vault       []string       `json:"vault,omitempty"`      // the credentials the Mac app's vault answers for, with Touch ID there
+	Tab         string         `json:"tab,omitempty"`        // the browser your prfect tab answered from last: "Chrome", "Safari"…
 	Strict      bool           `json:"strict"`
 	Catalog     []catalogEntry `json:"catalog"`
 	Sessions    []sessionSnap  `json:"sessions"`
@@ -855,11 +858,16 @@ func (b *broker) snap(key string, events int) sessionSnap {
 }
 
 func (d *daemon) snapshot(only string, events int) daemonSnapshot {
+	remoteKey := hasRemoteKey(d.srv) // a file read: before the lock
 	d.mu.Lock()
 	st := daemonSnapshot{Version: version, PID: os.Getpid(), Server: d.srv, Ready: d.proxy != nil, Fetching: d.fetching,
 		Waiting: d.catErr, Strict: d.strict, Tab: d.tab, Catalog: []catalogEntry{}, Sessions: []sessionSnap{}}
 	if locked, since := d.lock.state(); locked {
-		st.LockedSince = &since
+		if remoteKey && d.forwarded && d.approverID.Pub != "" {
+			st.RemoteKey = true
+		} else {
+			st.LockedSince = &since
+		}
 	}
 	if d.approverID.Pub != "" {
 		if d.allowed[d.approverID.Pub] {
@@ -1350,9 +1358,12 @@ Restarting it ends every lease, as closing a prfect pane does.`,
 			go d.watchApprover()
 		}
 		go d.lock.run(func(locked bool) {
-			if locked {
+			switch {
+			case locked && hasRemoteKey(d.srv):
+				d.logf(false, "this Mac's screen is locked: its remote key signs while another Mac's Touch ID is in control; otherwise requests wait until someone unlocks it")
+			case locked:
 				d.logf(false, "this Mac's screen is locked: requests wait until someone unlocks it")
-			} else {
+			default:
 				d.logf(true, "this Mac's screen is unlocked")
 			}
 			d.notify()
