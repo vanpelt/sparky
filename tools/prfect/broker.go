@@ -68,6 +68,18 @@ type catalogEntry struct {
 	From       string   `json:"from,omitempty"`   // "" for your own vault, else e.g. team “infra”
 	Kind       string   `json:"kind,omitempty"`   // "" for a credential; "github-app": a lease mints a token for one repository (github.go)
 	AppID      int64    `json:"app_id,omitempty"` // github-app
+	// RequireApproval: a Rex session asks you before it gets this one. Off,
+	// your tab lends it for the session while it's unlocked, without a
+	// dialog (web/app.js pairOpen); this only says whether to show the pane
+	// as waiting. The tab decides, from the credential it opens.
+	RequireApproval bool `json:"require_approval,omitempty"`
+}
+
+// asks says whether a request for k may wait on you: it requires approval,
+// or it's lent by something that asks anyway (an App's token, the Mac
+// app's vault, an SSH key you said to ask for).
+func (k *known) asks(p *pendingGrant) bool {
+	return k.RequireApproval || k.isApp() || p.vault
 }
 
 // known is a catalog entry the broker can ask for: validated like a real
@@ -539,8 +551,33 @@ func (k *known) label(repo string) string {
 func (b *broker) resolve(k *known, key string, p *pendingGrant) {
 	who := describeRequester(p.req)
 	name := k.label(p.req.Repo)
-	flagPane(p.req.Pane, key, "blocked", "auth", "prfect: "+name, fmt.Sprintf("Approve %s in prfect: %s", name, p.req.Command))
-	b.logf(false, "asking for %s ← %s", name, who)
+	// The pane shows it waits on you. A credential that doesn't require
+	// approval normally comes back at once, so the pane is only flagged if
+	// it hasn't after a moment (an older tab, or one that's locked, asks).
+	var flagMu sync.Mutex
+	flagged, settled := false, false
+	flag := func() {
+		flagMu.Lock()
+		defer flagMu.Unlock()
+		if !settled {
+			flagged = true
+			flagPane(p.req.Pane, key, "blocked", "auth", "prfect: "+name, fmt.Sprintf("Approve %s in prfect: %s", name, p.req.Command))
+		}
+	}
+	if k.asks(p) {
+		flag()
+		b.logf(false, "asking for %s ← %s", name, who)
+	} else {
+		t := time.AfterFunc(2*time.Second, flag)
+		defer t.Stop()
+		b.logf(false, "getting %s ← %s", name, who)
+	}
+	settle := func() bool {
+		flagMu.Lock()
+		defer flagMu.Unlock()
+		settled = true
+		return flagged
+	}
 
 	b.mu.Lock()
 	info := b.session
@@ -610,6 +647,7 @@ func (b *broker) resolve(k *known, key string, p *pendingGrant) {
 	close(p.done)
 	b.mu.Unlock()
 
+	wasFlagged := settle()
 	if err != nil {
 		// error lasts until you've seen it (Rex decides when): the agent
 		// was refused, and may say why in its own words.
@@ -618,7 +656,9 @@ func (b *broker) resolve(k *known, key string, p *pendingGrant) {
 	} else {
 		// Approved: nothing left to show; the program carries on and
 		// reports its own status.
-		flagPane(p.req.Pane, key, "clear", "", "", "")
+		if wasFlagged {
+			flagPane(p.req.Pane, key, "clear", "", "", "")
+		}
 		extra := ""
 		if k.isApp() {
 			extra = " (" + permsText(l.perms) + ")"

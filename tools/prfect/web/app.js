@@ -497,7 +497,7 @@ async function openBlob(b) {
   state.openId = b.id;
   const pv = $("#preview");
   if (meta.kind === "database") return openDatabase(b, meta, content, title, version);
-  if (meta.kind === "credential") return openCredential(b, content, title);
+  if (meta.kind === "credential") return openCredential(b, content, title, version);
   if (meta.kind === GH_APP_KIND) return openGithubApp(b, content, title);
   if (meta.kind === CRED_SET_KIND) return openCredentialSet(b, content, title, version);
   if (meta.kind === "folder") {
@@ -579,6 +579,7 @@ async function newCredential(team = null) {
   const hosts = h("input", { placeholder: "api.example.com, *.example.com", spellcheck: "false" });
   const env = h("input", { placeholder: "e.g. GH_TOKEN", spellcheck: "false" });
   const header = h("input", { placeholder: "optional, e.g. Authorization: Bearer {secret}", spellcheck: "false" });
+  const ask = h("input", { type: "checkbox" });
   const presets = h("div", { class: "row wrap" }, h("span", { class: "muted" }, "Presets:"),
     ...Object.entries(CRED_PRESETS).map(([k, v]) => h("button", { type: "button", class: "small ghost", onclick: () => {
       hosts.value = v.hosts; env.value = v.env; header.value = v.header;
@@ -594,11 +595,13 @@ async function newCredential(team = null) {
       field("Hosts", hosts, "Where the secret may go. Nowhere else ever gets it."),
       field("Env variable", env, "The command reads its key from here; it gets the placeholder."),
       field("Header", header, "Optional. Added only when a request has no such header, so plain curl works too. Tools that read the env variable send their own."),
+      h("label", { class: "row" }, ask, h("span", {}, "Require approval"), h("span", { class: "muted" }, REQUIRE_APPROVAL_HINT)),
     ],
     actions: [{ label: "Cancel", value: null }, { label: "Seal credential", kind: "", run: async () => {
       const c = { v: 1, secret: secret.value.trim(), hosts: hosts.value.toLowerCase().split(/[\s,]+/).filter(Boolean) };
       if (env.value.trim()) c.env = env.value.trim();
       if (header.value.trim()) c.header = header.value.trim();
+      if (ask.checked) c.require_approval = true;
       return { title: name.value.trim() || c.hosts[0] || "Credential", cred: checkCredential(c) };
     } }],
     onOpen: () => name.focus(),
@@ -610,9 +613,28 @@ async function newCredential(team = null) {
   toast(`Sealed. Use it with: prfect run --cred ${item.id} -- <command>`);
 }
 
-function openCredential(b, content, title) {
+const REQUIRE_APPROVAL_HINT = "Off: a Rex session gets it while this tab is unlocked, without asking. On: you approve each session's use for 15 minutes, an hour or the session.";
+
+function openCredential(b, content, title, version) {
   let c;
   try { c = JSON.parse(dec.decode(content)); } catch { throw new Error(`“${title}” isn't a valid credential`); }
+  // Re-seals it with require_approval flipped: a new version, like a set's edit.
+  const toggleApproval = async () => {
+    const next = { ...c };
+    if (c.require_approval) delete next.require_approval; else next.require_approval = true;
+    const it = await sealItem({ kind: "cred", title, cred: next });
+    const suite = itemSuite(b);
+    const box = await C.seal(pubFor(b, suite), it.meta, it.content, suite);
+    const r = await fetch(`/api/blobs/${b.id}`, { method: "PUT", body: box, headers: { "Content-Type": "application/octet-stream", "If-Match": String(version) } });
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 409) throw new Error("This credential changed in another tab: close it and open it again");
+    if (!r.ok) throw new Error(j.error || `save failed (${r.status})`);
+    await relabel(b, it.label, suite);
+    trace(`Re-sealed credential “${title}”: ${next.require_approval ? "Rex sessions now ask you before using it" : "Rex sessions now get it without asking while this tab is unlocked"}`, "key");
+    await renderVault();
+    const fresh = await findItem(b.id, b.team);
+    if (fresh) await openBlob(fresh);
+  };
   const shown = h("code", {}, "•".repeat(Math.min(24, c.secret.length)));
   let revealed = false;
   const cmd = h("code", { id: "cred-cmd" }, `prfect run${serverFlag()} --cred ${b.id} -- ${c.env === "GH_TOKEN" ? "gh api user" : "your-command"}`);
@@ -623,6 +645,8 @@ function openCredential(b, content, title) {
       ["Sent only to", c.hosts.join(", ")],
       c.env && ["Env variable", h("code", {}, c.env), "gets a placeholder"],
       c.header && ["Header", h("code", {}, c.header)],
+      ["Rex sessions", h("span", {}, c.require_approval ? "ask you first" : "get it without asking while this tab is unlocked", " ",
+        !b.share && h("button", { class: "linkish", title: REQUIRE_APPROVAL_HINT, onclick: (e) => guard(e.target, toggleApproval) }, c.require_approval ? "Stop asking" : "Require approval"))],
       ["Secret", h("span", {}, shown, " ", h("button", { class: "linkish", onclick: (e) => {
         revealed = !revealed;
         shown.textContent = revealed ? c.secret : "•".repeat(Math.min(24, c.secret.length));
@@ -2170,14 +2194,21 @@ async function pairOpen(pair, id, ttl, nonce, repos) {
   pair.reqs.push(req);
   renderConnections();
   let ok;
-  // A Rex session's broker (broker.go) asks per credential, and you pick how
-  // long: 15 minutes, an hour, or the session. Auto-approve doesn't apply.
+  // A Rex session's broker (broker.go) asks per credential. One that
+  // requires approval asks you, and you pick how long: 15 minutes, an hour,
+  // or the session. The rest are lent for the session while this tab is
+  // unlocked, without a dialog, unless the device answers with its remote
+  // key (its Mac is locked: that still asks). Trusted-device auto-approve
+  // doesn't apply.
   const rex = !!pair.info?.rex && meta.kind === "credential";
   // A GitHub token is lent for one repository: the broker holds REST and
   // git requests to it (broker.go perRepo).
   const repo = repos?.[0] || "";
   if (repo && (repos.length !== 1 || !/^[a-z0-9-]{1,39}\/[a-z0-9._-]{1,100}$/.test(repo))) return deny("a GitHub token is lent for exactly one repository");
-  if (rex) {
+  if (rex && !req.creds[0].require_approval && pair.device.storage !== REMOTE_KEY) {
+    ok = -1;
+    trace(`Lent #${id} (${meta.name}${repo ? ` for ${repo}` : ""}) to ${rexWho(pair.info.rex) || pair.device.label} without asking: it doesn't require approval (open it to change that)`, "key");
+  } else if (rex) {
     ok = await askForRex(pair, req, ttl, nonce, repo);
   } else if (pair.approvedViaSet?.has(id) && meta.kind === "credential") {
     ok = true;
@@ -2282,6 +2313,7 @@ async function pairCatalog(pair) {
     if (!cred) continue;
     list.push({ id: c.id, name: c.title, hosts: cred.hosts, env: cred.env || "", header: cred.header || "",
       base_url: cred.base_url || "", base_url_env: cred.base_url_env || "",
+      ...(cred.require_approval && { require_approval: true }),
       prefix: KEY_PREFIXES.find((p) => cred.secret?.startsWith(p)) || "", from: c.from ? `team “${c.from}”` : "" });
   }
   if (!list.length) return deny("there are no credentials in the vault yet");

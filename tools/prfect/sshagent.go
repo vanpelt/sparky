@@ -2,23 +2,30 @@ package main
 
 // prfect's SSH agent: a session's SSH_AUTH_SOCK, in front of where your keys
 // really live (Secretive, 1Password, an ssh-agent; later, keys prfect holds
-// itself). Listing keys passes through; each signature waits for your OK,
-// per key and destination, exactly like a credential: the pane, the prfect
-// app or prfect daemon answer approve it with Touch ID (approve.go), for 15
-// minutes, an hour or the session.
+// itself). Listing keys passes through, and so does signing: the agent that
+// holds a key already decides when it may be used (Secretive's own Touch ID
+// or unlock policy), so prfect doesn't ask again. prfect names where each
+// signature goes and logs it.
+//
+// A key you mark with prfect ssh require-approval also waits for your OK,
+// per destination, exactly like a credential that requires approval: the
+// pane, the prfect app or prfect daemon answer approve it with Touch ID
+// (approve.go), for 15 minutes, an hour or the session.
 //
 // The destination is the host key OpenSSH binds each agent connection to
 // (session-bind@openssh.com, OpenSSH 8.9+), checked against the host key's
 // own signature: github.com by its published keys, anything else by your
-// known_hosts. A connection that never binds is "an unknown host", approved
-// on its own.
+// known_hosts. A connection that never binds is "an unknown host".
 //
-// What it guards depends on where the keys are. A key that's only reachable
-// through prfect (Secretive forwarded from another Mac, a key prfect holds)
-// can't be used without you. A key whose agent socket is also on this machine
-// (Secretive here) is guarded for everything that uses the session's
-// environment, which is what an agent does; a program that dials Secretive's
-// socket itself goes around it, as it would go around any ssh-agent.
+// What approval guards depends on where the keys are. A key that's only
+// reachable through prfect (Secretive forwarded from another Mac, a key
+// prfect holds) can't be used without you. A key whose agent socket is also
+// on this machine (Secretive here) is guarded for everything that uses the
+// session's environment, which is what an agent does; a program that dials
+// Secretive's socket itself goes around it, as it would go around any
+// ssh-agent. Likewise the list of keys that require approval is a file of
+// yours (sshPolicyPath): it's a preference, not a lock against your own
+// processes.
 
 import (
 	"bufio"
@@ -34,6 +41,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -284,6 +292,7 @@ type sshGate struct {
 	mu          sync.Mutex
 	socks       map[string]net.Listener // block -> its socket
 	keys        map[string]*known       // fingerprint -> the key, as a known
+	used        map[string]bool         // pane, key and destination signed for (firstUse)
 }
 
 // sshDir holds the agent sockets. Short: a Unix socket's path is at most
@@ -482,9 +491,41 @@ func (g *sshGate) key(pub ssh.PublicKey, comment string) *known {
 	// Negative: never one of your vault's ids.
 	id := -int64(binary.BigEndian.Uint64(h[:8]) >> 1)
 	name := "SSH key " + cmpStr(comment, fp)
-	k := &known{catalogEntry: catalogEntry{ID: id, Name: name, Hosts: []string{}, Kind: sshKeyKind}, shape: &credential{}}
+	k := &known{catalogEntry: catalogEntry{ID: id, Name: name, Hosts: []string{}, Kind: sshKeyKind, RequireApproval: sshRequiresApproval(fp)}, shape: &credential{}}
 	g.keys[fp] = k
 	return k
+}
+
+// sshPolicy is which SSH keys wait for your OK: by SHA256 fingerprint.
+// Every other key signs as its own agent allows.
+type sshPolicy struct {
+	RequireApproval []string `json:"require_approval"`
+}
+
+// sshPolicyPath holds it. A test replaces it.
+var sshPolicyPath = func() string { return filepath.Join(configDir(), "ssh.json") }
+
+func readSSHPolicy() sshPolicy {
+	var p sshPolicy
+	if b, err := os.ReadFile(sshPolicyPath()); err == nil {
+		json.Unmarshal(b, &p)
+	}
+	return p
+}
+
+func sshRequiresApproval(fp string) bool {
+	return slices.Contains(readSSHPolicy().RequireApproval, fp)
+}
+
+func setSSHRequireApproval(fp string, on bool) error {
+	p := readSSHPolicy()
+	p.RequireApproval = slices.DeleteFunc(p.RequireApproval, func(s string) bool { return s == fp })
+	if on {
+		p.RequireApproval = append(p.RequireApproval, fp)
+	}
+	b, _ := json.MarshalIndent(p, "", "  ")
+	os.MkdirAll(filepath.Dir(sshPolicyPath()), 0o700)
+	return os.WriteFile(sshPolicyPath(), append(b, '\n'), 0o600)
 }
 
 func cmpStr(a, b string) string {
@@ -528,11 +569,41 @@ func (a *gatedAgent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.S
 	}
 	k := a.g.key(key, comment)
 	dest := cmpStr(a.dest, "an unknown host")
+	if !k.RequireApproval {
+		// Its agent decides; prfect says where it went, once per pane,
+		// key and destination.
+		sig, err := a.up.SignWithFlags(key, data, flags)
+		if a.g.firstUse(a.block, k.Name, dest) {
+			who := describeRequester(grantRequest{Requester: userForBlock(a.block), Pane: rexPane(a.block), Command: "ssh " + dest})
+			if err != nil {
+				a.g.b.logf(false, "%s didn't sign for %s (%v) ← %s", k.Name, dest, err, who)
+			} else {
+				a.g.b.logf(true, "%s signed for %s, by %s ← %s", k.Name, dest, a.g.backend.Name(), who)
+			}
+		}
+		return sig, err
+	}
 	req := grantRequest{Requester: userForBlock(a.block), Pane: rexPane(a.block), Command: "ssh " + dest, Repo: dest}
 	if _, err := a.g.b.acquire(context.Background(), k, req); err != nil {
 		return nil, err
 	}
 	return a.up.SignWithFlags(key, data, flags)
+}
+
+// firstUse says whether this is the first signature in the session for
+// this pane, key and destination: what's worth a line in the log.
+func (g *sshGate) firstUse(block, key, dest string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	u := block + "\x00" + key + "\x00" + dest
+	if g.used[u] {
+		return false
+	}
+	if g.used == nil {
+		g.used = map[string]bool{}
+	}
+	g.used[u] = true
+	return true
 }
 
 // Extension takes session-bind@openssh.com (where this connection's
@@ -651,15 +722,69 @@ func cleanSSHDir() {
 func sshCommand() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "ssh",
-		Short: "SSH keys through prfect: each signature waits for your OK",
+		Short: "SSH keys through prfect, in a Rex session",
 		Long: `A prfect session's panes get an SSH agent of prfect's (SSH_AUTH_SOCK) in front
 of where your keys live: Secretive, 1Password or an ssh-agent, found the way
-ssh finds it (ssh -G github.com). Listing keys passes through; each key's use
-for a destination (github.com, or a host in your known_hosts) waits for your
-OK with Touch ID, for 15 minutes, an hour or the session, like a credential.`,
+ssh finds it (ssh -G github.com). Keys sign as the agent that holds them
+allows: Secretive already asks for Touch ID or needs your Mac unlocked, so
+prfect doesn't ask again, and logs where each key signed for.
+
+A key you mark with "prfect ssh require-approval" also waits for your OK per
+destination (github.com, or a host in your known_hosts), with Touch ID, for 15
+minutes, an hour or the session, like a credential that requires approval.`,
 		GroupID: "vault",
 	}
-	c.AddCommand(sshStatusCommand())
+	c.AddCommand(sshStatusCommand(), sshRequireApprovalCommand())
+	return c
+}
+
+func sshRequireApprovalCommand() *cobra.Command {
+	c := &cobra.Command{
+		Use:   "require-approval <key>",
+		Short: "Make a Rex session ask you before an SSH key signs (or --off to stop asking)",
+		Long: `The key is its SHA256 fingerprint, or its name in your agent (what prfect ssh
+status lists). Sessions started after this ask for it; one that's running
+keeps what it saw when the key was first used.`,
+		Args: cobra.ExactArgs(1),
+	}
+	off := c.Flags().Bool("off", false, "stop asking: the key signs as its agent allows")
+	c.RunE = func(_ *cobra.Command, args []string) error {
+		fp := args[0]
+		if !strings.HasPrefix(fp, "SHA256:") {
+			if s := os.Getenv("PRFECT_SSH_AUTH_SOCK"); s != "" && os.Getenv("SSH_AUTH_SOCK") == s {
+				os.Unsetenv("SSH_AUTH_SOCK")
+			}
+			p := detectSSH("github.com")
+			if p.Backend == nil {
+				return fmt.Errorf("no SSH agent to look %q up in: give its SHA256 fingerprint", fp)
+			}
+			up, closer, err := p.Backend.Open()
+			if err != nil {
+				return err
+			}
+			ks, _ := up.List()
+			closer.Close()
+			var found []string
+			for _, k := range ks {
+				if k.Comment == fp {
+					found = append(found, ssh.FingerprintSHA256(k))
+				}
+			}
+			if len(found) != 1 {
+				return fmt.Errorf("%d keys in %s are named %q: give its SHA256 fingerprint (prfect ssh status)", len(found), p.Backend.Name(), fp)
+			}
+			fp = found[0]
+		}
+		if err := setSSHRequireApproval(fp, !*off); err != nil {
+			return err
+		}
+		if *off {
+			fmt.Fprintf(stdout, "%s %s signs as its agent allows, without asking you\n", okStyle.Render("●"), fp)
+		} else {
+			fmt.Fprintf(stdout, "%s %s waits for your OK in new sessions, per destination\n", okStyle.Render("●"), fp)
+		}
+		return nil
+	}
 	return c
 }
 
@@ -691,7 +816,12 @@ func sshStatusCommand() *cobra.Command {
 				ks, _ := up.List()
 				closer.Close()
 				for _, k := range ks {
-					fmt.Fprintf(stdout, "    %s %s\n", k.Comment, dimStyle.Render(ssh.FingerprintSHA256(k)))
+					fp := ssh.FingerprintSHA256(k)
+					how := "signs as its agent allows"
+					if sshRequiresApproval(fp) {
+						how = "asks you first (prfect ssh require-approval --off undoes it)"
+					}
+					fmt.Fprintf(stdout, "    %s %s %s\n", k.Comment, dimStyle.Render(fp), dimStyle.Render("· "+how))
 				}
 			}
 			fmt.Fprintf(stdout, "  %s a prfect session's panes get prfect's agent in front of it (SSH_AUTH_SOCK)\n", okStyle.Render("●"))
@@ -708,7 +838,7 @@ func sshStatusCommand() *cobra.Command {
 		if host == "github.com" {
 			switch p.GitProtocol {
 			case "ssh":
-				fmt.Fprintf(stdout, "  %s gh uses SSH for git: clones and pushes go through prfect's agent, approved per key\n", okStyle.Render("●"))
+				fmt.Fprintf(stdout, "  %s gh uses SSH for git: clones and pushes go through prfect's agent\n", okStyle.Render("●"))
 			default:
 				fmt.Fprintf(stdout, "  %s gh uses HTTPS for git (%s): new clones use your GitHub token, which prfect lends\n", okStyle.Render("●"), p.GitProtocol)
 				fmt.Fprintf(stdout, "    one repository at a time; a remote that's git@github.com: goes through prfect's agent\n")
