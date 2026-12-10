@@ -67,6 +67,10 @@ type credential struct {
 	Header     string   `json:"header,omitempty"`       // "Authorization: Bearer {secret}": added when a request lacks it
 	BaseURL    string   `json:"base_url,omitempty"`     // https://api.openai.com/v1, for tools that take a base URL...
 	BaseURLEnv string   `json:"base_url_env,omitempty"` // ...from this variable: set to the proxy's plain-HTTP address for it
+	// RequireApproval: a Rex session asks you each time it wants this one
+	// (15 minutes, an hour, the session). Off, the default: lent without
+	// asking while your tab is unlocked (web/app.js pairOpen).
+	RequireApproval bool `json:"require_approval,omitempty"`
 
 	id          int64
 	name        string

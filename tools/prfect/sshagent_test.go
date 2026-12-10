@@ -35,19 +35,24 @@ func (nopCloser) Close() error { return nil }
 
 // sshTestBroker is a session broker with an SSH gate in front of a keyring
 // holding one key, and an approver; it returns an agent client for a pane.
-func sshTestBroker(t *testing.T, approver bool) (*broker, agent.ExtendedAgent, ssh.PublicKey) {
+// ask: the key requires approval (prfect ssh require-approval).
+func sshTestBroker(t *testing.T, approver, ask bool) (*broker, agent.ExtendedAgent, ssh.PublicKey) {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "pss")
 	must(t, err)
 	t.Cleanup(func() { os.RemoveAll(dir) })
-	old := sshDir
+	old, oldPolicy := sshDir, sshPolicyPath
 	sshDir = func() string { return dir }
-	t.Cleanup(func() { sshDir = old })
+	sshPolicyPath = func() string { return filepath.Join(dir, "ssh.json") }
+	t.Cleanup(func() { sshDir, sshPolicyPath = old, oldPolicy })
 
 	kr := agent.NewKeyring()
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
 	must(t, kr.Add(agent.AddedKey{PrivateKey: priv, Comment: "work@laptop"}))
 	signer, _ := ssh.NewSignerFromKey(priv)
+	if ask {
+		must(t, setSSHRequireApproval(ssh.FingerprintSHA256(signer.PublicKey()), true))
+	}
 
 	b := newSessionBroker(rexInfo{SessionID: "session:test", Session: "test"}, nil, nil, "pw")
 	if approver {
@@ -114,7 +119,7 @@ func bindTo(t *testing.T, a agent.ExtendedAgent, host ssh.Signer, forwarding boo
 // Listing passes through; a signature waits for your OK, then the lease
 // covers that key and destination, and another destination asks again.
 func TestSSHAgentSignsOnceApproved(t *testing.T) {
-	b, a, key := sshTestBroker(t, true)
+	b, a, key := sshTestBroker(t, true, true)
 	ks, err := a.List()
 	if err != nil || len(ks) != 1 || ks[0].Comment != "work@laptop" {
 		t.Fatalf("list: %v %v", ks, err)
@@ -174,7 +179,7 @@ func TestSSHAgentSignsOnceApproved(t *testing.T) {
 // Without an approver an approval can't be given: the pane says why, and
 // the request still waits (a deny or a timeout ends it).
 func TestSSHAgentNeedsAnApprover(t *testing.T) {
-	b, a, key := sshTestBroker(t, false)
+	b, a, key := sshTestBroker(t, false, true)
 	done := signAsync(a, key, []byte("x"))
 	p := waitPending(t, b)
 	b.answer(p, time.Hour)
@@ -193,7 +198,7 @@ func TestSSHAgentNeedsAnApprover(t *testing.T) {
 // A session-bind whose signature doesn't verify is refused, and nothing
 // changes keys through prfect's agent.
 func TestSSHAgentRefusesBadBindsAndChanges(t *testing.T) {
-	_, a, key := sshTestBroker(t, true)
+	_, a, key := sshTestBroker(t, true, true)
 	_, hpriv, _ := ed25519.GenerateKey(rand.Reader)
 	host, _ := ssh.NewSignerFromKey(hpriv)
 	_, other, _ := ed25519.GenerateKey(rand.Reader)
@@ -292,6 +297,9 @@ func TestSSHPushThroughRealAgent(t *testing.T) {
 	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	ak := testApprover{&fileKey{k}}
 	b.setApprover(ak, approverIdentity{Pub: b64u(ak.Public()), Label: "test approver"})
+	oldPolicy := sshPolicyPath
+	sshPolicyPath = func() string { return filepath.Join(dir, "ssh.json") } // nothing asks: the agent decides
+	defer func() { sshPolicyPath = oldPolicy }()
 	b.useSSH(sb, configAgent)
 	defer b.ssh.close()
 
@@ -304,12 +312,6 @@ func TestSSHPushThroughRealAgent(t *testing.T) {
 	cmd.Env = append(cmd.Env, b.sshEnv("")...)
 	out := make(chan string, 1)
 	go func() { o, err := cmd.CombinedOutput(); out <- fmt.Sprintf("%s(err: %v)", o, err) }()
-	w := waitPending(t, b)
-	t.Logf("waiting: %s · %s (%s)", w.k.Name, w.req.Repo, w.req.Command)
-	if w.req.Repo != "github.com" {
-		t.Fatalf("destination %q, want github.com", w.req.Repo)
-	}
-	b.answer(w, 15*time.Minute)
 	res := <-out
 	t.Logf("git push: %s", res)
 	if !strings.HasSuffix(res, "(err: <nil>)") {
@@ -345,5 +347,58 @@ func TestSSHPrefersTheForwardedAgent(t *testing.T) {
 	}
 	if _, _, err := (preferForwarded{}).Open(); err == nil || !strings.Contains(err.Error(), "prfect rex approve --ssh") {
 		t.Fatalf("nothing anywhere: %v", err)
+	}
+}
+
+// By default a key signs as its agent allows: nothing waits on you, and the
+// log says where it went, once.
+func TestSSHAgentSignsWithoutAskingByDefault(t *testing.T) {
+	b, a, key := sshTestBroker(t, false, false)
+	host, _ := ssh.NewSignerFromKey(ed25519.NewKeyFromSeed(make([]byte, 32)))
+	dir := t.TempDir()
+	kh := filepath.Join(dir, "known_hosts")
+	must(t, os.WriteFile(kh, []byte("git.example.com "+string(ssh.MarshalAuthorizedKey(host.PublicKey()))), 0o600))
+	oldKH := knownHostsFile
+	knownHostsFile = func() string { return kh }
+	defer func() { knownHostsFile = oldKH }()
+	must(t, bindTo(t, a, host, false))
+	for range 2 {
+		sig, err := a.Sign(key, []byte("data"))
+		must(t, err)
+		must(t, key.Verify([]byte("data"), sig))
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.pending) != 0 || len(b.leases) != 0 {
+		t.Fatalf("nothing should wait or lease: %d pending, %d leases", len(b.pending), len(b.leases))
+	}
+	n := 0
+	for _, e := range b.events {
+		if strings.Contains(e.text, "signed for git.example.com") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("want one log line for the destination, got %d", n)
+	}
+}
+
+func TestSSHRequireApprovalPolicy(t *testing.T) {
+	dir := t.TempDir()
+	old := sshPolicyPath
+	sshPolicyPath = func() string { return filepath.Join(dir, "ssh.json") }
+	defer func() { sshPolicyPath = old }()
+	if sshRequiresApproval("SHA256:a") {
+		t.Fatal("asks by default")
+	}
+	must(t, setSSHRequireApproval("SHA256:a", true))
+	must(t, setSSHRequireApproval("SHA256:a", true))
+	must(t, setSSHRequireApproval("SHA256:b", true))
+	if !sshRequiresApproval("SHA256:a") || len(readSSHPolicy().RequireApproval) != 2 {
+		t.Fatalf("policy: %+v", readSSHPolicy())
+	}
+	must(t, setSSHRequireApproval("SHA256:a", false))
+	if sshRequiresApproval("SHA256:a") || !sshRequiresApproval("SHA256:b") {
+		t.Fatalf("policy: %+v", readSSHPolicy())
 	}
 }
