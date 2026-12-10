@@ -42,7 +42,7 @@ prfect download 42`,
 		&cobra.Group{ID: "host", Title: "Hosting"},
 	)
 	root.AddCommand(
-		loginCommand(), uploadCommand(), downloadCommand(), runCommand(), runsCommand(), rexCommand(), daemonCommand(), wantTop(), githubAppCommand(), addCommand(), restoreCommand(), auditCommand(), logoutCommand(),
+		loginCommand(), uploadCommand(), downloadCommand(), runCommand(), runsCommand(), rexCommand(), daemonCommand(), wantTop(), githubAppCommand(), addCommand(), restoreCommand(), auditCommand(), sshCommand(), logoutCommand(),
 		upgradeCommand(), versionCommand(),
 		serveCommand(), selftestCommand(),
 	)

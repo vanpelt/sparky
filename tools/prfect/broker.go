@@ -98,7 +98,8 @@ func (k *known) isGitHubToken() bool {
 
 // perRepo says whether a lease is for one repository: an App's token, or
 // a GitHub token the proxy pins. Each repository is its own approval.
-func (k *known) perRepo() bool { return k.isApp() || k.isGitHubToken() }
+// An SSH key's lease is per destination the same way (sshagent.go).
+func (k *known) perRepo() bool { return k.isApp() || k.isGitHubToken() || k.isSSH() }
 
 // needs says whether a request would carry this credential's secret: it
 // holds the placeholder, or the credential adds a header it doesn't have.
@@ -288,6 +289,10 @@ type broker struct {
 	allowed       map[string]bool
 	refused       map[string]bool
 	askAgain      map[string]time.Time // approvers to ask the tab about again, and when (refusedApprover)
+
+	// ssh is the session's SSH agent (sshagent.go), in front of where
+	// your keys live; nil when there's nowhere.
+	ssh *sshGate
 }
 
 func newBroker(session rexInfo, ask asker, entries []catalogEntry) (*broker, error) {
@@ -561,6 +566,12 @@ func (b *broker) resolve(k *known, key string, p *pendingGrant) {
 	case k.isApp():
 		from = "minted by prfect, signed by your tab"
 		c, ttl, err = b.mintLease(k, l, &info, "")
+	case k.isSSH():
+		// Nothing to fetch: the key stays where it lives. Your OK is the
+		// approver's signature, checked here (sshagent.go).
+		from = "signed by " + info.ApproverLabel + "'s Touch ID; the key stays in " + b.sshBackendName()
+		ttl, err = b.decideSSH(k, p)
+		c = k.shape
 	case p.vault:
 		// The prfect app opens its box for it, after Touch ID or under an
 		// unlock you gave this session (vault.go).
@@ -1009,6 +1020,7 @@ func (b *broker) env(block string, all bool) []string {
 		// prfect want and friends say which of prfectd's sessions they're in.
 		env = append(env, "PRFECT_SESSION="+b.session.SessionID)
 	}
+	env = append(env, b.sshEnv(block)...)
 	// Two credentials for one variable (a GitHub token and a GitHub App):
 	// the App wins, since its tokens are the narrower ones.
 	owner := map[string]*known{}
@@ -1200,6 +1212,12 @@ func (b *broker) close() {
 		os.RemoveAll(b.dir)
 	}
 	b.caMu.Unlock()
+	b.mu.Lock()
+	g := b.ssh
+	b.mu.Unlock()
+	if g != nil {
+		g.close()
+	}
 }
 
 // tabAsker is the real thing: a pairing with your tab per question.
@@ -1699,6 +1717,9 @@ func rexServeCommand() *cobra.Command {
 			serveFailed(err)
 		}
 		defer b.close()
+		if p := cachedSSHPlan(); p.Backend != nil {
+			b.useSSH(p.Backend, p.ConfigAgent)
+		}
 		b.strict = *strict
 		b.localApprover, b.localID = local, localID
 		b.logf(true, "your tab shared %d credential%s; none are live yet", len(b.catalog()), pluralS(len(b.catalog())))

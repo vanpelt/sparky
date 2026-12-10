@@ -1,6 +1,20 @@
-# SSH keys and prfect: design notes
+# SSH keys and prfect
 
-**Status: brainstorm, not implemented.** This doc is about what SSH keys, and especially Secure Enclave–backed SSH keys on macOS, could do for prfect. It is a separate track from the CLI ↔ browser pairing in `pair.go`, though trusted devices (see the end) already cover part of it.
+## Built: prfect's SSH agent (`sshagent.go`)
+
+A prfect session's panes get an SSH agent of prfect's in front of where your keys live. Listing keys passes through. Each key's use for a destination waits for your OK, like a credential: the prfect pane, the prfect app or `prfect daemon answer`, for 15 minutes, an hour or the session.
+
+- **Where the keys are is found the way ssh finds them.** `ssh -G github.com` (your config, its `Include`s and `Match`es) names the agent: Secretive, 1Password, an ssh-agent, or `SSH_AUTH_SOCK`. That agent is the *backend*. `sshBackend` is an interface, so a backend that holds keys itself (a key file imported into prfect, not built yet) slots in beside the socket one. Identity files ssh would also try are listed by `prfect ssh status` as not covered.
+- **Each pane gets its own socket** (`SSH_AUTH_SOCK`, in prfect's config folder under `ssh/`), so a request names the pane that asked. When your ssh_config sets `IdentityAgent`, which ssh prefers to `SSH_AUTH_SOCK`, the session also sets `GIT_SSH_COMMAND=ssh -o IdentityAgent=SSH_AUTH_SOCK`, so git goes through prfect. For plain `ssh` too, `prfect ssh status` prints a `Match exec` block keyed on `PRFECT_SSH_AUTH_SOCK`.
+- **The destination is the host key OpenSSH binds the connection to** (`session-bind@openssh.com`, OpenSSH 8.9+), after checking the host key's signature over the session id. github.com is named by its published keys; other hosts by their plain names in `known_hosts`, else by fingerprint. A connection that never binds asks as "an unknown host". A forwarded agent's bind (`ssh -A`) says "(forwarded)".
+- **Your OK is a Touch ID signature, checked locally.** Your tab can't approve an SSH key, since no secret comes from it: the approver (this Mac's Touch ID, or one forwarded with `prfect rex approve`) signs a standard approval (`approvalMsg`, with `ssh:<destination>` where the repository goes), and the broker checks the signature against the approver key your tab allowed. Without an approver, an SSH request can only be denied.
+- **gh's choice is reported, not overridden.** `prfect ssh status` reads gh's `git_protocol` for the host. With `https` (gh's default), new clones use your GitHub token, which prfect lends one repository at a time; an existing `git@github.com:` remote goes through the agent. prfect doesn't rewrite remotes.
+- **What it guards depends on where the key is.** A key reachable only through prfect (Secretive forwarded from another Mac, or a key prfect would hold) can't be used without you. A key whose agent socket is also on this machine (Secretive here) is guarded for everything that uses the session's environment, which is what an agent does. A program that dials Secretive's socket itself goes around prfect, as it would go around any ssh-agent; Secretive's own "require authentication" is the guard for that.
+- **Not built yet:** importing a key file into prfect (a backend that holds the key, sealed in the vault), forwarding the laptop's Secretive into a Rex host from the prfect app, and per-host plans beyond github.com.
+
+## Design notes
+
+This part is about what SSH keys, and especially Secure Enclave–backed SSH keys on macOS, could do for prfect beyond the agent. It is a separate track from the CLI ↔ browser pairing in `pair.go`, though trusted devices (see the end) already cover part of it.
 
 ## Ground truth
 
