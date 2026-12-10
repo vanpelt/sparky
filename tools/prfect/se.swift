@@ -6,7 +6,8 @@
 // that only this Mac's Secure Enclave can use. Copying the file to another
 // machine gets an attacker nothing.
 //
-//   prfect-se create [--touchid]   -> {"pub": b64, "key": b64}   (pub: x9.63, 65 bytes)
+//   prfect-se create [--touchid] [--after-first-unlock]
+//                                   -> {"pub": b64, "key": b64}   (pub: x9.63, 65 bytes)
 //   prfect-se sign  < {"key": b64, "msg": b64[, "reason": text]}  -> {"sig": b64} (raw r||s, ECDSA P-256 / SHA-256)
 //   prfect-se check                 -> exit 0 if this Mac has a Secure Enclave
 //   prfect-se biometry              -> exit 0 if Touch ID is available now
@@ -43,11 +44,16 @@ case "biometry":
 
 case "create":
   // .privateKeyUsage: the key can sign, but never be exported. --touchid adds
-  // a user-presence check to every signature.
+  // a user-presence check to every signature. --after-first-unlock makes a
+  // remote key (remotekey.go): it signs while the screen is locked, once
+  // someone has unlocked this Mac since it booted. A device key otherwise
+  // signs only while the screen is unlocked.
   var flags: SecAccessControlCreateFlags = [.privateKeyUsage]
   if args.contains("--touchid") { flags.insert(.userPresence) }
+  let accessible = args.contains("--after-first-unlock")
+    ? kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly : kSecAttrAccessibleWhenUnlockedThisDeviceOnly
   var err: Unmanaged<CFError>?
-  guard let ac = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, flags, &err) else {
+  guard let ac = SecAccessControlCreateWithFlags(nil, accessible, flags, &err) else {
     fail("access control: \(err!.takeRetainedValue())")
   }
   do {
@@ -94,5 +100,5 @@ case "peer":
   emit(["identifier": id])
 
 default:
-  fail("usage: prfect-se create [--touchid] | sign | check | biometry | peer")
+  fail("usage: prfect-se create [--touchid] [--after-first-unlock] | sign | check | biometry | peer")
 }

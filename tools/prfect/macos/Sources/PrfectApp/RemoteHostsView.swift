@@ -21,6 +21,9 @@ struct RemoteHostsView: View {
                                     Label("Locked since \(since.formatted(date: .omitted, time: .shortened)): its requests wait until someone unlocks it",
                                           systemImage: "lock.fill")
                                         .font(.caption).foregroundStyle(d.snapshot?.needsUnlock == true ? .orange : .secondary)
+                                } else if d.snapshot?.remote_key == true {
+                                    Label("Locked: its remote key signs while you're in control", systemImage: "lock.open.fill")
+                                        .font(.caption).foregroundStyle(.secondary)
                                 }
                             }
                         }

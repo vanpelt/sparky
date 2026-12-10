@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS devices (
 	user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 	label       TEXT NOT NULL,
 	pub         BLOB NOT NULL,               -- ECDSA public key, uncompressed: P-256 (65 bytes, Secure Enclave) or P-384 (97, key files); the private half stays on the device
-	storage     TEXT NOT NULL,               -- "secure-enclave" or "file", as the device reported it
+	storage     TEXT NOT NULL,               -- "secure-enclave", "secure-enclave-remote" or "file", as the device reported it
 	info        TEXT NOT NULL,               -- what the device said about itself at enrollment (JSON)
 	mac         BLOB NOT NULL,               -- HMAC by a key only the vault holder has: the server can't add devices
 	created_at  INTEGER NOT NULL,

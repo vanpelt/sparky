@@ -71,7 +71,7 @@ func loadApprover() (approverKey, error) {
 		if err := json.Unmarshal(b, &kf); err != nil || kf.Storage != "secure-enclave" {
 			return nil, fmt.Errorf("%s: not an approver key", approverPath())
 		}
-		return &seKey{bin, kf.Pub, base64.StdEncoding.EncodeToString(kf.Key)}, nil
+		return &seKey{bin, kf.Pub, base64.StdEncoding.EncodeToString(kf.Key), false}, nil
 	}
 	r, err := runSE(bin, nil, "create", "--touchid")
 	if err != nil {
@@ -84,7 +84,7 @@ func loadApprover() (approverKey, error) {
 	if err := os.WriteFile(approverPath(), b, 0o600); err != nil {
 		return nil, err
 	}
-	return &seKey{bin, pub, r["key"]}, nil
+	return &seKey{bin, pub, r["key"], false}, nil
 }
 
 // approvalMsg is what the approver key signs, and what the tab rebuilds

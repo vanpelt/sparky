@@ -370,9 +370,7 @@ func newSealer(serverV, tokenV, pinV, pqPinV string) *sealer {
 			return link.pqKey()
 		})
 		if err == nil && changed {
-			devs := loadDevices()
-			devs[*server].PQPub = dev.PQPub
-			err = saveDevices(devs)
+			err = saveDevice(*server, dev)
 		}
 	} else {
 		var n int
