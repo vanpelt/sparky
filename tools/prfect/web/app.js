@@ -1807,7 +1807,7 @@ function modal({ tone = "", title, body, actions, cancel = false, onOpen, skip }
     dlg.replaceChildren(
       h("h2", { class: "m-title" }, title),
       h("div", { class: "m-body" }, body),
-      h("div", { class: "m-actions" }, ...actions.map((a) => h("button", {
+      h("div", { class: "m-actions" }, ...actions.filter(Boolean).map((a) => h("button", {
         class: a.kind ?? "ghost", autofocus: a.focus || false, title: a.title || false, // kind "" = the filled primary button
         onclick: async (e) => {
           if (!a.run) return done(a.value);
@@ -1829,9 +1829,16 @@ const facts = (rows) => h("dl", { class: "facts" }, ...rows.filter(Boolean).flat
   h("dt", {}, k), h("dd", {}, v, note && h("span", { class: "note" }, ` ${note}`)),
 ]));
 const chip = (good, text) => h("span", { class: "chip " + (good ? "good" : "warn") }, text);
+// A remote key (remotekey.go) is a Mac's second Secure Enclave key: it
+// signs while the screen is locked, and prfect uses it only while another
+// Mac's Touch ID is forwarded there and in control.
+const REMOTE_KEY = "secure-enclave-remote";
 const storageChip = (st) => st === "secure-enclave"
   ? chip(true, "Secure Enclave · can't be copied off the device")
-  : chip(false, "software key file · anyone who copies it can act as this device");
+  : st === REMOTE_KEY
+    ? chip(true, "Secure Enclave remote key · can't be copied off the device; signs while its screen is locked, only while another Mac's Touch ID is in control")
+    : chip(false, "software key file · anyone who copies it can act as this device");
+const storageShort = (st) => st === "secure-enclave" ? "Secure Enclave" : st === REMOTE_KEY ? "Secure Enclave · remote key" : "software key ⚠";
 const netChip = (same) => same ? chip(true, "same network as this browser") : chip(false, "different network from this browser");
 const spaced = (fp) => fp.match(/.{1,4}/g).join(" ");
 
@@ -1862,7 +1869,8 @@ async function reviewEnrollment() {
       body: h("p", {}, "The device key the server returned doesn't match the fingerprint your terminal put in the link. Someone may be trying to add their own device. It has been denied."),
       actions: [{ label: "Close", value: false, kind: "" }] });
   }
-  const name = h("input", { value: r.info.host?.replace(/\.local$/, "") || "my device", maxlength: 60 });
+  const host = r.info.host?.replace(/\.local$/, "") || "my device";
+  const name = h("input", { value: r.storage === REMOTE_KEY ? `${host} (remote key)` : host, maxlength: 60 });
   const ok = await modal({
     tone: "danger",
     title: "⚠ A new device wants access to your vault",
@@ -1919,7 +1927,7 @@ function deviceRow(d) {
   const until = trustedUntil(d.id);
   const live = [...state.pairs.values()].some((p) => p.device.id === d.id);
   return item(live ? "ok" : "", d.label,
-    `${d.storage === "secure-enclave" ? "Secure Enclave" : "software key ⚠"} · ${d.info.os || "?"} · ${live ? "connected" : `seen ${d.lastSeen ? ago(d.lastSeen) : "never"}`} · added ${ago(d.createdAt)}`,
+    `${storageShort(d.storage)} · ${d.info.os || "?"} · ${live ? "connected" : `seen ${d.lastSeen ? ago(d.lastSeen) : "never"}`} · added ${ago(d.createdAt)}`,
     until > Date.now() && h("button", { class: "small ghost", title: "Stop auto-approving", onclick: () => { localStorage.removeItem(trustKey(d.id)); renderDevices(); } },
       `auto-approving until ${new Date(until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} ✕`),
     sharesList(d.id) && h("button", { class: "small ghost", title: "Ask before sharing the credential list with its Rex sessions again", onclick: () => {
@@ -2174,7 +2182,7 @@ async function pairOpen(pair, id, ttl, nonce, repos) {
   } else if (pair.approvedViaSet?.has(id) && meta.kind === "credential") {
     ok = true;
     trace(`Gave #${id} to “${pair.device.label}” as part of a set you approved`);
-  } else if (trustedUntil(pair.device.id) > Date.now()) {
+  } else if (trustedUntil(pair.device.id) > Date.now() && pair.device.storage !== REMOTE_KEY) {
     ok = true;
     trace(`Auto-approved #${id} for “${pair.device.label}” (auto-approving until ${new Date(trustedUntil(pair.device.id)).toLocaleTimeString()})`);
   } else {
@@ -2228,7 +2236,8 @@ function askToOpen(pair, req, ttl) {
     ],
     actions: [
       { label: "Deny", value: false },
-      { label: "Allow & auto-approve for 15 min", value: "trust",
+      // A remote key signs while its Mac is locked: each request gets your OK.
+      d.storage !== REMOTE_KEY && { label: "Allow & auto-approve for 15 min", value: "trust",
         title: `Allows this, and approves ${d.label}'s requests for the next 15 minutes without asking. It doesn't change how long this run lasts.` },
       { label: "Allow once", value: true, kind: "", focus: true },
     ],

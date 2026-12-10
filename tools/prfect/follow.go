@@ -117,9 +117,7 @@ func followDevice(srv string, d *deviceConfig, token, serverPub string) error {
 		return err
 	}
 	d.AccountPub, d.Suite = serverPub, suite
-	devs := loadDevices()
-	devs[srv] = d
-	if err := saveDevices(devs); err != nil {
+	if err := saveDevice(srv, d); err != nil {
 		return err
 	}
 	okf("followed %s to the new account key %s %s", plural(n, "key rotation"), boldStyle.Render(fingerprint(target)),
@@ -145,9 +143,7 @@ func followDevicePQ(srv string, d *deviceConfig, token, serverPQ string) bool {
 		return false
 	}
 	d.PQPub = b64u(target)
-	devs := loadDevices()
-	devs[srv] = d
-	if saveDevices(devs) != nil {
+	if saveDevice(srv, d) != nil {
 		return false
 	}
 	okf("followed %s to the new post-quantum key %s %s", plural(n, "key rotation"), boldStyle.Render(fingerprint(target)),

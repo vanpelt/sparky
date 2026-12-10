@@ -174,11 +174,11 @@ func (s *Server) enrollStart(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "device key must be an uncompressed P-256 or P-384 point")
 		return
 	}
-	if req.Storage != "secure-enclave" && req.Storage != "file" {
-		fail(w, 400, "storage must be secure-enclave or file")
+	if req.Storage != "secure-enclave" && req.Storage != storageRemote && req.Storage != "file" {
+		fail(w, 400, "storage must be secure-enclave, "+storageRemote+" or file")
 		return
 	}
-	if req.Storage == "secure-enclave" && len(req.Pub) != 65 {
+	if req.Storage != "file" && len(req.Pub) != 65 {
 		fail(w, 400, "a Secure Enclave key is P-256") // so the tab never labels a software key as hardware
 		return
 	}
