@@ -459,8 +459,8 @@ func (d *daemon) register(key string) (*dsession, error) {
 	b.now = d.now
 	b.setCatalog(d.known)
 	b.localApprover, b.localID = d.localApprover, d.localID
-	if p := cachedSSHPlan(); p.Backend != nil {
-		b.useSSH(p.Backend, p.ConfigAgent)
+	if sb, configAgent := sessionSSH(); sb != nil {
+		b.useSSH(sb, configAgent)
 	}
 	if d.approver != nil && d.allowed[d.approverID.Pub] {
 		b.approver = d.approver

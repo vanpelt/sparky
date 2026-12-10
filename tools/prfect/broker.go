@@ -1688,8 +1688,8 @@ func rexServeCommand() *cobra.Command {
 			serveFailed(err)
 		}
 		defer b.close()
-		if p := cachedSSHPlan(); p.Backend != nil {
-			b.useSSH(p.Backend, p.ConfigAgent)
+		if sb, configAgent := sessionSSH(); sb != nil {
+			b.useSSH(sb, configAgent)
 		}
 		b.strict = *strict
 		b.localApprover, b.localID = local, localID

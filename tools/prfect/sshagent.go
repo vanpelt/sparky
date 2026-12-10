@@ -85,6 +85,66 @@ func agentName(path string) string {
 	return "ssh-agent"
 }
 
+// sshForwardName is where the Mac you're at forwards its SSH agent, in the
+// host's home folder (prfect rex approve --ssh): like the approver, it wins
+// over this machine's own while it's there.
+const sshForwardName = ".prfect-ssh-agent.sock"
+
+func sshForwardPath() string {
+	if p := os.Getenv("PRFECT_SSH_FORWARD_SOCK"); p != "" {
+		return p
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, sshForwardName)
+}
+
+// preferForwarded is the backend a session uses: the agent forwarded from
+// the Mac you're at, while it answers, else this machine's (local, which
+// may be nil).
+type preferForwarded struct{ local sshBackend }
+
+func (p preferForwarded) current() sshBackend {
+	path := sshForwardPath()
+	if c, err := net.DialTimeout("unix", path, 500*time.Millisecond); err == nil {
+		c.Close()
+		return agentSocket{"the SSH agent forwarded from your Mac", path}
+	}
+	return p.local
+}
+
+func (p preferForwarded) Name() string {
+	if b := p.current(); b != nil {
+		return b.Name()
+	}
+	return "no SSH agent"
+}
+
+func (p preferForwarded) Where() string {
+	if b := p.current(); b != nil {
+		return b.Where()
+	}
+	return ""
+}
+
+func (p preferForwarded) Open() (agent.ExtendedAgent, io.Closer, error) {
+	b := p.current()
+	if b == nil {
+		return nil, nil, errors.New("no SSH agent here, and none forwarded (prfect rex approve --ssh on your Mac)")
+	}
+	return b.Open()
+}
+
+// sessionSSH is the backend for a new session, or nil when there's
+// neither an agent here nor one forwarded.
+func sessionSSH() (sshBackend, bool) {
+	p := cachedSSHPlan()
+	b := preferForwarded{p.Backend}
+	if p.Backend == nil && b.current() == nil {
+		return nil, false
+	}
+	return b, p.ConfigAgent
+}
+
 // ---- finding your setup ----
 
 // sshPlan is what prfect found for one SSH host (github.com): where ssh
