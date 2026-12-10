@@ -6,9 +6,11 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
+	"fmt"
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -263,5 +265,85 @@ func TestDetectSSH(t *testing.T) {
 	sshG = func(string) (string, error) { return "user git\n", nil }
 	if p := detectSSH("github.com"); p.Backend != nil {
 		t.Fatalf("prfect's own agent as the backend: %+v", p)
+	}
+}
+
+// PRFECT_SSH_E2E=<repository> runs git push -u origin HEAD there through
+// prfect's agent in front of your real one (Secretive), approved by a
+// software approver: the whole path but your finger.
+func TestSSHPushThroughRealAgent(t *testing.T) {
+	repo := os.Getenv("PRFECT_SSH_E2E")
+	if repo == "" {
+		t.Skip("PRFECT_SSH_E2E=<repository> pushes it through your real agent")
+	}
+	sb, configAgent := sessionSSH()
+	if sb == nil {
+		t.Fatal("no SSH agent here and none forwarded")
+	}
+	t.Logf("signing with %s (%s)", sb.Name(), sb.Where())
+	dir, err := os.MkdirTemp("", "pss")
+	must(t, err)
+	defer os.RemoveAll(dir)
+	old := sshDir
+	sshDir = func() string { return dir }
+	defer func() { sshDir = old }()
+
+	b := newSessionBroker(rexInfo{SessionID: "session:e2e", Session: "e2e"}, nil, nil, "pw")
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	ak := testApprover{&fileKey{k}}
+	b.setApprover(ak, approverIdentity{Pub: b64u(ak.Public()), Label: "test approver"})
+	b.useSSH(sb, configAgent)
+	defer b.ssh.close()
+
+	cmd := exec.Command("git", "-C", repo, "push", "-u", "origin", "HEAD")
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "SSH_AUTH_SOCK=") && !strings.HasPrefix(kv, "GIT_SSH_COMMAND=") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	cmd.Env = append(cmd.Env, b.sshEnv("")...)
+	out := make(chan string, 1)
+	go func() { o, err := cmd.CombinedOutput(); out <- fmt.Sprintf("%s(err: %v)", o, err) }()
+	w := waitPending(t, b)
+	t.Logf("waiting: %s · %s (%s)", w.k.Name, w.req.Repo, w.req.Command)
+	if w.req.Repo != "github.com" {
+		t.Fatalf("destination %q, want github.com", w.req.Repo)
+	}
+	b.answer(w, 15*time.Minute)
+	res := <-out
+	t.Logf("git push: %s", res)
+	if !strings.HasSuffix(res, "(err: <nil>)") {
+		t.Fatal("push failed")
+	}
+	b.mu.Lock()
+	for _, e := range b.events {
+		t.Logf("broker: %s", e.text)
+	}
+	b.mu.Unlock()
+}
+
+// The agent forwarded from the Mac you're at wins over this machine's
+// while it answers; when it goes, this machine's is back.
+func TestSSHPrefersTheForwardedAgent(t *testing.T) {
+	dir, _ := os.MkdirTemp("", "pss")
+	defer os.RemoveAll(dir)
+	fwd := filepath.Join(dir, "fwd.sock")
+	t.Setenv("PRFECT_SSH_FORWARD_SOCK", fwd)
+	local := agentSocket{"Secretive", "/nowhere"}
+	b := preferForwarded{local}
+	if b.Name() != "Secretive" {
+		t.Fatalf("no forward: got %q", b.Name())
+	}
+	ln, err := net.Listen("unix", fwd)
+	must(t, err)
+	if b.Where() != fwd || !strings.Contains(b.Name(), "forwarded") {
+		t.Fatalf("forwarded: got %q at %q", b.Name(), b.Where())
+	}
+	ln.Close()
+	if b.Where() != "/nowhere" {
+		t.Fatalf("forward gone: got %q", b.Where())
+	}
+	if _, _, err := (preferForwarded{}).Open(); err == nil || !strings.Contains(err.Error(), "prfect rex approve --ssh") {
+		t.Fatalf("nothing anywhere: %v", err)
 	}
 }

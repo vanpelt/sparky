@@ -258,6 +258,7 @@ Touch ID on this Mac may approve for it.`,
 	host := c.Flags().String("host", "", "the Rex host to forward to, as rex -S takes it (default: rex's own default)")
 	session := c.Flags().String("session", "", "keep the forward's block in this Rex session")
 	socket := c.Flags().String("socket", "", "serve the approver on this socket instead of forwarding it (testing)")
+	withSSH := c.Flags().Bool("ssh", true, "also forward this Mac's SSH agent (Secretive…), for prfect's SSH agent there to sign with")
 	c.Run = func(*cobra.Command, []string) {
 		srv := strings.TrimRight(*server, "/")
 		var k approverKey
@@ -324,6 +325,14 @@ Touch ID on this Mac may approve for it.`,
 		// quit) keeps the socket bound, and every new one fails to listen.
 		closeOrphanedApprovers(*host)
 		args = append(args, "-R", "~/.prfect-approver.sock:"+local)
+		// This Mac's SSH agent too: the host's prfect agent prefers it to
+		// its own (sshagent.go), and it's unlocked while you're here.
+		if *withSSH {
+			if p := detectSSH("github.com"); p.Backend != nil {
+				args = append(args, "-R", "~/"+sshForwardName+":"+p.Backend.Where())
+				okf("forwarding %s too: SSH signatures there use this Mac's keys, after your OK", p.Backend.Name())
+			}
+		}
 		// And the host's prfectd back here, so the app shows its sessions
 		// (remote.go). Same forward, same lifetime.
 		back := remoteDaemonSock(*host)
