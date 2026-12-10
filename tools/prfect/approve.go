@@ -179,6 +179,9 @@ func (b *broker) answer(p *pendingGrant, ttl time.Duration) {
 	defer b.mu.Unlock()
 	if ttl != 0 && b.session.Approver == "" {
 		p.touch = "approving here needs Touch ID, which isn't set up: answer in your prfect tab"
+		if p.k.isSSH() { // the tab has no say in an SSH key: it never leaves its agent
+			p.touch = "approving an SSH key needs Touch ID: this Mac's, or one forwarded with prfect rex approve"
+		}
 		return
 	}
 	what := p.k.label(p.req.Repo) + " for " + describeRequester(p.req)
@@ -186,6 +189,8 @@ func (b *broker) answer(p *pendingGrant, ttl time.Duration) {
 		b.mu.Lock()
 		if err != nil {
 			p.touch = "not sent: " + err.Error()
+		} else if ttl != 0 && p.k.isSSH() {
+			p.touch = "approved with Touch ID"
 		} else if ttl != 0 {
 			p.touch = "approved with Touch ID; waiting for your tab"
 		}

@@ -6,8 +6,8 @@
 
 [Rex](https://www.superlogical.com/rex) sessions are long-lived, hold several panes, and run agents that you check in on from anywhere. `rex forward ssh-agent` already lends your SSH keys to every terminal in a session without the keys leaving your machine. This does the same for API keys:
 
-- **A session borrows credentials. It doesn't hold them.** Nothing is lent until something asks, and only for as long as you say: 15 minutes, an hour, or the rest of the session.
-- **The agent asks. You answer from your vault.** A pane that needs GitHub shows **blocked** in Rex, as a pulsing tab or a notification. Your prfect tab names the agent, the pane, the request and the agent's reason.
+- **A session borrows credentials. It doesn't hold them.** Nothing is lent until something asks. By default a credential is lent for the session as soon as it's asked for, while your tab is unlocked, without a dialog. Mark a credential **Require approval** (when you create it, or from its page in the tab) and each session asks you, for as long as you say: 15 minutes, an hour, or the rest of the session. A Mac answering with its remote key (its screen is locked) always asks, and so do GitHub Apps and the prfect app's vault.
+- **When a credential requires approval, the agent asks and you answer from your vault.** A pane that needs it shows **blocked** in Rex, as a pulsing tab or a notification. Your prfect tab names the agent, the pane, the request and the agent's reason.
 - **Closing the session ends everything.** The broker is a pane in the session, so when the session goes, the broker and every lease go with it.
 
 ```
