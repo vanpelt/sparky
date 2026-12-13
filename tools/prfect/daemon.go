@@ -333,7 +333,7 @@ func (d *daemon) startProxy(ks []*known) error {
 	if err != nil {
 		return err
 	}
-	dir, err := os.MkdirTemp("", "prfectd-")
+	dir, err := newCADir("prfectd")
 	if err != nil {
 		ln.Close()
 		return err
@@ -343,6 +343,7 @@ func (d *daemon) startProxy(ks []*known) error {
 	d.caFile, d.bundle = filepath.Join(dir, "ca.pem"), filepath.Join(dir, "bundle.pem")
 	d.mu.Unlock()
 	d.writeCAs()
+	go keepCAFiles(nil, time.Minute, d.writeCAs, d.caFile, d.bundle) // for as long as prfectd runs
 	go (&http.Server{Handler: d, ReadHeaderTimeout: time.Minute, ErrorLog: log.New(io.Discard, "", 0)}).Serve(ln)
 	return nil
 }

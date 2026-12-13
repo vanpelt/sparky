@@ -1139,12 +1139,12 @@ func (b *broker) start(sock string) error {
 	b.addr = ln.Addr().String()
 	go (&http.Server{Handler: b, ReadHeaderTimeout: time.Minute, ErrorLog: log.New(io.Discard, "", 0)}).Serve(ln)
 
-	if b.dir, err = os.MkdirTemp("", "prfect-rex-"); err != nil {
+	if b.dir, err = newCADir("rex"); err != nil {
 		return err
 	}
 	b.caFile, b.bundle = filepath.Join(b.dir, "ca.pem"), filepath.Join(b.dir, "bundle.pem")
-	os.WriteFile(b.caFile, b.proxy.ca.pem, 0o644)
-	os.WriteFile(b.bundle, append(append(systemRoots(), '\n'), b.proxy.ca.pem...), 0o644)
+	b.writeCAs()
+	go keepCAFiles(b.done, time.Minute, b.writeCAs, b.caFile, b.bundle)
 
 	if c, err := net.DialTimeout("unix", sock, time.Second); err == nil {
 		c.Close()
@@ -1165,7 +1165,18 @@ func (b *broker) start(sock string) error {
 	return nil
 }
 
+// writeCAs writes this broker's own CA files (one not in prfectd).
+func (b *broker) writeCAs() {
+	writeAtomic(b.caFile, b.proxy.ca.pem, 0o644)
+	writeAtomic(b.bundle, append(append(systemRoots(), '\n'), b.proxy.ca.pem...), 0o644)
+}
+
 func (b *broker) close() {
+	select {
+	case <-b.done:
+	default:
+		close(b.done) // stops keepCAFiles before the folder goes
+	}
 	b.revoke(nil)
 	if b.sock != "" {
 		os.Remove(b.sock)
