@@ -269,6 +269,42 @@ textarea[readonly] { border-left-color: var(--star); background: var(--paper); c
   background: var(--raised); border: 1px solid var(--rule); border-radius: 3px;
 }
 
+/* --- speak it ---
+   The sheet turned around: the English is the prompt, the Serbian is the answer
+   and stays covered until it is asked for. Reading Serbian you already half
+   know is recognition; producing it from English is the thing a lesson is for. */
+.tally .said b { color: var(--done); }
+.tally .said[hidden] { display: none; }
+.speak-hint {
+  margin: .9rem 0 0; font-size: .9rem; color: var(--muted); max-width: 36rem;
+}
+.speak-hint[hidden] { display: none; }
+.speaking #toggle-en { display: none; }
+.speaking .en {
+  order: -1; font-style: normal; color: var(--ink); font-size: 1.16rem;
+  line-height: 1.4; margin: 0; opacity: 1;
+}
+.speaking .body { display: flex; flex-direction: column; }
+.speaking .meta, .speaking .note { order: 1; }
+/* A note is usually the Serbian worked through last time — the answer itself. */
+.speaking .row:not(.revealed) .note { display: none; }
+.speaking .row.is-covered .sr { text-decoration: none; }
+.meta [hidden] { display: none; }
+.speaking .sr {
+  font-size: 1rem; color: var(--muted); margin-top: .35rem;
+  filter: blur(.42em); user-select: none; cursor: pointer;
+  transition: filter .15s;
+}
+.speaking .row.revealed .sr { filter: none; user-select: auto; cursor: auto; color: var(--ink); }
+.speaking .row.revealed .cloze { border-bottom-color: var(--pen); }
+.say { display: none; flex-wrap: wrap; gap: .4rem; margin-top: .6rem; }
+.speaking .say { display: flex; }
+.say button { font-size: .74rem; padding: .3rem .6rem; }
+.say .yes[aria-pressed="true"] { background: var(--done); border-color: var(--done); color: var(--raised); }
+.say .no[aria-pressed="true"] { background: var(--pen); border-color: var(--pen); color: var(--raised); }
+.meta .spoke-yes { color: var(--done); }
+.meta .spoke-no, .meta .spoke-before { color: var(--pen); }
+
 footer {
   margin-top: 3.5rem; padding-top: 1.1rem; border-top: 1px solid var(--rule);
   font-family: var(--slab); font-size: .76rem; color: var(--faint);
@@ -286,12 +322,14 @@ footer {
       <div class="miss"><b id="n-missed"></b><span>missed</span></div>
       <div><b id="n-starred"></b><span>starred</span></div>
       <div class="cov"><b id="n-covered"></b><span>covered today</span></div>
+      <div class="said" id="said-tally" hidden><b id="n-said"></b><span>said aloud</span></div>
     </div>
   </header>
 
   <div class="controls">
     <select id="week-pick" class="pick" aria-label="Week to view" hidden></select>
     <select id="sort-pick" class="pick" aria-label="Order sentences by"></select>
+    <button id="speak-it" type="button" aria-pressed="false">Speak it</button>
     <button id="starred-only" type="button" aria-pressed="false">★ Starred only</button>
     <button id="toggle-en" type="button" aria-pressed="false">Hide English</button>
     <button id="clear-covered" type="button">Reset ticks</button>
@@ -299,6 +337,12 @@ footer {
       placeholder="Your name" aria-label="Your name, shown while you type">
     <span class="saving" id="saving"></span>
   </div>
+
+  <p class="speak-hint" id="speak-hint" hidden>
+    Read the English and say it in Serbian, out loud. Then tap the blurred line to check
+    and mark how it went. Anything marked “Not yet” comes back at the top of the
+    next sheet.
+  </p>
 
   <p class="legend" id="legend" hidden>
     <span class="box" aria-hidden="true"></span>
@@ -348,11 +392,12 @@ footer {
   // not a property of any one week. It lives under its own key so switching
   // weeks keeps it, and so it never rides along with the notes that sync.
   var PREFS_KEY = "klozar:prefs";
-  var prefs = { order: "mix", starred: false };
+  var prefs = { order: "mix", starred: false, speak: false };
   try {
     var saved = JSON.parse(localStorage.getItem(PREFS_KEY) || "{}") || {};
     if (saved.order) prefs.order = saved.order;
     prefs.starred = !!saved.starred;
+    prefs.speak = !!saved.speak;
   } catch (e) { /* private window — the defaults are fine */ }
 
   function savePrefs() {
@@ -378,30 +423,45 @@ footer {
 
   function noteKey(id) { return "n:" + id; }
   function tickKey(id) { return "t:" + id; }
+  // Whether I could say it aloud this lesson: "", "yes" or "no". Week-scoped like
+  // the tick, but its own key — ticking and marking are different people's
+  // gestures (often the tutor marks while I tick) and must not share a revision.
+  function spokeKey(id) { return "s:" + id; }
+  var KINDS = { n: "note", t: "tick", s: "spoke" };
 
   function cellOf(key) {
     if (key === WEEK_KEY) return { id: WEEK_KEY, kind: "pad" };
-    return { id: key.slice(2), kind: key.charAt(0) === "n" ? "note" : "tick" };
+    return { id: key.slice(2), kind: KINDS[key.charAt(0)] || "tick" };
   }
 
+  // Every cell travels as { note, covered } so the sync code stays one shape;
+  // a spoken mark rides in `note` as its word.
   function readCell(key) {
     var c = cellOf(key), e = entry(c.id);
-    return c.kind === "tick" ? { note: "", covered: !!e.covered }
-                             : { note: e.note, covered: false };
+    if (c.kind === "tick") return { note: "", covered: !!e.covered };
+    if (c.kind === "spoke") return { note: e.said, covered: false };
+    return { note: e.note, covered: false };
   }
 
   function writeCell(key, val) {
     var c = cellOf(key), e = entry(c.id);
     if (c.kind === "tick") e.covered = !!val.covered;
+    else if (c.kind === "spoke") e.said = val.note === "yes" || val.note === "no" ? val.note : "";
     else e.note = val.note || "";
   }
 
   // Sentences ticked in some earlier week. Not a state of the sentence, a fact
   // about my history with it, which is why it never rides in `state`.
   var prior = {};
+  // The newest mark from an EARLIER lesson, per sentence — the same kind of
+  // history fact as `prior`, so it never rides in `state` either.
+  var priorSaid = {};
+  // Which rows have had their Serbian uncovered. Only this screen's business:
+  // the tutor peeking must not spoil it on mine.
+  var revealed = {};
 
   function entry(id) {
-    if (!state[id]) state[id] = { note: "", covered: false };
+    if (!state[id]) state[id] = { note: "", covered: false, said: "" };
     return state[id];
   }
 
@@ -429,6 +489,7 @@ footer {
   var NOTES_KEY = "klozar:notes";
   var NOTES_BASE = "klozar:base:notes";
   var PRIOR_KEY = "klozar:prior";
+  var PRIOR_SAID_KEY = "klozar:prior-said";
 
   function saveLocal() {
     var week = {}, notes = {}, weekBase = {}, noteBase = {}, id, k;
@@ -438,6 +499,7 @@ footer {
       // and writing it back out would keep it alive forever.
       if (id.indexOf(":") >= 0) continue;
       week[id] = { covered: !!state[id].covered };
+      if (state[id].said) week[id].said = state[id].said;
       if (state[id].note) notes[id] = state[id].note;
     }
     for (k in shadow) {
@@ -446,12 +508,15 @@ footer {
     }
     var carried = [];
     for (id in prior) if (prior[id]) carried.push(id);
+    var saidBefore = {};
+    for (id in priorSaid) if (priorSaid[id]) saidBefore[id] = priorSaid[id];
     try {
       localStorage.setItem(KEY, JSON.stringify(week));
       localStorage.setItem(BASE, JSON.stringify(weekBase));
       localStorage.setItem(NOTES_KEY, JSON.stringify(notes));
       localStorage.setItem(NOTES_BASE, JSON.stringify(noteBase));
       localStorage.setItem(PRIOR_KEY, JSON.stringify(carried));
+      localStorage.setItem(PRIOR_SAID_KEY, JSON.stringify(saidBefore));
     } catch (e) {
       /* private window, full quota — the page still works, just forgets */
     }
@@ -658,6 +723,9 @@ footer {
     var result = { conflict: false };
     if (mine.note === b.note && mine.covered === !!b.covered) {
       writeCell(key, { note: remote.note || "", covered: !!remote.covered });
+    } else if (c.kind === "spoke") {
+      // One value, like the tick: whoever moved it off the ancestor wins.
+      writeCell(key, { note: mine.note !== b.note ? mine.note : remote.note });
     } else if (c.kind === "tick") {
       // A tick is one bit: whoever moved it off the ancestor wins, and if both
       // moved it they necessarily agree.
@@ -705,6 +773,9 @@ footer {
     (got.notes || []).forEach(function (r) {
       take(noteKey(r.id), { note: r.note, covered: false, rev: r.rev });
     });
+    (got.spoken || []).forEach(function (r) {
+      take(spokeKey(r.id), { note: r.said, covered: false, rev: r.rev });
+    });
     if (got.pad) take(WEEK_KEY, got.pad);
 
     var priorMoved = false;
@@ -715,6 +786,11 @@ footer {
       for (id in prior) if (!next[id]) priorMoved = true;
       prior = next;
       if (priorMoved) saveLocal();
+    }
+    if (got.priorSaid) {
+      var was = JSON.stringify(priorSaid);
+      priorSaid = got.priorSaid;
+      if (JSON.stringify(priorSaid) !== was) { priorMoved = true; saveLocal(); }
     }
 
     if (!touched.length && !priorMoved) return false;
@@ -933,7 +1009,30 @@ footer {
       // Open a panel that has something in it; never close one out from under
       // whoever opened it to type.
       if (e.note) row.querySelector(".note").hidden = false;
+      paintSpoke(row, id, e);
     }
+  }
+
+  // The mark, in both places it shows: the two buttons in speak mode, and a word
+  // in the meta line so it is visible with the mode off too. A mark from an
+  // earlier lesson shows only until this lesson says something about it.
+  function paintSpoke(row, id, e) {
+    row.querySelector(".say .yes").setAttribute("aria-pressed", String(e.said === "yes"));
+    row.querySelector(".say .no").setAttribute("aria-pressed", String(e.said === "no"));
+    row.classList.toggle("revealed", !!revealed[id]);
+    var reveal = row.querySelector(".say .peek");
+    reveal.textContent = revealed[id] ? "Hide Serbian" : "Show Serbian";
+    reveal.setAttribute("aria-expanded", String(!!revealed[id]));
+    var tag = row.querySelector(".spoke");
+    var before = priorSaid[id];
+    if (e.said === "yes") { tag.className = "spoke spoke-yes"; tag.textContent = "said it aloud"; }
+    else if (e.said === "no") { tag.className = "spoke spoke-no"; tag.textContent = "couldn’t say it yet"; }
+    else if (before === "no") { tag.className = "spoke spoke-before"; tag.textContent = "couldn’t say it last time"; }
+    else if (before === "yes") { tag.className = "spoke spoke-yes"; tag.textContent = "said it last time"; }
+    else { tag.className = "spoke"; tag.textContent = ""; }
+    tag.hidden = !tag.textContent;
+    var dot = tag.previousElementSibling;
+    if (dot) dot.hidden = tag.hidden;
   }
 
   // Not covered this week, but covered in one before: the box goes to the
@@ -978,12 +1077,18 @@ footer {
         '<p class="sr">' + clozed(s.text) + "</p>" +
         '<p class="en">' + esc(s.translation) + "</p>" +
         '<div class="meta">' + bits.join('<span aria-hidden="true">&middot;</span>') +
+          '<span aria-hidden="true">&middot;</span><span class="spoke" hidden></span>' +
           '<button class="notebtn' + (e.note ? " has-note" : "") + '" type="button">' +
             (e.note ? "note" : "+ note") + "</button>" +
         "</div>" +
         '<div class="note"' + (e.note ? "" : " hidden") + '>' +
           '<p class="typing" hidden></p>' +
           '<textarea placeholder="What came up in the lesson…">' + esc(e.note) + "</textarea>" +
+        "</div>" +
+        '<div class="say">' +
+          '<button class="peek" type="button" aria-expanded="false">Show Serbian</button>' +
+          '<button class="yes" type="button" aria-pressed="false">✓ Said it</button>' +
+          '<button class="no" type="button" aria-pressed="false">✗ Not yet</button>' +
         "</div>" +
       "</div>";
 
@@ -993,6 +1098,35 @@ footer {
     var ta = row.querySelector("textarea");
 
     markTick(tick, String(s.id), e);
+    paintSpoke(row, String(s.id), e);
+
+    var peek = function () {
+      revealed[s.id] = !revealed[s.id];
+      reflect(s.id);
+    };
+    row.querySelector(".say .peek").addEventListener("click", peek);
+    // Tapping the blurred line is the natural gesture; only in speak mode, and
+    // only to uncover — selecting text in a revealed line must still work.
+    row.querySelector(".sr").addEventListener("click", function () {
+      if (prefs.speak && !revealed[s.id]) peek();
+    });
+
+    // Marking is a verdict on the sentence, so it uncovers it, and it counts as
+    // having covered the sentence today. Pressing the lit button again clears it.
+    var mark = function (word) {
+      var mine = entry(s.id);
+      mine.said = mine.said === word ? "" : word;
+      if (mine.said) revealed[s.id] = true;
+      var ticked = false;
+      if (mine.said && !mine.covered) { mine.covered = true; ticked = true; }
+      reflect(s.id);
+      countCovered();
+      showLegend();
+      flush(spokeKey(s.id));
+      if (ticked) flush(tickKey(s.id));
+    };
+    row.querySelector(".say .yes").addEventListener("click", function () { mark("yes"); });
+    row.querySelector(".say .no").addEventListener("click", function () { mark("no"); });
 
     tick.addEventListener("change", function () {
       var mine = entry(s.id);
@@ -1112,6 +1246,14 @@ footer {
     var n = 0;
     for (var k in state) if (pageIds[k] && state[k] && state[k].covered) n++;
     document.getElementById("n-covered").textContent = n;
+    var said = 0, marked = 0;
+    for (k in state) {
+      if (!pageIds[k] || !state[k] || !state[k].said) continue;
+      marked++;
+      if (state[k].said === "yes") said++;
+    }
+    document.getElementById("n-said").textContent = marked ? said + "/" + marked : "0";
+    document.getElementById("said-tally").hidden = !(prefs.speak || marked);
   }
 
   // --- shared store -----------------------------------------------------
@@ -1184,6 +1326,16 @@ footer {
           };
           read = { sql: "select note, 0, rev from sentence_notes where sentence_id = ?",
                    args: [T(c.id)] };
+        } else if (c.kind === "spoke") {
+          write = {
+            sql: "insert into spoken(week, sentence_id, said, updated_at, rev) " +
+                 "values(?,?,?,?,1) on conflict(week, sentence_id) do update set " +
+                 "said=excluded.said, updated_at=excluded.updated_at, " +
+                 "rev=spoken.rev+1 where spoken.rev = ?",
+            args: [T(sheet.week), T(c.id), T(v.note), now, I(baseRev)]
+          };
+          read = { sql: "select said, 0, rev from spoken where week = ? and sentence_id = ?",
+                   args: [T(sheet.week), T(c.id)] };
         } else {
           write = {
             sql: "insert into notes(week, sentence_id, covered, updated_at, rev) " +
@@ -1263,7 +1415,12 @@ footer {
           { sql: "select note, rev from week_notes where week = ?",
             args: [T(sheet.week)] },
           { sql: "select distinct sentence_id from notes where covered = 1 and week <> ?",
-            args: [T(sheet.week)] }
+            args: [T(sheet.week)] },
+          { sql: "select sentence_id, said, rev from spoken where week = ?",
+            args: [T(sheet.week)] },
+          // Oldest first, so the newest earlier mark is the one left standing.
+          { sql: "select sentence_id, said from spoken where week < ? and said <> '' " +
+                 "order by week, updated_at", args: [T(sheet.week)] }
         ]).then(function (results) {
           var text = function (c) { return c.type === "null" ? "" : c.value; };
           var rowsOf = function (i) { return results[i].response.result.rows; };
@@ -1279,7 +1436,14 @@ footer {
             pad: padRows.length
               ? { note: text(padRows[0][0]), covered: false, rev: Number(padRows[0][1].value) }
               : null,
-            prior: rowsOf(3).map(function (row) { return row[0].value; })
+            prior: rowsOf(3).map(function (row) { return row[0].value; }),
+            spoken: rowsOf(4).map(function (row) {
+              return { id: row[0].value, said: text(row[1]), rev: Number(row[2].value) };
+            }),
+            priorSaid: rowsOf(5).reduce(function (acc, row) {
+              acc[row[0].value] = row[1].value;
+              return acc;
+            }, {})
           };
         });
       }
@@ -1291,6 +1455,7 @@ footer {
     var meta = function () { return db.collection("lessons/" + sheet.week + "/meta"); };
     // Not under a week, for the same reason the SQL table has no week column.
     var notes = function () { return db.collection("lessons/notes"); };
+    var spoken = function () { return db.collection("lessons/" + sheet.week + "/spoken"); };
     // The document store has no conditional write, so the guard is checked
     // against the newest snapshot instead of inside the write. Narrower than the
     // SQL compare-and-swap — two writes inside one snapshot interval can still
@@ -1305,6 +1470,7 @@ footer {
       var c = cellOf(key);
       if (c.kind === "pad") return meta().doc("notes");
       if (c.kind === "note") return notes().doc(String(c.id));
+      if (c.kind === "spoke") return spoken().doc(String(c.id));
       return items().doc(String(c.id));
     };
     return {
@@ -1336,6 +1502,14 @@ footer {
             var b = d.data() || {};
             var r = { id: d.id, note: b.note || "", rev: b.rev || 0 };
             seen[noteKey(d.id)] = { note: r.note, covered: false, rev: r.rev };
+            return r;
+          }) });
+        }, dropped);
+        spoken().onSnapshot(function (snap) {
+          absorb({ spoken: snap.docs.map(function (d) {
+            var b = d.data() || {};
+            var r = { id: d.id, said: b.note || "", rev: b.rev || 0 };
+            seen[spokeKey(d.id)] = { note: r.said, covered: false, rev: r.rev };
             return r;
           }) });
         }, dropped);
@@ -1448,10 +1622,10 @@ footer {
     var weekState = read(KEY, "{}"), noteState = read(NOTES_KEY, "{}"), id;
     for (id in weekState) {
       var v = weekState[id] || {};
-      state[id] = { note: v.note || "", covered: !!v.covered };
+      state[id] = { note: v.note || "", covered: !!v.covered, said: v.said || "" };
     }
     for (id in noteState) {
-      if (!state[id]) state[id] = { note: "", covered: false };
+      if (!state[id]) state[id] = { note: "", covered: false, said: "" };
       state[id].note = noteState[id];
     }
 
@@ -1461,12 +1635,16 @@ footer {
     shadow = {};
     var weekBase = read(BASE, "{}"), noteBase = read(NOTES_BASE, "{}"), k;
     for (k in weekBase) {
-      if (k === WEEK_KEY || k.indexOf("t:") === 0) shadow[k] = weekBase[k];
+      if (k === WEEK_KEY || k.indexOf("t:") === 0 || k.indexOf("s:") === 0) {
+        shadow[k] = weekBase[k];
+      }
     }
     for (k in noteBase) if (k.indexOf("n:") === 0) shadow[k] = noteBase[k];
 
     prior = {};
     read(PRIOR_KEY, "[]").forEach(function (x) { prior[x] = true; });
+    priorSaid = read(PRIOR_SAID_KEY, "{}");
+    revealed = {};
     pageIds = {};
     // Recency is measured from the newest day *in the sheet*, not from today,
     // so an old week reopened in December still ranks the way it did when it
@@ -1544,6 +1722,23 @@ footer {
       starBtn.setAttribute("aria-pressed", String(prefs.starred));
       savePrefs();
       render();
+    });
+
+    var speakBtn = document.getElementById("speak-it");
+    var paintSpeak = function () {
+      speakBtn.setAttribute("aria-pressed", String(prefs.speak));
+      document.body.classList.toggle("speaking", prefs.speak);
+      document.getElementById("speak-hint").hidden = !prefs.speak;
+      countCovered();
+    };
+    paintSpeak();
+    speakBtn.addEventListener("click", function () {
+      prefs.speak = !prefs.speak;
+      // Each round starts covered; leftover peeks would give the answers away.
+      revealed = {};
+      savePrefs();
+      paintSpeak();
+      repaintTicks();
     });
 
     var toggle = document.getElementById("toggle-en");

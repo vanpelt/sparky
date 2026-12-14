@@ -346,6 +346,75 @@ def notes_backend() -> dict | None:
     return {"url": data["url"].rstrip("/"), "token": data["token"]}
 
 
+def turso_rows(cfg: dict, sql: str, args: list[str]) -> list[list]:
+    """One read over Turso's HTTP protocol — the same JSON the page POSTs."""
+    resp = httpx.post(
+        cfg["url"] + "/v2/pipeline",
+        headers={"Authorization": f"Bearer {cfg['token']}"},
+        json={"requests": [
+            {"type": "execute", "stmt": {
+                "sql": sql, "args": [{"type": "text", "value": a} for a in args]}},
+            {"type": "close"},
+        ]},
+        timeout=60,  # a free-tier database idles and takes a while to wake
+    )
+    resp.raise_for_status()
+    result = resp.json()["results"][0]
+    if result["type"] == "error":
+        raise RuntimeError(result.get("error", {}).get("message", "turso error"))
+    return [[c.get("value") for c in row] for row in result["response"]["result"]["rows"]]
+
+
+def unsaid(root: Path, notes: dict | None, played: list[dict]) -> list[dict]:
+    """Sentences whose newest Speak-it mark is "no", ready to lead the next sheet.
+
+    The marks live in the shared store, written during the lesson; the sentences
+    themselves come from this week's pull when they were played again (fresher
+    counts), otherwise from the archived week they were marked in. A sentence
+    later said correctly drops off — only the newest mark counts.
+    """
+    if not notes:
+        return []
+    today = date.today().isoformat()
+    try:
+        rows = turso_rows(
+            notes,
+            "select sentence_id, said, week from spoken "
+            "where week < ? and said <> '' order by week, updated_at",
+            [today])
+    except Exception as exc:  # the sheet is still worth having without it
+        print(f"(skipping “couldn’t say it” — notes store unreachable: {exc})",
+              file=sys.stderr)
+        return []
+    newest: dict[str, tuple[str, str]] = {}
+    for sid, said, week in rows:
+        newest[str(sid)] = (said, week)
+    wanted = {sid: week for sid, (said, week) in newest.items() if said == "no"}
+    if not wanted:
+        return []
+
+    fresh = {str(s["id"]): as_item(s) for s in played}
+    found: dict[str, dict] = {}
+    for sid in wanted:
+        if sid in fresh:
+            found[sid] = fresh[sid]
+    # Archived weeks, newest first, for anything not played again since.
+    for path in sorted((root / "weeks").glob("*.json"), reverse=True):
+        if len(found) == len(wanted):
+            break
+        try:
+            week = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        for sec in week.get("sections", []):
+            for item in sec.get("items", []):
+                sid = str(item.get("id"))
+                if sid in wanted and sid not in found:
+                    found[sid] = item
+    # Most recently failed first.
+    return sorted(found.values(), key=lambda i: wanted[str(i["id"])], reverse=True)
+
+
 # --- how far back to look ---------------------------------------------------
 #
 # Lessons are not weekly. Sometimes there are two in a week, sometimes a fortnight
@@ -429,7 +498,7 @@ def update_manifest(root: Path, week: dict, entry_label: str) -> list[dict]:
     return weeks
 
 
-def sheet_data(week: dict, limit: int) -> dict:
+def sheet_data(week: dict, limit: int, unsaid_items: list[dict] | None = None) -> dict:
     """One week's content — everything the page renders, and nothing else.
 
     Kept separate from the shell so a week costs a small JSON file instead of a
@@ -453,7 +522,12 @@ def sheet_data(week: dict, limit: int) -> dict:
             "missed": len(week["struggles"]),
             "starred": len(week["starred"]),
         },
-        "sections": [
+        "sections": ([
+            {"title": "Couldn’t say it last time",
+             "blurb": "Marked “Not yet” in Speak it. Try these out loud first, "
+                      "before anything else.",
+             "items": unsaid_items},
+        ] if unsaid_items else []) + [
             {"title": "Gave me trouble",
              "blurb": "Everything I got wrong this week. The heavier the red edge, "
                       "the worse the ratio. This is the list worth the hour.",
@@ -645,7 +719,10 @@ def main():
         # Only the published page gets the shared store; inside an artifact the
         # CSP blocks the fetch anyway, and that copy uses claude.use("db").
         notes = None if args.no_notes else notes_backend()
-        sheet = sheet_data(week, args.limit)
+        back = unsaid(root, notes, week["played"])
+        if back:
+            print(f"{len(back)} sentences marked “not yet” last time lead the sheet.")
+        sheet = sheet_data(week, args.limit, back)
         label = f"{date.fromisoformat(week['cutoff']):%-d %b} – {date.today():%-d %b %Y}"
         update_manifest(root, week, label)
 

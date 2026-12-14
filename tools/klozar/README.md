@@ -239,6 +239,28 @@ The `note` column on `notes` is vestigial after the migration to `sentence_notes
 It is left populated on purpose, so a browser still running an older copy of the
 page keeps showing something; it is safe to blank once every client has reloaded.
 
+### Speak it
+
+Reading Serbian I half know is recognition; a lesson is for producing it. The
+**Speak it** button turns the sheet around: the English becomes the prompt and
+the Serbian is blurred until a tap uncovers it. Say it out loud, check, then mark
+**✓ Said it** or **✗ Not yet**. Either mark also ticks the sentence as covered,
+and pressing the lit button again clears it. Notes stay hidden until the row is
+revealed, because a note is usually last week's worked answer.
+
+Marks live in a fourth table, `spoken` (week + sentence, `said` is `''`, `yes` or
+`no`). It's week-scoped like the tick but has its own row and revision, because
+in practice the tutor marks while I tick. Syncing works like a tick: whoever
+moved it last wins. Which rows are revealed is per screen and never syncs, so the
+tutor checking an answer doesn't spoil it on mine.
+
+The loop closes at build time. `site` reads every mark from earlier lessons and
+keeps each sentence's newest one. Anything still on `no` opens the next sheet
+under **Couldn't say it last time**, using this week's data when it was played
+again and the archived week's data otherwise. Once a sentence is marked "said
+it", it drops off. If the store can't be reached, the build skips that section
+and says so; nothing else depends on it.
+
 ### Two people editing at once
 
 The tutor and I are both in the sheet during the hour, so the question isn't
