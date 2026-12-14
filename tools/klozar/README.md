@@ -261,6 +261,23 @@ again and the archived week's data otherwise. Once a sentence is marked "said
 it", it drops off. If the store can't be reached, the build skips that section
 and says so; nothing else depends on it.
 
+### Talk it through
+
+A list of sentences gets read, not spoken. So each sheet also opens with a
+conversation card: 2–3 themes found in the week's misses (a topic, or a grammar
+point I keep tripping on), 3–4 open questions in Serbian for the tutor to ask,
+and a few of the week's words to try to use while answering. The tutor taps a
+word when it comes out naturally. Those taps are ordinary week-scoped ticks keyed
+`w.<word>` (a dot, not a colon: `saveLocal` drops ids with a colon), so they sync
+with no table of their own.
+
+`site` writes the card with `claude -p --json-schema` on this machine, using the
+Claude Code login already here, so there's no API key to manage. It takes about
+30 seconds. "Couldn't say it" sentences go into the prompt first. A rebuild on
+the same day reuses the card already written; pass `--new-card` to rewrite it, or
+`--no-card` to skip it. If `claude` is missing or fails, the sheet builds without
+a card and says why. Older weeks have no card and simply don't show one.
+
 ### Two people editing at once
 
 The tutor and I are both in the sheet during the hour, so the question isn't

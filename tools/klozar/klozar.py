@@ -415,6 +415,130 @@ def unsaid(root: Path, notes: dict | None, played: list[dict]) -> list[dict]:
     return sorted(found.values(), key=lambda i: wanted[str(i["id"])], reverse=True)
 
 
+# --- conversation card --------------------------------------------------------
+#
+# The sheet is a list of sentences, and a list gets read, not spoken. The card is
+# a ten-minute speaking block built from the same week: the sentences grouped by
+# what they have in common, a few open questions in Serbian for the tutor to ask,
+# and the week's words to try to use while answering. It is written by `claude -p`
+# on this machine — the Claude Code login already here, so no API key to keep —
+# and it is optional: if claude is missing or fails, the sheet builds without it.
+
+CARD_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "themes": {
+            "type": "array", "minItems": 2, "maxItems": 3,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "focus": {"type": "string"},
+                    "questions": {
+                        "type": "array", "minItems": 3, "maxItems": 4,
+                        "items": {
+                            "type": "object",
+                            "properties": {"sr": {"type": "string"}, "en": {"type": "string"}},
+                            "required": ["sr", "en"],
+                        },
+                    },
+                    "words": {
+                        "type": "array", "minItems": 3, "maxItems": 6,
+                        "items": {
+                            "type": "object",
+                            "properties": {"sr": {"type": "string"}, "en": {"type": "string"}},
+                            "required": ["sr", "en"],
+                        },
+                    },
+                },
+                "required": ["title", "focus", "questions", "words"],
+            },
+        },
+    },
+    "required": ["themes"],
+}
+
+CARD_PROMPT = """\
+I'm an English speaker learning Serbian (Latin script), roughly A2–B1. Below are
+sentences I practiced on Clozemaster since my last lesson, worst first. The word in
+{{braces}} is the one I had to supply. Lines marked (couldn't say it) are ones I
+failed to produce out loud last lesson.
+
+Build a conversation card for my next in-person lesson, where my tutor and I will
+spend about ten minutes just talking. Find 2–3 themes in these sentences — a topic
+(work, family, weather, travel…) or a grammar point I keep tripping on (aspect,
+a case after a preposition, reflexive verbs…). For each theme:
+
+- title: a short Serbian title, with the English in parentheses
+- focus: one English sentence on what the theme practices and why, drawn from
+  the sentences (e.g. "you keep missing the genitive after 'bez' and 'od'")
+- questions: 3–4 open questions in Serbian the tutor can ask me, using "ti",
+  that I'd have to answer in several sentences about my own life — not yes/no,
+  not quizzes. Simple enough for my level. Each with an English gloss.
+- words: 3–6 words or short phrases from these sentences I should try to use in
+  my answers, in dictionary form, each with a brief English gloss. Prefer the
+  ones I got wrong.
+
+Use only Latin script. Practiced sentences:
+
+{sentences}
+"""
+
+
+def card_sentences(week: dict, unsaid_items: list[dict], cap: int = 45) -> str:
+    lines, seen = [], set()
+    for item in unsaid_items:
+        seen.add(str(item["id"]))
+        lines.append(f"- {item['text']} — {item['translation']} (couldn't say it)")
+    for s in week["struggles"]:
+        if len(lines) >= cap:
+            break
+        if str(s["id"]) in seen:
+            continue
+        seen.add(str(s["id"]))
+        lines.append(f"- {s.get('text', '')} — {s.get('translation', '')} "
+                     f"(missed {s.get('numIncorrect', 0)} of {s.get('numPlayed', 0)})")
+    return "\n".join(lines)
+
+
+def conversation_card(week: dict, unsaid_items: list[dict]) -> dict | None:
+    """Ask `claude -p` for the card. None, with a printed reason, on any failure."""
+    sentences = card_sentences(week, unsaid_items)
+    if not sentences:
+        return None
+    cmd = ["claude", "-p", "--output-format", "json", "--tools", "",
+           "--no-session-persistence", "--strict-mcp-config",
+           "--json-schema", json.dumps(CARD_SCHEMA)]
+    print("Writing the conversation card with claude -p…", file=sys.stderr)
+    try:
+        proc = subprocess.run(cmd, input=CARD_PROMPT.format(sentences=sentences),
+                              capture_output=True, text=True, timeout=300,
+                              cwd=HERE / "out" if (HERE / "out").is_dir() else None)
+        events = json.loads(proc.stdout)
+        events = events if isinstance(events, list) else [events]
+        result = [e for e in events if e.get("type") == "result"][-1]
+        if result.get("is_error"):
+            raise RuntimeError(result.get("result") or result.get("subtype"))
+        card = result.get("structured_output") or json.loads(result["result"])
+        if not card.get("themes"):
+            raise RuntimeError("no themes came back")
+        return card
+    except FileNotFoundError:
+        print("(no conversation card — `claude` is not on PATH)", file=sys.stderr)
+    except Exception as exc:
+        print(f"(no conversation card — {exc})", file=sys.stderr)
+    return None
+
+
+def todays_card(root: Path) -> dict | None:
+    """A card already written for today's sheet, so a rebuild doesn't pay twice."""
+    path = root / "weeks" / f"{date.today()}.json"
+    try:
+        return json.loads(path.read_text(encoding="utf-8")).get("conversation")
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
 # --- how far back to look ---------------------------------------------------
 #
 # Lessons are not weekly. Sometimes there are two in a week, sometimes a fortnight
@@ -498,7 +622,8 @@ def update_manifest(root: Path, week: dict, entry_label: str) -> list[dict]:
     return weeks
 
 
-def sheet_data(week: dict, limit: int, unsaid_items: list[dict] | None = None) -> dict:
+def sheet_data(week: dict, limit: int, unsaid_items: list[dict] | None = None,
+               card: dict | None = None) -> dict:
     """One week's content — everything the page renders, and nothing else.
 
     Kept separate from the shell so a week costs a small JSON file instead of a
@@ -540,6 +665,7 @@ def sheet_data(week: dict, limit: int, unsaid_items: list[dict] | None = None) -
              "items": [as_item(s) for s in week["fresh"]]},
         ],
         "words": [w for w, n in week["words"].most_common(30) if n > 1],
+        "conversation": card,
         "stamp": f"Pulled {today:%-d %B %Y} for {week['user'].get('username')}",
     }
 
@@ -647,6 +773,10 @@ def main():
     site.add_argument("--out", type=Path, help="default: index.html beside this script")
     site.add_argument("--no-notes", action="store_true",
                       help="omit the shared-notes store; notes stay per-device")
+    site.add_argument("--no-card", action="store_true",
+                      help="skip the conversation card (it needs `claude` on PATH)")
+    site.add_argument("--new-card", action="store_true",
+                      help="rewrite today's conversation card instead of reusing it")
 
     sub.add_parser("collections", help="list collections and their counts")
     sub.add_parser("auth", help="store the session cookie in the macOS Keychain")
@@ -722,7 +852,14 @@ def main():
         back = unsaid(root, notes, week["played"])
         if back:
             print(f"{len(back)} sentences marked “not yet” last time lead the sheet.")
-        sheet = sheet_data(week, args.limit, back)
+        card = None
+        if not args.no_card:
+            card = None if args.new_card else todays_card(root)
+            if card:
+                print("Reusing today's conversation card (--new-card to rewrite it).")
+            else:
+                card = conversation_card(week, back)
+        sheet = sheet_data(week, args.limit, back, card)
         label = f"{date.fromisoformat(week['cutoff']):%-d %b} – {date.today():%-d %b %Y}"
         update_manifest(root, week, label)
 

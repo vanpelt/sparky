@@ -3624,5 +3624,149 @@
   "usluga",
   "glasati"
  ],
+ "conversation": {
+  "themes": [
+   {
+    "title": "Kad nešto pođe naopako (When something goes wrong)",
+    "focus": "You keep missing the reflexive 'se' verbs for things that happen by themselves (se sama ugasila, pitam se 7/17, da se učita), plus 'ukraden' and the genitive 'štete' after 'mnogo', so talking about mishaps puts them all in one story.",
+    "questions": [
+     {
+      "sr": "Da li ti je nekad nešto ukradeno ili izgubljeno? Kako se to desilo i šta si uradio posle?",
+      "en": "Has something of yours ever been stolen or lost? How did it happen, and what did you do afterwards?"
+     },
+     {
+      "sr": "Ispričaj mi o nekoj oluji ili lošem vremenu koje pamtiš. Da li je bilo mnogo štete?",
+      "en": "Tell me about a storm or bad weather you remember. Was there a lot of damage?"
+     },
+     {
+      "sr": "Šta se desilo ove nedelje, a nije bilo u planu?",
+      "en": "What happened this week that wasn't in the plan?"
+     },
+     {
+      "sr": "Šta radiš kada se računar ili telefon sporo učitava ili se sam ugasi?",
+      "en": "What do you do when your computer or phone loads slowly or turns itself off?"
+     }
+    ],
+    "words": [
+     {
+      "sr": "ukrasti (ukraden)",
+      "en": "to steal (stolen)"
+     },
+     {
+      "sr": "šteta (mnogo štete)",
+      "en": "damage (a lot of damage)"
+     },
+     {
+      "sr": "ugasiti se",
+      "en": "to go out, switch off"
+     },
+     {
+      "sr": "sam od sebe",
+      "en": "by itself, on its own"
+     },
+     {
+      "sr": "desiti se",
+      "en": "to happen"
+     },
+     {
+      "sr": "pitati se",
+      "en": "to wonder"
+     }
+    ]
+   },
+   {
+    "title": "Ljudi u mom životu (People in my life)",
+    "focus": "Verbs for how you treat people tripped you up a lot (odnosim 6/13, dozvoli/dozvolite 7/20, podršku 4/11), especially 'odnositi se prema' + dative and 'dozvoliti' + dative + 'da'.",
+    "questions": [
+     {
+      "sr": "Ko te najviše podržava u životu i kako ti pomaže?",
+      "en": "Who supports you most in your life, and how do they help you?"
+     },
+     {
+      "sr": "Kako se odnosiš prema kolegama na poslu, kao prema prijateljima ili drugačije? Zašto?",
+      "en": "How do you treat your coworkers: like friends or differently? Why?"
+     },
+     {
+      "sr": "Kada te je neko poslednji put iznenadio? Šta se desilo?",
+      "en": "When did someone last surprise you? What happened?"
+     },
+     {
+      "sr": "Šta su ti roditelji dozvoljavali u detinjstvu, a šta nisu?",
+      "en": "What did your parents allow you to do as a child, and what not?"
+     }
+    ],
+    "words": [
+     {
+      "sr": "odnositi se prema (+ dat.)",
+      "en": "to treat, behave toward"
+     },
+     {
+      "sr": "dozvoliti (+ dat.) da",
+      "en": "to allow someone to"
+     },
+     {
+      "sr": "podrška",
+      "en": "support"
+     },
+     {
+      "sr": "ceniti",
+      "en": "to appreciate, value"
+     },
+     {
+      "sr": "iznenađen",
+      "en": "surprised"
+     },
+     {
+      "sr": "ljubomoran na (+ acc.)",
+      "en": "jealous of"
+     }
+    ]
+   },
+   {
+    "title": "Životinje i priroda (Animals and nature)",
+    "focus": "A cluster of misses about animals and growing things (nestala 4/10, puste 4/10, slatko 3/10, raste 3/6, zaštitim) gives you verbs of caring and change you can practise by telling real stories.",
+    "questions": [
+     {
+      "sr": "Pričaj mi o nekoj životinji koja je bila deo tvog života.",
+      "en": "Tell me about an animal that has been part of your life."
+     },
+     {
+      "sr": "Šta treba raditi kada mačka ili pas nestane?",
+      "en": "What should you do when a cat or dog goes missing?"
+     },
+     {
+      "sr": "Koje životinje ili mesta u prirodi treba zaštititi i zašto?",
+      "en": "Which animals or places in nature should be protected, and why?"
+     },
+     {
+      "sr": "Kako izgleda priroda tamo gde živiš? Šta raste u tvom kraju?",
+      "en": "What is nature like where you live? What grows in your area?"
+     }
+    ],
+    "words": [
+     {
+      "sr": "nestati",
+      "en": "to go missing, disappear"
+     },
+     {
+      "sr": "sladak",
+      "en": "cute, sweet"
+     },
+     {
+      "sr": "zaštititi",
+      "en": "to protect"
+     },
+     {
+      "sr": "pustiti",
+      "en": "to release, let go"
+     },
+     {
+      "sr": "rasti",
+      "en": "to grow"
+     }
+    ]
+   }
+  ]
+ },
  "stamp": "Pulled 14 December 2026 for CVP"
 }

@@ -269,7 +269,7 @@ textarea[readonly] { border-left-color: var(--star); background: var(--paper); c
 }
 .speak-hint[hidden] { display: none; }
 .speaking #toggle-en { display: none; }
-.speaking .en {
+.speaking .row .en {
   order: -1; font-style: normal; color: var(--ink); font-size: 1.16rem;
   line-height: 1.4; margin: 0; opacity: 1;
 }
@@ -293,6 +293,35 @@ textarea[readonly] { border-left-color: var(--star); background: var(--paper); c
 .say .no[aria-pressed="true"] { background: var(--pen); border-color: var(--pen); color: var(--raised); }
 .meta .spoke-yes { color: var(--done); }
 .meta .spoke-no, .meta .spoke-before { color: var(--pen); }
+
+/* --- conversation card --- */
+.card { margin-top: 3rem; }
+.theme {
+  margin-top: 1.1rem; padding: 1rem 1.1rem 1.1rem; background: var(--raised);
+  border: 1px solid var(--rule); border-left: 3px solid var(--done); border-radius: 3px;
+}
+.theme h3 { font-family: var(--slab); font-weight: 700; font-size: 1.02rem; margin: 0; }
+.theme .focus { color: var(--muted); font-size: .9rem; margin: .3rem 0 0; }
+.theme ol { margin: .85rem 0 0; padding-left: 1.3rem; }
+.theme li { margin: 0 0 .65rem; }
+.theme li .q { font-size: 1.06rem; line-height: 1.4; margin: 0; }
+.theme li .en { font-size: .9rem; margin-top: .1rem; }
+.use-head {
+  display: flex; align-items: baseline; gap: .6rem; margin-top: .4rem;
+  font-family: var(--slab); font-size: .7rem; letter-spacing: .1em;
+  text-transform: uppercase; color: var(--muted);
+}
+.use-head b { color: var(--done); font-variant-numeric: tabular-nums; letter-spacing: 0; }
+.chips { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .45rem; }
+.chip {
+  display: inline-flex; flex-direction: column; align-items: flex-start; gap: 0;
+  font-family: var(--serif); font-size: .9rem; letter-spacing: 0; text-align: left;
+  padding: .3rem .6rem; line-height: 1.25;
+}
+.chip small { font-family: var(--serif); font-style: italic; color: var(--muted); font-size: .74rem; }
+.chip[aria-pressed="true"] { background: var(--done); border-color: var(--done); color: var(--raised); }
+.chip[aria-pressed="true"] small { color: var(--done-soft); }
+.chip[aria-pressed="true"] .w::before { content: "✓ "; }
 
 footer {
   margin-top: 3.5rem; padding-top: 1.1rem; border-top: 1px solid var(--rule);
@@ -793,6 +822,7 @@ footer {
   function repaintTicks() {
     var rows = document.querySelectorAll(".row[data-id]");
     for (var i = 0; i < rows.length; i++) reflect(rows[i].dataset.id);
+    paintChips();
     showLegend();
   }
 
@@ -979,6 +1009,7 @@ footer {
   // This also lands remote edits, so every copy is patched rather than assigned
   // and a box someone is typing in keeps its caret.
   function reflect(id) {
+    if (String(id).indexOf(WORD) === 0) { paintChips(); return; }
     var e = entry(id);
     var rows = document.querySelectorAll('.row[data-id="' + id + '"]');
     for (var i = 0; i < rows.length; i++) {
@@ -1156,12 +1187,78 @@ footer {
     return row;
   }
 
+  // --- conversation card ----------------------------------------------
+  //
+  // A speaking block for the lesson: themes drawn from the week, open questions
+  // for the tutor to ask, and words to try to use in the answers. A word is
+  // ticked when it came out on its own — the tutor's call, made by tapping it.
+  // The tick is an ordinary week-scoped tick keyed "w.<word>", so it syncs, merges
+  // and survives a reload exactly like a sentence's, with no table of its own.
+  // (Not "w:" — saveLocal drops any id with a colon as a stray sync key.)
+  var WORD = "w.";
+
+  function paintChips() {
+    var themes = document.querySelectorAll(".theme");
+    for (var t = 0; t < themes.length; t++) {
+      var chips = themes[t].querySelectorAll(".chip"), used = 0;
+      for (var i = 0; i < chips.length; i++) {
+        var on = !!entry(chips[i].dataset.word).covered;
+        chips[i].setAttribute("aria-pressed", String(on));
+        if (on) used++;
+      }
+      themes[t].querySelector(".use-head b").textContent = used + " of " + chips.length;
+    }
+  }
+
+  function renderCard(host) {
+    var card = sheet.conversation;
+    if (!card || !card.themes || !card.themes.length) return;
+    var el = document.createElement("section");
+    el.className = "card";
+    el.innerHTML = "<h2>Talk it through</h2>" +
+      '<p class="blurb">Ten minutes of just talking. The questions are for the tutor to ' +
+      "ask; answer in full sentences about your own life. Tap a word when it comes " +
+      "out naturally.</p>";
+    card.themes.forEach(function (th) {
+      var box = document.createElement("div");
+      box.className = "theme";
+      box.innerHTML = "<h3>" + esc(th.title) + "</h3>" +
+        '<p class="focus">' + esc(th.focus) + "</p>" +
+        "<ol>" + (th.questions || []).map(function (q) {
+          return '<li><p class="q">' + esc(q.sr) + '</p><p class="en">' + esc(q.en) + "</p></li>";
+        }).join("") + "</ol>" +
+        '<div class="use-head">Try to use <b></b></div>' +
+        '<div class="chips"></div>';
+      var chips = box.querySelector(".chips");
+      (th.words || []).forEach(function (w) {
+        var id = WORD + w.sr;
+        var chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "chip";
+        chip.dataset.word = id;
+        chip.setAttribute("aria-pressed", "false");
+        chip.innerHTML = '<span class="w">' + esc(w.sr) + "</span><small>" + esc(w.en) + "</small>";
+        chip.addEventListener("click", function () {
+          var e = entry(id);
+          e.covered = !e.covered;
+          paintChips();
+          flush(tickKey(id));
+        });
+        chips.appendChild(chip);
+      });
+      el.appendChild(box);
+    });
+    host.appendChild(el);
+    paintChips();
+  }
+
   function render() {
     var host = document.getElementById("sections");
     var cmp = order().cmp;
     var limit = sheet.limit || 25;
     var total = 0;
     host.textContent = "";
+    renderCard(host);
     sheet.sections.forEach(function (sec, i) {
       var items = prefs.starred
         ? sec.items.filter(function (s) { return s.favorited; })
