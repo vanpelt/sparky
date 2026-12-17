@@ -293,7 +293,7 @@ def describe(shots: list[tuple[float, Path]], ctx: dict, transcript: str) -> dic
                  else "Nobody speaks.\n")
               + "Describe the clip for someone searching their footage later. Be concrete about what is visible; "
                 "don't guess names or invent what isn't shown. Write about the scene, not the recording: never "
-                "mention the camera, the date or time, the length, or the contrast boost. Moments: at most 5, each "
+                "mention frames, the camera, the date or time, the length, or the contrast boost. Moments: at most 5, each "
                 "under 15 words. Issues: only real defects (focus missed, badly under- or overexposed, lens "
                 "covered, very shaky); an empty list if there are none.")
     images = [base64.b64encode(p.read_bytes()).decode() for _, p in shots]
@@ -322,11 +322,13 @@ def describe(shots: list[tuple[float, Path]], ctx: dict, transcript: str) -> dic
 
 
 GENERIC_TITLES = re.compile(r"^(scene|clip|video|footage)( description| of .*)?$|^untitled", re.I)
+FRAME_TALK = re.compile(r"^(the |these |\w+ )?(frames?|images?|shots?) (show(ing|s)?|of|depict(ing|s)?)\s+", re.I)
 
 
 def tidy_title(title: str, summary: str) -> str:
     """At most 8 words, and something to search by: a generic title gives way to the summary's start."""
-    title = title.strip().strip(".").strip()
+    title = FRAME_TALK.sub("", title.strip().strip(".").strip())
+    title = title[:1].upper() + title[1:]
     if not title or GENERIC_TITLES.match(title):
         title = re.split(r"(?<=[.!?])\s", summary.strip(), maxsplit=1)[0].rstrip(".")
     words = title.split()
@@ -339,7 +341,8 @@ def tidy_title(title: str, summary: str) -> str:
 
 def description_text(rec: dict, old: str | None) -> str:
     v, tr = rec["vision"], rec["transcript"]["text"]
-    lines = [v["title"], v["summary"], f"Setting: {v['setting']}. Shot: {v['shot']}.",
+    lines = [v["title"], v["summary"],
+             f"Setting: {v['setting'].strip().rstrip('.')}. Shot: {v['shot'].strip().rstrip('.')}.",
              "Tags: " + ", ".join(v["tags"])]
     if tr:
         lines.append(f"Said: “{tr[:1500]}{'…' if len(tr) > 1500 else ''}”")

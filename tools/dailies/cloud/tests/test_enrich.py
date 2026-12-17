@@ -69,5 +69,6 @@ def test_local_day():
 def test_titles_are_short_and_never_generic():
     assert enrich.tidy_title("Scene Description", "A dog runs on a beach. It is windy.") == "A dog runs on a beach"
     assert enrich.tidy_title("one two three four five six seven eight nine ten", "") == \
-        "one two three four five six seven eight…"
+        "One two three four five six seven eight…"
     assert enrich.tidy_title("Dog on a beach.", "x") == "Dog on a beach"
+    assert enrich.tidy_title("Three frames showing a table with a glass", "x") == "A table with a glass"
