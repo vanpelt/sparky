@@ -74,6 +74,9 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
     /// How often to repeat the pair request while a paired Pocket wakes up, and for how long.
     private static let wakeRetry: TimeInterval = 3
     private static let wakeGiveUp: TimeInterval = 120
+    /// An unanswered pair request is sent again after this long; a Pocket silent this long is reconnected.
+    private static let unanswered: TimeInterval = 5
+    private static let silentGiveUp: TimeInterval = 30
     /// The Pocket pushes state several times a second; this long without a word, ask if it's there.
     private static let quiet: TimeInterval = 8
     /// And this long without an answer to that, start the connection over.
@@ -114,6 +117,7 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
         wakingSince = nil
         pingSent = nil
         lastHeard = Date()
+        lastPairRequest = .distantPast
         peripheral?.discoverServices(nil) // Moblin discovers everything too; FFF0 on the Action cameras
     }
 
@@ -135,6 +139,19 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
     ///   (a paired Pocket answers it at once); no answer, drop the link and let iOS reconnect.
     func tick(at now: Date) {
         guard write != nil else { return }
+        // A Pocket that has only just booted can take the connection and drop the first pair
+        // request without a word: ask again, and if it stays silent, start the connection over.
+        if stage == .requesting, lastPairRequest != .distantPast, now.timeIntervalSince(lastPairRequest) >= Self.unanswered {
+            if now.timeIntervalSince(lastHeard) > Self.silentGiveUp {
+                log("Pocket: nothing back for \(Int(Self.silentGiveUp)) s; starting the connection over")
+                lastPairRequest = .distantPast
+                onStale?()
+            } else {
+                log("Pocket: no answer to the pair request; asking again")
+                requestDUML(quietly: true)
+            }
+            return
+        }
         if stage == .waking, let since = wakingSince {
             if now.timeIntervalSince(since) > Self.wakeGiveUp {
                 log("Pocket: still not ready after \(Int(Self.wakeGiveUp)) s; starting over")
