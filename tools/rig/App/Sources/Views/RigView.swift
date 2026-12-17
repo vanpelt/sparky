@@ -274,7 +274,8 @@ struct CameraState {
                        format.map { Part(text: $0.contains("4K") ? "4K" : "HD") }].compactMap { $0 }
         return CameraState(name: "a7 V", shape: .big, status: status, lamp: lamp, readout: readout, battery: battery,
                            bluetooth: rig.sonyReady, wifi: wifi.connected,
-                           note: rig.sonyReady && !wifi.connected && !wifi.searching ? "Settings need Wi-Fi" : nil)
+                           note: !rig.sonyReady && wifi.connected ? "Pair its Bluetooth so the Pocket follows its button"
+                                : rig.sonyReady && !wifi.connected && !wifi.searching ? "Settings need Wi-Fi" : nil)
     }
 
     static func pocket(rig: Rig, wifi: PocketWiFi) -> CameraState {

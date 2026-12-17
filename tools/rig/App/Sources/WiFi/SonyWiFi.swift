@@ -226,6 +226,8 @@ final class SonyWiFi: ObservableObject {
                 self.wantsConnection = true
             }
             show("Connected to \(session.model)")
+            log(session.value(SonyCode.recording).map { String(format: "Sony (Wi-Fi) recording property %04X = %lld", SonyCode.recording, $0) }
+                ?? String(format: "Sony (Wi-Fi) reports no recording property (%04X): Rig can't see it roll over Wi-Fi", SonyCode.recording))
             publish(session)
             var lastRefresh = Date()
             var wasRecording = session.isRecording
@@ -244,6 +246,11 @@ final class SonyWiFi: ObservableObject {
                     if Date().timeIntervalSince(lastRefresh) > (watched ? 1 : 0.5) {
                         let changed = try session.refresh()
                         if !changed.isEmpty { publish(session) }
+                        // The Wi-Fi fallback for the record relay: show what the camera reports.
+                        if changed.contains(SonyCode.recording) {
+                            log(String(format: "Sony (Wi-Fi) recording property %04X = %lld", SonyCode.recording,
+                                       session.value(SonyCode.recording) ?? -1))
+                        }
                         lastRefresh = Date()
                         if session.isRecording != wasRecording {
                             wasRecording = session.isRecording
