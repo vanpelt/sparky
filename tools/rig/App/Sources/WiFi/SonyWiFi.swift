@@ -13,6 +13,8 @@ final class SonyWiFi: ObservableObject {
     @Published private(set) var model = ""
     @Published private(set) var properties: [UInt16: SonyProperty] = [:]
     @Published private(set) var connected = false
+    /// Where the camera is while connected.
+    @Published private(set) var address: String?
     @Published var needsLogin = false
     /// Searching the network for the camera, which can go on for a while (see `keepLooking`).
     @Published private(set) var searching = false
@@ -159,7 +161,10 @@ final class SonyWiFi: ObservableObject {
             lock.lock()
             running = false
             lock.unlock()
-            DispatchQueue.main.async { self.connected = false }
+            DispatchQueue.main.async {
+                self.connected = false
+                self.address = nil
+            }
         }
         show("Looking for the camera")
         DispatchQueue.main.async { self.searching = true }
@@ -215,6 +220,7 @@ final class SonyWiFi: ObservableObject {
             try session.open(clientName: "Rig")
             DispatchQueue.main.async {
                 self.model = session.model
+                self.address = address
                 self.connected = true
                 self.needsLogin = false
                 self.wantsConnection = true

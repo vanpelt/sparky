@@ -15,12 +15,16 @@ struct SonySettingsView: View {
     var body: some View {
         List {
             Section {
-                LabeledContent("Address") {
-                    TextField("Find it", text: $host)
-                        .keyboardType(.numbersAndPunctuation)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .multilineTextAlignment(.trailing)
+                if wifi.connected {
+                    LabeledContent("Address", value: wifi.address ?? "")
+                } else {
+                    LabeledContent("Address") {
+                        TextField("Find it", text: $host)
+                            .keyboardType(.numbersAndPunctuation)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .multilineTextAlignment(.trailing)
+                    }
                 }
                 if !wifi.connected {
                     LabeledContent("User") {
