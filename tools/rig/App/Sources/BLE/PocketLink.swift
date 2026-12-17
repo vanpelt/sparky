@@ -252,11 +252,15 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
     private var replies: [UInt16: ([UInt8]?) -> Void] = [:]
 
     /// Sends a DUML request and hands its reply's payload to `reply` (nil after `timeout`).
-    func request(_ make: (UInt16) -> DUMLFrame, timeout: TimeInterval = 3, reply: @escaping ([UInt8]?) -> Void) {
+    /// `secret`: the frame carries a password, so the log names it instead of showing its bytes.
+    func request(_ make: (UInt16) -> DUMLFrame, timeout: TimeInterval = 3, secret: Bool = false,
+                 reply: @escaping ([UInt8]?) -> Void) {
         dumlID &+= 1
         let id = dumlID
         replies[id] = reply
-        send(make(id))
+        let frame = make(id)
+        if secret { log(String(format: "Pocket ← DUML %02X/%02X (password not logged)", frame.cmdSet, frame.cmdID)) }
+        send(frame, quiet: secret)
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
             self?.replies.removeValue(forKey: id)?(nil)
         }
@@ -281,7 +285,7 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
                     }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
                         self.log("Pocket: join \(ssid)")
-                        self.request({ DUML.joinWiFi(ssid: ssid, password: password, id: $0) }, timeout: 30) { joined in
+                        self.request({ DUML.joinWiFi(ssid: ssid, password: password, id: $0) }, timeout: 30, secret: true) { joined in
                             self.log("Pocket join \(ssid) → \(hex(joined))")
                             guard let joined, joined.count >= 2, joined[0] == 0, joined[1] == 0 else {
                                 done(joined == nil ? "the Pocket didn't answer the join"
