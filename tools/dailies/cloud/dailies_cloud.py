@@ -3951,6 +3951,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--password-stdin", action="store_true", help="read the password from stdin")
     p.set_defaults(func=cmd_receive_login)
 
+    import enrich  # noqa: PLC0415  (its own module: transcripts, the vision model, day logs)
+
+    enrich.add_parser(sub)
+
     p = sub.add_parser("prefetch", help="read what a Resolve timeline uses (resolve.py media --json) through the "
                                         "mount, so its cuts play from the cache")
     p.add_argument("media", help="JSON from `resolve.py media --json` (- for stdin)")
