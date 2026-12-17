@@ -62,6 +62,11 @@
  </div>
  <label>Cloud cover <output for="cloud"></output><input type="range" id="cloud" min="0" max="100" value="62"></label>
  <label>Breeze <output for="wind"></output><input type="range" id="wind" min="0" max="100" value="40"></label>
+ <label>Parallax drift <output for="drift"></output><input type="range" id="drift" min="0" max="100" value="20" aria-label="Parallax drift" title="Size of the slow camera circle. Set to zero to turn it off."></label>
+ <div id="tiltOption" hidden>
+  <div class="row"><label for="tilt">Tilt to look</label><button id="calibrate" hidden>Recenter</button><input id="tilt" type="checkbox" autocomplete="off"></div>
+  <small id="tiltStatus" role="status"></small>
+ </div>
  <label>Viewpoint <output for="pan"></output><input type="range" id="pan" min="-100" max="100" value="0"></label>
  <label>Zoom <output for="zoom"></output><input type="range" id="zoom" min="100" max="210" value="100"></label>
  <div class="row"><label for="motion">Ambient motion</label><input id="motion" type="checkbox" checked></div>

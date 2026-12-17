@@ -7,7 +7,7 @@ import test from 'node:test'
 
 const read=name=>readFileSync(new URL(name,import.meta.url),'utf8')
 const scripts=[...read('index.html').matchAll(/<script src="(.*?)">/g)].map(m=>read(m[1]))
-function boot(storage=new Map(),reduced=false){
+function boot(storage=new Map(),reduced=false,device={}){
  const elements={},listeners={}
  const gradient=()=>({addColorStop(){}})
  const context=new Proxy({createImageData:(w,h)=>({data:new Uint8ClampedArray(w*h*4)}),createRadialGradient:gradient,createLinearGradient:gradient},
@@ -18,6 +18,7 @@ function boot(storage=new Map(),reduced=false){
   replaceChildren(){this.children=[]}
   setAttribute(k,v){this[k]=String(v)}
   getContext(k){return k==='2d'?context:null}
+  setPointerCapture(){}
   addEventListener(){}
  }
  const dom=id=>elements[id]??=new Element()
@@ -25,7 +26,8 @@ function boot(storage=new Map(),reduced=false){
   document:{getElementById:dom,createElement:()=>new Element(),addEventListener(){}},
   sessionStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},
   innerWidth:1280,innerHeight:720,devicePixelRatio:1,
-  performance:{now:()=>0},Path2D:class{},matchMedia:()=>({matches:reduced}),
+  performance:{now:()=>0},Path2D:class{},matchMedia:()=>({matches:reduced,addEventListener:(k,f)=>listeners.preference=f}),
+  removeEventListener:k=>delete listeners[k],...device,
   addEventListener:(k,f)=>listeners[k]=f,requestAnimationFrame:f=>env.next=f
  })
  for(const [id,value] of Object.entries({wind:40,cloud:62,pan:0,zoom:100}))dom(id).value=value
@@ -36,6 +38,88 @@ function boot(storage=new Map(),reduced=false){
  function day(v){dom('date').value=v;dom('date').onchange()}
  return {dom,run,frame,day,click:id=>dom(id).onclick(),listeners}
 }
+test('Drift follows a 32-second circle at rest and adds to mouse and touch input',()=>{
+ const {run,frame,click,dom}=boot()
+ click('play')
+ assert.equal(dom('drift').previousElementSibling.value,'20%')
+ const near=(v,n)=>assert(Math.abs(v-n)<.01,v+' vs '+n)
+ for(const [x,y] of [[8,0],[0,-8],[-8,0],[0,8]]){
+  for(let i=0;i<80;i++)frame()
+  near(run('a.x'),x);near(run('a.y'),y)
+ }
+ assert.equal(run('a.minute'),1005)
+ run("view.onpointermove({pointerType:'mouse',clientX:960,clientY:360})")
+ for(let i=0;i<80;i++)frame()
+ near(run('a.x'),14)
+ run(`view.onpointerdown({pointerId:1,clientX:700,clientY:360})
+      view.onpointermove({pointerId:1,pointerType:'touch',clientX:640,clientY:360})
+      view.onlostpointercapture()`)
+ for(let i=0;i<80;i++)frame()
+ near(run('a.x'),39.75);near(run('a.y'),-8)
+ dom('drift').value=0;dom('drift').oninput()
+ for(let i=0;i<80;i++)frame()
+ near(run('a.x'),39.75);near(run('a.y'),0)
+ assert.equal(dom('drift').previousElementSibling.value,'Off')
+})
+test('Drift respects zoom, restored settings and live reduced-motion changes',()=>{
+ const store=new Map(),p=boot(store)
+ p.dom('drift').value=75;p.dom('zoom').value=200;p.dom('zoom').oninput()
+ p.listeners.pagehide()
+ const {listeners,frame,dom,run,click}=boot(store)
+ frame()
+ assert.equal(+dom('drift').value,75)
+ assert(Math.abs(run('Math.hypot(a.x,a.y)')-15)<.001)
+ listeners.preference({matches:true});frame()
+ assert(dom('drift').disabled)
+ assert(run('a.x===0 && a.y===0'))
+ listeners.preference({matches:false});frame()
+ assert(run('a.y>0 && a.y<15'))
+ dom('motion').checked=false;dom('motion').oninput();frame()
+ assert(run('a.x===0 && a.y===0'))
+ click('reset');assert.equal(+dom('drift').value,20)
+ const quiet=boot(store,true)
+ quiet.frame()
+ assert(quiet.dom('drift').disabled && quiet.run('!a.x && !a.y'))
+})
+test('Tilt waits for consent, calibrates upright, wraps north and adapts to landscape',async()=>{
+ let requests=0
+ const device={navigator:{maxTouchPoints:5},screen:{orientation:{angle:0}},
+  DeviceOrientationEvent:{requestPermission:async()=>{requests++;return 'granted'}},
+  setTimeout:()=>1,clearTimeout(){}}
+ const {run,dom,click,listeners,frame}=boot(new Map(),false,device)
+ assert.equal(requests,0);assert(!listeners.deviceorientation)
+ const tilt=dom('tilt')
+ tilt.checked=true;await tilt.onchange()
+ assert.equal(requests,1)
+ const turn=(alpha,beta=90,gamma=0)=>listeners.deviceorientation({alpha,beta,gamma})
+ turn(null,null,null);turn(359)
+ assert(run('!tiltX && !tiltY'))
+ turn(1);assert(run('tiltX < -4 && tiltX > -5'))
+ frame();assert(run('a.x<0 && a.y>7'))
+ click('calibrate');turn(1);turn(1,100)
+ assert(run('tiltY < -10 && Math.abs(tiltX)<.01'))
+ device.screen.orientation.angle=90
+ turn(40,0,-90);assert(run('Math.abs(tiltX)+Math.abs(tiltY)<.01'))
+ turn(50,0,-90);assert(run('tiltX < -15 && Math.abs(tiltY)<.01'))
+ tilt.checked=false;await tilt.onchange()
+ assert(!listeners.deviceorientation && run('!tiltX && !tiltY'))
+})
+test('Denied or missing motion readings leave drag available and release the listener',async()=>{
+ let timeout
+ const device={navigator:{maxTouchPoints:1},DeviceOrientationEvent:{requestPermission:async()=>'denied'},
+  setTimeout:f=>{timeout=f;return 1},clearTimeout(){}}
+ const {dom,listeners}=boot(new Map(),false,device)
+ const tilt=dom('tilt')
+ tilt.checked=true;await tilt.onchange()
+ assert(!tilt.checked && !listeners.deviceorientation)
+ assert.match(dom('tiltStatus').textContent,/denied/)
+ delete device.DeviceOrientationEvent.requestPermission
+ tilt.checked=true;await tilt.onchange()
+ assert(listeners.deviceorientation)
+ timeout()
+ assert(!tilt.checked && !listeners.deviceorientation)
+ assert.match(dom('tiltStatus').textContent,/No motion/)
+})
 test('Spencer clock, local midnight and leap days',()=>{
  const {run,frame,day,click}=boot()
  assert.equal(run("Almanac.iso(Almanac.now(new Date('2027-01-01T05:00:00Z')).date)"),'2026-12-31')

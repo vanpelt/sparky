@@ -6,6 +6,10 @@ Drag across the scene to look around. Scroll to zoom or use Scene settings. Doub
 
 A new tab starts in Week at 8×. Each week takes three seconds, so 53 weeks take 2 minutes 39 seconds plus nine seconds per automatic storm. At 1× each cycle lasts 24 seconds. Day starts at 1× and goes up to 16×, Week goes up to 8×, and Month starts at 2× and goes up to 4×. Use the − and + controls or keys, and click the rate to restore 1×. Each mode remembers its speed. Reloading restores the calendar, playback and scene settings when session storage is available. Sound always starts muted. Unmute on a summer evening to hear the crickets. They go quiet during storms. Select Now in settings to return to Spencer time.
 
+**Parallax drift** in Scene settings moves the camera in a slow circle around your chosen viewpoint. The slider controls the size of the circle, starting at 20%. Each loop takes 32 seconds, even when the calendar is paused. Drag to move the center or move the mouse to look around. Set the slider to zero to keep only manual movement. Turning off Ambient motion or enabling the system’s Reduce Motion preference disables drift, even if the tab has a saved setting.
+
+On supported phones, turn on **Tilt to look** in Scene settings and allow motion access if prompted. Hold the phone at a comfortable angle, then turn it slightly to look around. Recenter sets a new neutral angle. Tilt works with the drift slider at zero, and touch and mouse movement still work with both effects on. The page uses orientation locally and does not save sensor readings or enable tilt on reload.
+
 ## Storm patrol
 
 Type `storm` or select Storm patrol in settings to call up fresh weather in the current season. Use `springstorm`, `summerstorm`, `fallstorm` (or `autumnstorm`) and `winterstorm` to switch seasons and start the storm together. Watch for the leading edge of the clouds, slanting rain, hail bouncing on the lawn, drops on the window and winter thundersnow. Unmute to hear the delay between the lightning and thunder. These visits run for 22–26 seconds even when summoned from a still scene. Escape or Clear skies ends the storm early.

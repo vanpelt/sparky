@@ -38,9 +38,13 @@ for(const id of Object.keys(speeds)){
 }
 const initial=Almanac.stopFor(date)
 const a={season:2,from:2,minute:saved.minute,blend:1,snow:0,elapsed:0,wind:.4,cloud:.62,x:0,y:0,zoom:1}
-const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches
+const motionPreference=matchMedia('(prefers-reduced-motion: reduce)')
+let reduced=motionPreference.matches
 $('motion').checked=saved.motion??!reduced
-for(const id of ['wind','cloud','zoom','pan']){
+const sliders=['wind','cloud','zoom','pan','drift']
+const defaultDrift=20
+$('drift').value=defaultDrift
+for(const id of sliders){
  if(Number.isFinite(saved[id]))$(id).value=saved[id]
 }
 let playing=false,last=performance.now(),start=0,width,height,panX=0,panY=saved.tilt||0,dirty=true,drag=null,mouseX=0,mouseY=0
@@ -71,7 +75,7 @@ a.scene=a.previous=scene()
 function persist(){
  Almanac.save({date,mode,anchor,speeds,storm:Storm.snapshot(),visitors:Yard.snapshot(),minute:a.minute,rate,corn,blue,playing,year,yearSeconds,
   motion:$('motion').checked,wind:+$('wind').value,cloud:+$('cloud').value,
-  zoom:+$('zoom').value,pan:+$('pan').value,tilt:panY})
+  zoom:+$('zoom').value,drift:+$('drift').value,pan:+$('pan').value,tilt:panY})
 }
 addEventListener('pagehide',persist)
 document.addEventListener('visibilitychange',()=>{
@@ -219,23 +223,99 @@ document.addEventListener('fullscreenchange',()=>quiet(!!document.fullscreenElem
 function update(){
  a.wind=$('wind').value/100;a.cloud=$('cloud').value/100
  a.zoom=$('zoom').value/100;panX=$('pan').value*1.35
- for(let id of ['pan','wind','cloud','zoom']){
+ $('drift').disabled=reduced||!$('motion').checked
+ for(const id of sliders){
   let v=+$(id).value
-  $(id).previousElementSibling.value=id==='pan'?(v===0?'Center':Math.abs(v)+'% '+(v<0?'left':'right')):v+'%'
+  let label=v+'%'
+  if(id==='pan')label=v===0?'Center':Math.abs(v)+'% '+(v<0?'left':'right')
+  if(id==='drift'&&(!v||$('drift').disabled))label=reduced?'Reduced motion':'Off'
+  $(id).previousElementSibling.value=label
+  $(id).setAttribute('aria-valuetext',label)
  }
  dirty=true
 }
-for(let id of ['pan','wind','cloud','zoom','motion'])$(id).oninput=update
+for(const id of [...sliders,'motion'])$(id).oninput=update
+motionPreference.addEventListener('change',e=>{reduced=e.matches;update()})
+
+// Only listen after the user opts in. Sensor readings stay in this tab's memory.
+let tiltX=0,tiltY=0,neutral=null,tiltTimer
+const tilt=$('tilt'),statusLine=$('tiltStatus')
+$('tiltOption').hidden=typeof DeviceOrientationEvent==='undefined'||!navigator.maxTouchPoints
+function calibrate(){
+ neutral=null;tiltX=tiltY=0;dirty=true
+}
+function orient({alpha,beta,gamma}){
+ if(!tilt.checked||!Number.isFinite(beta)||!Number.isFinite(gamma))return
+ const {sin,cos,PI,tanh}=Math,rad=PI/180
+ const angle=(screen.orientation?.angle??globalThis.orientation??0)*rad
+ const heading=(alpha??0)*rad,b=beta*rad,g=gamma*rad
+ if(!neutral||neutral.angle!==angle){
+  clearTimeout(tiltTimer);statusLine.textContent=''
+  neutral={angle,heading,b,g}
+ }
+ // Project the screen normal onto the original phone's right and up axes.
+ // Z-X-Y rotation keeps yaw continuous across north and near vertical.
+ const yaw=heading-neutral.heading
+ const x=cos(yaw)*sin(g)+sin(yaw)*sin(b)*cos(g)
+ const y=sin(yaw)*sin(g)-cos(yaw)*sin(b)*cos(g)
+ const z=cos(b)*cos(g)
+ const right=x*cos(neutral.g)-(z*cos(neutral.b)-y*sin(neutral.b))*sin(neutral.g)
+ const up=y*cos(neutral.b)+z*sin(neutral.b)
+ tiltX=32*tanh(4*(up*sin(angle)-right*cos(angle)))
+ tiltY=20*tanh(4*(up*cos(angle)+right*sin(angle)))
+ dirty=true
+}
+function stopTilt(message=''){
+ if(tiltTimer!==undefined)clearTimeout(tiltTimer)
+ removeEventListener('deviceorientation',orient)
+ tilt.checked=false;$('calibrate').hidden=true
+ statusLine.textContent=message;calibrate()
+}
+$('calibrate').onclick=calibrate
+tilt.onchange=async()=>{
+ if(!tilt.checked){stopTilt();return}
+ tilt.disabled=true
+ try{
+  if(DeviceOrientationEvent.requestPermission&&await DeviceOrientationEvent.requestPermission()!=='granted'){
+   stopTilt('Motion access was denied. You can still drag to look around.')
+   return
+  }
+  if(!tilt.checked)return
+  calibrate();$('calibrate').hidden=false
+  statusLine.textContent='Tilt your phone gently to look around.'
+  addEventListener('deviceorientation',orient)
+  tiltTimer=setTimeout(()=>stopTilt('No motion detected. Try again or drag to look around.'),6000)
+ }catch{
+  stopTilt('Motion access is unavailable. Drag to look around.')
+ }finally{tilt.disabled=false}
+}
 function center(){
+ calibrate()
  $('pan').value=0;$('zoom').value=100;panY=0;mouseX=mouseY=0;update()
 }
 $('reset').onclick=()=>{
  $('wind').value=40;$('cloud').value=62;$('motion').checked=!reduced
+ stopTilt();$('drift').value=defaultDrift
  mode='week';Object.assign(speeds,Almanac.defaults)
  startAt(Almanac.arrival());corn=blue=true;refresh();center();Yard.reset();persist()
 }
 update()
-a.x=panX;a.y=panY
+// Orbit the user's viewpoint on the ambient clock, independent of calendar speed.
+// Ease changes in radius separately so dragging and hovering stay responsive.
+let radius=+$('drift').value*.4,lookX=panX,lookY=panY
+function moveCamera(dt){
+ const target=+$('drift').value*.4
+ radius=$('drift').disabled?0:mix(radius,target,1-Math.exp(-dt*1.6))
+ if(Math.abs(radius-target)<.001)radius=target
+ const k=$('motion').checked&&!reduced ? .18 : 1
+ lookX=mix(lookX,panX+mouseX+tiltX/a.zoom,k)
+ lookY=mix(lookY,panY+mouseY+tiltY/a.zoom,k)
+ // Compensate for the narrower foreground on a portrait screen and for zoom.
+ const stretch=Math.sqrt(clamp(width/height*.75,.36,1))
+ const angle=a.elapsed*Math.PI/16
+ a.x=clamp(lookX+radius*Math.sin(angle)/stretch/a.zoom,-218,218)
+ a.y=clamp(lookY+radius*Math.cos(angle)*stretch/a.zoom,-96,96)
+}
 let taps=0,previousTap=0
 $('dateLabel').onclick=()=>{
  const now=performance.now()
@@ -252,8 +332,8 @@ view.onpointermove=e=>{
   $('pan').value=clamp((drag.pan+(drag.x-e.clientX)*720/width/a.zoom)/1.35,-100,100)
   panY=clamp(drag.tilt+(drag.y-e.clientY)*460/height/a.zoom,-66,66)
   update()
- }else if(e.pointerType==='mouse'&&$('motion').checked){
-  mouseX=24*(e.clientX/width-.5);mouseY=13*(e.clientY/height-.5)
+ }else if(e.pointerType==='mouse'){
+  mouseX=24*(e.clientX/width-.5);mouseY=13*(e.clientY/height-.5);dirty=true
  }
 }
 view.onlostpointercapture=()=>drag=null
@@ -475,11 +555,8 @@ function frame(now){
  }
  if(a.blend===1){a.from=a.season;a.previous=a.scene}
  a.snow=mix(+(a.from===3),+(a.season===3),a.blend)
- if(Math.abs(panX+mouseX-a.x)+Math.abs(panY+mouseY-a.y)>.05){
-  const k=$('motion').checked?.18:1
-  a.x=mix(a.x,panX+mouseX,k);a.y=mix(a.y,panY+mouseY,k);dirty=true
- }
  if(!dirty)return
+ moveCamera(dt)
  const l=Lighting.light(a.minute,dawns[a.season],dusks[a.season])
  l.sisters=Almanac.sisters(date,a.minute,l.delta,width/height)
  l.gentle=reduced||!$('motion').checked
