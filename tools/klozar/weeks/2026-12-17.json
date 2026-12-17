@@ -1,0 +1,2884 @@
+{
+ "week": "2026-12-17",
+ "days": 3,
+ "limit": 25,
+ "eyebrow": "14 December – 17 December 2026",
+ "title": "Serbian lesson sheet",
+ "counts": {
+  "played": 309,
+  "missed": 164,
+  "starred": 25
+ },
+ "sections": [
+  {
+   "title": "Gave me trouble",
+   "blurb": "Everything I got wrong this week. The heavier the red edge, the worse the ratio. This is the list worth the hour.",
+   "items": [
+    {
+     "id": 13295491,
+     "text": "Tom je {{zaglavljen}} u prošlosti.",
+     "translation": "Tom is stuck in the past.",
+     "level": 1,
+     "played": 14,
+     "missed": 6,
+     "favorited": true,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296329,
+     "text": "{{Uveren}} sam da ćeš se odlično snaći.",
+     "translation": "I'm convinced you'll do great.",
+     "level": 1,
+     "played": 3,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13295546,
+     "text": "Ovo će da {{gori}}.",
+     "translation": "It will burn.",
+     "level": 2,
+     "played": 9,
+     "missed": 3,
+     "favorited": true,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296059,
+     "text": "{{Pao}} je na ispitu jer nije učio.",
+     "translation": "He failed the exam because he didn't study.",
+     "level": 1,
+     "played": 6,
+     "missed": 3,
+     "favorited": true,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296191,
+     "text": "Reka je {{široka}}.",
+     "translation": "The river is wide.",
+     "level": 1,
+     "played": 6,
+     "missed": 3,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296210,
+     "text": "Pripremili smo ukusan {{obrok}} zajedno.",
+     "translation": "We prepared a delicious meal together.",
+     "level": 2,
+     "played": 4,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296225,
+     "text": "Ima previše {{ponosa}}.",
+     "translation": "He has too much pride.",
+     "level": 2,
+     "played": 4,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296227,
+     "text": "Njegova odluka je bila {{čvrsta}}.",
+     "translation": "His decision was firm.",
+     "level": 1,
+     "played": 4,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296306,
+     "text": "{{Suza}} joj je skliznula niz obraz.",
+     "translation": "A tear rolled down her cheek.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296308,
+     "text": "{{Penjati}} se na drvo pažljivo.",
+     "translation": "Climb the tree carefully.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296310,
+     "text": "Postoji {{stotine}} zvezda.",
+     "translation": "There are hundreds of stars.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296315,
+     "text": "Pokušaću da {{rešim}} ovu slagalicu.",
+     "translation": "I will try to solve this puzzle.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296317,
+     "text": "{{Talas}} vrućine je opasan.",
+     "translation": "The heat wave is dangerous.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296322,
+     "text": "Oni {{tvrde}} da je to najbolji restoran.",
+     "translation": "They claim it's the best restaurant.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296334,
+     "text": "On je bio {{pobednik}} trke.",
+     "translation": "He was the winner of the race.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13295413,
+     "text": "Želim da je {{zaštitim}}.",
+     "translation": "I want to protect her.",
+     "level": 2,
+     "played": 9,
+     "missed": 2,
+     "favorited": true,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296156,
+     "text": "Možeš ići {{kud}} god želiš.",
+     "translation": "You can go wherever you want.",
+     "level": 2,
+     "played": 5,
+     "missed": 2,
+     "favorited": true,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296297,
+     "text": "Zatvorenik je {{pobegao}} iz zatvora.",
+     "translation": "The prisoner escaped from jail.",
+     "level": 1,
+     "played": 3,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295627,
+     "text": "{{Moli}} se za Pariz.",
+     "translation": "Pray for Paris.",
+     "level": 4,
+     "played": 5,
+     "missed": 1,
+     "favorited": true,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13295685,
+     "text": "Selo je tačno {{za}} tim brdom.",
+     "translation": "The village is just beyond that hill.",
+     "level": 1,
+     "played": 13,
+     "missed": 6,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13295296,
+     "text": "Možeš da ideš {{bilo}} gde.",
+     "translation": "You may go anywhere.",
+     "level": 2,
+     "played": 11,
+     "missed": 4,
+     "favorited": true,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295475,
+     "text": "{{Pravila}} su tu da bi se kršila.",
+     "translation": "Rules are meant to be broken.",
+     "level": 3,
+     "played": 11,
+     "missed": 4,
+     "favorited": true,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296017,
+     "text": "{{Stranica}} je nedostajala iz knjige.",
+     "translation": "The page was missing from the book.",
+     "level": 1,
+     "played": 9,
+     "missed": 4,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296065,
+     "text": "Stara {{sećanja}} teraju je da se smeje.",
+     "translation": "Old memories make her smile.",
+     "level": 1,
+     "played": 9,
+     "missed": 4,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296066,
+     "text": "Njena ljubav prema umetnosti {{rasla}} je tokom vremena.",
+     "translation": "Her love for art grew over time.",
+     "level": 2,
+     "played": 9,
+     "missed": 4,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13295633,
+     "text": "Šutnuo je loptu i ona je počela da se {{kotrlja}} u stranu.",
+     "translation": "He kicked the ball, and it began to roll away.",
+     "level": 2,
+     "played": 14,
+     "missed": 6,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13295211,
+     "text": "Da li ćemo se {{naći}} sutra?",
+     "translation": "Are we meeting tomorrow?",
+     "level": 3,
+     "played": 12,
+     "missed": 4,
+     "favorited": true,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295216,
+     "text": "{{Vredelo}} je pokušati.",
+     "translation": "It was worth a try.",
+     "level": 2,
+     "played": 12,
+     "missed": 4,
+     "favorited": true,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295655,
+     "text": "Dala mi je {{dosta}} da jedem.",
+     "translation": "She gave me plenty to eat.",
+     "level": 3,
+     "played": 9,
+     "missed": 3,
+     "favorited": true,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296135,
+     "text": "Moj računar treba neko vreme da se {{učita}}.",
+     "translation": "My computer takes a while to load.",
+     "level": 1,
+     "played": 6,
+     "missed": 3,
+     "favorited": true,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295688,
+     "text": "Imam {{priliku}} da studiram u inostranstvu sledeće godine.",
+     "translation": "I have an opportunity to study abroad next year.",
+     "level": 1,
+     "played": 10,
+     "missed": 4,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13295377,
+     "text": "Molim te {{podeli}} čokolade podjednako.",
+     "translation": "Please share the chocolates evenly.",
+     "level": 1,
+     "played": 10,
+     "missed": 4,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296087,
+     "text": "Ona će {{dostaviti}} paket sutra.",
+     "translation": "She will deliver the package tomorrow.",
+     "level": 1,
+     "played": 5,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13295390,
+     "text": "Sara se {{preselila}} u novi grad da započne svoj posao.",
+     "translation": "Sarah moved to a new city to start her job.",
+     "level": 2,
+     "played": 13,
+     "missed": 5,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13295622,
+     "text": "Ovo funkcioniše u oba {{smera}}.",
+     "translation": "It goes both ways.",
+     "level": 1,
+     "played": 8,
+     "missed": 3,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13295815,
+     "text": "Ona je moj omiljeni {{lik}}.",
+     "translation": "She is my favorite character.",
+     "level": 1,
+     "played": 8,
+     "missed": 3,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13295597,
+     "text": "On je prijatelj i ja se prema njemu tako {{odnosim}}.",
+     "translation": "He is a friend, and I treat him as such.",
+     "level": 2,
+     "played": 13,
+     "missed": 6,
+     "favorited": true,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295659,
+     "text": "Svetlost se {{sama}} ugasila.",
+     "translation": "The light went out by itself.",
+     "level": 3,
+     "played": 11,
+     "missed": 5,
+     "favorited": true,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295443,
+     "text": "Ja {{sumnjam}} u njene reči.",
+     "translation": "I doubt her words.",
+     "level": 2,
+     "played": 11,
+     "missed": 4,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13295292,
+     "text": "{{Izbor}} je na vama.",
+     "translation": "The choice is yours.",
+     "level": 1,
+     "played": 14,
+     "missed": 5,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13295454,
+     "text": "Imamo {{mnogo}} posla.",
+     "translation": "We have lots to do.",
+     "level": 4,
+     "played": 9,
+     "missed": 3,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296211,
+     "text": "On je obesio svoju jaknu na {{kuku}}.",
+     "translation": "He hung his jacket on the hook.",
+     "level": 2,
+     "played": 3,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296212,
+     "text": "Ostani {{budan}} dok film ne završi.",
+     "translation": "Stay awake until the movie ends.",
+     "level": 2,
+     "played": 3,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296214,
+     "text": "Koliko je visok taj {{toranj}}?",
+     "translation": "How tall is that tower?",
+     "level": 1,
+     "played": 3,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296216,
+     "text": "{{Izvor}} reke Nila je u Ugandi.",
+     "translation": "The source of the Nile River is in Uganda.",
+     "level": 1,
+     "played": 3,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296218,
+     "text": "Šolja ima {{pukotinu}}.",
+     "translation": "The cup has a crack.",
+     "level": 2,
+     "played": 3,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296219,
+     "text": "Moraću te {{upozoriti}} na opasnosti.",
+     "translation": "I must warn you about the dangers.",
+     "level": 2,
+     "played": 3,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296222,
+     "text": "Odnesi {{vreće}} na sprat.",
+     "translation": "Take the bags upstairs.",
+     "level": 2,
+     "played": 3,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296226,
+     "text": "Hajde da {{pređemo}} na drugi plan.",
+     "translation": "Let's switch to a different plan.",
+     "level": 2,
+     "played": 3,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296230,
+     "text": "On se brzo {{kreće}}.",
+     "translation": "He moves quickly.",
+     "level": 2,
+     "played": 3,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296184,
+     "text": "Njegovo lice mi je izgledalo {{poznato}}.",
+     "translation": "His face looked familiar to me.",
+     "level": 1,
+     "played": 6,
+     "missed": 3,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296301,
+     "text": "Pleme je {{lovilo}} hranu.",
+     "translation": "The tribe was hunting for food.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296286,
+     "text": "To se desilo {{prirodno}}.",
+     "translation": "It happened naturally.",
+     "level": 1,
+     "played": 3,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295461,
+     "text": "Da li ćete platiti {{gotovinom}}?",
+     "translation": "Will you pay in cash?",
+     "level": 3,
+     "played": 13,
+     "missed": 5,
+     "favorited": true,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295372,
+     "text": "To je {{slomljeno}}.",
+     "translation": "This is broken.",
+     "level": 2,
+     "played": 17,
+     "missed": 8,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295418,
+     "text": "Ne {{prelazi}} put dok ne pogledaš u oba smera.",
+     "translation": "Do not cross the road without looking both ways.",
+     "level": 2,
+     "played": 17,
+     "missed": 8,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295968,
+     "text": "Oluja je izazvala mnogo {{štete}}.",
+     "translation": "The storm caused a lot of damage.",
+     "level": 1,
+     "played": 8,
+     "missed": 3,
+     "favorited": true,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295575,
+     "text": "Molim te {{dozvoli}} mi da odem.",
+     "translation": "Please allow me to go.",
+     "level": 2,
+     "played": 11,
+     "missed": 4,
+     "favorited": true,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295995,
+     "text": "Nemoj {{plašiti}} malo dete.",
+     "translation": "Don't scare the little child.",
+     "level": 2,
+     "played": 11,
+     "missed": 5,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295104,
+     "text": "On želi da {{postane}} doktor.",
+     "translation": "He wants to become a doctor.",
+     "level": 1,
+     "played": 11,
+     "missed": 3,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13295317,
+     "text": "{{Sila}} vetra je bila ogromna.",
+     "translation": "The force of the wind was powerful.",
+     "level": 2,
+     "played": 16,
+     "missed": 7,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295376,
+     "text": "Odlučio sam da {{prestanem}} da pušim.",
+     "translation": "I decided to quit smoking.",
+     "level": 2,
+     "played": 16,
+     "missed": 7,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295495,
+     "text": "Shvatite ovu situaciju {{ozbiljno}}, molim vas.",
+     "translation": "Take this situation seriously, please.",
+     "level": 3,
+     "played": 8,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296082,
+     "text": "Beba je naučila {{sisati}} palac.",
+     "translation": "The baby learned to suck its thumb.",
+     "level": 3,
+     "played": 4,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296188,
+     "text": "Vest je bila veliki {{šok}} za sve.",
+     "translation": "The news was a big shock to everyone.",
+     "level": 2,
+     "played": 4,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13295528,
+     "text": "Potrebna mi je {{usluga}} od tebe.",
+     "translation": "I need you to do me a favor.",
+     "level": 2,
+     "played": 14,
+     "missed": 6,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295552,
+     "text": "Tom je {{umešan}}.",
+     "translation": "Tom is involved.",
+     "level": 2,
+     "played": 14,
+     "missed": 6,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295742,
+     "text": "{{Posada}} broda razgovarala je o svojim iskustvima na moru.",
+     "translation": "The crew of the ship talked about their experiences at sea.",
+     "level": 1,
+     "played": 14,
+     "missed": 6,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296199,
+     "text": "On je {{dodirnuo}} vrelu šporet.",
+     "translation": "He touched the hot stove.",
+     "level": 1,
+     "played": 3,
+     "missed": 1,
+     "favorited": true,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295728,
+     "text": "Učenici muzike trebaju svakodnevno {{vežbati}}.",
+     "translation": "Music students need daily practice.",
+     "level": 4,
+     "played": 12,
+     "missed": 5,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295875,
+     "text": "Tata je bio {{zadovoljan}} mojim ocenama.",
+     "translation": "Dad was pleased with my grades.",
+     "level": 2,
+     "played": 17,
+     "missed": 7,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295320,
+     "text": "Koliko je {{duboko}}?",
+     "translation": "How deep is it?",
+     "level": 3,
+     "played": 9,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13295996,
+     "text": "{{Žalim}} što nisam naučila klavir.",
+     "translation": "I regret not learning piano.",
+     "level": 2,
+     "played": 10,
+     "missed": 4,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296085,
+     "text": "Želeo je {{osvetu}} zbog uvrede.",
+     "translation": "He wanted revenge for the insult.",
+     "level": 1,
+     "played": 5,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295421,
+     "text": "Ovo štene je tako {{slatko}}.",
+     "translation": "That puppy is so cute.",
+     "level": 3,
+     "played": 10,
+     "missed": 3,
+     "favorited": true,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295854,
+     "text": "Jedino što je {{važno}} je tvoja sreća.",
+     "translation": "The only thing that matters is your happiness.",
+     "level": 1,
+     "played": 13,
+     "missed": 5,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295654,
+     "text": "Ti si {{ukrao}} moju ideju.",
+     "translation": "You stole my idea.",
+     "level": 4,
+     "played": 5,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13295674,
+     "text": "Tom nije {{anđeo}}.",
+     "translation": "Tom is no angel.",
+     "level": 4,
+     "played": 5,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296030,
+     "text": "Tvoj uspeh {{zavisi}} od tvog truda.",
+     "translation": "Your success depends on your effort.",
+     "level": 3,
+     "played": 8,
+     "missed": 3,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295508,
+     "text": "{{Nebo}} je bilo mračno.",
+     "translation": "The sky was dark.",
+     "level": 3,
+     "played": 11,
+     "missed": 4,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295620,
+     "text": "Da li je Tom {{kriv}}?",
+     "translation": "Is Tom guilty?",
+     "level": 2,
+     "played": 6,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13295836,
+     "text": "Starac je hodao {{sporo}}.",
+     "translation": "The old man walked slowly.",
+     "level": 4,
+     "played": 6,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13295894,
+     "text": "Njegovo zdravstveno {{stanje}} poboljšalo se od prošlog meseca.",
+     "translation": "His medical condition has improved since last month.",
+     "level": 2,
+     "played": 8,
+     "missed": 2,
+     "favorited": true,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295544,
+     "text": "{{Uhvati}} Toma.",
+     "translation": "Grab Tom.",
+     "level": 3,
+     "played": 9,
+     "missed": 3,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295626,
+     "text": "Prestani da se {{ponašaš}} kao dete.",
+     "translation": "Quit acting like a child.",
+     "level": 3,
+     "played": 9,
+     "missed": 3,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295630,
+     "text": "Nije bilo {{potrebno}}.",
+     "translation": "That was not necessary.",
+     "level": 3,
+     "played": 9,
+     "missed": 3,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296047,
+     "text": "Ja, {{lično}}, volim čokoladu.",
+     "translation": "I, personally, love chocolates.",
+     "level": 3,
+     "played": 6,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296067,
+     "text": "Život je pun {{promena}}.",
+     "translation": "Life is full of changes.",
+     "level": 3,
+     "played": 6,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295437,
+     "text": "Ja ću {{nastaviti}}.",
+     "translation": "I will continue.",
+     "level": 3,
+     "played": 7,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13295698,
+     "text": "Ta stara kuća izgleda pomalo {{ružno}}.",
+     "translation": "That old house looks kind of ugly.",
+     "level": 3,
+     "played": 7,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296119,
+     "text": "Drvo brzo {{raste}}.",
+     "translation": "The tree is rapidly growing.",
+     "level": 1,
+     "played": 6,
+     "missed": 3,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296121,
+     "text": "On nas je {{vodio}} do stanice.",
+     "translation": "He led us to the station.",
+     "level": 1,
+     "played": 6,
+     "missed": 3,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296197,
+     "text": "Naš tim je proslavio {{pobedu}}.",
+     "translation": "Our team celebrated the victory.",
+     "level": 2,
+     "played": 4,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296267,
+     "text": "{{Pozorište}} je prazno.",
+     "translation": "The theater is empty.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296270,
+     "text": "Knjiga je {{dostupna}} u prodavnicama.",
+     "translation": "The book is available in stores.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296272,
+     "text": "{{Omladina}} danas su lideri sutra.",
+     "translation": "The youth of today are the leaders of tomorrow.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296274,
+     "text": "On {{postaje}} uspešan poslovni čovek.",
+     "translation": "He is becoming a successful businessman.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296275,
+     "text": "{{Granica}} je zatvorena.",
+     "translation": "The border is closed.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296280,
+     "text": "Budi oprezan, taj nož je veoma {{oštar}}.",
+     "translation": "Be careful, that knife is very sharp.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296288,
+     "text": "{{Stopa}} rasta je spora.",
+     "translation": "The rate of growth is slow.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296289,
+     "text": "Ko će {{veslati}} čamac?",
+     "translation": "Who will row the boat?",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295015,
+     "text": "Ona je pala i {{povredila}} koleno.",
+     "translation": "She fell and hurt her knee.",
+     "level": 3,
+     "played": 13,
+     "missed": 4,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13294750,
+     "text": "Molim te {{uzmi}} moju hranu.",
+     "translation": "Please take my food.",
+     "level": 4,
+     "played": 8,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13295219,
+     "text": "Razmisli o svojoj {{budućnosti}}.",
+     "translation": "Think of your future.",
+     "level": 4,
+     "played": 10,
+     "missed": 3,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295805,
+     "text": "Ona je {{ljubomorna}} na svoju prijateljicu.",
+     "translation": "She is jealous of her friend.",
+     "level": 4,
+     "played": 5,
+     "missed": 1,
+     "favorited": true,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295820,
+     "text": "Sada nema {{gde}} da se sakrije.",
+     "translation": "There is nowhere to hide now.",
+     "level": 4,
+     "played": 5,
+     "missed": 1,
+     "favorited": true,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295352,
+     "text": "Ja te {{poštujem}}.",
+     "translation": "I respect you.",
+     "level": 3,
+     "played": 11,
+     "missed": 3,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295648,
+     "text": "Dobio je {{odličnu}} ocenu na testu.",
+     "translation": "He received an excellent grade on the test.",
+     "level": 3,
+     "played": 8,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296071,
+     "text": "Ona je pažljivo {{sredila}} cveće.",
+     "translation": "She arranged the flowers carefully.",
+     "level": 3,
+     "played": 4,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296079,
+     "text": "Mi živimo u 21. {{veku}}.",
+     "translation": "We live in the 21st century.",
+     "level": 3,
+     "played": 4,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296080,
+     "text": "Miris je bio apsolutno {{odvratan}}.",
+     "translation": "The smell was absolutely disgusting.",
+     "level": 3,
+     "played": 4,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296161,
+     "text": "Voda je {{menjala}} boju.",
+     "translation": "The water was changing its color.",
+     "level": 2,
+     "played": 4,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296181,
+     "text": "Ptice počinju da pevaju u {{zoru}}.",
+     "translation": "Birds start singing at dawn.",
+     "level": 2,
+     "played": 4,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295298,
+     "text": "Da li biste želeli da se {{pridružite}} našem timu?",
+     "translation": "Would you like to join our team?",
+     "level": 2,
+     "played": 9,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295701,
+     "text": "{{Shvatio}} sam da nešto nije u redu.",
+     "translation": "I figured something was up.",
+     "level": 4,
+     "played": 9,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295923,
+     "text": "Moj novčanik je {{ukraden}} juče.",
+     "translation": "My wallet was stolen yesterday.",
+     "level": 1,
+     "played": 10,
+     "missed": 4,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296124,
+     "text": "Dozvoljeno je {{glasati}} sa 18 godina.",
+     "translation": "It is legal to vote at the age of 18.",
+     "level": 2,
+     "played": 5,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296128,
+     "text": "Ja ću {{odbiti}} da prihvatim ovu ponudu.",
+     "translation": "I will refuse to accept this offer.",
+     "level": 2,
+     "played": 5,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296129,
+     "text": "Ona {{nosi}} tešku torbu.",
+     "translation": "She's carrying a heavy bag.",
+     "level": 2,
+     "played": 5,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295115,
+     "text": "Da li mogu to da {{dodirnem}}?",
+     "translation": "Can I touch it?",
+     "level": 3,
+     "played": 10,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295790,
+     "text": "{{Ptice}} veselo pevaju.",
+     "translation": "The birds are singing cheerfully.",
+     "level": 4,
+     "played": 5,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295824,
+     "text": "Kakav prelep {{pogled}}!",
+     "translation": "What a beautiful view!",
+     "level": 4,
+     "played": 5,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295839,
+     "text": "Ima jedinstveni {{stil}} oblačenja.",
+     "translation": "She has a unique style of dressing.",
+     "level": 1,
+     "played": 5,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295842,
+     "text": "Cveće počinje da cveta u {{proleće}}.",
+     "translation": "Flowers start to bloom in spring.",
+     "level": 4,
+     "played": 5,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295479,
+     "text": "Cenim tvoju {{podršku}}.",
+     "translation": "I appreciate your support.",
+     "level": 2,
+     "played": 11,
+     "missed": 4,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295650,
+     "text": "Zvučiš {{iznenađeno}}.",
+     "translation": "You sound surprised.",
+     "level": 2,
+     "played": 11,
+     "missed": 4,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13294804,
+     "text": "Molim te, {{odiđi}}!",
+     "translation": "Please go away!",
+     "level": 3,
+     "played": 6,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295430,
+     "text": "Promenite svoj {{položaj}} u redu.",
+     "translation": "Please change your position in line.",
+     "level": 4,
+     "played": 6,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295588,
+     "text": "Molim te {{odluči}} pre isteka vremena.",
+     "translation": "Please decide before the time ends.",
+     "level": 2,
+     "played": 6,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295800,
+     "text": "Džon je {{lider}} grupe.",
+     "translation": "John is the leader of the group.",
+     "level": 4,
+     "played": 6,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295983,
+     "text": "Ona {{pije}} kafu svako jutro.",
+     "translation": "She drinks coffee every morning.",
+     "level": 3,
+     "played": 6,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295984,
+     "text": "Ponekad je {{stvarnost}} čudnija od fikcije.",
+     "translation": "Sometimes, reality is stranger than fiction.",
+     "level": 3,
+     "played": 6,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13294944,
+     "text": "Bila je {{malo}} nervozna.",
+     "translation": "She was feeling a bit nervous.",
+     "level": 2,
+     "played": 15,
+     "missed": 5,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295164,
+     "text": "{{Prošlost}} je zbunjujuća.",
+     "translation": "The past is confusing.",
+     "level": 3,
+     "played": 9,
+     "missed": 3,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295962,
+     "text": "Film je {{baziran}} na istinitim događajima.",
+     "translation": "The movie is based on true events.",
+     "level": 3,
+     "played": 9,
+     "missed": 3,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296198,
+     "text": "Mogu to osetiti u svojim {{kostima}}.",
+     "translation": "I can feel it in my bones.",
+     "level": 2,
+     "played": 3,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296207,
+     "text": "Pomerili smo nameštaj sa {{strane}}.",
+     "translation": "We pushed the furniture aside.",
+     "level": 2,
+     "played": 3,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295449,
+     "text": "Nema mnogo {{razlike}}.",
+     "translation": "It makes little difference.",
+     "level": 3,
+     "played": 7,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295460,
+     "text": "Uzmi {{karticu}}.",
+     "translation": "Take a card.",
+     "level": 3,
+     "played": 7,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295693,
+     "text": "Kada osetiš stres, uzmi trenutak da {{dišeš}} duboko.",
+     "translation": "When you feel stressed, take a moment to breathe deeply.",
+     "level": 3,
+     "played": 7,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295466,
+     "text": "Policija je prikupila {{dokaze}}.",
+     "translation": "The police gathered the evidence.",
+     "level": 3,
+     "played": 10,
+     "missed": 3,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295519,
+     "text": "Pazite na {{rupu}} u zemlji!",
+     "translation": "Watch out for the hole in the ground!",
+     "level": 3,
+     "played": 10,
+     "missed": 3,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295711,
+     "text": "Alergičan sam na {{orašaste}} plodove.",
+     "translation": "I am allergic to nuts.",
+     "level": 4,
+     "played": 10,
+     "missed": 3,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295721,
+     "text": "Džon je nežno {{držao}} bebu.",
+     "translation": "John held the baby gently.",
+     "level": 2,
+     "played": 10,
+     "missed": 3,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295425,
+     "text": "Sve ovo je za moju {{ličnu}} upotrebu.",
+     "translation": "All this is for my personal use.",
+     "level": 4,
+     "played": 7,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295432,
+     "text": "{{Čiji}} je?",
+     "translation": "Whose is it?",
+     "level": 4,
+     "played": 8,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295435,
+     "text": "{{Drvo}} je palo.",
+     "translation": "The tree fell down.",
+     "level": 3,
+     "played": 8,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295489,
+     "text": "Ljudi uče iz {{iskustva}}.",
+     "translation": "People learn from experience.",
+     "level": 2,
+     "played": 8,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295568,
+     "text": "{{Junak}} je umro na kraju knjige.",
+     "translation": "The hero died at the end of the book.",
+     "level": 3,
+     "played": 8,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295598,
+     "text": "Prestani da {{pucaš}}.",
+     "translation": "Stop shooting.",
+     "level": 3,
+     "played": 8,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295665,
+     "text": "Za zabavu je obukao lepe {{pantalone}}.",
+     "translation": "He wore nice pants to the party.",
+     "level": 2,
+     "played": 8,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296136,
+     "text": "{{Štedeo}} je novac za automobil.",
+     "translation": "He was saving money for a car.",
+     "level": 2,
+     "played": 4,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296138,
+     "text": "Patio je od jakih {{bolova}}.",
+     "translation": "He was suffering from severe pain.",
+     "level": 2,
+     "played": 4,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296148,
+     "text": "Krađa je ozbiljan {{greh}}.",
+     "translation": "Stealing is a serious sin.",
+     "level": 2,
+     "played": 4,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13294924,
+     "text": "Ja {{pokušavam}} da naučim španski.",
+     "translation": "I am trying to learn Spanish.",
+     "level": 3,
+     "played": 10,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13294997,
+     "text": "Hvala {{svakako}}.",
+     "translation": "Thanks anyway.",
+     "level": 3,
+     "played": 10,
+     "missed": 2,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295774,
+     "text": "Radio je {{nekoliko}} sati.",
+     "translation": "He worked for several hours.",
+     "level": 1,
+     "played": 5,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295785,
+     "text": "Kupio sam povrće na {{tržnici}}.",
+     "translation": "I bought vegetables at the market.",
+     "level": 4,
+     "played": 5,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295797,
+     "text": "Moja sestra je {{medicinska}} sestra u lokalnoj bolnici.",
+     "translation": "My sister is a nurse at the local hospital.",
+     "level": 4,
+     "played": 5,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295150,
+     "text": "Može da {{pobedi}} bilo koga u šahu.",
+     "translation": "He can beat anyone at chess.",
+     "level": 2,
+     "played": 6,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295577,
+     "text": "Tom je glasno {{vikao}}.",
+     "translation": "Tom was shouting loudly.",
+     "level": 3,
+     "played": 6,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295374,
+     "text": "Molim vas, prestanite sa svim {{borbama}}.",
+     "translation": "Please stop all the fighting.",
+     "level": 3,
+     "played": 6,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295792,
+     "text": "Naše {{društvo}} mora zajedno raditi kako bi zaustavilo zagađenje.",
+     "translation": "Our society needs to work together to stop pollution.",
+     "level": 4,
+     "played": 6,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295452,
+     "text": "Ljubav nije {{zločin}}.",
+     "translation": "Love is not a crime.",
+     "level": 3,
+     "played": 7,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    }
+   ]
+  },
+  {
+   "title": "Starred this week",
+   "blurb": "Flagged in the app while playing.",
+   "items": [
+    {
+     "id": 13295491,
+     "text": "Tom je {{zaglavljen}} u prošlosti.",
+     "translation": "Tom is stuck in the past.",
+     "level": 1,
+     "played": 14,
+     "missed": 6,
+     "favorited": true,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13295546,
+     "text": "Ovo će da {{gori}}.",
+     "translation": "It will burn.",
+     "level": 2,
+     "played": 9,
+     "missed": 3,
+     "favorited": true,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296059,
+     "text": "{{Pao}} je na ispitu jer nije učio.",
+     "translation": "He failed the exam because he didn't study.",
+     "level": 1,
+     "played": 6,
+     "missed": 3,
+     "favorited": true,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295413,
+     "text": "Želim da je {{zaštitim}}.",
+     "translation": "I want to protect her.",
+     "level": 2,
+     "played": 9,
+     "missed": 2,
+     "favorited": true,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296156,
+     "text": "Možeš ići {{kud}} god želiš.",
+     "translation": "You can go wherever you want.",
+     "level": 2,
+     "played": 5,
+     "missed": 2,
+     "favorited": true,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295627,
+     "text": "{{Moli}} se za Pariz.",
+     "translation": "Pray for Paris.",
+     "level": 4,
+     "played": 5,
+     "missed": 1,
+     "favorited": true,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13295296,
+     "text": "Možeš da ideš {{bilo}} gde.",
+     "translation": "You may go anywhere.",
+     "level": 2,
+     "played": 11,
+     "missed": 4,
+     "favorited": true,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295475,
+     "text": "{{Pravila}} su tu da bi se kršila.",
+     "translation": "Rules are meant to be broken.",
+     "level": 3,
+     "played": 11,
+     "missed": 4,
+     "favorited": true,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295211,
+     "text": "Da li ćemo se {{naći}} sutra?",
+     "translation": "Are we meeting tomorrow?",
+     "level": 3,
+     "played": 12,
+     "missed": 4,
+     "favorited": true,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295216,
+     "text": "{{Vredelo}} je pokušati.",
+     "translation": "It was worth a try.",
+     "level": 2,
+     "played": 12,
+     "missed": 4,
+     "favorited": true,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13295655,
+     "text": "Dala mi je {{dosta}} da jedem.",
+     "translation": "She gave me plenty to eat.",
+     "level": 3,
+     "played": 9,
+     "missed": 3,
+     "favorited": true,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296135,
+     "text": "Moj računar treba neko vreme da se {{učita}}.",
+     "translation": "My computer takes a while to load.",
+     "level": 1,
+     "played": 6,
+     "missed": 3,
+     "favorited": true,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295597,
+     "text": "On je prijatelj i ja se prema njemu tako {{odnosim}}.",
+     "translation": "He is a friend, and I treat him as such.",
+     "level": 2,
+     "played": 13,
+     "missed": 6,
+     "favorited": true,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295659,
+     "text": "Svetlost se {{sama}} ugasila.",
+     "translation": "The light went out by itself.",
+     "level": 3,
+     "played": 11,
+     "missed": 5,
+     "favorited": true,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295461,
+     "text": "Da li ćete platiti {{gotovinom}}?",
+     "translation": "Will you pay in cash?",
+     "level": 3,
+     "played": 13,
+     "missed": 5,
+     "favorited": true,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295968,
+     "text": "Oluja je izazvala mnogo {{štete}}.",
+     "translation": "The storm caused a lot of damage.",
+     "level": 1,
+     "played": 8,
+     "missed": 3,
+     "favorited": true,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295575,
+     "text": "Molim te {{dozvoli}} mi da odem.",
+     "translation": "Please allow me to go.",
+     "level": 2,
+     "played": 11,
+     "missed": 4,
+     "favorited": true,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295646,
+     "text": "Priđi {{bliže}}.",
+     "translation": "Come closer.",
+     "level": 4,
+     "played": 4,
+     "missed": 0,
+     "favorited": true,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296199,
+     "text": "On je {{dodirnuo}} vrelu šporet.",
+     "translation": "He touched the hot stove.",
+     "level": 1,
+     "played": 3,
+     "missed": 1,
+     "favorited": true,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295421,
+     "text": "Ovo štene je tako {{slatko}}.",
+     "translation": "That puppy is so cute.",
+     "level": 3,
+     "played": 10,
+     "missed": 3,
+     "favorited": true,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295894,
+     "text": "Njegovo zdravstveno {{stanje}} poboljšalo se od prošlog meseca.",
+     "translation": "His medical condition has improved since last month.",
+     "level": 2,
+     "played": 8,
+     "missed": 2,
+     "favorited": true,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295805,
+     "text": "Ona je {{ljubomorna}} na svoju prijateljicu.",
+     "translation": "She is jealous of her friend.",
+     "level": 4,
+     "played": 5,
+     "missed": 1,
+     "favorited": true,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295820,
+     "text": "Sada nema {{gde}} da se sakrije.",
+     "translation": "There is nowhere to hide now.",
+     "level": 4,
+     "played": 5,
+     "missed": 1,
+     "favorited": true,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295827,
+     "text": "On {{pomaže}} svojoj bolesnoj majci.",
+     "translation": "He is helping his sick mother.",
+     "level": 4,
+     "played": 4,
+     "missed": 0,
+     "favorited": true,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296271,
+     "text": "On može {{zviždati}} srećnu melodiju.",
+     "translation": "He can whistle a happy tune.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": true,
+     "last": "2026-12-14"
+    }
+   ]
+  },
+  {
+   "title": "New this week",
+   "blurb": "Inferred first encounters — seen twice or fewer. Still fragile.",
+   "items": [
+    {
+     "id": 13296306,
+     "text": "{{Suza}} joj je skliznula niz obraz.",
+     "translation": "A tear rolled down her cheek.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296308,
+     "text": "{{Penjati}} se na drvo pažljivo.",
+     "translation": "Climb the tree carefully.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296310,
+     "text": "Postoji {{stotine}} zvezda.",
+     "translation": "There are hundreds of stars.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296315,
+     "text": "Pokušaću da {{rešim}} ovu slagalicu.",
+     "translation": "I will try to solve this puzzle.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296317,
+     "text": "{{Talas}} vrućine je opasan.",
+     "translation": "The heat wave is dangerous.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296322,
+     "text": "Oni {{tvrde}} da je to najbolji restoran.",
+     "translation": "They claim it's the best restaurant.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296334,
+     "text": "On je bio {{pobednik}} trke.",
+     "translation": "He was the winner of the race.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296301,
+     "text": "Pleme je {{lovilo}} hranu.",
+     "translation": "The tribe was hunting for food.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296267,
+     "text": "{{Pozorište}} je prazno.",
+     "translation": "The theater is empty.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296270,
+     "text": "Knjiga je {{dostupna}} u prodavnicama.",
+     "translation": "The book is available in stores.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296272,
+     "text": "{{Omladina}} danas su lideri sutra.",
+     "translation": "The youth of today are the leaders of tomorrow.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296274,
+     "text": "On {{postaje}} uspešan poslovni čovek.",
+     "translation": "He is becoming a successful businessman.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296275,
+     "text": "{{Granica}} je zatvorena.",
+     "translation": "The border is closed.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296280,
+     "text": "Budi oprezan, taj nož je veoma {{oštar}}.",
+     "translation": "Be careful, that knife is very sharp.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296288,
+     "text": "{{Stopa}} rasta je spora.",
+     "translation": "The rate of growth is slow.",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296289,
+     "text": "Ko će {{veslati}} čamac?",
+     "translation": "Who will row the boat?",
+     "level": 1,
+     "played": 2,
+     "missed": 1,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296213,
+     "text": "Dala mu je komad {{bombone}}.",
+     "translation": "She gave him a piece of candy.",
+     "level": 2,
+     "played": 2,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296215,
+     "text": "Moja {{baka}} živela je s nama.",
+     "translation": "My grandmother lived with us.",
+     "level": 2,
+     "played": 2,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296220,
+     "text": "Idemo u {{Afriku}} sledećeg meseca.",
+     "translation": "We are going to Africa next month.",
+     "level": 2,
+     "played": 2,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296224,
+     "text": "Kiša je {{izazvala}} nesreću.",
+     "translation": "The rain caused the accident.",
+     "level": 2,
+     "played": 2,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296228,
+     "text": "Tom je {{pilot}}.",
+     "translation": "Tom is a pilot.",
+     "level": 2,
+     "played": 2,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296229,
+     "text": "Biblioteka je u {{centralnom}} delu grada.",
+     "translation": "The library is in the central part of the city.",
+     "level": 2,
+     "played": 2,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296231,
+     "text": "Skuvao je {{pirinač}} za večeru.",
+     "translation": "He cooked the rice for dinner.",
+     "level": 2,
+     "played": 2,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296232,
+     "text": "Pala je i povredila svoja {{kolena}}.",
+     "translation": "She fell and hurt her knees.",
+     "level": 2,
+     "played": 2,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296307,
+     "text": "Uzeo sam {{taksi}} do aerodroma.",
+     "translation": "I took a cab to the airport.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296309,
+     "text": "On ima važnu {{ulogu}}.",
+     "translation": "He has an important role.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296311,
+     "text": "Kokoš je snela {{jaje}}.",
+     "translation": "The chicken laid an egg.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296312,
+     "text": "Mnogi ljudi {{traže}} sreću.",
+     "translation": "Many people seek happiness.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296313,
+     "text": "Buka ju je {{probudila}}.",
+     "translation": "A noise woke her up.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296314,
+     "text": "Ona je {{mudra}} stara žena.",
+     "translation": "She's a wise old woman.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296318,
+     "text": "Mi živimo u dve odvojene {{kuće}}.",
+     "translation": "We live in two separate houses.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296319,
+     "text": "Ona je {{hranila}} malu pticu.",
+     "translation": "She fed the little bird.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296320,
+     "text": "Roman je bio pun {{misterije}}.",
+     "translation": "The novel was full of mystery.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296323,
+     "text": "Popeli su se {{stepenicama}}.",
+     "translation": "They went up the stairs.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296324,
+     "text": "On čita {{novine}} svako jutro.",
+     "translation": "He reads the newspaper every morning.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296325,
+     "text": "Njegovo {{prisustvo}} uvek se ceni.",
+     "translation": "His presence is always appreciated.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296326,
+     "text": "Ona je bila njegova {{voljena}} žena godinama.",
+     "translation": "She was his beloved wife for years.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296327,
+     "text": "Drži {{uže}} čvrsto.",
+     "translation": "Hold the rope tight.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296328,
+     "text": "Ta torta je bila {{ukusna}}.",
+     "translation": "That cake was delicious.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296330,
+     "text": "{{Zmaj}} je puštao vatru.",
+     "translation": "The dragon breathed fire.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296332,
+     "text": "Koraknuo je {{direktno}} prema izlazu.",
+     "translation": "He walked directly towards the exit.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296335,
+     "text": "Džejson je proveo jutro {{pecajući}}.",
+     "translation": "Jason spent his morning fishing.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296337,
+     "text": "Dobrodošli na {{brod}}, kapetane.",
+     "translation": "Welcome aboard, Captain.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296338,
+     "text": "{{Tretirao}} sam je kao svoju sopstvenu kćerku.",
+     "translation": "I treated her as my own daughter.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296339,
+     "text": "On je zaista {{radoznao}} o nauci.",
+     "translation": "He's really curious about science.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296340,
+     "text": "{{Misa}} počinje u deset sati.",
+     "translation": "The mass starts at ten o'clock.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-16"
+    },
+    {
+     "id": 13296271,
+     "text": "On može {{zviždati}} srećnu melodiju.",
+     "translation": "He can whistle a happy tune.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": true,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296296,
+     "text": "Nemoj se bojati da ne {{uspeš}}.",
+     "translation": "Don't be afraid to fail.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296298,
+     "text": "Vojska mora {{braniti}} svoju zemlju.",
+     "translation": "Soldiers must defend their country.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296299,
+     "text": "Lingvistika je {{komplikovan}} predmet.",
+     "translation": "Linguistics is a complicated subject.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296300,
+     "text": "Već je {{pojela}} svoj ručak.",
+     "translation": "She has eaten her lunch already.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296302,
+     "text": "Bojala se {{mraka}}.",
+     "translation": "She was afraid of the darkness.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296303,
+     "text": "Ona je brzo {{popela}} stepenice.",
+     "translation": "She climbed the steps quickly.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296304,
+     "text": "Rak je ozbiljna {{bolest}}.",
+     "translation": "Cancer is a serious disease.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296305,
+     "text": "Zec se {{pojavljuje}} u našem dvorištu svaki dan.",
+     "translation": "The rabbit appears in our backyard every day.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-15"
+    },
+    {
+     "id": 13296200,
+     "text": "Treba mi još jedan {{dolar}} za aparat.",
+     "translation": "I need another dollar for the machine.",
+     "level": 2,
+     "played": 2,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296201,
+     "text": "Ove {{sobe}} su dostupne za iznajmljivanje.",
+     "translation": "These rooms are available for rent.",
+     "level": 2,
+     "played": 2,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296202,
+     "text": "Jedenje povrća održava te {{zdravim}}.",
+     "translation": "Eating vegetables keeps you healthy.",
+     "level": 2,
+     "played": 2,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296204,
+     "text": "Ona uživa u {{šopingu}} vikendom.",
+     "translation": "She enjoys shopping on weekends.",
+     "level": 2,
+     "played": 2,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296208,
+     "text": "Treba da oprostimo svojim {{neprijateljima}}.",
+     "translation": "We should forgive our enemies.",
+     "level": 2,
+     "played": 2,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296209,
+     "text": "Njene {{sestre}} često dolaze u posetu.",
+     "translation": "Her sisters come to visit often.",
+     "level": 2,
+     "played": 2,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296266,
+     "text": "Danas je {{praznik}}.",
+     "translation": "Today is a holiday.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296268,
+     "text": "Ona je tugovala zbog {{gubitka}} svog ljubimca.",
+     "translation": "She mourned the loss of her pet.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296269,
+     "text": "To je bila {{neverovatna}} magična predstava.",
+     "translation": "It was an unbelievable magic show.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296273,
+     "text": "On radi u {{laboratoriji}}.",
+     "translation": "He works in the lab.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296603,
+     "text": "Njegova odluka je bila izuzetno {{glupa}}.",
+     "translation": "His decision was extremely foolish.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296276,
+     "text": "On je {{jači}} od mene.",
+     "translation": "He is stronger than I am.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296278,
+     "text": "Potrebni su mi {{odgovori}}.",
+     "translation": "I need the answers.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296279,
+     "text": "Slažem se s tom {{izjavom}}.",
+     "translation": "I agree with that statement.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13295739,
+     "text": "Umoran sam da to {{slušam}}.",
+     "translation": "I am tired of hearing that.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296281,
+     "text": "Svako {{biće}} ima jedinstvenu sposobnost.",
+     "translation": "Every creature has a unique ability.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296283,
+     "text": "Mogu li {{pozajmiti}} tvoju knjigu, molim te?",
+     "translation": "Can I borrow your book, please?",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296284,
+     "text": "Zlato je dragoceni {{metal}}.",
+     "translation": "Gold is a precious metal.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296285,
+     "text": "Ostavio je {{napojnicu}} konobaru.",
+     "translation": "He left a tip for the waiter.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296287,
+     "text": "{{Ljudi}} su društvene životinje po prirodi.",
+     "translation": "Humans are social animals by nature.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296290,
+     "text": "Nastavnica je {{ljubazna}}.",
+     "translation": "The teacher is friendly.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296291,
+     "text": "Ona živi u {{modernom}} stanu.",
+     "translation": "She lives in a modern apartment.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296292,
+     "text": "{{Pala}} je drvo blokirajući put.",
+     "translation": "A fallen tree blocked the path.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296293,
+     "text": "On uzima {{pilule}} svako jutro.",
+     "translation": "He takes his pills every morning.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296294,
+     "text": "Posetićemo Francusku {{jednog}} dana.",
+     "translation": "We'll visit France someday.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    },
+    {
+     "id": 13296295,
+     "text": "Ona radi u svom umetničkom {{studiju}}.",
+     "translation": "She works in her art studio.",
+     "level": 1,
+     "played": 1,
+     "missed": 0,
+     "favorited": false,
+     "last": "2026-12-14"
+    }
+   ]
+  }
+ ],
+ "words": [
+  "medicinska"
+ ],
+ "conversation": {
+  "themes": [
+   {
+    "title": "Sećanja i promene (Memories and change)",
+    "focus": "You keep missing past-tense forms of verbs about change and memory (rasla, pao, pobegao, preselila se, vredelo) and the word 'sećanja' itself, so this theme gets you telling stories about your own past.",
+    "questions": [
+     {
+      "sr": "Koja su tvoja najdraža sećanja iz detinjstva?",
+      "en": "What are your favorite childhood memories?"
+     },
+     {
+      "sr": "Šta se u tvom životu najviše promenilo u poslednjih deset godina?",
+      "en": "What has changed most in your life in the last ten years?"
+     },
+     {
+      "sr": "Pričaj mi o nečemu što je bilo teško, ali je vredelo truda. Šta se desilo?",
+      "en": "Tell me about something that was hard but worth the effort. What happened?"
+     },
+     {
+      "sr": "Šta misliš, da li je bolje živeti ceo život na jednom mestu ili se često seliti? Zašto?",
+      "en": "Do you think it's better to live your whole life in one place or to move often? Why?"
+     }
+    ],
+    "words": [
+     {
+      "sr": "sećanje",
+      "en": "memory"
+     },
+     {
+      "sr": "rasti",
+      "en": "to grow"
+     },
+     {
+      "sr": "preseliti se",
+      "en": "to move (to a new home or city)"
+     },
+     {
+      "sr": "vredeti",
+      "en": "to be worth (vredelo je = it was worth it)"
+     },
+     {
+      "sr": "zaglavljen",
+      "en": "stuck"
+     },
+     {
+      "sr": "prilika",
+      "en": "opportunity, chance"
+     }
+    ]
+   },
+   {
+    "title": "Mišljenja i odluke (Opinions and decisions)",
+    "focus": "Verbs of belief and attitude keep tripping you up (sumnjati, tvrditi, uveren, odnositi se), and so do the prepositions they take: 'sumnjati u' and 'odnositi se prema'.",
+    "questions": [
+     {
+      "sr": "Kako se odnosiš prema pravilima? Kada misliš da je u redu prekršiti pravilo?",
+      "en": "How do you feel about rules? When do you think it's okay to break one?"
+     },
+     {
+      "sr": "U šta čvrsto veruješ, a u šta sumnjaš?",
+      "en": "What do you firmly believe in, and what do you have doubts about?"
+     },
+     {
+      "sr": "Opiši jedan težak izbor iz svog života. Kako si odlučio?",
+      "en": "Describe a hard choice from your life. How did you decide? (tutor: use odlučila if that fits)"
+     },
+     {
+      "sr": "Ljudi često tvrde da je njihov grad najbolji. Šta je najbolje, a šta najgore u tvom gradu?",
+      "en": "People often claim their city is the best. What's the best and worst thing about your city?"
+     }
+    ],
+    "words": [
+     {
+      "sr": "sumnjati (u + akuzativ)",
+      "en": "to doubt (something)"
+     },
+     {
+      "sr": "tvrditi",
+      "en": "to claim"
+     },
+     {
+      "sr": "uveren",
+      "en": "convinced"
+     },
+     {
+      "sr": "odnositi se (prema + dativ)",
+      "en": "to treat, to relate to"
+     },
+     {
+      "sr": "izbor",
+      "en": "choice"
+     },
+     {
+      "sr": "čvrst",
+      "en": "firm"
+     }
+    ]
+   },
+   {
+    "title": "Mesta i kretanje (Places and getting around)",
+    "focus": "The small words for 'where' are among your worst misses: 'za' + instrumental for 'beyond/behind' (za tim brdom), 'bilo gde' and 'kud god' for 'anywhere/wherever', and 'naći se' for meeting up.",
+    "questions": [
+     {
+      "sr": "Da imaš priliku da živiš bilo gde na svetu, gde i zašto?",
+      "en": "If you had the chance to live anywhere in the world, where and why?"
+     },
+     {
+      "sr": "Opiši pogled kroz prozor tvoje kuće. Šta se nalazi iza kuće ili za brdom?",
+      "en": "Describe the view from your window at home. What's behind the house or beyond the hill?"
+     },
+     {
+      "sr": "Gde se obično nalaziš sa prijateljima i šta radite zajedno?",
+      "en": "Where do you usually meet up with friends, and what do you do together?"
+     },
+     {
+      "sr": "Pričaj mi o nekoj reci, planini ili gradu koji voliš da posećuješ.",
+      "en": "Tell me about a river, mountain or city you like to visit."
+     }
+    ],
+    "words": [
+     {
+      "sr": "za (+ instrumental)",
+      "en": "beyond, behind (za tim brdom)"
+     },
+     {
+      "sr": "bilo gde",
+      "en": "anywhere"
+     },
+     {
+      "sr": "kud god",
+      "en": "wherever"
+     },
+     {
+      "sr": "naći se (s nekim)",
+      "en": "to meet up (with someone)"
+     },
+     {
+      "sr": "penjati se",
+      "en": "to climb"
+     },
+     {
+      "sr": "širok",
+      "en": "wide"
+     }
+    ]
+   }
+  ]
+ },
+ "stamp": "Pulled 17 December 2026 for CVP"
+}
