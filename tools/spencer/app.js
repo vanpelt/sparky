@@ -40,7 +40,6 @@ const initial=Almanac.stopFor(date)
 const a={season:2,from:2,minute:saved.minute,blend:1,snow:0,elapsed:0,wind:.4,cloud:.62,x:0,y:0,zoom:1}
 const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches
 $('motion').checked=saved.motion??!reduced
-$('annual').checked=saved.annual??!reduced
 for(const id of ['wind','cloud','zoom','pan']){
  if(Number.isFinite(saved[id]))$(id).value=saved[id]
 }
@@ -71,7 +70,7 @@ function scene(){return {...calendar[stop],corn,blue,fourth:Almanac.includesFour
 a.scene=a.previous=scene()
 function persist(){
  Almanac.save({date,mode,anchor,speeds,storm:Storm.snapshot(),visitors:Yard.snapshot(),minute:a.minute,rate,corn,blue,playing,year,yearSeconds,
-  annual:$('annual').checked,motion:$('motion').checked,wind:+$('wind').value,cloud:+$('cloud').value,
+  motion:$('motion').checked,wind:+$('wind').value,cloud:+$('cloud').value,
   zoom:+$('zoom').value,pan:+$('pan').value,tilt:panY})
 }
 addEventListener('pagehide',persist)
@@ -88,15 +87,13 @@ function syncPlayback(){
   $(id).title='One sunrise and sunset per '+id
  }
  const duration=year?55:Almanac.secondsPerCycle
- const summary=(year?'Year tour':'One '+mode)+' in '+duration/rate+' seconds'
+ const summary=(year?'Speed run':'One '+mode)+' in '+duration/rate+' seconds'
  $('rate').textContent=(({.125:'⅛',.25:'¼',.5:'½'})[rate]||rate)+'×'
  $('rate').setAttribute('aria-label',summary+', reset to 1 times')
  $('rate').title=summary+'. Reset to 1×'
  $('slower').disabled=rate===Almanac.rates[0]
  $('faster').disabled=rate>=Almanac.caps[active]
- button('play',playing?'pause':'play',(playing?'Pause ':'Play ')+(year?'year tour':mode))
- $('year').textContent=year?(playing?'Pause year tour':'Resume year tour'):'Play a year'
- $('year').setAttribute('aria-pressed',year&&playing)
+ button('play',playing?'pause':'play',(playing?'Pause ':'Play ')+(year?'speed run':mode))
  $('dateLabel').textContent=Almanac.label(date,active)
  $('time').setAttribute('aria-label',year?'Time of day':'Time of day for this '+mode)
  a.scene.fourth=Almanac.includesFourth(date,active)
@@ -160,16 +157,13 @@ $('date').onchange=()=>{
  if(!$('date').value)return
  year=false;play(false);setDate(new Date($('date').value))
 }
-function today(){
- const local=Almanac.now()
- year=false;a.minute=local.minute;setDate(local.date);play(true);panel(false)
+function startAt({date:next,minute},tour=false){
+ year=tour;a.minute=minute;setDate(next)
+ if(tour)a.minute=stop===2?1335:dusks[a.season]-38
+ play(true);panel(false)
 }
-$('today').onclick=today
-$('year').onclick=()=>{
- if(!year){clearStorm();year=true;yearSeconds=0;a.minute=stop===2?1335:dusks[a.season]-38;play(true)}
- else play(!playing)
- panel(false)
-}
+$('today').onclick=()=>startAt(Almanac.now())
+$('year').onclick=()=>startAt(Almanac.now(),true)
 $('fourth').onclick=()=>{play(false);visit(2);panel(false)}
 $('harvest').onclick=()=>{play(false);visit(4);seek(dusks[2]-75);panel(false)}
 for(const id of ['corn','soy','blue','white'])$(id).onclick=()=>{
@@ -237,9 +231,8 @@ function center(){
 }
 $('reset').onclick=()=>{
  $('wind').value=40;$('cloud').value=62;$('motion').checked=!reduced
- $('annual').checked=!reduced
  mode='week';Object.assign(speeds,Almanac.defaults)
- today();corn=blue=true;refresh();center();Yard.reset();persist()
+ startAt(Almanac.arrival());corn=blue=true;refresh();center();Yard.reset();persist()
 }
 update()
 a.x=panX;a.y=panY
@@ -305,10 +298,8 @@ function startStorm(chosen=-1,automatic=false){
  Storm.begin(a.season,automatic?date.getUTCFullYear():null)
  weatherButton();persist()
 }
-$('annual').onchange=()=>{
- if(!$('annual').checked&&Storm.current?.auto)clearStorm()
- persist()
-}
+$('smokey').onclick=()=>{panel(false);Yard.summon();dirty=true}
+$('coco').onclick=()=>{panel(false);Yard.invite();dirty=true}
 $('storm').onclick=()=>{
  if(Storm.current)clearStorm()
  else startStorm()
@@ -456,11 +447,15 @@ function frame(now){
   const before=a.minute
   if(year){
    yearSeconds+=elapsed*rate
-   if($('annual').checked&&yearSeconds>=2&&Storm.due(date,'year',stop))startStorm(-1,true)
-   else if(yearSeconds>=(a.scene.fourth?15:8))visit((stop+1)%calendar.length,true)
+   if(!reduced&&yearSeconds>=2&&Storm.due(date,'year',stop))startStorm(-1,true)
+   else if(yearSeconds>=(a.scene.fourth?15:8)){
+    // A run starting in late summer has already passed the Fourth.
+    const afterFourth=stop===1&&(date.getUTCMonth()>6||date.getUTCMonth()===6&&date.getUTCDate()>5)
+    visit(afterFourth?3:(stop+1)%calendar.length,true)
+   }
   }else{
    a.minute+=elapsed*rate*1440/Almanac.secondsPerCycle
-   if(before<930&&a.minute>=930&&$('annual').checked&&Storm.due(date,mode,stop)){
+   if(before<930&&a.minute>=930&&!reduced&&Storm.due(date,mode,stop)){
     a.minute=930;startStorm(-1,true)
    }
    while(a.minute>=1440-1e-8){

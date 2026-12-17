@@ -26,12 +26,13 @@ const Yard=(()=>{
   trick=(trick+1)%4
   visitLength=automatic?4.7:6.4
  }
+ function summon(){ghost=0}
  function key(k,now){
   if(now-lastKey>2200)keys=''
   if(k.length!==1)return false
   keys=(keys+k.toLowerCase()).slice(-6);lastKey=now
   if(keys.endsWith('coco'))invite()
-  else if(keys==='smokey')ghost=0
+  else if(keys==='smokey')summon()
   else return false
   keys='';return true
  }
@@ -428,5 +429,5 @@ const Yard=(()=>{
   if(ghost>=0)apparition(ghost,w,h,max(.62,min(h/700,w/902)),min(h*.80,h-(h<=560?89:194)))
   c.restore()
  }
- return {paint,sky,key,tick,tap,reset,restore,snapshot,schedule,summon(){ghost=0},show(){fireTime=0}}
+ return {paint,sky,key,tick,tap,reset,restore,snapshot,schedule,summon,invite,show(){fireTime=0}}
 })()

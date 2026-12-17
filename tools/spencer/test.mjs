@@ -7,7 +7,7 @@ import test from 'node:test'
 
 const read=name=>readFileSync(new URL(name,import.meta.url),'utf8')
 const scripts=[...read('index.html').matchAll(/<script src="(.*?)">/g)].map(m=>read(m[1]))
-function boot(storage=new Map()){
+function boot(storage=new Map(),reduced=false){
  const elements={},listeners={}
  const gradient=()=>({addColorStop(){}})
  const context=new Proxy({createImageData:(w,h)=>({data:new Uint8ClampedArray(w*h*4)}),createRadialGradient:gradient,createLinearGradient:gradient},
@@ -25,7 +25,7 @@ function boot(storage=new Map()){
   document:{getElementById:dom,createElement:()=>new Element(),addEventListener(){}},
   sessionStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},
   innerWidth:1280,innerHeight:720,devicePixelRatio:1,
-  performance:{now:()=>0},Path2D:class{},matchMedia:()=>({matches:false}),
+  performance:{now:()=>0},Path2D:class{},matchMedia:()=>({matches:reduced}),
   addEventListener:(k,f)=>listeners[k]=f,requestAnimationFrame:f=>env.next=f
  })
  for(const [id,value] of Object.entries({wind:40,cloud:62,pan:0,zoom:100}))dom(id).value=value
@@ -49,9 +49,34 @@ test('Spencer clock, local midnight and leap days',()=>{
   assert.equal(run('corn'),flip?!crop:crop)
  }
 })
-test('Year tour shows each stop and swaps crops exactly once per lap',()=>{
- const {run,frame,day,click}=boot()
- day('2026-09-30');click('corn');run("$('annual').checked=false");click('year')
+test('First sunset and reset start in 1988, while Now uses Spencer local time',()=>{
+ const {run,click,dom}=boot()
+ assert.equal(dom('date').value,'1988-12-01')
+ assert(run('a.minute===1005 && a.season===3 && playing && !audible'))
+ run("Almanac.now=()=>({date:new Date('2026-08-23'),minute:502})")
+ click('today')
+ assert.equal(dom('date').value,'2026-08-23')
+ assert(run('a.minute===502 && !year'))
+ click('day');click('reset')
+ assert.equal(dom('date').value,'1988-12-01')
+ assert(run('mode==="week" && rate===8 && playing && !year && a.minute===1005'))
+})
+test('Speed run starts today and never goes backwards to July 4',()=>{
+ const {run,frame,click,dom}=boot(new Map(),true)
+ assert.match(read('index.html'),/>Speed run from now<\/button>/)
+ for(const day of ['07-02','07-06','08-25']){
+  run("Almanac.now=()=>({date:new Date('2026-"+day+"'),minute:600})")
+  click('year')
+  assert.equal(dom('date').value,'2026-'+day)
+  assert(run('year && playing && yearSeconds===0'))
+  run('yearSeconds=8');frame()
+  assert.equal(dom('date').value,day==='07-02'?'2026-07-04':'2026-09-26')
+ }
+})
+test('Speed run shows each stop and swaps crops exactly once per lap',()=>{
+ const {run,frame,click}=boot(new Map(),true)
+ run("Almanac.now=()=>({date:new Date('2026-09-30'),minute:600})")
+ click('year');click('corn')
  for(let lap=0;lap<2;lap++){
   for(const [index,flip] of [[4,false],[5,false],[0,true],[1,true],[2,true],[3,true]]){
    run('yearSeconds=16');frame()
@@ -80,6 +105,22 @@ test('Private browsing and unavailable storage do not stop playback',()=>{
  const {frame,run}=boot(null)
  frame()
  assert.equal(run('playing && !audible'),true)
+})
+test('The emoji shortcuts close settings and bring both pets out during pause',()=>{
+ const {run,click,dom}=boot()
+ click('play')
+ const html=read('index.html')
+ for(const [pet,emoji] of [['smokey','🐱'],['coco','🐶']]){
+  assert.match(html,new RegExp('id="'+pet+'"[^>]*aria-label="[^"]+"[^>]*>'+emoji+'</button>'))
+  click('settings');click(pet)
+  assert.equal(dom('panel').hidden,true)
+  assert(run('!playing && Yard.tick(0)'))
+  if(pet==='coco')assert.equal(run('Yard.snapshot().trick'),0)
+  run('Yard.tick(10)')
+  assert(!run('Yard.tick(0)'))
+ }
+ click('coco')
+ assert.equal(run('Yard.snapshot().trick'),1)
 })
 test('Only the new pet cues work and each requested CoCo visit has a different trick',()=>{
  const {run,frame,listeners}=boot()
@@ -271,14 +312,14 @@ test('Playback remembers separate speeds and pause state across modes and reload
 })
 test('Monthly playback keeps its day through leap February, a refresh and the next January',()=>{
  const store=new Map()
- let p=boot(store)
- p.run("$('annual').checked=false");p.day('2028-01-31');p.click('month');p.run('seek(0)');p.click('play')
+ let p=boot(store,true)
+ p.day('2028-01-31');p.click('month');p.run('seek(0)');p.click('play')
  const next=()=>{
   for(let i=0;i<120;i++)p.frame()
   return p.run('Almanac.iso(date)')
  }
  assert.equal(next(),'2028-02-29')
- p.listeners.pagehide();p=boot(store)
+ p.listeners.pagehide();p=boot(store,true)
  assert.equal(next(),'2028-03-31')
  for(let i=0;i<9;i++)next()
  assert.equal(next(),'2029-01-31')
@@ -351,11 +392,9 @@ test('Thunder arrives after each lightning channel, with gentle light for reduce
  })()`)
  assert.equal(pairs[0],pairs[1]);assert(pairs[2]>=.34)
 })
-test('Automatic storms can be switched off without losing manual storms',()=>{
- const storage=new Map(),p=boot(storage)
- p.dom('annual').checked=false;p.dom('annual').onchange()
- const again=boot(storage)
- assert.equal(again.dom('annual').checked,false)
+test('Reduced motion skips automatic storms without losing Storm patrol',()=>{
+ assert.doesNotMatch(read('index.html'),/id="annual"|One storm a year/)
+ const again=boot(new Map(),true)
  again.day(again.run('Almanac.iso(Storm.target(2029))'))
  again.run('seek(910)');again.click('play');again.frame()
  assert.equal(again.run('Storm.current'),null)

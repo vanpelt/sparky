@@ -53,10 +53,13 @@
  <div class="row option"><input type="date" id="date" aria-label="Spencer date" min="1000-01-01" max="9999-12-31"><button id="today">Now</button></div>
  <div class="row option">Field<div class="choice" role="group" aria-label="Field crop"><button id="corn">Corn</button><button id="soy">Soy</button></div></div>
  <div class="row option">Tower<div class="choice" role="group" aria-label="Tower paint"><button id="blue">Blue</button><button id="white">White</button></div></div>
- <button id="year" class="jump">Play a year</button>
+ <button id="year" class="jump" title="Start a fast tour of the seasons from today in Spencer">Speed run from now</button>
  <div class="visits"><button id="fourth" class="jump">July 4th</button><button id="harvest" class="jump">After harvest</button></div>
- <button id="storm" class="jump" title="Start a storm in this season">Storm patrol</button>
- <div class="row annual"><label for="annual">One storm a year</label><input id="annual" type="checkbox" checked></div>
+ <div class="visits guests">
+  <button id="storm" class="jump" title="Start a storm in this season">Storm patrol</button>
+  <button id="smokey" class="jump pet" aria-label="Summon Smokey" title="Summon Smokey">🐱</button>
+  <button id="coco" class="jump pet" aria-label="Call CoCo" title="Call CoCo">🐶</button>
+ </div>
  <label>Cloud cover <output for="cloud"></output><input type="range" id="cloud" min="0" max="100" value="62"></label>
  <label>Breeze <output for="wind"></output><input type="range" id="wind" min="0" max="100" value="40"></label>
  <label>Viewpoint <output for="pan"></output><input type="range" id="pan" min="-100" max="100" value="0"></label>

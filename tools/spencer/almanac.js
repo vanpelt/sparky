@@ -127,6 +127,8 @@ const Almanac=(()=>{
   return new Date(Date.UTC(y,m-1,d))
  }
  const cropYear=date=>date.getUTCFullYear()-(date.getUTCMonth()<2?1:0)
+ // The family's first winter in Spencer, just before sunset.
+ function arrival(){return {date:new Date(Date.UTC(1988,11,1)),minute:16*60+45}}
  function read(){
   try{
    const v=JSON.parse(sessionStorage.getItem(storeKey))
@@ -137,11 +139,11 @@ const Almanac=(()=>{
     return {...v,mode,date:new Date(v.date)}
    }
   }catch{} // Some browsers disable storage for local files.
-  return {...now(),mode:'week',rate:defaults.week,playing:true,year:false,corn:true,blue:true}
+  return {...arrival(),mode:'week',rate:defaults.week,playing:true,year:false,corn:true,blue:true}
  }
  function save(state){
   try{sessionStorage.setItem(storeKey,JSON.stringify({...state,date:iso(state.date)}))}catch{}
  }
- return {now,nightSky,sisters,visit,stopFor,cropYear,iso,display,rates,read,save,
+ return {now,arrival,nightSky,sisters,visit,stopFor,cropYear,iso,display,rates,read,save,
   modes,defaults,caps,secondsPerCycle,label,nextDate,includesFourth}
 })()
