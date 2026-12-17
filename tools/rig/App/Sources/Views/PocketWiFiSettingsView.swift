@@ -1,15 +1,19 @@
 import SwiftUI
 
-/// The network the Pocket joins in station mode, and the Bluetooth experiments that showed why.
+/// Which network the Pocket joins in station mode: what it's doing now, then the networks to
+/// send it to (the phone's, and every one with a saved password), then the details.
 struct PocketWiFiSettingsView: View {
     @ObservedObject var rig: Rig
     @ObservedObject var pocketWiFi: PocketWiFi
     @ObservedObject var phone: PhoneNetwork
+    /// The network whose password is being typed, if any.
+    @State private var asking: String?
     @State private var password = ""
-    @State private var otherName = ""
-    @State private var otherPassword = ""
     @State private var other = false
-    @FocusState private var typing: Bool
+    @State private var otherName = ""
+    @FocusState private var focus: Field?
+
+    private enum Field { case password, otherName }
 
     init(rig: Rig, pocketWiFi: PocketWiFi) {
         self.rig = rig
@@ -17,111 +21,195 @@ struct PocketWiFiSettingsView: View {
         phone = rig.phoneNetwork
     }
 
-    private var busy: Bool { rig.pocketWiFiNote != nil }
-
     var body: some View {
         List {
-            Section {
-                if pocketWiFi.isConnected {
-                    Label("On \(pocketWiFi.ssid.isEmpty ? "Wi-Fi" : pocketWiFi.ssid) at \(pocketWiFi.host ?? "")",
-                          systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                } else if let network = phone.ssid {
-                    LabeledContent("Your phone is on", value: network)
-                    SecureField("Password for \(network)", text: $password)
-                        .focused($typing)
-                        .submitLabel(.go)
-                        .onSubmit { send(network, password) }
-                    Button("Send the Pocket to \(network)") { send(network, password) }
-                        .disabled(busy)
-                } else if phone.locationRefused {
-                    Text("Rig can't see which network the phone is on: iOS only tells apps that are allowed your location.")
-                        .foregroundStyle(.secondary)
-                    Button("Allow location in Settings") {
-                        UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!)
-                    }
-                } else {
-                    Text("The phone isn't on Wi-Fi. Join the network the Sony is on, or turn on Personal Hotspot.")
-                        .foregroundStyle(.secondary)
-                }
-                if let note = rig.pocketWiFiNote {
-                    HStack {
-                        ProgressView()
-                        Text(note).foregroundStyle(.secondary)
-                    }
-                } else if !pocketWiFi.isConnected, !rig.pocketConnected {
-                    Text("Turn the Pocket on: Rig sends it to the network over Bluetooth.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-            } header: {
-                Text("Wi-Fi for the Pocket")
-            } footer: {
-                Text("""
-                The Pocket only records over Wi-Fi, on the same network as the phone and the Sony. \
-                Rig remembers each network's password and moves the Pocket when the phone moves \
-                (home Wi-Fi, Personal Hotspot). WPA2 works; WPA3-only networks may not.
-                """)
-            }
+            Section { now }
 
             Section {
-                DisclosureGroup("Another network", isExpanded: $other) {
+                ForEach(networks, id: \.self) { network in
+                    networkRow(network)
+                    if asking == network { passwordEntry(for: network) }
+                }
+                if other {
                     TextField("Network name", text: $otherName)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    SecureField("Password", text: $otherPassword)
-                    Button("Send the Pocket there") { send(otherName, otherPassword) }
-                        .disabled(otherName.isEmpty || busy)
+                        .focused($focus, equals: .otherName)
+                        .submitLabel(.next)
+                        .onSubmit { focus = .password }
+                    passwordEntry(for: otherName)
+                } else {
+                    Button("Other network…", systemImage: "plus") {
+                        asking = nil
+                        password = ""
+                        other = true
+                        focus = .otherName
+                    }
                 }
+            } header: {
+                Text("Send the Pocket to")
+            } footer: {
+                Text("""
+                The Pocket records only over Wi-Fi. Any network that reaches the phone and the Sony \
+                works, other VLANs included. Rig keeps each password and follows the phone between \
+                networks. Pockets can't join WPA3-only networks.
+                """)
             }
 
-            Section("Status") {
+            Section("Details") {
                 row("Bluetooth", rig.pocketStage.rawValue)
                 row("Wi-Fi", pocketWiFi.stage.rawValue)
-                if let host = pocketWiFi.host { row("Address", host) }
-                if !pocketWiFi.ssid.isEmpty { row("Network", pocketWiFi.ssid) }
-                Button("Look for it on the network") { rig.connectPocketWiFi() }
-                    .disabled(busy || pocketWiFi.isConnected)
+                if let host = pocketWiFi.host, pocketWiFi.isConnected { row("Address", host) }
+                Button("Look for it again", systemImage: "arrow.clockwise") {
+                    rig.cancelPocketWiFi()
+                    rig.connectPocketWiFi(join: false)
+                }
+                .disabled(pocketWiFi.isConnected)
             }
 
             Section {
-                if let step = rig.pocketProbe {
-                    Text(step).foregroundStyle(.orange)
-                } else {
-                    Button("Record-command probe over Bluetooth (\(PocketProbe.duration) s)") { rig.runPocketProbe() }
-                        .disabled(!rig.pocketConnected)
-                    Button("Read the Pocket's settings (\(PocketKeyScan.duration) s)") { rig.runPocketKeyScan() }
-                        .disabled(!rig.pocketConnected)
+                DisclosureGroup("Bluetooth experiments") {
+                    if let step = rig.pocketProbe {
+                        Text(step).foregroundStyle(.orange)
+                    } else {
+                        Button("Record-command probe over Bluetooth (\(PocketProbe.duration) s)") { rig.runPocketProbe() }
+                            .disabled(!rig.pocketConnected)
+                        Button("Read the Pocket's settings (\(PocketKeyScan.duration) s)") { rig.runPocketKeyScan() }
+                            .disabled(!rig.pocketConnected)
+                    }
+                    Text("Kept for the record: none of these made the Pocket 4 record. See DESIGN.md.")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
-            } header: {
-                Text("Bluetooth experiments")
-            } footer: {
-                Text("Kept for the record: none of these made the Pocket 4 record. See DESIGN.md.")
             }
         }
         .navigationTitle("Pocket Wi-Fi")
-        .onAppear {
-            otherName = pocketWiFi.ssid
-            phone.refresh { network in
-                guard let network else { return }
-                if pocketWiFi.hasPassword(for: network) {
-                    password = pocketWiFi.password(for: network)
-                } else if !pocketWiFi.isConnected {
-                    typing = true
+        .onAppear { phone.refresh() }
+    }
+
+    // MARK: What it's doing
+
+    @ViewBuilder private var now: some View {
+        if let note = rig.pocketWiFiNote {
+            HStack(spacing: 12) {
+                ProgressView()
+                Text(note)
+                Spacer(minLength: 8)
+                Button("Cancel") { rig.cancelPocketWiFi() }
+                    .buttonStyle(.bordered)
+            }
+        } else if pocketWiFi.isConnected {
+            Label {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("On Wi-Fi, ready to record")
+                    Text(pocketWiFi.host ?? "").font(.footnote).foregroundStyle(.secondary)
                 }
+            } icon: {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+            }
+        } else if !rig.pocketConnected {
+            Label("Turn the Pocket on. Rig reaches it over Bluetooth first, then sends it to the network below.",
+                  systemImage: "power")
+        } else {
+            Label(pocketWiFi.ssid.isEmpty ? "Pick a network below to put the Pocket on Wi-Fi." : "Not on Wi-Fi yet. Pick a network below.",
+                  systemImage: "wifi.exclamationmark")
+        }
+        if let problem = rig.pocketWiFiProblem {
+            Label(problem, systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+        }
+    }
+
+    // MARK: Networks
+
+    /// The phone's network first, then the saved ones.
+    private var networks: [String] {
+        var list: [String] = []
+        if let current = phone.ssid { list.append(current) }
+        for saved in pocketWiFi.savedNetworks where !list.contains(saved) { list.append(saved) }
+        return list
+    }
+
+    private func networkRow(_ network: String) -> some View {
+        let chosen = network == pocketWiFi.ssid
+        let failed = pocketWiFi.failedNetworks.contains(network)
+        var notes: [String] = []
+        if network == phone.ssid { notes.append("The phone is on it") }
+        if failed { notes.append("Didn't work last time") }
+        if !pocketWiFi.hasPassword(for: network) { notes.append("Needs its password") }
+        return Button {
+            choose(network)
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(network).foregroundStyle(.primary)
+                    if !notes.isEmpty {
+                        Text(notes.joined(separator: " · "))
+                            .font(.footnote)
+                            .foregroundStyle(failed ? Color.orange : .secondary)
+                    }
+                }
+                Spacer()
+                if chosen { Image(systemName: "checkmark").foregroundStyle(.tint) }
+            }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .swipeActions {
+            if pocketWiFi.hasPassword(for: network) {
+                Button("Change password") { ask(network) }.tint(.blue)
             }
         }
     }
 
-    private func send(_ network: String, _ password: String) {
-        typing = false
+    /// A network with a saved password goes now; one without asks for it first.
+    private func choose(_ network: String) {
+        other = false
+        if pocketWiFi.hasPassword(for: network), asking != network {
+            asking = nil
+            rig.sendPocket(to: network, password: nil)
+        } else {
+            ask(network)
+        }
+    }
+
+    private func ask(_ network: String) {
+        other = false
+        password = ""
+        asking = network
+        focus = .password
+    }
+
+    @ViewBuilder private func passwordEntry(for network: String) -> some View {
+        SecureField(network.isEmpty ? "Password" : "Password for \(network)", text: $password)
+            .focused($focus, equals: .password)
+            .submitLabel(.join)
+            .onSubmit { send(network) }
+        HStack {
+            Button(rig.pocketConnected ? "Send the Pocket there" : "Save, and send it when it's on") { send(network) }
+                .disabled(network.isEmpty)
+            Spacer()
+            Button("Cancel", role: .cancel) {
+                asking = nil
+                other = false
+                password = ""
+                focus = nil
+            }
+            .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.borderless)
+    }
+
+    private func send(_ network: String) {
+        guard !network.isEmpty else { return }
         rig.sendPocket(to: network, password: password)
+        asking = nil
+        other = false
+        otherName = ""
+        password = ""
+        focus = nil
     }
 
     private func row(_ title: String, _ value: String) -> some View {
-        HStack {
-            Text(title)
-            Spacer()
-            Text(value).foregroundStyle(.secondary)
-        }
+        LabeledContent(title, value: value)
     }
 }

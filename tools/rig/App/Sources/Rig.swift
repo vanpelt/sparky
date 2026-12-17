@@ -14,6 +14,10 @@ final class Rig: ObservableObject {
     @Published private(set) var pocketRecording: Bool?
     /// What the Pocket Wi-Fi setup is doing, while it runs.
     @Published private(set) var pocketWiFiNote: String?
+    /// Why the last Pocket Wi-Fi setup didn't work, until the next one starts.
+    @Published private(set) var pocketWiFiProblem: String?
+    /// Bumped to abandon the setup under way (`cancelPocketWiFi`).
+    private var pocketWiFiRun = 0
     /// The record-command probe's current step, while it runs.
     @Published var pocketProbe: String?
     @Published private(set) var found: [BLEHub.Found] = []
@@ -270,8 +274,8 @@ final class Rig: ObservableObject {
         }
     }
 
-    /// Finds the Pocket on the phone's network; if it isn't there, asks it over Bluetooth to join
-    /// the network set in Pocket Wi-Fi settings, then looks again for up to a minute.
+    /// Finds the Pocket on the network; if it isn't there, asks it over Bluetooth to join the
+    /// network set in Pocket Wi-Fi settings, then looks again for about a minute.
     ///
     /// `join: false` only looks (the quiet retries). A join asked for while a look is under way
     /// still happens when that look comes up empty.
@@ -279,16 +283,15 @@ final class Rig: ObservableObject {
         if join { joinWanted = true }
         guard pocketWiFiNote == nil, !pocketWiFi.isConnected else { return }
         lastPocketWiFiTry = Date()
-        let sony = UserDefaults.standard.string(forKey: "rig.sony.lastHost")
+        let run = pocketWiFiRun
         pocketWiFiNote = "Looking for the Pocket on the network…"
-        pocketWiFi.find(exclude: sony) { [weak self] found in
-            guard let self else { return }
-            guard !found else {
-                self.pocketWiFiNote = nil
+        pocketWiFi.find(exclude: sonyHost) { [weak self] found in
+            guard let self, run == self.pocketWiFiRun else { return }
+            self.pocketWiFiNote = nil
+            if found {
                 self.joinWanted = false
                 return
             }
-            self.pocketWiFiNote = nil
             let ssid = self.pocketWiFi.ssid
             guard !ssid.isEmpty else {
                 self.log("Pocket Wi-Fi: not on the network, and no network set to send it to")
@@ -300,30 +303,69 @@ final class Rig: ObservableObject {
                 self.log("Pocket Wi-Fi: not on the network; connect it over Bluetooth so Rig can send it there")
                 return
             }
-            self.log("Pocket Wi-Fi: asking the Pocket to join \(ssid) (station mode)")
-            self.pocketWiFiNote = "Sending the Pocket to \(ssid). This takes about 20 s…"
-            self.hub.pocket.joinWiFi(ssid: ssid, password: self.pocketWiFi.password) { problem in
-                if let problem {
-                    self.pocketWiFiNote = nil
-                    self.log("Pocket Wi-Fi: \(problem)")
-                    self.alert = "Pocket Wi-Fi: \(problem)"
+            self.joinPocket(ssid)
+        }
+    }
+
+    /// Sends the Pocket to `ssid` over Bluetooth and looks for it there. If it never shows up,
+    /// that network is marked as one it can't use, and the Pocket goes back to the last one that
+    /// worked.
+    private func joinPocket(_ ssid: String, fallingBack: Bool = false) {
+        let run = pocketWiFiRun
+        log("Pocket Wi-Fi: asking the Pocket to join \(ssid) (station mode)")
+        pocketWiFiNote = "Sending the Pocket to \(ssid). This takes about 20 s…"
+        hub.pocket.joinWiFi(ssid: ssid, password: pocketWiFi.password(for: ssid)) { [weak self] problem in
+            guard let self, run == self.pocketWiFiRun else { return }
+            if let problem {
+                self.pocketWiFiNote = nil
+                self.log("Pocket Wi-Fi: \(problem)")
+                self.pocketWiFiProblem = problem.prefix(1).uppercased() + problem.dropFirst() + "."
+                return
+            }
+            self.pocketWiFiNote = "The Pocket took \(ssid). Looking for it there…"
+            self.pocketWiFi.find(exclude: self.sonyHost, attempts: 10, interval: 4) { found in
+                guard run == self.pocketWiFiRun else { return }
+                self.pocketWiFiNote = nil
+                if found {
+                    self.pocketWiFi.goodNetwork = ssid
+                    self.pocketWiFi.failedNetworks.remove(ssid)
+                    self.pocketWiFiProblem = nil
                     return
                 }
-                self.pocketWiFiNote = "The Pocket joined \(ssid). Looking for it…"
-                self.pocketWiFi.find(exclude: sony, attempts: 12, interval: 5) { found in
-                    self.pocketWiFiNote = nil
-                    if !found { self.alert = "The Pocket joined \(ssid) but Rig can't find it there" }
+                self.log("Pocket Wi-Fi: the Pocket took \(ssid) but never showed up on it")
+                self.pocketWiFi.failedNetworks.insert(ssid)
+                var problem = "The Pocket took \(ssid) but never showed up on it. Pockets can't join WPA3-only networks, and may not like some network names."
+                if !fallingBack, let good = self.pocketWiFi.goodNetwork, good != ssid, self.pocketWiFi.hasPassword(for: good),
+                   self.pocketStage == .connectedDUML {
+                    problem += " Sending it back to \(good)."
+                    self.pocketWiFi.ssid = good
+                    self.joinPocket(good, fallingBack: true)
+                } else {
+                    problem += " Try another network."
                 }
+                self.pocketWiFiProblem = problem
             }
         }
     }
 
-    /// Points the Pocket at the phone's own network when Rig has its password, so moving between
-    /// home and the hotspot needs no setup. Without a password the saved network stays.
+    private var sonyHost: String? { UserDefaults.standard.string(forKey: "rig.sony.lastHost") }
+
+    /// Stops whatever the Pocket Wi-Fi setup is doing: a later step of it does nothing.
+    func cancelPocketWiFi() {
+        pocketWiFiRun += 1
+        pocketWiFi.cancelSearch()
+        pocketWiFiNote = nil
+        joinWanted = false
+        lastPocketWiFiTry = Date()
+    }
+
+    /// Points the Pocket at the phone's own network when Rig has its password and the Pocket
+    /// hasn't failed there, so moving between home and the hotspot needs no setup.
     func followPhoneNetwork(then done: @escaping () -> Void = {}) {
         phoneNetwork.refresh { [weak self] current in
             guard let self else { return }
-            if let current, current != self.pocketWiFi.ssid, self.pocketWiFi.hasPassword(for: current) {
+            if let current, current != self.pocketWiFi.ssid, self.pocketWiFi.hasPassword(for: current),
+               !self.pocketWiFi.failedNetworks.contains(current) {
                 self.log("Pocket Wi-Fi: the phone is on \(current); the Pocket goes there too")
                 self.pocketWiFi.ssid = current
             }
@@ -331,14 +373,23 @@ final class Rig: ObservableObject {
         }
     }
 
-    /// Saves the network (and its password) and sends the Pocket there now if it's on Bluetooth,
-    /// else as soon as it is.
-    func sendPocket(to network: String, password: String) {
+    /// Chosen by hand: whatever was under way stops, the network (and password, if given) is
+    /// saved, and the Pocket goes there now if it's on Bluetooth, else as soon as it is.
+    func sendPocket(to network: String, password: String?) {
+        cancelPocketWiFi()
         pocketWiFi.ssid = network
-        pocketWiFi.password = password
+        if let password { pocketWiFi.password = password }
+        pocketWiFi.failedNetworks.remove(network)
+        pocketWiFiProblem = nil
         log("Pocket Wi-Fi: network set to \(network)")
-        if pocketWiFi.isConnected { return }
-        connectPocketWiFi()
+        guard pocketStage == .connectedDUML else {
+            pocketWiFiNote = nil
+            log("Pocket Wi-Fi: sending it to \(network) when it connects over Bluetooth")
+            return
+        }
+        // On another network now: a new join moves it. Its Wi-Fi session goes with it.
+        if pocketWiFi.isConnected { pocketWiFi.disconnect() }
+        joinPocket(network)
     }
 
     // MARK: Keeping the links up

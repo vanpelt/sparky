@@ -44,7 +44,10 @@ final class PocketWiFi: ObservableObject {
 
     var ssid: String {
         get { UserDefaults.standard.string(forKey: Self.ssidKey) ?? "" }
-        set { UserDefaults.standard.set(newValue, forKey: Self.ssidKey) }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Self.ssidKey)
+            objectWillChange.send()
+        }
     }
 
     var password: String {
@@ -81,19 +84,50 @@ final class PocketWiFi: ObservableObject {
         return password
     }
 
+    /// Every network with a saved password, by name.
+    var savedNetworks: [String] {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: Self.service,
+                                    kSecMatchLimit as String: kSecMatchLimitAll, kSecReturnAttributes as String: true]
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let items = result as? [[String: Any]] else { return [] }
+        return items.compactMap { $0[kSecAttrAccount as String] as? String }.sorted()
+    }
+
+    /// The last network the Pocket was found on after joining it.
+    var goodNetwork: String? {
+        get { UserDefaults.standard.string(forKey: "rig.pocket.goodNetwork") }
+        set { UserDefaults.standard.set(newValue, forKey: "rig.pocket.goodNetwork") }
+    }
+
+    /// Networks the Pocket accepted but never showed up on (WPA3, a band it lacks, its name…).
+    /// Rig doesn't send it to one of these on its own; choosing one by hand clears it.
+    var failedNetworks: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: "rig.pocket.failedNetworks") ?? []) }
+        set {
+            UserDefaults.standard.set(Array(newValue), forKey: "rig.pocket.failedNetworks")
+            objectWillChange.send()
+        }
+    }
+
     // MARK: Finding the Pocket
 
     /// Tries the address that worked last, then every host on the phone's networks with the
     /// Pocket's DUML port (7001) open, `attempts` times `interval` apart. `exclude` is the Sony.
+    /// A cancelled search calls no completion.
     func find(exclude: String?, attempts: Int = 1, interval: TimeInterval = 5, completion: ((Bool) -> Void)? = nil) {
         // A fresh handshake would end the session that's up.
         if isConnected { completion?(true); return }
         stage = .finding
         let remembered = UserDefaults.standard.string(forKey: Self.hostKey)
         for seen in [remembered, exclude] { cam_also_sweep(seen) }
+        searchLock.lock()
+        searchGeneration += 1
+        let search = searchGeneration
+        searchLock.unlock()
         Thread.detachNewThread { [weak self] in
             for attempt in 1...max(1, attempts) {
-                guard let self else { return }
+                guard let self, self.isCurrent(search) else { return }
                 var candidates: [String] = []
                 if let remembered { candidates.append(remembered) }
                 var out = [CChar](repeating: 0, count: 512)
@@ -102,19 +136,44 @@ final class PocketWiFi: ObservableObject {
                 candidates += swept.filter { $0 != remembered && $0 != exclude }
                 self.report("Pocket Wi-Fi: try \(attempt), port 7001 open on \(swept.isEmpty ? "nothing" : swept.joined(separator: ", ")) (swept \(String(cString: cam_swept())))")
                 for host in candidates where host != exclude {
+                    guard self.isCurrent(search) else { return }
                     if self.connectAndWait(host) {
                         UserDefaults.standard.set(host, forKey: Self.hostKey)
                         DispatchQueue.main.async { completion?(true) }
                         return
                     }
                 }
-                if attempt < attempts { Thread.sleep(forTimeInterval: interval) }
+                if attempt < attempts {
+                    let until = Date().addingTimeInterval(interval)
+                    while Date() < until {
+                        guard self.isCurrent(search) else { return }
+                        Thread.sleep(forTimeInterval: 0.25)
+                    }
+                }
             }
+            guard let self, self.isCurrent(search) else { return }
             DispatchQueue.main.async {
-                self?.stage = .notFound
+                self.stage = .notFound
                 completion?(false)
             }
         }
+    }
+
+    private let searchLock = NSLock()
+    private var searchGeneration = 0
+
+    private func isCurrent(_ search: Int) -> Bool {
+        searchLock.lock()
+        defer { searchLock.unlock() }
+        return search == searchGeneration
+    }
+
+    /// Stops a search under way; it calls no completion. Main thread.
+    func cancelSearch() {
+        searchLock.lock()
+        searchGeneration += 1
+        searchLock.unlock()
+        if !isConnected { stage = .off }
     }
 
     private func connectAndWait(_ host: String) -> Bool {
