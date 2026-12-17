@@ -99,7 +99,7 @@ public enum SonyValues {
         case SonyCode.whiteBalance: return whiteBalance[value] ?? hex(value)
         case SonyCode.recordSetting: return recordSetting[value] ?? hex(value)
         case SonyCode.colorTemp: return "\(value)K"
-        case SonyCode.recording: return value == 1 ? "Yes" : "No"
+        case SonyCode.recording: return value != 0 ? "Yes" : "No"
         case SonyCode.batteryPercent: return (0...100).contains(value) ? "\(value)%" : "--"
         case SonyCode.iso: return value & 0xFF_FFFF == 0xFF_FFFF ? "Auto" : "\(value & 0xFF_FFFF)"
         case SonyCode.shutter: return shutter(value)
@@ -348,7 +348,8 @@ public final class SonyPTPSession {
     }
 
     public func value(_ code: UInt16) -> Int64? { properties[code]?.value }
-    public var isRecording: Bool { value(SonyCode.recording) == 1 }
+    /// 0 when stopped; the a7 V says 1 for a take started remotely and 3 for one from its own button.
+    public var isRecording: Bool { (value(SonyCode.recording) ?? 0) != 0 }
 
     @discardableResult
     public func set(_ code: UInt16, _ value: Int64) throws -> UInt16 {

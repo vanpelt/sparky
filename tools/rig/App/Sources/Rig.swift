@@ -336,6 +336,7 @@ final class Rig: ObservableObject {
                 self.pocketWiFiNote = nil
                 if found {
                     self.pocketWiFi.goodNetwork = ssid
+                    self.pocketWiFi.workedNetworks.insert(ssid)
                     self.pocketWiFi.failedNetworks.remove(ssid)
                     self.pocketWiFiProblem = nil
                     return
@@ -368,13 +369,13 @@ final class Rig: ObservableObject {
         lastPocketWiFiTry = Date()
     }
 
-    /// Points the Pocket at the phone's own network when Rig has its password and the Pocket
-    /// hasn't failed there, so moving between home and the hotspot needs no setup.
+    /// Points the Pocket at the phone's own network when the Pocket has worked on it before, so
+    /// moving between home and the hotspot needs no setup. A new network is chosen by hand once.
     func followPhoneNetwork(then done: @escaping () -> Void = {}) {
         phoneNetwork.refresh { [weak self] current in
             guard let self else { return }
             if let current, current != self.pocketWiFi.ssid, self.pocketWiFi.hasPassword(for: current),
-               !self.pocketWiFi.failedNetworks.contains(current) {
+               self.pocketWiFi.workedNetworks.contains(current) {
                 self.log("Pocket Wi-Fi: the phone is on \(current); the Pocket goes there too")
                 self.pocketWiFi.ssid = current
             }

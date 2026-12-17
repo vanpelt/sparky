@@ -100,6 +100,15 @@ final class PocketWiFi: ObservableObject {
         set { UserDefaults.standard.set(newValue, forKey: "rig.pocket.goodNetwork") }
     }
 
+    /// Networks the Pocket has been found on after joining: the ones Rig follows the phone to.
+    var workedNetworks: Set<String> {
+        get {
+            // goodNetwork came first: the network it names worked too.
+            Set(UserDefaults.standard.stringArray(forKey: "rig.pocket.workedNetworks") ?? []).union(goodNetwork.map { [$0] } ?? [])
+        }
+        set { UserDefaults.standard.set(Array(newValue), forKey: "rig.pocket.workedNetworks") }
+    }
+
     /// Networks the Pocket accepted but never showed up on (WPA3, a band it lacks, its name…).
     /// Rig doesn't send it to one of these on its own; choosing one by hand clears it.
     var failedNetworks: Set<String> {
@@ -215,6 +224,11 @@ final class PocketWiFi: ObservableObject {
     private var camera = DUMLCameraState()
     private var lastStateFlags: UInt8?
     private var tick = 0
+    private var received = 0
+    private var replies = 0
+    /// The camera answers the heartbeats several times a second; when it stops while still
+    /// sending, its command channel has stalled.
+    private var lastReply = Date.distantPast
 
     /// Opens a session with the Pocket at `host`; `completion` (on an arbitrary thread) says if it answered.
     func connect(_ host: String, completion: @escaping (Bool) -> Void) {
@@ -246,6 +260,7 @@ final class PocketWiFi: ObservableObject {
                     if ok {
                         established = true
                         lastReceive = Date()
+                        lastReply = Date()
                         startTimers()
                         setStage(.connected, host: host)
                         report("Pocket Wi-Fi: connected to \(host)\(poke >= 0 ? "" : " (no TCP 7001 poke)")")
@@ -310,6 +325,7 @@ final class PocketWiFi: ObservableObject {
         }
         guard established else { return }
         lastReceive = Date()
+        received += 1
         switch kind {
         case DJIDatalink.Kind.video:
             if DJIDatalink.isAhead(seq, of: videoRx) { videoRx = seq }
@@ -325,6 +341,10 @@ final class PocketWiFi: ObservableObject {
 
     private func dispatch(_ body: ArraySlice<UInt8>) {
         for frame in DJIDatalink.frames(in: body) {
+            if frame.isResponse {
+                replies += 1
+                lastReply = Date()
+            }
             if frame.isResponse, let reply = pending.removeValue(forKey: frame.id) {
                 reply(frame.payload)
             }
@@ -368,6 +388,12 @@ final class PocketWiFi: ObservableObject {
     /// Mimo's camera heartbeats (Nod): 0x8E `00 01 14 00` at 5 Hz, 0xA0 at 1 Hz, 0x61 every 2 s.
     private func heartbeat() {
         defer { tick += 1 }
+        // Every 30 s, what came back: a command channel that has stalled shows as no replies.
+        if tick % 150 == 0, tick > 0 {
+            report("Pocket Wi-Fi: last 30 s, \(received) packets in, \(replies) replies to commands")
+            received = 0
+            replies = 0
+        }
         send(DUMLFrame(target: DUML.wifiCameraTarget, id: 0, type: 0x8E_0240, payload: [0x00, 0x01, 0x14, 0x00]))
         if tick % 5 == 0 { send(DUMLFrame(target: DUML.wifiCameraTarget, id: 0, type: 0xA0_0240, payload: [])) }
         if tick % 10 == 0 { send(DUMLFrame(target: DUML.wifiCameraTarget, id: 0, type: 0x61_0240, payload: [])) }
@@ -375,6 +401,14 @@ final class PocketWiFi: ObservableObject {
             report("Pocket Wi-Fi: nothing heard for 5 s; the session has dropped")
             closeSession()
             setStage(.off)
+        } else if lastReply != .distantPast, Date().timeIntervalSince(lastReply) > 3, handshake == nil,
+                  let host = currentHost {
+            // Left like this the Pocket ignores record and soon starts its own power-off countdown.
+            report("Pocket Wi-Fi: no replies for 3 s though it's still sending; starting a new session")
+            lastReply = .distantPast
+            connect(host) { [weak self] ok in
+                if !ok { self?.report("Pocket Wi-Fi: the new session didn't start") }
+            }
         }
     }
 
@@ -385,23 +419,41 @@ final class PocketWiFi: ObservableObject {
     /// (the phone may have been asleep).
     func record(start: Bool, reply: @escaping (UInt8?) -> Void) {
         queue.async { [self] in
-            let send = { [self] in
-                request(DUML.record(start: start, id: 0, target: DUML.wifiCameraTarget)) { payload in
-                    let code = payload?.first
-                    DispatchQueue.main.async { reply(code) }
-                }
-            }
             if established, Date().timeIntervalSince(lastReceive) < 2 {
-                send()
+                sendRecord(start, retry: true, reply: reply)
             } else if let host = currentHost {
                 report("Pocket Wi-Fi: reconnecting to \(host) before recording")
-                connect(host) { [self] ok in
-                    if ok { queue.async(execute: send) } else { DispatchQueue.main.async { reply(nil) } }
+                reconnect(host) { [self] ok in
+                    if ok { sendRecord(start, retry: false, reply: reply) } else { DispatchQueue.main.async { reply(nil) } }
                 }
             } else {
                 DispatchQueue.main.async { reply(nil) }
             }
         }
+    }
+
+    /// No answer while the camera's still sending: its command channel has stalled (a lost
+    /// command packet is never resent), so start a fresh session and send it once more.
+    private func sendRecord(_ start: Bool, retry: Bool, reply: @escaping (UInt8?) -> Void) {
+        request(DUML.record(start: start, id: 0, target: DUML.wifiCameraTarget)) { [self] payload in
+            if let code = payload?.first {
+                DispatchQueue.main.async { reply(code) }
+                return
+            }
+            guard retry, let host = currentHost else {
+                DispatchQueue.main.async { reply(nil) }
+                return
+            }
+            report("Pocket Wi-Fi: no answer to \(start ? "start" : "stop"); new session and once more")
+            reconnect(host) { [self] ok in
+                if ok { sendRecord(start, retry: false, reply: reply) } else { DispatchQueue.main.async { reply(nil) } }
+            }
+        }
+    }
+
+    /// `connect` and then `done` on the session queue.
+    private func reconnect(_ host: String, done: @escaping (Bool) -> Void) {
+        connect(host) { [self] ok in queue.async { done(ok) } }
     }
 
     private func request(_ frame: DUMLFrame, timeout: TimeInterval = 1.5, reply: @escaping ([UInt8]?) -> Void) {
