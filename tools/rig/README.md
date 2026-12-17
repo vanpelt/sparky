@@ -102,8 +102,10 @@ cd tools/rig/App && BUNDLE_ID=com.vanpelt.rig ./pull-log.sh
    phone (home Wi-Fi, or the iPhone's Personal Hotspot) with *Remote Shooting* on. Leave the
    address empty and tap **Connect**: Rig tries where the camera was last time, else sweeps the
    phone's networks and the ones either camera was last seen on (VLANs that route to each other) (Sony's port 64321, then an SSH greeting that looks like a Sony's). The first
-   time, allow Local Network access and tap Connect again. Enter the user and password from
-   *Access Authen. Info*. Turn on *Show every property* to find the a7 V's picture profile,
+   time, allow Local Network access and tap Connect again. Enter the camera's login from
+   *MENU › Network › Network Option › Access Authen. Settings* (Access Authen. On; *Access Authen.
+   Info* shows the factory User and Password, or set your own). It is not the Wi-Fi Direct
+   password: that one is for joining the camera's own DIRECT-… network. Turn on *Show every property* to find the a7 V's picture profile,
    timecode and focus/zoom codes.
 5. **S4/S6:** lock the phone, or open Monitor & Control, and roll the Sony from its button.
 6. **Zoom:** drag the rocker. Further from the centre is faster; let go to stop.

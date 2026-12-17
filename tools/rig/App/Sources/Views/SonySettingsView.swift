@@ -19,7 +19,7 @@ struct SonySettingsView: View {
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                 if wifi.needsLogin {
-                    TextField("User (Access Authen. Info)", text: $user)
+                    TextField("User (from Access Authen.)", text: $user)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                     SecureField("Password", text: $password)
@@ -36,6 +36,23 @@ struct SonySettingsView: View {
                 }
             } footer: {
                 Text(wifi.state + ". Rig reconnects on its own until you tap Disconnect. The camera takes one Wi-Fi remote at a time, so disconnect here before opening Monitor & Control.")
+            }
+
+            if wifi.needsLogin, !wifi.connected {
+                Section {
+                    Label("On the camera: MENU › Network › Network Option › Access Authen. Settings.", systemImage: "1.circle")
+                    Label("Access Authen. is On. Access Authen. Info shows the User and Password, set at the factory. Or set your own under User and Password.",
+                          systemImage: "2.circle")
+                    Label("Type them above exactly, capitals included, and tap Connect.", systemImage: "3.circle")
+                } header: {
+                    Text("The camera's login")
+                } footer: {
+                    Text("""
+                    Not the Wi-Fi Direct password (the DIRECT-… network's): that one joins the camera's own \
+                    hotspot. Rig logs in to the camera over your network, which takes the Access Authen. \
+                    user and password. Rig keeps them, so this is once per camera.
+                    """)
+                }
             }
 
             if wifi.notFound, !wifi.connected {

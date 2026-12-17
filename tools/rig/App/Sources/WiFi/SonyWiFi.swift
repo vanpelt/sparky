@@ -191,14 +191,14 @@ final class SonyWiFi: ObservableObject {
         }
         let fingerprint = String(cString: found)
         guard let login = typed ?? Logins.load(fingerprint) else {
-            show("New camera: enter the user and password from its Access Authen. Info screen")
+            show("New camera: enter its login, from MENU › Network › Network Option › Access Authen. Settings")
             DispatchQueue.main.async { self.needsLogin = true }
             return
         }
         switch cam_ssh_login(login.user, login.password) {
         case 0: break
         case CAM_BAD_LOGIN:
-            show("The camera turned down that user or password")
+            show("The camera turned down that login: use the Access Authen. user and password, not the Wi-Fi Direct one")
             DispatchQueue.main.async { self.needsLogin = true }
             return
         default:
