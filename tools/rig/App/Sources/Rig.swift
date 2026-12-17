@@ -516,12 +516,27 @@ final class Rig: ObservableObject {
         }
     }
 
+    /// AF-On is held down while the zoom moves.
+    private var zoomFocusing = false
+
+    /// The power zoom. The camera doesn't refocus until a zoom ends, so Rig holds AF-On down
+    /// for its length, as a thumb on the button would: the camera keeps focusing as the framing
+    /// changes. Not in manual focus, where AF-On would replace the focus that was set by hand.
     func zoom(_ position: Double) {
+        let manual = wifi.properties[SonyCode.focusMode]?.value == SonyValues.manualFocus
+        if abs(position) > 0.1, !zoomFocusing, !manual {
+            zoomFocusing = true
+            hub.sony.send(SonyRemote.press(.afOn))
+        }
         rocker.move(to: position).forEach(hub.sony.send)
     }
 
     func zoomRelease() {
         rocker.release().forEach(hub.sony.send)
+        if zoomFocusing {
+            zoomFocusing = false
+            hub.sony.send(SonyRemote.release(.afOn))
+        }
     }
 
     // MARK: Relay
