@@ -92,8 +92,11 @@ class Drive:
             req = urllib.request.Request(url, data=body, method=method,
                                          headers={"Authorization": f"Bearer {self.token()}", "Content-Type": ctype})
             try:
-                with urllib.request.urlopen(req, timeout=120) as r:
-                    return r if raw else json.load(r)
+                r = urllib.request.urlopen(req, timeout=120)
+                if raw:
+                    return r  # the caller reads and closes it
+                with r:
+                    return json.load(r)
             except urllib.error.HTTPError as e:
                 if e.code in (429, 500, 502, 503, 504) or (e.code == 403 and b"rateLimit" in e.read()):
                     time.sleep(2 ** n)
@@ -154,8 +157,11 @@ class Drive:
 
     def download(self, fid: str, dest: Path) -> None:
         r = self.call("GET", f"{self.API}/files/{fid}?alt=media", raw=True)
-        with open(dest, "wb") as f:
+        with r, open(dest, "wb") as f:
             shutil.copyfileobj(r, f, 8 * dc.MiB)
+        want = int(r.headers.get("Content-Length") or 0)
+        if want and dest.stat().st_size != want:
+            raise dc.Fail(f"download cut short: {dest.stat().st_size} of {want} bytes")
 
     def patch(self, fid: str, meta: dict) -> None:
         self.call("PATCH", f"{self.API}/files/{fid}?fields=id", json.dumps(meta).encode())
