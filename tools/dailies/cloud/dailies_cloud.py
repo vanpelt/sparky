@@ -1578,7 +1578,7 @@ def cmd_ingest(args) -> None:
     from boto3.s3.transfer import TransferConfig
 
     target = args.to
-    be = load_backend(args)
+    be = load_backend(args) if target != "drive" else drive_only_backend(args)
     inboxes, cold = tier_args(args)
     items = []
     for f, rel in expand_paths(args.sources):
@@ -1619,7 +1619,9 @@ def cmd_ingest(args) -> None:
         i["md5"] = md5_file(Path(i["source"]), tick)
     say(f"hashed {fmt_gb(total)} in {time.monotonic() - t0:.0f} s")
 
-    conf = run_conf(be, inboxes, "ingest", cold) if target != "r2" else run_conf(be, [], "ingest")
+    # One config per run: the receiver and a drop-zone ingest may run at once.
+    hid = f"ingest-{os.getpid()}"
+    conf = run_conf(be, inboxes, hid, cold) if target != "r2" else run_conf(be, [], hid)
     receipt = {"created": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "target": target,
                "bucket": be.bucket, "sources": args.sources, "files": items}
     try:
@@ -1718,6 +1720,280 @@ def cmd_ingest(args) -> None:
         say(f"SAFE TO FORMAT: all {len(items)} files are proven in {' and '.join(need)}")
     else:
         raise Fail(f"{len(receipt['problems'])} files are not proven everywhere; do not format the card (see {out})")
+
+
+def drive_only_backend(args) -> Backend:
+    """R2 settings if there are any; else a placeholder, for a machine that only sends to Drive (the receiver on a
+    home server). The placeholder's remote is written into the run config but never used."""
+    try:
+        return load_backend(args)
+    except Fail:
+        return Backend(endpoint="https://r2.invalid", bucket="unused", access_key_id="", secret_access_key="",
+                       session_token=None, provider="Cloudflare")
+
+
+# --------------------------------------------------------------------------------------------
+# Receive: cameras upload here over FTP on their own schedule (the a7 V's FTP Transfer runs when it is on Wi-Fi,
+# often while charging), and each file goes to its Drive home through `ingest --to drive`. A file is deleted from
+# this machine only once Drive's MD5 matches it; anything else stays and is tried again.
+#
+#   <state>/receive/incoming/   what the camera is writing (FTP home; partial files are deleted)
+#   <state>/receive/ready/<id>/ finished uploads waiting for Drive, one folder each so names never collide
+#   <state>/receive/conflicts/  Drive already has a different file at that path: kept, never overwritten
+#   <state>/receive/received.jsonl  one line per file proven in Drive (what enrichment will read)
+
+RECEIVE_LOGIN = "receive-login.json"
+RECEIVE_INBOXES = ["a7v", "DJI Device", "IPhone ProRes"]
+RECEIVE_AGENT = APP_ID + ".receive"
+
+
+def receive_dir() -> Path:
+    return _private_dir(state_dir() / "receive")
+
+
+def receive_login_path() -> Path:
+    return state_dir() / RECEIVE_LOGIN
+
+
+def read_receive_login() -> dict:
+    p = receive_login_path()
+    if not p.exists():
+        raise Fail("no camera login yet: run `dailies-cloud receive-login` first")
+    data = json.loads(p.read_text())
+    if not data.get("user") or not data.get("password"):
+        raise Fail(f"{p} needs user and password")
+    add_secret(data["password"])
+    return data
+
+
+def cmd_receive_login(args) -> None:
+    """The user and password the camera signs in with. Plain FTP on the home network, so a file (0600) is enough;
+    it also keeps working for a launch agent with the Keychain locked."""
+    import getpass
+
+    if args.password_stdin:
+        password = sys.stdin.readline().rstrip("\n")
+    else:
+        password = getpass.getpass(f"Password for camera user {args.user!r}: ")
+        if getpass.getpass("Again: ") != password:
+            raise Fail("the passwords differ")
+    if len(password) < 8:
+        raise Fail("use at least 8 characters")
+    write_private(receive_login_path(), json.dumps({"user": args.user, "password": password}) + "\n")
+    say(f"camera login saved for {args.user!r} ({receive_login_path()}); restart the receiver to use it")
+
+
+def rlog(*parts) -> None:
+    say(dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), *parts)
+
+
+class Receiver:
+    """Sends finished uploads to Drive one at a time, oldest first, and retries what didn't make it."""
+
+    def __init__(self, inboxes: list[str], cold: str | None, retry_s: float = 600):
+        self.root = receive_dir()
+        self.incoming = _private_dir(self.root / "incoming")
+        self.ready = _private_dir(self.root / "ready")
+        self.conflicts = _private_dir(self.root / "conflicts")
+        self.receipts = _private_dir(self.root / "receipts")
+        self.inboxes, self.cold, self.retry_s = inboxes, cold, retry_s
+        self.cv = threading.Condition()
+        self.queue: list[Path] = []
+        self.busy: Path | None = None
+        self.stopping = False
+
+    def recover(self) -> None:
+        """After a restart: finished uploads go back in the queue; what was half written is gone (the camera sends
+        it again)."""
+        for f in sorted(self.ready.rglob("*")):
+            if f.is_file():
+                self.add(f)
+        for f in self.incoming.rglob("*"):
+            if f.is_file():
+                rlog(f"dropping a partial upload from before the restart: {f.name}")
+                f.unlink(missing_ok=True)
+
+    def landed(self, path: Path) -> None:
+        """A whole file arrived: move it out of the camera's view and queue it."""
+        if path.name in INGEST_JUNK or path.name.startswith("."):
+            path.unlink(missing_ok=True)
+            return
+        box = self.ready / f"{dt.datetime.now():%Y%m%dT%H%M%S}-{pysecrets.token_hex(3)}"
+        box.mkdir(mode=0o700)
+        dest = box / path.name
+        os.replace(path, dest)
+        rlog(f"received {path.name} ({fmt_size(dest.stat().st_size)})")
+        self.add(dest)
+
+    def add(self, path: Path) -> None:
+        with self.cv:
+            if path not in self.queue and path != self.busy:
+                self.queue.append(path)
+                self.cv.notify()
+
+    def ingest(self, path: Path) -> dict:
+        """`ingest --to drive` in its own process (its failures can't take the server down); returns the receipt."""
+        receipt = self.receipts / f"{path.parent.name}.json"
+        cmd = [sys.executable, str(Path(__file__).resolve()), "ingest", str(path), "--to", "drive",
+               "--receipt", str(receipt)]
+        for name in self.inboxes:
+            cmd += ["--drive-inbox", name]
+        if self.cold:
+            cmd += ["--cold-tier", self.cold]
+        p = subprocess.run(cmd, capture_output=True, text=True)
+        for line in (p.stdout + p.stderr).splitlines():
+            if line.strip():
+                rlog("  " + redact(line))
+        if not receipt.exists():
+            return {"safe_to_format": False, "files": [], "problems": [{"error": f"ingest exited {p.returncode}"}]}
+        return json.loads(receipt.read_text())
+
+    def handle(self, path: Path) -> None:
+        if not path.exists():
+            return
+        receipt = self.ingest(path)
+        item = (receipt.get("files") or [{}])[0]
+        if receipt.get("safe_to_format"):
+            entry = {"received": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "name": path.name,
+                     "drive_path": item.get("path"), "size": item.get("size"), "md5": item.get("md5")}
+            with open(self.root / "received.jsonl", "a") as f:
+                f.write(json.dumps(entry) + "\n")
+            path.unlink(missing_ok=True)
+            shutil.rmtree(path.parent, ignore_errors=True)
+            rlog(f"in Drive and proven: {item.get('path')}; removed here")
+        elif item.get("drive") == "conflict":
+            dest = self.conflicts / path.parent.name
+            os.replace(path.parent, dest)
+            rlog(f"Drive has a different file at {item.get('path')}: kept in {dest}, never overwritten")
+        else:
+            rlog(f"not in Drive yet ({item.get('drive') or 'failed'}): {path.name}; trying again in "
+                 f"{self.retry_s / 60:.0f} min")
+            t = threading.Timer(self.retry_s, self.add, [path])
+            t.daemon = True
+            t.start()
+
+    def run(self) -> None:
+        while True:
+            with self.cv:
+                while not self.queue and not self.stopping:
+                    self.cv.wait()
+                if self.stopping:
+                    return
+                self.busy = self.queue.pop(0)
+            try:
+                self.handle(self.busy)
+            except Exception as e:  # keep serving; the file stays in ready/ for the next restart or retry
+                rlog(f"error with {self.busy.name}: {type(e).__name__}: {redact(str(e))}")
+            finally:
+                with self.cv:
+                    self.busy = None
+
+    def stop(self) -> None:
+        with self.cv:
+            self.stopping = True
+            self.cv.notify_all()
+
+
+def make_ftp_server(receiver: Receiver, login: dict, host: str, port: int, passive: tuple[int, int],
+                    min_free: int):
+    from pyftpdlib.authorizers import DummyAuthorizer
+    from pyftpdlib.handlers import FTPHandler
+    from pyftpdlib.servers import ThreadedFTPServer
+
+    auth = DummyAuthorizer()
+    # e/l: change into and list folders; m: make folders (cameras make a dated hierarchy); w: store; a: append
+    # (resume); f/d: rename and delete their own files in the inbox. Nothing here can reach outside incoming/.
+    auth.add_user(login["user"], login["password"], str(receiver.incoming), perm="elmwafd")
+
+    class CameraHandler(FTPHandler):
+        authorizer = auth
+        banner = "Dailies receiver ready."
+        passive_ports = range(passive[0], passive[1] + 1)
+        permit_foreign_addresses = False
+        timeout = 600  # a camera can pause between files for a while
+
+        def on_login(self, username):
+            rlog(f"{self.remote_ip} signed in as {username}")
+
+        def on_login_failed(self, username, password):
+            rlog(f"{self.remote_ip}: wrong login for {username!r}")
+
+        def on_file_received(self, file):
+            receiver.landed(Path(file))
+
+        def on_incomplete_file_received(self, file):
+            rlog(f"upload cut off: {Path(file).name}; the camera will send it again")
+            Path(file).unlink(missing_ok=True)
+
+        def ftp_STOR(self, file, mode="w"):
+            if shutil.disk_usage(receiver.root).free < min_free:
+                rlog(f"refusing {Path(file).name}: less than {fmt_gb(min_free)} free here")
+                self.respond("452 Not enough space on this machine right now.")
+                return
+            return super().ftp_STOR(file, mode)
+
+    server = ThreadedFTPServer((host, port), CameraHandler)
+    server.max_cons = 16
+    return server
+
+
+def receive_agent_plist(args) -> Path:
+    return Path.home() / "Library/LaunchAgents" / f"{RECEIVE_AGENT}.plist"
+
+
+def install_receive_agent(args) -> None:
+    import plistlib
+
+    uv = shutil.which("uv")
+    if not uv:
+        raise Fail("uv not found on PATH")
+    cmd = [uv, "run", "--directory", str(TOOL_DIR), "dailies-cloud", "receive", "--port", str(args.port),
+           "--passive-ports", args.passive_ports, "--min-free", args.min_free]
+    for name in (args.drive_inbox or RECEIVE_INBOXES):
+        cmd += ["--drive-inbox", name]
+    log = logs_dir() / "receive.log"
+    plist = {"Label": RECEIVE_AGENT, "ProgramArguments": cmd, "RunAtLoad": True, "KeepAlive": True,
+             "ThrottleInterval": 30, "StandardOutPath": str(log), "StandardErrorPath": str(log),
+             "EnvironmentVariables": {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"}}
+    path = receive_agent_plist(args)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    domain = f"gui/{os.getuid()}"
+    subprocess.run(["launchctl", "bootout", f"{domain}/{RECEIVE_AGENT}"], capture_output=True)
+    path.write_bytes(plistlib.dumps(plist))
+    p = subprocess.run(["launchctl", "bootstrap", domain, str(path)], capture_output=True, text=True)
+    if p.returncode != 0:
+        raise Fail(f"launchctl bootstrap: {p.stderr.strip()}")
+    say(f"receiver runs at login and stays up ({path}); log: {log}")
+
+
+def uninstall_receive_agent(args) -> None:
+    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{RECEIVE_AGENT}"], capture_output=True)
+    receive_agent_plist(args).unlink(missing_ok=True)
+    say("receiver stopped and removed from login")
+
+
+def cmd_receive(args) -> None:
+    if args.install:
+        read_receive_login()
+        read_drive_remote()
+        return install_receive_agent(args)
+    if args.uninstall:
+        return uninstall_receive_agent(args)
+    login = read_receive_login()
+    read_drive_remote()  # fail now, not at the first upload, if Drive isn't signed in here
+    lo, _, hi = args.passive_ports.partition("-")
+    inboxes = check_inbox_names(args.drive_inbox or RECEIVE_INBOXES)
+    receiver = Receiver(inboxes, check_cold_folder(args.cold_tier, inboxes))
+    receiver.recover()
+    threading.Thread(target=receiver.run, name="to-drive", daemon=True).start()
+    server = make_ftp_server(receiver, login, args.host, args.port, (int(lo), int(hi or lo)),
+                             parse_size(args.min_free))
+    rlog(f"receiving on {args.host}:{args.port} (passive {args.passive_ports}) as {login['user']!r}; "
+         f"to Drive: {', '.join(inboxes)}; {len(receiver.queue)} waiting from before")
+    try:
+        server.serve_forever(handle_exit=True)
+    finally:
+        receiver.stop()
 
 
 def read_google_client(path: Path) -> tuple[str, str]:
@@ -3656,6 +3932,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="show where each file would go")
     p.add_argument("--progress", action="store_true", help="print '@progress <0-1> <what>' lines (for the app)")
     p.set_defaults(func=cmd_ingest)
+
+    p = sub.add_parser("receive", help="an FTP server cameras upload to; each file goes to its Drive home and is "
+                                       "deleted here once Drive's copy is proven")
+    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--port", type=int, default=21)
+    p.add_argument("--passive-ports", default="50000-50049", help="data ports (default 50000-50049)")
+    p.add_argument("--min-free", default="20G", help="refuse uploads with less free disk than this (default 20G)")
+    p.add_argument("--cold-tier", default=DEFAULT_COLD_FOLDER, metavar="FOLDER")
+    p.add_argument("--drive-inbox", action="append", metavar="FOLDER",
+                   help=f"camera folders in My Drive (default: {', '.join(RECEIVE_INBOXES)})")
+    p.add_argument("--install", action="store_true", help="run it at login, kept up by launchd, with these options")
+    p.add_argument("--uninstall", action="store_true", help="stop it and remove it from login")
+    p.set_defaults(func=cmd_receive)
+
+    p = sub.add_parser("receive-login", help="set the user and password cameras sign in to the receiver with")
+    p.add_argument("--user", default="camera")
+    p.add_argument("--password-stdin", action="store_true", help="read the password from stdin")
+    p.set_defaults(func=cmd_receive_login)
 
     p = sub.add_parser("prefetch", help="read what a Resolve timeline uses (resolve.py media --json) through the "
                                         "mount, so its cuts play from the cache")

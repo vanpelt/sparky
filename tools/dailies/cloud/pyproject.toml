@@ -6,6 +6,7 @@ requires-python = ">=3.11"
 dependencies = [
     "boto3>=1.35",
     "av>=14.0",
+    "pyftpdlib>=2.2.0",
 ]
 
 [project.scripts]
