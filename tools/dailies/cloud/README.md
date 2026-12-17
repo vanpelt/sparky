@@ -261,6 +261,32 @@ uv run dailies-cloud prefetch /tmp/media.json [--timeline NAME | --all] [--pad 3
 - `prefetch` maps a time to bytes by its share of the clip's duration (close for the cameras'
   near-constant-bitrate codecs) and maps Drive for desktop paths onto the R2 drive by key.
 
+## Receive: cameras upload over FTP
+
+`dailies-cloud receive` is an FTP server for a camera's FTP Transfer. The camera uploads on its own schedule (the
+a7 V does it on Wi-Fi, often while charging), and each finished file goes to its Drive home with
+`ingest --to drive`: `a7V_0126.MP4` to `a7v/`, a card-numbered `C0001.MP4` to `a7v/<day>/`, and so on. No R2 needed.
+
+```sh
+uv run dailies-cloud receive-login --user a7v        # the camera's user and password (asks twice)
+uv run dailies-cloud receive --install               # run at login under launchd; --uninstall removes it
+tail -f ~/Library/Logs/Dailies/receive.log
+```
+
+- A file leaves this machine only once Drive's MD5 matches it. A failed copy is retried every 10 minutes; a file
+  Drive already has with different contents goes to `receive/conflicts/` and is never overwritten.
+- A restart picks up every finished upload still waiting; a half-written one is dropped (the camera resends it).
+- Uploads are refused while the disk has less than 20 GB free (`--min-free`).
+- Each proven file gets a line in `receive/received.jsonl` (name, Drive path, size, MD5): what enrichment reads.
+- Ports: 21 for control, 50000–50049 for data (`--port`, `--passive-ports`). Plain FTP: keep it on the home
+  network or Tailscale. The login is a 0600 file, not the Keychain, so the launch agent can read it.
+- Needs this machine signed in to Drive (`drive-signin`).
+
+On the camera (Sony: MENU › Network › FTP Transfer; names vary by model): FTP Transfer Func. On; a server with
+the receiver's address, port 21, Secure Protocol Off, Passive Mode On, directory hierarchy standard, and the
+user and password above; then Auto FTP Transfer On. Turn the camera's own cloud upload off, or every clip arrives
+twice.
+
 ## Tests
 
 ```sh
