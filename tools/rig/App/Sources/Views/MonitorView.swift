@@ -301,8 +301,8 @@ private struct ZoomButton: View {
     @State private var held = false
     @State private var pull: CGFloat = 0
 
-    /// How far a finger slides off the button for full speed.
-    private let reach: CGFloat = 140
+    /// How far a finger slides off the button for full speed (the fastest the camera takes).
+    private let reach: CGFloat = 90
     /// Where the zoom starts: slowish.
     private let gentle = 0.3
 
@@ -444,7 +444,12 @@ private struct PocketMonitor: View {
                             if length > reach { t = CGSize(width: t.width / length * reach, height: t.height / length * reach) }
                             pull = t
                             // Fine near the middle, faster towards the edge (Nod's expo curve).
-                            func shape(_ v: Double) -> Double { v * pow(abs(v), 0.6) * 0.8 }
+                            // Fine near the middle; the outer fifth of the ring is the gimbal's
+                            // top speed.
+                            func shape(_ v: Double) -> Double {
+                                let c = max(-1, min(1, v / 0.8))
+                                return c * pow(abs(c), 0.6)
+                            }
                             pocketWiFi.setGimbalSpeed(yaw: shape(t.width / reach), pitch: shape(-t.height / reach))
                         }
                         .onEnded { _ in
