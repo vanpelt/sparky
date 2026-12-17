@@ -296,16 +296,26 @@ def describe(shots: list[tuple[float, Path]], ctx: dict, transcript: str) -> dic
                 "mention the camera, the date or time, the length, or the contrast boost. Moments: at most 5, each "
                 "under 15 words. Issues: only real defects (focus missed, badly under- or overexposed, lens "
                 "covered, very shaky); an empty list if there are none.")
-    # No "thinking" (Qwen3-VL reasons at length first otherwise: minutes per clip) and a cap on the answer.
-    body = {"model": VISION_MODEL, "stream": False, "format": VISION_SCHEMA, "keep_alive": "15m", "think": False,
-            "options": {"temperature": 0.2, "num_predict": 900},
-            "messages": [{"role": "user", "content": prompt,
-                          "images": [base64.b64encode(p.read_bytes()).decode() for _, p in shots]}]}
-    req = urllib.request.Request(f"{OLLAMA}/api/chat", json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=600) as r:
-        got = json.load(r)
-    out = json.loads(got["message"]["content"])
+    images = [base64.b64encode(p.read_bytes()).decode() for _, p in shots]
+    out = None
+    for attempt in range(2):
+        # Qwen3-VL reasons before answering even with think off (~2,000 characters), so the cap leaves room for
+        # that and the JSON; it only stops a runaway answer (one clip once ran 5 minutes).
+        body = {"model": VISION_MODEL, "stream": False, "format": VISION_SCHEMA, "keep_alive": "15m",
+                "think": False, "options": {"temperature": 0.2 + 0.3 * attempt, "num_predict": 3000},
+                "messages": [{"role": "user", "content": prompt, "images": images}]}
+        req = urllib.request.Request(f"{OLLAMA}/api/chat", json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=900) as r:
+            got = json.load(r)
+        try:
+            out = json.loads(got["message"].get("content") or "")
+            break
+        except ValueError:
+            log(f"  the vision model's answer wasn't usable ({got.get('done_reason')}, "
+                f"{got.get('eval_count')} tokens){'; asking again' if attempt == 0 else ''}")
+    if out is None:
+        raise dc.Fail("the vision model gave no usable answer twice")
     out["tags"] = sorted({t.strip().lower() for t in out.get("tags", []) if t.strip()})
     out["title"] = tidy_title(out.get("title", ""), out.get("summary", ""))
     return out

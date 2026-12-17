@@ -287,6 +287,33 @@ the receiver's address, port 21, Secure Protocol Off, Passive Mode On, directory
 user and password above; then Auto FTP Transfer On. Turn the camera's own cloud upload off, or every clip arrives
 twice.
 
+## Enrich: what's in each clip
+
+`dailies-cloud enrich` (in `enrich.py`) works out what each camera clip shows and says, and writes it where
+Drive search and Dailies find it. Everything runs on the machine it's on, except the day log (Codex):
+
+1. Downloads the camera's proxy (a7 V `S03`, DJI `LRF`) from Drive, or the original if there is none.
+2. Transcribes speech with Whisper large-v3-turbo on MLX (its own Python 3.12 via `uv run --with mlx-whisper`;
+   MLX wheels lag the newest Python). Segments that are silence, wind or Whisper's stock phrases are dropped.
+3. Sends 3–8 auto-levelled frames (log footage reads flat) and the transcript to a local vision model through
+   ollama (`qwen3-vl:8b`, `DAILIES_VISION_MODEL` to change; thinking off) for a title, summary, tags, setting,
+   shot, moments and real defects.
+4. Writes the result into the Drive file's **description** (Drive search reads it; whatever else the
+   description said is kept), into `Dailies Index/<drive path>.json` in Drive, and into a local record.
+5. Once a shoot day has had no new clips for 45 minutes, `codex exec` (the ChatGPT subscription, read-only,
+   no API bill) writes the day's log from the records to `Dailies Index/days/<day>.md`.
+
+```sh
+ollama pull qwen3-vl:8b
+uv run dailies-cloud enrich clip a7v/a7V_0245.MP4 --dry-run     # print the record, write nothing
+uv run dailies-cloud enrich backfill a7v --since 2026-12-01 --days
+uv run dailies-cloud enrich day 2026-12-16
+uv run dailies-cloud enrich watch --install     # follow the receiver at login; log ~/Library/Logs/Dailies/enrich.log
+```
+
+`watch` reads the receiver's `received.jsonl`, waits 90 s after each original so its proxy has landed, and
+skips files already done with the same MD5 (`--force` redoes them). About a minute or two per clip on an M6.
+
 ## Tests
 
 ```sh
