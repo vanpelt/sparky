@@ -84,6 +84,21 @@ final class PocketWiFi: ObservableObject {
         return password
     }
 
+    /// Removes `network`'s password and what Rig knows about it. If the Pocket was set to it,
+    /// it's set back to the last network that worked, if that's another.
+    func forget(_ network: String) {
+        let match: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: Self.service,
+                                    kSecAttrAccount as String: network]
+        SecItemDelete(match as CFDictionary)
+        var worked = Set(UserDefaults.standard.stringArray(forKey: "rig.pocket.workedNetworks") ?? [])
+        worked.remove(network)
+        UserDefaults.standard.set(Array(worked), forKey: "rig.pocket.workedNetworks")
+        failedNetworks.remove(network)
+        if goodNetwork == network { goodNetwork = nil }
+        if ssid == network { ssid = goodNetwork ?? "" }
+        objectWillChange.send()
+    }
+
     /// Every network with a saved password, by name.
     var savedNetworks: [String] {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: Self.service,

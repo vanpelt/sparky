@@ -51,8 +51,9 @@ struct PocketWiFiSettingsView: View {
             } footer: {
                 Text("""
                 The Pocket records only over Wi-Fi. Any network that reaches the phone and the Sony \
-                works, other VLANs included. Rig keeps each password and follows the phone between \
-                networks. Pockets can't join WPA3-only networks.
+                works, other VLANs included. Each time it powers on, Rig sends it back to the last \
+                network it came up on (the checkmark). Swipe left on a network to forget it. \
+                Pockets can't join WPA3-only networks.
                 """)
             }
 
@@ -133,8 +134,9 @@ struct PocketWiFiSettingsView: View {
         let chosen = network == pocketWiFi.ssid
         let failed = pocketWiFi.failedNetworks.contains(network)
         var notes: [String] = []
+        if network == pocketWiFi.goodNetwork { notes.append("Worked last time") }
         if network == phone.ssid { notes.append("The phone is on it") }
-        if failed { notes.append("Didn't work last time") }
+        if failed { notes.append("Couldn't join") }
         if !pocketWiFi.hasPassword(for: network) { notes.append("Needs its password") }
         return Button {
             choose(network)
@@ -156,7 +158,11 @@ struct PocketWiFiSettingsView: View {
         .buttonStyle(.plain)
         .swipeActions {
             if pocketWiFi.hasPassword(for: network) {
-                Button("Change password") { ask(network) }.tint(.blue)
+                Button("Forget", role: .destructive) {
+                    if asking == network { asking = nil }
+                    rig.forgetPocketNetwork(network)
+                }
+                Button("Password") { ask(network) }.tint(.blue)
             }
         }
     }

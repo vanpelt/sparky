@@ -76,7 +76,7 @@ final class Rig: ObservableObject {
             self.pocketStage = stage
             // Bluetooth can't make the Pocket record, so once it's paired, get it on Wi-Fi.
             if stage == .connectedDUML, !self.pocketWiFi.isConnected {
-                self.followPhoneNetwork { if !self.pocketWiFi.ssid.isEmpty { self.connectPocketWiFi() } }
+                if !self.pocketWiFi.ssid.isEmpty { self.connectPocketWiFi() }
             }
         }
         pocketWiFi.log = { [weak self] in self?.log($0) }
@@ -140,12 +140,12 @@ final class Rig: ObservableObject {
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         }
         // The Pocket stays on the network between launches: look for it without waiting for Bluetooth.
+        // It goes back to the last network it came up on, whatever the phone is on.
+        if let good = pocketWiFi.goodNetwork, pocketWiFi.ssid != good { pocketWiFi.ssid = good }
         if !Self.isDemo {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-                self?.followPhoneNetwork { [weak self] in
-                    guard let self, !self.pocketWiFi.ssid.isEmpty else { return }
-                    self.connectPocketWiFi()
-                }
+                guard let self, !self.pocketWiFi.ssid.isEmpty else { return }
+                self.connectPocketWiFi()
             }
         }
         // Back on the Sony's Wi-Fi if it was on it last time (the settings, for the sync check).
@@ -357,6 +357,8 @@ final class Rig: ObservableObject {
                     self.joinPocket(good, fallingBack: true)
                 } else {
                     problem += " Try another network."
+                    // Next time it goes back to the last one that worked, not this one.
+                    if let good = self.pocketWiFi.goodNetwork, good != ssid { self.pocketWiFi.ssid = good }
                 }
                 self.pocketWiFiProblem = problem
             }
@@ -375,18 +377,10 @@ final class Rig: ObservableObject {
         lastPocketWiFiTry = Date()
     }
 
-    /// Points the Pocket at the phone's own network when the Pocket has worked on it before, so
-    /// moving between home and the hotspot needs no setup. A new network is chosen by hand once.
-    func followPhoneNetwork(then done: @escaping () -> Void = {}) {
-        phoneNetwork.refresh { [weak self] current in
-            guard let self else { return }
-            if let current, current != self.pocketWiFi.ssid, self.pocketWiFi.hasPassword(for: current),
-               self.pocketWiFi.workedNetworks.contains(current) {
-                self.log("Pocket Wi-Fi: the phone is on \(current); the Pocket goes there too")
-                self.pocketWiFi.ssid = current
-            }
-            done()
-        }
+    /// Forgets a network: its password, and that it worked or didn't.
+    func forgetPocketNetwork(_ network: String) {
+        pocketWiFi.forget(network)
+        log("Pocket Wi-Fi: forgot \(network)")
     }
 
     /// Chosen by hand: whatever was under way stops, the network (and password, if given) is
