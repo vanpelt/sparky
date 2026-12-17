@@ -267,7 +267,8 @@ def transcribe(src: Path, work: Path) -> dict:
 VISION_SCHEMA = {
     "type": "object",
     "properties": {
-        "title": {"type": "string", "description": "at most 8 words, what the clip is"},
+        "title": {"type": "string", "description": "3-8 words naming what happens or what is shown, e.g. "
+                                                  "'Shelf with mannequin and vases' (never 'Scene description')"},
         "summary": {"type": "string", "description": "1-3 plain sentences: who, what, where, what happens"},
         "tags": {"type": "array", "items": {"type": "string"}, "description": "5-15 lowercase search words"},
         "setting": {"type": "string", "description": "e.g. 'indoor kitchen', 'outdoor city street at night'"},
@@ -295,8 +296,9 @@ def describe(shots: list[tuple[float, Path]], ctx: dict, transcript: str) -> dic
                 "mention the camera, the date or time, the length, or the contrast boost. Moments: at most 5, each "
                 "under 15 words. Issues: only real defects (focus missed, badly under- or overexposed, lens "
                 "covered, very shaky); an empty list if there are none.")
-    body = {"model": VISION_MODEL, "stream": False, "format": VISION_SCHEMA, "keep_alive": "15m",
-            "options": {"temperature": 0.2},
+    # No "thinking" (Qwen3-VL reasons at length first otherwise: minutes per clip) and a cap on the answer.
+    body = {"model": VISION_MODEL, "stream": False, "format": VISION_SCHEMA, "keep_alive": "15m", "think": False,
+            "options": {"temperature": 0.2, "num_predict": 900},
             "messages": [{"role": "user", "content": prompt,
                           "images": [base64.b64encode(p.read_bytes()).decode() for _, p in shots]}]}
     req = urllib.request.Request(f"{OLLAMA}/api/chat", json.dumps(body).encode(),
@@ -305,7 +307,20 @@ def describe(shots: list[tuple[float, Path]], ctx: dict, transcript: str) -> dic
         got = json.load(r)
     out = json.loads(got["message"]["content"])
     out["tags"] = sorted({t.strip().lower() for t in out.get("tags", []) if t.strip()})
+    out["title"] = tidy_title(out.get("title", ""), out.get("summary", ""))
     return out
+
+
+GENERIC_TITLES = re.compile(r"^(scene|clip|video|footage)( description| of .*)?$|^untitled", re.I)
+
+
+def tidy_title(title: str, summary: str) -> str:
+    """At most 8 words, and something to search by: a generic title gives way to the summary's start."""
+    title = title.strip().strip(".").strip()
+    if not title or GENERIC_TITLES.match(title):
+        title = re.split(r"(?<=[.!?])\s", summary.strip(), maxsplit=1)[0].rstrip(".")
+    words = title.split()
+    return " ".join(words[:8]) + ("…" if len(words) > 8 else "")
 
 
 # --------------------------------------------------------------------------------------------
