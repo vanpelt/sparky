@@ -250,6 +250,11 @@ final class SonyWiFi: ObservableObject {
                     if Date().timeIntervalSince(lastRefresh) > (watched ? 1 : 0.5) {
                         let changed = try session.refresh()
                         if !changed.isEmpty { publish(session) }
+                        // Settings Rig has no name for, as they change: looking for the one that
+                        // holds the camera's own focus point (a touch on its screen moves it).
+                        for code in changed where SonyCode.names[code] == nil && !Self.noisy.contains(code) {
+                            log(String(format: "Sony property %04X → %llX", code, session.value(code) ?? -1))
+                        }
                         // The Wi-Fi fallback for the record relay: show what the camera reports.
                         if changed.contains(SonyCode.recording) {
                             log(String(format: "Sony (Wi-Fi) recording property %04X = %lld", SonyCode.recording,
@@ -382,6 +387,8 @@ final class SonyWiFi: ObservableObject {
     #endif
 
     private static let lastHostKey = "rig.sony.lastHost"
+    /// Unnamed properties that change all the time on their own, kept out of the log.
+    private static let noisy: Set<UInt16> = []
 
     private func find(_ host: String) -> String? {
         if !host.isEmpty { return cam_ssh_open(host, 2000) != 0 ? host : nil }

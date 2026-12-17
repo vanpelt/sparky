@@ -81,7 +81,9 @@ struct Monitor: View {
             }
             .contentShape(Rectangle())
             .onTapGesture { location in tapped(location, area: area) }
-            .modifier(ZoomByHolding(enabled: rig.sonyReady, rig: rig, width: box.size.width))
+            .overlay(alignment: .bottom) {
+                if rig.sonyReady { ZoomButtons(rig: rig).padding(12) }
+            }
             .accessibilityAction(named: "Focus in the middle") { focus(at: CGPoint(x: 0.5, y: 0.5)) }
         }
         .onChange(of: wifi.connected) { _, connected in
@@ -264,81 +266,66 @@ private struct WatchesFeed: ViewModifier {
     }
 }
 
-/// The a7 V's power zoom, over its picture: nothing to see until a finger holds still for a
-/// moment, then a rocker appears and sliding left or right zooms, further for faster. A tap
-/// still focuses.
-private struct ZoomByHolding: ViewModifier {
-    let enabled: Bool
+/// The a7 V's power zoom, over the bottom corners of its picture: hold W to go wide, T to zoom
+/// in. Slow to start for small moves, faster after a second. Faint until touched; a tap
+/// anywhere else still focuses.
+private struct ZoomButtons: View {
     let rig: Rig
-    let width: CGFloat
-    @State private var holding = false
-    @State private var offset: CGFloat = 0
-    @State private var step = 0
 
-    private var half: CGFloat { max(60, min(width / 2 - 40, 160)) }
+    var body: some View {
+        HStack {
+            ZoomButton(label: "W", direction: -1, rig: rig)
+            Spacer()
+            ZoomButton(label: "T", direction: 1, rig: rig)
+        }
+    }
+}
 
-    func body(content: Content) -> some View {
-        content
-            .overlay(alignment: .bottom) {
-                if enabled {
-                    rocker
-                        .padding(.bottom, 14)
-                        .allowsHitTesting(false)
-                }
-            }
-            .gesture(enabled ? hold : nil)
-            .sensoryFeedback(.selection, trigger: step)
-            .sensoryFeedback(.impact(weight: .light), trigger: holding)
+private struct ZoomButton: View {
+    let label: String
+    let direction: Double
+    let rig: Rig
+    @State private var held = false
+    @State private var ramp: Task<Void, Never>?
+
+    var body: some View {
+        Text(label)
+            .font(.readout(17))
+            .foregroundStyle(.white.opacity(held ? 1 : 0.5))
+            .frame(width: 52, height: 52)
+            .background(.black.opacity(held ? 0.45 : 0.15), in: .circle)
+            .overlay(Circle().strokeBorder(.white.opacity(held ? 0.8 : 0.25), lineWidth: 1))
+            .contentShape(.circle)
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in if !held { start() } }
+                    .onEnded { _ in stop() }
+            )
+            .sensoryFeedback(.impact(weight: .light), trigger: held)
+            .accessibilityElement()
+            .accessibilityLabel(direction > 0 ? "Zoom in" : "Zoom out")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { start(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { stop() } }
     }
 
-    private var hold: some Gesture {
-        LongPressGesture(minimumDuration: 0.3)
-            .sequenced(before: DragGesture(minimumDistance: 0))
-            .onChanged { value in
-                switch value {
-                case .second(true, let drag):
-                    withAnimation(.snappy(duration: 0.15)) { holding = true }
-                    let moved = min(max(drag?.translation.width ?? 0, -half), half)
-                    offset = moved
-                    step = Int((moved / half * 4).rounded())
-                    rig.zoom(Double(moved / half))
-                default:
-                    break
-                }
-            }
-            .onEnded { _ in
-                rig.zoomRelease()
-                step = 0
-                withAnimation(.spring(response: 0.25, dampingFraction: 0.7)) {
-                    offset = 0
-                    holding = false
-                }
-            }
-    }
-
-    /// Faint W and T at rest, so it's there to find; the whole rocker while held.
-    private var rocker: some View {
-        ZStack {
-            Capsule()
-                .fill(.black.opacity(holding ? 0.35 : 0))
-                .frame(width: half * 2 + 56, height: 44)
-            HStack {
-                Text("W")
-                Spacer()
-                Text("T")
-            }
-            .font(.readout(14))
-            .foregroundStyle(.white.opacity(holding ? 0.9 : 0.22))
-            .frame(width: half * 2 + 20)
-            if holding {
-                Circle()
-                    .fill(.white)
-                    .frame(width: 30, height: 30)
-                    .shadow(color: .black.opacity(0.3), radius: 4)
-                    .offset(x: offset)
+    private func start() {
+        held = true
+        ramp?.cancel()
+        ramp = Task { @MainActor in
+            let began = Date()
+            while !Task.isCancelled {
+                let speed = min(1, 0.35 + Date().timeIntervalSince(began) * 0.45)
+                rig.zoom(direction * speed)
+                try? await Task.sleep(for: .milliseconds(150))
             }
         }
-        .accessibilityHidden(true)
+    }
+
+    private func stop() {
+        held = false
+        ramp?.cancel()
+        ramp = nil
+        rig.zoomRelease()
     }
 }
 
