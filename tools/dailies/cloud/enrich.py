@@ -268,7 +268,7 @@ VISION_SCHEMA = {
     "type": "object",
     "properties": {
         "title": {"type": "string", "description": "at most 8 words, what the clip is"},
-        "summary": {"type": "string", "description": "1-3 plain sentences: who, what, where"},
+        "summary": {"type": "string", "description": "1-3 plain sentences: who, what, where, what happens"},
         "tags": {"type": "array", "items": {"type": "string"}, "description": "5-15 lowercase search words"},
         "setting": {"type": "string", "description": "e.g. 'indoor kitchen', 'outdoor city street at night'"},
         "people": {"type": "integer", "description": "how many people are visible at most"},
@@ -291,7 +291,10 @@ def describe(shots: list[tuple[float, Path]], ctx: dict, transcript: str) -> dic
               + (f"What was said (automatic transcript, may contain errors):\n{transcript[:2000]}\n" if transcript
                  else "Nobody speaks.\n")
               + "Describe the clip for someone searching their footage later. Be concrete about what is visible; "
-                "don't guess names or invent what isn't shown.")
+                "don't guess names or invent what isn't shown. Write about the scene, not the recording: never "
+                "mention the camera, the date or time, the length, or the contrast boost. Moments: at most 5, each "
+                "under 15 words. Issues: only real defects (focus missed, badly under- or overexposed, lens "
+                "covered, very shaky); an empty list if there are none.")
     body = {"model": VISION_MODEL, "stream": False, "format": VISION_SCHEMA, "keep_alive": "15m",
             "options": {"temperature": 0.2},
             "messages": [{"role": "user", "content": prompt,
