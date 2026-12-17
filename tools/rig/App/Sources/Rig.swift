@@ -35,6 +35,8 @@ final class Rig: ObservableObject {
     let wifi = SonyWiFi()
     /// The Pocket over Wi-Fi (station mode): where Start/Stop and the relay go when it's up.
     let pocketWiFi = PocketWiFi()
+    /// The Pocket's live view, while a screen shows it.
+    let pocketPicture = PocketPicture()
     /// The network the phone is on: the Pocket goes to the same one.
     let phoneNetwork = PhoneNetwork()
     private var relay = RecordRelay()
@@ -78,6 +80,10 @@ final class Rig: ObservableObject {
             }
         }
         pocketWiFi.log = { [weak self] in self?.log($0) }
+        pocketPicture.log = { [weak self] in self?.log($0) }
+        let picture = pocketPicture
+        pocketWiFi.onVideo = { picture.ingest($0) }
+        pocketWiFi.onVideoStart = { picture.reset() }
         pocketWiFi.onStatus = { [weak self] status in
             guard let self else { return }
             self.pocket = status

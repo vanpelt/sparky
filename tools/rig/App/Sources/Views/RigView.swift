@@ -13,6 +13,7 @@ struct RigView: View {
     /// expand button; off from its close button, or when the phone turns upright.
     @State private var monitor = false
     @State private var sideways = false
+    @AppStorage("rig.monitor.source") private var source = MonitorSource.sony
 
     enum Screen: Hashable { case sony, pocket }
 
@@ -20,7 +21,7 @@ struct RigView: View {
         ZStack {
             portrait
             if monitor {
-                LandscapeMonitor(rig: rig, wifi: wifi, pocketWiFi: pocketWiFi) { monitor = false }
+                LandscapeMonitor(rig: rig, wifi: wifi, pocketWiFi: pocketWiFi, source: $source) { monitor = false }
                     .transition(.opacity)
             }
         }
@@ -49,7 +50,7 @@ struct RigView: View {
                             .transition(.move(edge: .top).combined(with: .opacity))
                     }
                     VStack(spacing: 14) {
-                        Monitor(rig: rig, wifi: wifi, feed: wifi.feed, pocketWiFi: pocketWiFi)
+                        Monitor(rig: rig, wifi: wifi, feed: wifi.feed, pocketWiFi: pocketWiFi, source: $source)
                             .aspectRatio(16 / 9, contentMode: .fit)
                             .overlay(alignment: .topTrailing) {
                                 Button("Full screen", systemImage: "arrow.up.left.and.arrow.down.right") { monitor = true }
@@ -78,10 +79,6 @@ struct RigView: View {
                         .buttonStyle(.plain)
                     }
                     SyncPanel(rig: rig, wifi: wifi)
-                    if rig.sonyReady {
-                        ZoomRockerView { rig.zoom($0) } onRelease: { rig.zoomRelease() }
-                            .frame(height: 64)
-                    }
                     footer
                 }
                 .padding(.horizontal, 16)
@@ -288,7 +285,7 @@ struct CameraState {
         switch (rig.pocketRecording == true, rig.pocketStage, wifi.isConnected) {
         case (true, _, _): (status, lamp) = ("Rolling", .tally)
         case (_, _, true): (status, lamp) = ("Standing by", .cue)
-        case (_, .waking, _): (status, lamp) = ("Waking up", .drift)
+        case (_, .waking, _): (status, lamp) = ("Reconnecting", .drift)
         case (_, .connectedDUML, _), (_, .connected, _):
             (status, lamp) = ("Joining Wi-Fi", .drift)
             note = rig.pocketWiFiNote == nil ? (wifi.ssid.isEmpty ? "Tap to put it on Wi-Fi" : "Not on Wi-Fi yet") : nil

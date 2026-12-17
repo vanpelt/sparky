@@ -262,6 +262,7 @@ final class PocketWiFi: ObservableObject {
                         lastReceive = Date()
                         lastReply = Date()
                         startTimers()
+                        if videoWanted { startVideo() }
                         setStage(.connected, host: host)
                         report("Pocket Wi-Fi: connected to \(host)\(poke >= 0 ? "" : " (no TCP 7001 poke)")")
                     } else {
@@ -302,6 +303,7 @@ final class PocketWiFi: ObservableObject {
     private func startTimers() {
         every(0.02) { [weak self] in self?.sendAck() }
         every(0.2) { [weak self] in self?.heartbeat() }
+        every(1.0 / 30) { [weak self] in self?.gimbalTick() }
     }
 
     private func every(_ interval: TimeInterval, _ work: @escaping () -> Void) {
@@ -329,6 +331,8 @@ final class PocketWiFi: ObservableObject {
         switch kind {
         case DJIDatalink.Kind.video:
             if DJIDatalink.isAhead(seq, of: videoRx) { videoRx = seq }
+            // 8-byte header, 8 of window info, 4 of frame info, then the HEVC stream (Nod).
+            if videoWanted, b.count > 20 { onVideo?(Array(b[20...])) }
         case DJIDatalink.Kind.telemetry, DJIDatalink.Kind.command:
             dispatch(b[8...])
         case DJIDatalink.Kind.ackedTelemetry:
@@ -397,6 +401,7 @@ final class PocketWiFi: ObservableObject {
         send(DUMLFrame(target: DUML.wifiCameraTarget, id: 0, type: 0x8E_0240, payload: [0x00, 0x01, 0x14, 0x00]))
         if tick % 5 == 0 { send(DUMLFrame(target: DUML.wifiCameraTarget, id: 0, type: 0xA0_0240, payload: [])) }
         if tick % 10 == 0 { send(DUMLFrame(target: DUML.wifiCameraTarget, id: 0, type: 0x61_0240, payload: [])) }
+        if videoWanted { videoHeartbeat() }
         if Date().timeIntervalSince(lastReceive) > 5 {
             report("Pocket Wi-Fi: nothing heard for 5 s; the session has dropped")
             closeSession()
@@ -410,6 +415,106 @@ final class PocketWiFi: ObservableObject {
                 if !ok { self?.report("Pocket Wi-Fi: the new session didn't start") }
             }
         }
+    }
+
+    // MARK: Video (Nod's DJILink: register as a video client, then heartbeats)
+
+    /// The HEVC stream, as it arrives (session queue). Only while video is wanted.
+    var onVideo: (([UInt8]) -> Void)?
+    private var videoWanted = false
+    private var videoWatchers = 0
+    private var videoCounter: UInt8 = 0
+    private var videoTick = 0
+
+    /// Live view runs while at least one screen shows the Pocket's picture: true on appear,
+    /// false on disappear. The Pocket sends a keyframe only when a session starts, so turning
+    /// it on starts a fresh session; the picture follows a second or two later.
+    func watchVideo(_ on: Bool) {
+        queue.async { [self] in
+            videoWatchers = max(0, videoWatchers + (on ? 1 : -1))
+            let want = videoWatchers > 0
+            guard want != videoWanted else { return }
+            videoWanted = want
+            report("Pocket Wi-Fi: live view \(want ? "on" : "off")")
+            if want, established, let host = currentHost {
+                connect(host) { [weak self] ok in
+                    if !ok { self?.report("Pocket Wi-Fi: no session for the live view") }
+                }
+            }
+        }
+    }
+
+    private func appFrame(receiver: UInt8, id: UInt8 = 0, cmdType: UInt8, set: UInt8, cmd: UInt8, payload: [UInt8]) -> DUMLFrame {
+        // Rig's DUMLFrame packs sender and receiver as one u16 (the app is sender 0x02) and
+        // command type, set and id as one u24.
+        DUMLFrame(target: UInt16((id << 5) | receiver) << 8 | 0x02, id: 0,
+                  type: UInt32(cmd) << 16 | UInt32(set) << 8 | UInt32(cmdType << 5), payload: payload)
+    }
+
+    private static let dm368: UInt8 = 8, push: UInt8 = 2, write: UInt8 = 4
+
+    private func registerVideoClient() {
+        var identity = [UInt8](repeating: 0, count: 64)
+        identity.replaceSubrange(1...3, with: Array("APP".utf8))
+        send(appFrame(receiver: Self.dm368, id: 2, cmdType: Self.write, set: 0, cmd: 0x81, payload: identity))
+        send(appFrame(receiver: Self.dm368, id: 2, cmdType: Self.write, set: 0, cmd: 0x82, payload: [0x00]))
+    }
+
+    /// A new stream is starting (a new session): the decoder should start over.
+    var onVideoStart: (() -> Void)?
+
+    private func startVideo() {
+        videoTick = 0
+        onVideoStart?()
+        send(appFrame(receiver: Self.dm368, id: 1, cmdType: Self.push, set: 0, cmd: 0x88,
+                      payload: [0x17, 0x00, 0x46, 0x23, 0x73, 0x41, 0x50, 0x50, 0, 0, 0, 0, 0, 0x02]))
+        registerVideoClient()
+    }
+
+    /// 5 Hz while video is on: the video heartbeat (each counter value twice), re-registering
+    /// every 2 s, and the 0x88 announcement at 1 s and every 5 s, which the Pocket 4 wanted
+    /// before it began a fresh stream.
+    private func videoHeartbeat() {
+        let tick = videoTick
+        videoTick += 1
+        send(appFrame(receiver: Self.dm368, id: 2, cmdType: Self.push, set: 0, cmd: 0x4F,
+                      payload: [0x01, 0x00, videoCounter, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]))
+        if tick % 2 == 1 { videoCounter &+= 1 }
+        if tick > 0, tick % 10 == 0 { registerVideoClient() }
+        if tick == 5 || (tick > 0 && tick % 25 == 0) {
+            send(appFrame(receiver: Self.dm368, id: 1, cmdType: Self.push, set: 0, cmd: 0x88,
+                          payload: [0x17, 0x00, 0x68, 0x23, 0x69, 0x41, 0x50, 0x50, 0, 0, 0, 0, 0, 0x02]))
+        }
+    }
+
+    // MARK: Gimbal (Nod's DJILink)
+
+    private var gimbalYaw = 0.0, gimbalPitch = 0.0
+    private var gimbalStops = 0
+
+    /// Continuous speed, -1...1: positive yaw pans right, positive pitch tilts up.
+    func setGimbalSpeed(yaw: Double, pitch: Double) {
+        queue.async { [self] in
+            gimbalYaw = max(-1, min(1, yaw))
+            gimbalPitch = max(-1, min(1, pitch))
+        }
+    }
+
+    /// Speeds only while moving, then a few explicit stops, so Rig never fights the Pocket's
+    /// own joystick.
+    private func gimbalTick() {
+        let moving = abs(gimbalYaw) > 0.001 || abs(gimbalPitch) > 0.001
+        if moving {
+            gimbalStops = 8
+        } else if gimbalStops > 0 {
+            gimbalStops -= 1
+        } else {
+            return
+        }
+        func raw(_ v: Double) -> [UInt8] { Bytes.u16(UInt16(max(0, min(2048, 1024 + (moving ? v : 0) * 1024)))) }
+        // Pitch, roll, yaw (the Pocket 4's order), then Mimo's speed-mode flags.
+        let payload = raw(gimbalPitch) + Bytes.u16(0) + raw(gimbalYaw) + Bytes.u16(0x8000) + Bytes.u16(0x0042)
+        send(appFrame(receiver: 4, cmdType: 0, set: 4, cmd: 0x01, payload: payload))
     }
 
     // MARK: Commands

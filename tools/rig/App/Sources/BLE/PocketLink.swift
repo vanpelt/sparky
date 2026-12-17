@@ -18,7 +18,7 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
         case waitingForApproval = "Accept on the Pocket's screen"
         /// Already paired, but the Pocket isn't ready for us yet: just after it powers on it
         /// answers "waiting" (00 03) and takes ~20 s before a repeat request gets "paired".
-        case waking = "Waking up"
+        case waking = "Reconnecting"
         case connected = "Connected"
         case connectedDUML = "Connected over DUML"
         case rejected = "The Pocket said no"
@@ -433,7 +433,7 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
             case .waitingForApproval where proto == .duml:
                 // Paired before: it's still booting, not showing a prompt. `tick` asks again.
                 if stage != .waking {
-                    log("Pocket is waking up; asking again every \(Int(Self.wakeRetry)) s")
+                    log("Pocket isn't ready yet; asking again every \(Int(Self.wakeRetry)) s")
                     wakingSince = Date()
                     stage = .waking
                 }
