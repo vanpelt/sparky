@@ -87,7 +87,14 @@ struct Monitor: View {
             .contentShape(Rectangle())
             .onTapGesture { location in tapped(location, area: area) }
             .overlay(alignment: .bottom) {
-                if rig.sonyReady { ZoomButtons(rig: rig).padding(12) }
+                // Full screen: above the exposure strip, and clear of the record button.
+                if rig.sonyReady {
+                    ZoomButtons(rig: rig)
+                        .padding(.horizontal, fullScreen ? 24 : 12)
+                        .padding(.leading, fullScreen ? 8 : 0)
+                        .padding(.trailing, fullScreen ? 84 : 0)
+                        .padding(.bottom, fullScreen ? 64 : 12)
+                }
             }
             .accessibilityAction(named: "Focus in the middle") { focus(at: CGPoint(x: 0.5, y: 0.5)) }
         }
