@@ -109,6 +109,8 @@ final class Rig: ObservableObject {
             guard let self else { return }
             let now = Date()
             self.perform(self.relay.tick(at: now))
+            // On Wi-Fi the Pocket goes quiet on Bluetooth and calls itself busy: not a dead link.
+            self.hub.pocket.heldElsewhere = self.pocketWiFi.isConnected
             self.hub.pocket.tick(at: now)
             self.keepWiFiUp(at: now)
             self.watchDrift()
@@ -230,15 +232,21 @@ final class Rig: ObservableObject {
         wifi.set(fix.code, fix.value)
     }
 
-    /// The one record button: through the Sony when it's there, so the relay brings the Pocket
-    /// along; the Pocket on its own otherwise.
+    /// The one record button: starts (or stops) both cameras itself, rather than leaving the
+    /// Pocket to the relay, so one camera that doesn't hear the other still rolls. The Sony goes
+    /// over Bluetooth when it's paired, else over Wi-Fi.
     func roll() {
-        if sonyReady {
-            pressSonyRecord()
-        } else if wifi.connected {
-            wifi.toggleRecord()
-        } else if pocketWiFi.isConnected || pocketConnected {
-            pocketRecord(!(pocketRecording ?? false))
+        let start = !rolling
+        log("Record button: \(start ? "start" : "stop") both cameras")
+        if (sonyRecording ?? false) != start {
+            if sonyReady {
+                pressSonyRecord()
+            } else if wifi.connected {
+                wifi.toggleRecord()
+            }
+        }
+        if pocketWiFi.isConnected || pocketConnected, (pocketRecording ?? false) != start {
+            pocketRecord(start)
         }
     }
 
@@ -353,6 +361,7 @@ final class Rig: ObservableObject {
     /// Stops whatever the Pocket Wi-Fi setup is doing: a later step of it does nothing.
     func cancelPocketWiFi() {
         pocketWiFiRun += 1
+        hub.pocket.cancelJoin()
         pocketWiFi.cancelSearch()
         pocketWiFiNote = nil
         joinWanted = false

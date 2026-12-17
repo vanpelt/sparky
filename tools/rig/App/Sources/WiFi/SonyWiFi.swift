@@ -82,7 +82,11 @@ final class SonyWiFi: ObservableObject {
     }
 
     func toggleRecord() {
-        queue { try $0.toggleRecording() }
+        queue { [weak self] session in
+            let down = try session.press(SonyCode.movieButton, down: true)
+            let up = try session.press(SonyCode.movieButton, down: false)
+            self?.log(String(format: "Sony (Wi-Fi) ← record press: down %04X, up %04X (2001 is OK)", down, up))
+        }
     }
 
     /// Live view runs while at least one screen wants it: call with true on appear, false on

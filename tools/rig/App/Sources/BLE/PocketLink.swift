@@ -82,6 +82,9 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
     /// And this long without an answer to that, start the connection over.
     private static let pingTimeout: TimeInterval = 4
     private var wakingSince: Date?
+    /// The Pocket has a Wi-Fi session with Rig: it stops talking over Bluetooth and answers a
+    /// pair request "busy", so neither means the link is dead. Set by the rig every tick.
+    var heldElsewhere = false
 
     /// Our identity to the camera. It remembers it after the first approval, so keep it stable.
     private let deviceID: UInt32 = PocketLink.stableBytes("rig.pocket.deviceID", 4).reduce(0) { $0 << 8 | UInt32($1) }
@@ -162,7 +165,10 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
             }
             return
         }
-        guard stage == .connectedDUML else { return }
+        guard stage == .connectedDUML, !heldElsewhere else {
+            pingSent = nil
+            return
+        }
         if let sent = pingSent {
             if now.timeIntervalSince(sent) > Self.pingTimeout, lastHeard < sent {
                 log("Pocket: no answer to the heartbeat for \(Int(Self.pingTimeout)) s; reconnecting")
@@ -271,6 +277,8 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
     /// then `07/47` with the network. `done` gets nil on success, else what went wrong.
     func joinWiFi(ssid: String, password: String, done: @escaping (String?) -> Void) {
         guard stage == .connectedDUML else { done("the Pocket isn't connected over Bluetooth"); return }
+        joinRun += 1
+        let run = joinRun
         func hex(_ payload: [UInt8]?) -> String { payload.map { Bytes.hex($0) } ?? "no answer" }
         request({ DUML.wifiRole(id: $0) }, timeout: 1.5) { [weak self] role in
             guard let self else { return }
@@ -284,6 +292,11 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
                         return
                     }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
+                        // Another network chosen meanwhile: that join carries on, this one stops.
+                        guard run == self.joinRun else {
+                            self.log("Pocket: not joining \(ssid), another network was chosen")
+                            return
+                        }
                         self.log("Pocket: join \(ssid)")
                         self.request({ DUML.joinWiFi(ssid: ssid, password: password, id: $0) }, timeout: 30, secret: true) { joined in
                             self.log("Pocket join \(ssid) → \(hex(joined))")
@@ -299,6 +312,11 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
             }
         }
     }
+
+    private var joinRun = 0
+
+    /// Abandons a join under way before it sends the network (the step 10 s in).
+    func cancelJoin() { joinRun += 1 }
 
     /// Sends any DUML command, for the probe.
     @discardableResult
@@ -420,6 +438,10 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
                     stage = .waking
                 }
             case .waitingForApproval: stage = .waitingForApproval
+            case .busy where heldElsewhere:
+                // Its Wi-Fi session with Rig is the one it's busy with.
+                lastHeard = Date()
+                pingSent = nil
             case .busy:
                 busyRetries += 1
                 guard busyRetries <= 3 else { stage = .rejected; return }

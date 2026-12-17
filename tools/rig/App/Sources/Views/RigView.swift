@@ -264,7 +264,10 @@ struct CameraState {
             (status, lamp) = ("Standing by", .cue)
         } else if wifi.searching {
             (status, lamp) = ("Looking on Wi-Fi", .secondary)
-        } else if !rig.hub.hasSaved(.sony) {
+        } else if wifi.wantsConnection, !wifi.notFound {
+            // Known over Wi-Fi: Rig reconnects a moment after launch, Bluetooth pairing or not.
+            (status, lamp) = ("Connecting", .secondary)
+        } else if !rig.hub.hasSaved(.sony), !wifi.wantsConnection {
             (status, lamp) = ("Not added", .secondary)
         } else {
             (status, lamp) = ("Off or out of range", .secondary)
