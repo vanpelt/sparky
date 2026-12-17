@@ -35,8 +35,8 @@ const Lighting=(()=>{
  uniform vec2 size,cam,sun;
  uniform vec3 palette[6],sisters[7];
  uniform float time,cloud,wind,warm,brightness,delta,zoom,blend,snow,morning;
- uniform float front,flash;
- uniform sampler2D stormMap,noiseMap,far1,far2,crop1,crop2,yard1,yard2,wood1,wood2;
+ uniform float front,flash,bursts;
+ uniform sampler2D skyMap,noiseMap,far1,far2,crop1,crop2,yard1,yard2,wood1,wood2;
  float sat(float x){return clamp(x,0.,1.);}
  float hash(vec2 p){
   vec3 p3=fract(vec3(p.xyx)*vec3(.1031,.1030,.0973));
@@ -109,22 +109,22 @@ const Lighting=(()=>{
   col+=hot*vec3(.57,.29,.08)*exp(-d*7.9)*veil;
   col+=sunUp*vec3(.69,.47,.27)*exp(-d*25.)*veil;
   col=mix(col,vec3(1.,1.,.94),sunUp*(1.-smoothstep(.032,.0333,d))*(1.-.78*cover*shade));
-  // A blue reflection haze and seven stellar cores, behind all four planes.
+  // A faint group of seven stellar cores, behind all four planes.
   if(sisters[0].z>0.){
    vec2 scale=vec2(aspect,1.);
    float proximity=length((p-sisters[0].xy)*scale);
    if(proximity<.19){
-    float transmission=1.-.32*cover-.21*cloud;
+    float transmission=(1.-.89*cover)*(1.-.28*cloud);
     vec3 glow=vec3(0.);
     for(int i=0;i<7;i++){
      float power=sisters[i].z;
      float radius=length((p-sisters[i].xy)*scale);
      radius/=max(.45,min(1.,aspect*1.22));
-     float core=radius/(.00105+.00156*power);
+     float core=radius/(.00094+.00108*power);
      float pulse=.94+.06*sin(time*1.67+float(i)*1.75);
-     glow+=power*pulse*(vec3(1.95,2.04,2.22)*exp(-core*core)
-          +vec3(.46,.65,1.)*exp(-radius*203.)
-          +vec3(.065,.15,.34)*exp(-radius*56.));
+     glow+=power*pulse*(vec3(.86,.92,1.)*exp(-core*core)
+          +vec3(.115,.16,.22)*exp(-radius*355.)
+          +vec3(.009,.018,.032)*exp(-radius*145.));
     }
     col+=glow*transmission;
    }
@@ -156,9 +156,10 @@ const Lighting=(()=>{
   float d=length((p-s)*vec2(aspect,1.));
   vec3 skyCol=vec3(0.);
   if(p.y<.66)skyCol=sky(p,d,hzn,aspect);
-  if(front>0.&&screen.y<.66){
-   vec4 bank=texture(stormMap,screen/vec2(1.,.66));
-   skyCol=skyCol*(1.-front*bank.a)+bank.rgb*front;
+  // Composite atmospheric effects before the town, field, yard and tree.
+  if((front+bursts)>0.&&screen.y<.66){
+   vec4 bank=texture(skyMap,screen/vec2(1.,.66));
+   skyCol=skyCol*(1.-front*bank.a)+bank.rgb*(front+bursts);
   }
   vec2 f=texcoord(p,.39,.11,.012);
   vec2 c=texcoord(p,.18,.28,0.);
@@ -236,7 +237,7 @@ const Lighting=(()=>{
   gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,null)
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR)
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE)
-  gl.uniform1i(u('stormMap'),9)
+  gl.uniform1i(u('skyMap'),9)
   let cache=new Map()
   function build(scene){
    if(cache.has(scene))return cache.get(scene)
@@ -269,12 +270,13 @@ const Lighting=(()=>{
    gl.uniform2f(u('sun'),l.sx,.604-l.height)
    gl.uniform3fv(u('palette[0]'),l.colors.flat())
    gl.uniform3fv(u('sisters[0]'),l.sisters)
-   if(l.bank){
+   const skyLayer=l.bank||l.bursts
+   if(skyLayer){
     gl.activeTexture(gl.TEXTURE0+9)
     gl.bindTexture(gl.TEXTURE_2D,weather)
-    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,l.bank)
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,skyLayer)
    }
-   const uniforms={front:l.cover,flash:l.flash,time:a.elapsed,wind:a.wind+l.gust*3.2,cloud:a.cloud,zoom:a.zoom,blend:a.blend,snow:a.snow,warm:l.warm,delta:l.delta,brightness:l.exposure,morning:+l.dawn}
+   const uniforms={bursts:+!!l.bursts,front:l.cover,flash:l.flash,time:a.elapsed,wind:a.wind+l.gust*3.2,cloud:a.cloud,zoom:a.zoom,blend:a.blend,snow:a.snow,warm:l.warm,delta:l.delta,brightness:l.exposure,morning:+l.dawn}
    for(let k in uniforms)gl.uniform1f(u(k),uniforms[k])
    gl.drawArrays(gl.TRIANGLES,0,3)
   }
@@ -306,17 +308,20 @@ const Lighting=(()=>{
     c.save();c.globalCompositeOperation='lighter'
     for(let i=0;i<21;i+=3){
      const x=w*(.5+(l.sisters[i]-.5)*a.zoom),y=h*(.604+(l.sisters[i+1]-.604)*a.zoom)
-     const size=Math.min(h,w*1.22)*.0026*a.zoom
-     c.globalAlpha=l.sisters[i+2]*(1-.38*a.cloud)
+     const size=Math.min(h,w*1.22)*.00147*a.zoom
+     c.globalAlpha=l.sisters[i+2]*(1-.65*a.cloud)
      const glow=c.createRadialGradient(x,y,0,x,y,12*size)
-     glow.addColorStop(0,'#e4f4ff');glow.addColorStop(.13,'#7cb7ff70');glow.addColorStop(1,'#416bce00')
+     glow.addColorStop(0,'#e4f4ff38');glow.addColorStop(.13,'#7cb7ff13');glow.addColorStop(1,'#416bce00')
      c.fillStyle=glow;c.fillRect(x-12*size,y-12*size,24*size,24*size)
      c.fillStyle='#ffffff';c.beginPath();c.arc(x,y,size,0,Math.PI*2);c.fill()
     }
     c.restore()
    }
-   if(l.bank){
-    c.save();c.globalAlpha=l.cover;c.drawImage(l.bank,0,0,w,h*.66);c.restore()
+   if(l.bank||l.bursts){
+    c.save()
+    if(l.bursts)c.globalCompositeOperation='lighter'
+    else c.globalAlpha=l.cover
+    c.drawImage(l.bank||l.bursts,0,0,w,h*.66);c.restore()
    }
    c.filter='brightness('+(Math.max(.34,l.exposure)*(1-.63*l.cover)+l.flash*.69)+')'
    cache.forEach((t,i)=>{

@@ -398,11 +398,25 @@ const Yard=(()=>{
   }
   c.restore()
  }
+ // Rockets, sparks and halos share one transparent sky layer. Both
+ // renderers draw it behind the scenery, including gaps in the leaves.
+ let skyCanvas
+ function sky(a,w,h,ratio){
+  if(!a.scene.fourth||a.minute<1290||a.minute>=1440){skyCanvas=null;return null}
+  if(!skyCanvas)skyCanvas=document.createElement('canvas')
+  const sw=Math.ceil(w*ratio),sh=Math.ceil(h*.66*ratio)
+  if(skyCanvas.width!==sw||skyCanvas.height!==sh){skyCanvas.width=sw;skyCanvas.height=sh}
+  c=skyCanvas.getContext('2d')
+  c.clearRect(0,0,sw,sh);c.save();c.lineCap='round'
+  c.scale(sw/w,sh/(h*.66))
+  c.translate(w*.5,h*.604);c.scale(a.zoom,a.zoom)
+  c.translate(-w*(.5+a.x*.00005),-h*.604)
+  fireworks((fireTime>=0?fireTime:a.elapsed)+1.47,w,h)
+  c.restore()
+  return skyCanvas
+ }
  function paint(ctx,a,l,w,h){
   c=ctx;c.save();c.lineCap='round'
-  const t=a.elapsed
-  const fourth=a.scene.fourth&&a.minute>=1290&&a.minute<1440
-  if(fourth&&!l.bank)fireworks(fireTime>=0?fireTime+1.47:t+1.47,w,h)
   flit(w,h,a,l)
   const scale=min(w/1300,h/830)
   const pet=max(.42,min(h/940,w/1460))
@@ -414,5 +428,5 @@ const Yard=(()=>{
   if(ghost>=0)apparition(ghost,w,h,max(.62,min(h/700,w/902)),min(h*.80,h-(h<=560?89:194)))
   c.restore()
  }
- return {paint,key,tick,tap,reset,restore,snapshot,schedule,summon(){ghost=0},show(){fireTime=0}}
+ return {paint,sky,key,tick,tap,reset,restore,snapshot,schedule,summon(){ghost=0},show(){fireTime=0}}
 })()

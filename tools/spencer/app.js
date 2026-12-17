@@ -491,6 +491,7 @@ function frame(now){
  l.cover=Storm.current?.cover||0;l.gust=l.gentle?0:Storm.current?.gust||0
  l.flash=Storm.current?.flash||0
  l.bank=Storm.sky(width,height,a,l,l.gentle)
+ l.bursts=l.bank?null:Yard.sky(a,width,height,view.width/width)
  if($('motion').checked&&!Storm.current){
   const pace=year?rate:rate*96/Almanac.secondsPerCycle
   Yard.schedule(dt,date,a,l,pace,playing)

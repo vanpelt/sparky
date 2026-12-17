@@ -135,19 +135,61 @@ test('A flight starts at four hours of daylight playback and skips the night',()
  assert.equal(visit(16,-80),false)
  assert.equal(visit(16,30),true)
 })
-test('All seven stars are visible on a winter evening, absent at noon and in June at midnight',()=>{
+test('Alcyone follows the western sky on Central standard and daylight time',()=>{
  const {run}=boot()
- const stars=(date,minute,delta)=>run('Almanac.sisters(new Date("'+date+'"),'+minute+','+delta+',1.6)')
- const cluster=stars('2026-12-21',1320,-180)
- assert.equal(cluster.length,21)
- for(let i=0;i<21;i+=3){
-  assert(cluster[i]>.45&&cluster[i]<.95)
-  assert(cluster[i+1]>.1&&cluster[i+1]<.55)
-  assert(cluster[i+2]>.35)
+ // Reference values from the USNO midnight-GMST + UT and alt/az equations.
+ for(const [d,minute,alt,az] of [
+  ['2026-12-21',1320,70.99,175.25],['2026-12-22',120,38.92,267.99],
+  ['2027-02-15',1320,42.54,264.39],['2027-02-15',1380,31.58,274.77],
+  ['2027-03-20',1320,29.80,276.33],['2027-08-21',240,46.54,99.93]
+ ]){
+  const s=run('Almanac.nightSky(new Date("'+d+'"),'+minute+').stars[0]')
+  assert(Math.abs(s.alt-alt)<.03 && Math.abs(s.az-az)<.03)
  }
- assert(stars('2026-12-21',720,180).every(v=>v===0))
- assert(stars('2026-06-21',0,-160).every(v=>v===0))
- assert(stars('2026-12-21',1439,-180)[0]<stars('2026-12-22',0,-180)[0])
+})
+test('The Seven Sisters are faint, drift down to the right and stay out of the eastern sky',()=>{
+ const {run}=boot()
+ const stars=(d,m,aspect=1.6)=>run('Almanac.sisters(new Date("'+d+'"),'+m+',-180,'+aspect+')')
+ for(const aspect of [1.6,393/852]){
+  const before=stars('2027-02-15',1320,aspect),after=stars('2027-02-15',1380,aspect)
+  for(let i=0;i<21;i+=3){
+   assert(before[i]<.5 && after[i]>.5)
+   assert(before[i+1]<after[i+1])
+   assert(before[i+2]>0 && before[i+2]<.59)
+  }
+ }
+ assert(stars('2026-12-22',120)[2]>.45)
+ assert(stars('2026-12-21',1320).every(x=>x===0))
+ assert(stars('2027-08-21',240).every(x=>x===0))
+ assert(stars('2027-02-15',720).every(x=>x===0))
+ // Check daylight independently of the painted sky and every summer night.
+ assert(run(`(()=>{
+  for(let day=Date.UTC(2027,4,1);day<Date.UTC(2027,9,1);day+=86400000){
+   for(let minute=0;minute<1440;minute+=30){
+    if(Almanac.sisters(new Date(day),minute,-180,1.8)[2]>.01)return false
+   }
+  }
+  return true
+ })()`))
+})
+test('July rockets and their glow are behind all four terrain layers, never on the foreground canvas',()=>{
+ const {run,click,frame,dom}=boot()
+ click('fourth')
+ const draws=[],ctx=dom('view').getContext('2d')
+ ctx.drawImage=layer=>draws.push(layer)
+ frame()
+ const layer=run('Yard.sky(a,width,height,1)')
+ assert.equal(draws.length,5)
+ assert.equal(draws[0],layer)
+ assert.equal(layer.height,Math.ceil(.66*720))
+ assert(run('Yard.sky({...a,minute:720},393,852,2)===null'))
+ assert.equal(run(`(()=>{
+  const spy=document.createElement('canvas').getContext('2d')
+  let sparks=0
+  spy.ellipse=()=>sparks++
+  Yard.paint(spy,a,{exposure:.1,delta:-130},393,852)
+  return sparks
+ })()`),0)
 })
 test('The kitchen window pass happens at most once across the same winter, including reloads',()=>{
  const storage=new Map()
