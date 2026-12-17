@@ -285,6 +285,10 @@ final class PocketWiFi: ObservableObject {
                     }
                     completion(ok)
                 }
+                // A new id each time: a handshake carrying the id of the session that's open
+                // went unanswered, so restarting a session (for live view, or a stalled one)
+                // failed while a fresh launch worked.
+                sessionID = UInt16.random(in: 0...0xFFFF)
                 transmit(DJIDatalink.frame(kind: DJIDatalink.Kind.handshake, session: sessionID, seq: 0,
                                            body: DJIDatalink.handshake(seed: seed)))
                 queue.asyncAfter(deadline: .now() + 3) { [weak self] in self?.finishHandshake(false) }
@@ -426,9 +430,7 @@ final class PocketWiFi: ObservableObject {
             // Left like this the Pocket ignores record and soon starts its own power-off countdown.
             report("Pocket Wi-Fi: no replies for 3 s though it's still sending; starting a new session")
             lastReply = .distantPast
-            connect(host) { [weak self] ok in
-                if !ok { self?.report("Pocket Wi-Fi: the new session didn't start") }
-            }
+            restart(host, why: "after the stall")
         }
     }
 
@@ -451,11 +453,7 @@ final class PocketWiFi: ObservableObject {
             guard want != videoWanted else { return }
             videoWanted = want
             report("Pocket Wi-Fi: live view \(want ? "on" : "off")")
-            if want, established, let host = currentHost {
-                connect(host) { [weak self] ok in
-                    if !ok { self?.report("Pocket Wi-Fi: no session for the live view") }
-                }
-            }
+            if want, established, let host = currentHost { restart(host, why: "for the live view") }
         }
     }
 
@@ -567,6 +565,23 @@ final class PocketWiFi: ObservableObject {
             report("Pocket Wi-Fi: no answer to \(start ? "start" : "stop"); new session and once more")
             reconnect(host) { [self] ok in
                 if ok { sendRecord(start, retry: false, reply: reply) } else { DispatchQueue.main.async { reply(nil) } }
+            }
+        }
+    }
+
+    /// A new session with the Pocket that's there, tried three times a second apart. If none
+    /// starts, the stage says so and Rig's usual search takes over.
+    private func restart(_ host: String, why: String, attempt: Int = 1) {
+        connect(host) { [weak self] ok in
+            guard let self, !ok else { return }
+            self.queue.async {
+                if attempt < 3 {
+                    self.report("Pocket Wi-Fi: no new session \(why) (try \(attempt)); again in 1 s")
+                    self.queue.asyncAfter(deadline: .now() + 1) { self.restart(host, why: why, attempt: attempt + 1) }
+                } else {
+                    self.report("Pocket Wi-Fi: no new session \(why) after 3 tries")
+                    self.setStage(.notFound)
+                }
             }
         }
     }
