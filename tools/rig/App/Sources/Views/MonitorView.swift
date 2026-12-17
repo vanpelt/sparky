@@ -44,7 +44,10 @@ struct Monitor: View {
                 .animation(.easeOut(duration: 0.2), value: shownRolling)
         }
         .modifier(WatchesFeed(active: source == .sony) { wifi.watch($0) })
-        .modifier(WatchesFeed(active: source == .pocket) { pocketWiFi.watchVideo($0) })
+        .modifier(WatchesFeed(active: source == .pocket) { on in
+            if on { rig.resetPocketPictureWatch() }
+            pocketWiFi.watchVideo(on)
+        })
     }
 
     private var shownRolling: Bool { (source == .sony ? rig.sonyRecording : rig.pocketRecording) == true }
@@ -178,11 +181,12 @@ private struct FocusMark: View {
 /// A picture that has stopped moving looks just like a live one, so say so.
 private struct Stalled: View {
     let arrived: Date
+    var waitingFor = "the a7 V"
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             if context.date.timeIntervalSince(arrived) > 2.5 {
-                Label("Waiting for the a7 V", systemImage: "hourglass")
+                Label("Waiting for \(waitingFor)", systemImage: "hourglass")
                     .font(.footnote.weight(.semibold))
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
@@ -393,8 +397,15 @@ private struct PocketMonitor: View {
                         Text("Starting the Pocket's picture…").font(.footnote)
                     }
                     .foregroundStyle(.white.opacity(0.8))
+                } else if rig.pocketPictureLost {
+                    Label(rig.pocketRecording == true ? "Picture lost; it comes back after the take" : "Picture lost. Getting it back…",
+                          systemImage: "arrow.triangle.2.circlepath")
+                        .font(.footnote.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .glassEffect(.regular, in: .capsule)
                 } else {
-                    Stalled(arrived: picture.arrived)
+                    Stalled(arrived: picture.arrived, waitingFor: "the Pocket")
                 }
                 lookAround
             } else {

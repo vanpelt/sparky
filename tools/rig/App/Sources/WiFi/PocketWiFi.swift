@@ -351,7 +351,12 @@ final class PocketWiFi: ObservableObject {
         case DJIDatalink.Kind.video:
             if DJIDatalink.isAhead(seq, of: videoRx) { videoRx = seq }
             // 8-byte header, 8 of window info, 4 of frame info, then the HEVC stream (Nod).
-            if videoWanted, b.count > 20 { onVideo?(Array(b[20...])) }
+            if videoWanted, b.count > 20 {
+                onVideo?(Array(b[20...]))
+                statsLock.lock()
+                videoBytesIn += b.count - 20
+                statsLock.unlock()
+            }
         case DJIDatalink.Kind.telemetry, DJIDatalink.Kind.command:
             dispatch(b[8...])
         case DJIDatalink.Kind.ackedTelemetry:
@@ -452,8 +457,53 @@ final class PocketWiFi: ObservableObject {
             let want = videoWatchers > 0
             guard want != videoWanted else { return }
             videoWanted = want
+            statsLock.lock()
+            videoOn = want
+            statsLock.unlock()
             report("Pocket Wi-Fi: live view \(want ? "on" : "off")")
-            if want, established, let host = currentHost { restart(host, why: "for the live view") }
+            // The first handshake right after closing a session goes unanswered: a second's pause.
+            if want, established, let host = currentHost { restart(host, why: "for the live view", after: 1) }
+        }
+    }
+
+    private let statsLock = NSLock()
+    private var videoBytesIn = 0
+    private var videoOn = false
+
+    /// Whether live view is on, from any thread.
+    var isWatchingVideo: Bool {
+        statsLock.lock()
+        defer { statsLock.unlock() }
+        return videoOn
+    }
+
+    /// Video bytes received since the last call.
+    func takeVideoBytes() -> Int {
+        statsLock.lock()
+        defer { statsLock.unlock() }
+        let bytes = videoBytesIn
+        videoBytesIn = 0
+        return bytes
+    }
+
+    /// The picture has stopped decoding: Mimo-style clients ask the video processor for a
+    /// keyframe (`0x09/0xA8`, Nod). The Pocket may ignore it; `restartForPicture` is the cure then.
+    func requestKeyframe() {
+        queue.async { [self] in
+            request(appFrame(receiver: Self.dm368, cmdType: 0, set: 0x09, cmd: 0xA8,
+                             payload: [0x00, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])) { [self] reply in
+                report("Pocket Wi-Fi: keyframe request → \(reply.map { Bytes.hex($0) } ?? "no answer")")
+            }
+        }
+    }
+
+    /// A new session for a new stream (and its keyframe), after `silence` seconds with none: the
+    /// Pocket carries on with the old stream if the new session comes too soon (Nod).
+    func restartForPicture(silence: TimeInterval) {
+        queue.async { [self] in
+            guard let host = currentHost else { return }
+            report("Pocket Wi-Fi: the picture stopped decoding; new session after \(Int(silence)) s")
+            restart(host, why: "for the picture", after: silence)
         }
     }
 
@@ -571,7 +621,15 @@ final class PocketWiFi: ObservableObject {
 
     /// A new session with the Pocket that's there, tried three times a second apart. If none
     /// starts, the stage says so and Rig's usual search takes over.
-    private func restart(_ host: String, why: String, attempt: Int = 1) {
+    private func restart(_ host: String, why: String, after pause: TimeInterval = 0, attempt: Int = 1) {
+        if pause > 0 {
+            queue.async { [self] in
+                closeSession()
+                setStage(.connecting)
+                queue.asyncAfter(deadline: .now() + pause) { [self] in restart(host, why: why, attempt: attempt) }
+            }
+            return
+        }
         connect(host) { [weak self] ok in
             guard let self, !ok else { return }
             self.queue.async {

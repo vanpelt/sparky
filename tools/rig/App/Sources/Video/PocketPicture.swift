@@ -39,6 +39,9 @@ final class PocketPicture: ObservableObject, @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Frames decoded since the stream last started over.
+    var decodedFrames: Int { decoder.decodedFrames }
+
     /// Stream bytes, on any thread.
     func ingest(_ bytes: [UInt8]) { decoder.ingest(bytes) }
 

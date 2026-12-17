@@ -119,6 +119,7 @@ final class Rig: ObservableObject {
             self.hub.pocket.heldElsewhere = self.pocketWiFi.isConnected
             self.hub.pocket.tick(at: now)
             self.keepWiFiUp(at: now)
+            self.watchPocketPicture()
             self.watchDrift()
             if self.pocketProbeOnLaunch, self.pocketConnected {
                 self.pocketProbeOnLaunch = false
@@ -400,6 +401,69 @@ final class Rig: ObservableObject {
         // On another network now: a new join moves it. Its Wi-Fi session goes with it.
         if pocketWiFi.isConnected { pocketWiFi.disconnect() }
         joinPocket(network)
+    }
+
+    // MARK: The Pocket's picture
+
+    private var pictureFrames = 0
+    private var pictureStalled = 0
+    private var keyframeAsked = false
+    private var pictureRestarts = 0
+    /// The picture is being restored: the monitor says so.
+    @Published private(set) var pocketPictureLost = false
+
+    /// Once a second. Video arriving with nothing decoding means a lost packet broke the
+    /// stream, and the Pocket sends a keyframe only when a session starts (Nod's experience):
+    /// ask for one, then start a new session after a growing silence.
+    private func watchPocketPicture() {
+        let frames = pocketPicture.decodedFrames
+        let decoded = frames - pictureFrames
+        pictureFrames = frames
+        let bytes = pocketWiFi.takeVideoBytes()
+        guard pocketWiFi.isWatchingVideo, pocketWiFi.isConnected else {
+            pictureStalled = 0
+            return
+        }
+        if decoded > 0 {
+            pictureStalled = 0
+            keyframeAsked = false
+            pictureRestarts = 0
+            if pocketPictureLost { pocketPictureLost = false }
+            return
+        }
+        guard bytes > 2000 else { return }
+        pictureStalled += 1
+        // Right after a session starts the first keyframe can take a few seconds.
+        guard pictureStalled >= (pocketPicture.size == nil ? 12 : 4) else { return }
+        pictureStalled = 0
+        pocketPictureLost = true
+        guard pocketRecording != true else {
+            log("Pocket picture: lost while recording; leaving the session alone until the take ends")
+            return
+        }
+        if !keyframeAsked {
+            keyframeAsked = true
+            pocketWiFi.requestKeyframe()
+            return
+        }
+        let silences: [TimeInterval] = [3, 8, 12] // much longer and the Pocket switches its Wi-Fi off (Nod)
+        guard pictureRestarts < silences.count else {
+            if pictureRestarts == silences.count {
+                pictureRestarts += 1
+                log("Pocket picture: gave up restoring it; switch to the a7 V and back to try again")
+            }
+            return
+        }
+        pocketWiFi.restartForPicture(silence: silences[pictureRestarts])
+        pictureRestarts += 1
+    }
+
+    /// Switching to the Pocket's picture by hand starts the restoring over.
+    func resetPocketPictureWatch() {
+        pictureStalled = 0
+        keyframeAsked = false
+        pictureRestarts = 0
+        pocketPictureLost = false
     }
 
     // MARK: Keeping the links up
