@@ -461,7 +461,7 @@ final class PocketWiFi: ObservableObject {
             videoOn = want
             statsLock.unlock()
             report("Pocket Wi-Fi: live view \(want ? "on" : "off")")
-            // The first handshake right after closing a session goes unanswered: a second's pause.
+            // A handshake ~1.5 s after closing a session went unanswered, one ~5 s after worked: pause 3 s.
             if want, established, let host = currentHost { restart(host, why: "for the live view", after: 3) }
         }
     }
