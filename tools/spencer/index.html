@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#251b2a">
+<title>The view from my childhood · Spencer, Iowa</title>
+<meta name="description" content="A year through our kitchen window in Spencer, Iowa. Watch sunsets, summer storms and the field beyond the fence change with the seasons.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="The view from my childhood">
+<meta property="og:description" content="A year through our kitchen window in Spencer, Iowa. Watch the water tower as the seasons change.">
+<meta property="og:url" content="https://cvp.sh/sparky/tools/spencer/">
+<meta property="og:image" content="https://cvp.sh/sparky/tools/spencer/og-image.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A blue water tower above a cornfield in the glow of an Iowa sunset.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+<canvas id="view" aria-label="A view across the backyard toward the Spencer water tower. Drag to look around. Double-click to recenter." tabindex="0"></canvas>
+<canvas id="air" aria-hidden="true"></canvas>
+<div class="shade"></div>
+<header>
+ <div class="name">
+ <svg class="mark" viewBox="0 0 42 60" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.65" aria-hidden="true">
+ <path d="M21 2v4m-3 0h6M17 34c0 10 0 14-3 20h14c-3-6-3-11-3-20M4 54h34M37 21a16 14 0 1 1-32 0 16 14 0 1 1 32 0M5 21q16 3 32 0"/>
+ <path d="M21 10q-7 2-8 9M20 38l-1 12" stroke-width="1.15"/>
+ </svg>
+ <div><h1>Spencer, Iowa</h1><time id="dateLabel"></time></div>
+ </div>
+ <div class="tools">
+ <div class="speed">
+  <div class="modes" role="group" aria-label="One sunrise and sunset per">
+   <button id="day" aria-pressed="false">Day</button>
+   <button id="week" aria-pressed="true">Week</button>
+   <button id="month" aria-pressed="false">Month</button>
+  </div>
+  <div class="rates" role="group" aria-label="Playback speed">
+  <button id="slower" aria-label="Slower" title="Slower (−)">−</button>
+  <button id="rate" aria-label="Reset playback speed">8×</button>
+  <button id="faster" aria-label="Faster" title="Faster (+)">+</button>
+ </div>
+ </div>
+ <button id="sound" class="circle" title="Turn on sound" aria-label="Turn on sound" aria-pressed="false"></button>
+ <button id="settings" class="circle" title="Scene settings" aria-label="Scene settings" aria-expanded="false" aria-controls="panel"></button>
+ <button id="full" class="circle" title="Full screen" aria-label="Full screen"></button>
+ </div>
+</header>
+<section id="panel" hidden aria-label="Scene settings">
+ <div class="row"><h2>Scene settings</h2><button id="close" aria-label="Close settings"></button></div>
+ <div class="row option"><input type="date" id="date" aria-label="Spencer date" min="1000-01-01" max="9999-12-31"><button id="today">Now</button></div>
+ <div class="row option">Field<div class="choice" role="group" aria-label="Field crop"><button id="corn">Corn</button><button id="soy">Soy</button></div></div>
+ <div class="row option">Tower<div class="choice" role="group" aria-label="Tower paint"><button id="blue">Blue</button><button id="white">White</button></div></div>
+ <button id="year" class="jump">Play a year</button>
+ <div class="visits"><button id="fourth" class="jump">July 4th</button><button id="harvest" class="jump">After harvest</button></div>
+ <button id="storm" class="jump" title="Start a storm in this season">Storm patrol</button>
+ <div class="row annual"><label for="annual">One storm a year</label><input id="annual" type="checkbox" checked></div>
+ <label>Cloud cover <output for="cloud"></output><input type="range" id="cloud" min="0" max="100" value="62"></label>
+ <label>Breeze <output for="wind"></output><input type="range" id="wind" min="0" max="100" value="40"></label>
+ <label>Viewpoint <output for="pan"></output><input type="range" id="pan" min="-100" max="100" value="0"></label>
+ <label>Zoom <output for="zoom"></output><input type="range" id="zoom" min="100" max="210" value="100"></label>
+ <div class="row"><label for="motion">Ambient motion</label><input id="motion" type="checkbox" checked></div>
+ <button id="reset">Reset scene</button>
+</section>
+<footer>
+ <nav id="seasons" aria-label="Season"></nav>
+ <div class="transport">
+  <button id="play" class="circle" aria-label="Play week" title="Play week"></button>
+  <div class="track">
+   <div id="ticks"></div>
+   <div class="rail"></div>
+   <input type="range" id="time" aria-label="Time of day" min="0" max="1440" step="1">
+   <div id="phases"></div>
+  </div>
+  <div class="clock"><div id="hour"></div><div id="phase"></div></div>
+ </div>
+</footer>
+</main>
+<script src="land.js"></script>
+<script src="light.js"></script>
+<script src="yard.js"></script>
+<script src="almanac.js"></script>
+<script src="storm.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

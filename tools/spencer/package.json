@@ -1,0 +1,8 @@
+{
+  "name": "spencer",
+  "private": true,
+  "scripts": {
+    "test": "node --test test.mjs",
+    "standalone": "node pack.mjs"
+  }
+}
