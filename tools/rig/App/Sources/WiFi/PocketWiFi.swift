@@ -39,7 +39,7 @@ final class PocketWiFi: ObservableObject {
     // MARK: Network to join (station mode)
 
     static let ssidKey = "rig.pocket.ssid"
-    private static let hostKey = "rig.pocket.wifiHost"
+    static let hostKey = "rig.pocket.wifiHost"
     private static let service = "Rig Pocket Wi-Fi"
 
     var ssid: String {
@@ -66,6 +66,21 @@ final class PocketWiFi: ObservableObject {
         }
     }
 
+    /// Whether a password was saved for `network` (an open network saves an empty one).
+    func hasPassword(for network: String) -> Bool {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: Self.service,
+                                    kSecAttrAccount as String: network]
+        return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
+    }
+
+    /// The password saved for `network`, without making it the Pocket's network.
+    func password(for network: String) -> String {
+        let saved = ssid
+        defer { UserDefaults.standard.set(saved, forKey: Self.ssidKey) }
+        UserDefaults.standard.set(network, forKey: Self.ssidKey)
+        return password
+    }
+
     // MARK: Finding the Pocket
 
     /// Tries the address that worked last, then every host on the phone's networks with the
@@ -75,6 +90,7 @@ final class PocketWiFi: ObservableObject {
         if isConnected { completion?(true); return }
         stage = .finding
         let remembered = UserDefaults.standard.string(forKey: Self.hostKey)
+        for seen in [remembered, exclude] { cam_also_sweep(seen) }
         Thread.detachNewThread { [weak self] in
             for attempt in 1...max(1, attempts) {
                 guard let self else { return }

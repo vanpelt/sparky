@@ -31,6 +31,8 @@ final class Rig: ObservableObject {
     let wifi = SonyWiFi()
     /// The Pocket over Wi-Fi (station mode): where Start/Stop and the relay go when it's up.
     let pocketWiFi = PocketWiFi()
+    /// The network the phone is on: the Pocket goes to the same one.
+    let phoneNetwork = PhoneNetwork()
     private var relay = RecordRelay()
     private var rocker = ZoomRocker()
     private var timer: Timer?
@@ -67,8 +69,8 @@ final class Rig: ObservableObject {
             guard let self else { return }
             self.pocketStage = stage
             // Bluetooth can't make the Pocket record, so once it's paired, get it on Wi-Fi.
-            if stage == .connectedDUML, !self.pocketWiFi.ssid.isEmpty, !self.pocketWiFi.isConnected {
-                self.connectPocketWiFi()
+            if stage == .connectedDUML, !self.pocketWiFi.isConnected {
+                self.followPhoneNetwork { if !self.pocketWiFi.ssid.isEmpty { self.connectPocketWiFi() } }
             }
         }
         pocketWiFi.log = { [weak self] in self?.log($0) }
@@ -126,8 +128,13 @@ final class Rig: ObservableObject {
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         }
         // The Pocket stays on the network between launches: look for it without waiting for Bluetooth.
-        if !pocketWiFi.ssid.isEmpty {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.connectPocketWiFi() }
+        if !Self.isDemo {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                self?.followPhoneNetwork { [weak self] in
+                    guard let self, !self.pocketWiFi.ssid.isEmpty else { return }
+                    self.connectPocketWiFi()
+                }
+            }
         }
         // Back on the Sony's Wi-Fi if it was on it last time (the settings, for the sync check).
         if wifi.wantsConnection {
@@ -309,6 +316,29 @@ final class Rig: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Points the Pocket at the phone's own network when Rig has its password, so moving between
+    /// home and the hotspot needs no setup. Without a password the saved network stays.
+    func followPhoneNetwork(then done: @escaping () -> Void = {}) {
+        phoneNetwork.refresh { [weak self] current in
+            guard let self else { return }
+            if let current, current != self.pocketWiFi.ssid, self.pocketWiFi.hasPassword(for: current) {
+                self.log("Pocket Wi-Fi: the phone is on \(current); the Pocket goes there too")
+                self.pocketWiFi.ssid = current
+            }
+            done()
+        }
+    }
+
+    /// Saves the network (and its password) and sends the Pocket there now if it's on Bluetooth,
+    /// else as soon as it is.
+    func sendPocket(to network: String, password: String) {
+        pocketWiFi.ssid = network
+        pocketWiFi.password = password
+        log("Pocket Wi-Fi: network set to \(network)")
+        if pocketWiFi.isConnected { return }
+        connectPocketWiFi()
     }
 
     // MARK: Keeping the links up

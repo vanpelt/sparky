@@ -181,6 +181,9 @@ final class SonyWiFi: ObservableObject {
             return
         }
         show("Found the camera at \(address)")
+        // Remembered before the login: a wrong password shouldn't lose where the camera is.
+        UserDefaults.standard.set(address, forKey: Self.lastHostKey)
+        cam_also_sweep(address)
         var found = [CChar](repeating: 0, count: 65)
         guard cam_ssh_hello(address, &found, 65) == 0 else {
             show("The camera wouldn't connect. Is Remote Shooting on?")
@@ -365,6 +368,10 @@ final class SonyWiFi: ObservableObject {
 
     private func find(_ host: String) -> String? {
         if !host.isEmpty { return cam_ssh_open(host, 2000) != 0 ? host : nil }
+        // Where either camera was last seen, in case that's a network beside the phone's own.
+        for key in [Self.lastHostKey, PocketWiFi.hostKey] {
+            if let seen = UserDefaults.standard.string(forKey: key) { cam_also_sweep(seen) }
+        }
         if let last = UserDefaults.standard.string(forKey: Self.lastHostKey), cam_is_sony(last) != 0 {
             log("Trying \(last), where the camera was last time")
             return last

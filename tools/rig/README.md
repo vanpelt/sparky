@@ -88,9 +88,11 @@ cd tools/rig/App && BUNDLE_ID=com.vanpelt.rig ./pull-log.sh
 2. **S1 (Pocket):** the Pocket pairs over Bluetooth (DUML, the way Moblin and Nod do; accept on
    its screen the first time) and the Bluetooth row says *Connected over DUML*. Bluetooth can't
    make a Pocket 4 record (see [research/](research/pocket4-bluetooth-record.md)), so the first
-   time tap **Set up Pocket Wi-Fi** and enter the network the phone and the Sony are on (WPA2).
-   Rig sends the Pocket there over Bluetooth ("station mode"), finds it on the network (port 7001)
-   and opens DJI's Wi-Fi datalink to it. The Wi-Fi row then shows its address, and the Mode and
+   time tap the Pocket card: it shows the network the phone is on (allow location: iOS only gives
+   the network's name to apps that have it), so type its password once (WPA2) and tap **Send the
+   Pocket to …**. Rig sends the Pocket there over Bluetooth ("station mode"), finds it on the
+   network (port 7001) and opens DJI's Wi-Fi datalink to it. Rig keeps each network's password
+   and moves the Pocket when the phone changes networks; **Another network** takes any other. The Wi-Fi row then shows its address, and the Mode and
    Recording rows show what the Pocket itself reports. **Start**/**Stop** and the relay go over
    Wi-Fi. The Pocket stays on the network: later launches find it without Bluetooth. Quit Mimo and
    Nod first: the Pocket talks to one app.
@@ -99,7 +101,7 @@ cd tools/rig/App && BUNDLE_ID=com.vanpelt.rig ./pull-log.sh
 4. **S3 (Sony Wi-Fi):** *Sony settings over Wi-Fi*. Put the camera on the same network as the
    phone (home Wi-Fi, or the iPhone's Personal Hotspot) with *Remote Shooting* on. Leave the
    address empty and tap **Connect**: Rig tries where the camera was last time, else sweeps the
-   network for it (Sony's port 64321, then an SSH greeting that looks like a Sony's). The first
+   phone's networks and the ones either camera was last seen on (VLANs that route to each other) (Sony's port 64321, then an SSH greeting that looks like a Sony's). The first
    time, allow Local Network access and tap Connect again. Enter the user and password from
    *Access Authen. Info*. Turn on *Show every property* to find the a7 V's picture profile,
    timecode and focus/zoom codes.

@@ -354,6 +354,8 @@ struct LandscapeMonitor: View {
     @ObservedObject var rig: Rig
     @ObservedObject var wifi: SonyWiFi
     @ObservedObject var pocketWiFi: PocketWiFi
+    /// Back to the rig screen.
+    var close: () -> Void
 
     var body: some View {
         ZStack {
@@ -362,6 +364,11 @@ struct LandscapeMonitor: View {
                 .ignoresSafeArea()
             VStack(spacing: 0) {
                 HStack(alignment: .top) {
+                    Button("Close", systemImage: "xmark", action: close)
+                        .labelStyle(.iconOnly)
+                        .font(.body.weight(.semibold))
+                        .frame(width: 40, height: 40)
+                        .glassEffect(.regular.interactive(), in: .circle)
                     take
                     Spacer()
                     cameras

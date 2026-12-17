@@ -8,23 +8,40 @@ struct RigView: View {
     @ObservedObject var wifi: SonyWiFi
     @ObservedObject var pocketWiFi: PocketWiFi
     @State private var finding = false
-    @Environment(\.verticalSizeClass) private var verticalSize
+    @State private var path: [Screen] = []
+    /// The full-screen monitor: on when the phone turns sideways on the main screen, or from the
+    /// expand button; off from its close button, or when the phone turns upright.
+    @State private var monitor = false
+    @State private var sideways = false
+
+    enum Screen: Hashable { case sony, pocket }
 
     var body: some View {
         ZStack {
             portrait
-            if verticalSize == .compact {
-                LandscapeMonitor(rig: rig, wifi: wifi, pocketWiFi: pocketWiFi)
+            if monitor {
+                LandscapeMonitor(rig: rig, wifi: wifi, pocketWiFi: pocketWiFi) { monitor = false }
                     .transition(.opacity)
             }
         }
-        .animation(.easeInOut(duration: 0.25), value: verticalSize)
+        // Sideways is the window's shape, not the size class, and not shrunk by the keyboard: a
+        // keyboard on a settings screen, or a foldable's wide inner screen, isn't a turn.
+        .background {
+            GeometryReader { geo in
+                Color.clear.onChange(of: geo.size.width > geo.size.height * 1.25, initial: true) { _, wide in
+                    sideways = wide
+                }
+            }
+            .ignoresSafeArea()
+        }
+        .onChange(of: sideways) { _, wide in monitor = wide && path.isEmpty && !finding }
+        .animation(.easeInOut(duration: 0.25), value: monitor)
         .sensoryFeedback(trigger: rig.rolling) { _, rolling in rolling ? .start : .stop }
         .sensoryFeedback(trigger: rig.driftIDs) { old, new in new.count > old.count ? .warning : nil }
     }
 
     private var portrait: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             ScrollView {
                 VStack(spacing: 28) {
                     if let alert = rig.alert {
@@ -34,6 +51,14 @@ struct RigView: View {
                     VStack(spacing: 14) {
                         Monitor(rig: rig, wifi: wifi, feed: wifi.feed, pocketWiFi: pocketWiFi)
                             .aspectRatio(16 / 9, contentMode: .fit)
+                            .overlay(alignment: .topTrailing) {
+                                Button("Full screen", systemImage: "arrow.up.left.and.arrow.down.right") { monitor = true }
+                                    .labelStyle(.iconOnly)
+                                    .font(.subheadline.weight(.semibold))
+                                    .padding(9)
+                                    .glassEffect(.regular.interactive(), in: .circle)
+                                    .padding(10)
+                            }
                         if wifi.connected { ExposureStrip(wifi: wifi) }
                         RollBar(rig: rig)
                     }
@@ -41,11 +66,11 @@ struct RigView: View {
                     .animation(.smooth, value: wifi.connected)
                     GlassEffectContainer(spacing: 12) {
                         HStack(alignment: .top, spacing: 12) {
-                            NavigationLink { SonySettingsView(wifi: wifi) } label: {
+                            NavigationLink(value: Screen.sony) {
                                 CameraCard(camera: .sony(rig: rig, wifi: wifi))
                             }
                             .contextMenu { sonyMenu }
-                            NavigationLink { PocketWiFiSettingsView(rig: rig, pocketWiFi: pocketWiFi) } label: {
+                            NavigationLink(value: Screen.pocket) {
                                 CameraCard(camera: .pocket(rig: rig, wifi: pocketWiFi))
                             }
                             .contextMenu { pocketMenu }
@@ -68,6 +93,12 @@ struct RigView: View {
             .background(Ambient(rolling: rig.rolling))
             .navigationTitle("Rig")
             .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(for: Screen.self) { screen in
+                switch screen {
+                case .sony: SonySettingsView(wifi: wifi)
+                case .pocket: PocketWiFiSettingsView(rig: rig, pocketWiFi: pocketWiFi)
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Add a camera", systemImage: "plus") {
@@ -256,7 +287,7 @@ struct CameraState {
         case (_, .waking, _): (status, lamp) = ("Waking up", .drift)
         case (_, .connectedDUML, _), (_, .connected, _):
             (status, lamp) = ("Joining Wi-Fi", .drift)
-            note = rig.pocketWiFiNote == nil ? (wifi.ssid.isEmpty ? "Set up Wi-Fi to record" : "Can't record until it's on Wi-Fi") : nil
+            note = rig.pocketWiFiNote == nil ? (wifi.ssid.isEmpty ? "Tap to put it on Wi-Fi" : "Not on Wi-Fi yet") : nil
         case (_, .waitingForApproval, _): (status, lamp) = ("Accept on the Pocket", .drift)
         case (_, .discovering, _), (_, .requesting, _): (status, lamp) = ("Connecting", .secondary)
         case (_, .rejected, _): (status, lamp) = ("Pairing refused", .tally)
