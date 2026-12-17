@@ -246,7 +246,7 @@ final class PocketWiFi: ObservableObject {
     private var lastReply = Date.distantPast
 
     /// Opens a session with the Pocket at `host`; `completion` (on an arbitrary thread) says if it answered.
-    func connect(_ host: String, completion: @escaping (Bool) -> Void) {
+    func connect(_ host: String, timeout: TimeInterval = 3, completion: @escaping (Bool) -> Void) {
         setStage(.connecting)
         queue.async { [self] in
             closeSession()
@@ -291,7 +291,7 @@ final class PocketWiFi: ObservableObject {
                 sessionID = UInt16.random(in: 0...0xFFFF)
                 transmit(DJIDatalink.frame(kind: DJIDatalink.Kind.handshake, session: sessionID, seq: 0,
                                            body: DJIDatalink.handshake(seed: seed)))
-                queue.asyncAfter(deadline: .now() + 3) { [weak self] in self?.finishHandshake(false) }
+                queue.asyncAfter(deadline: .now() + timeout) { [weak self] in self?.finishHandshake(false) }
             }
         }
     }
@@ -461,8 +461,10 @@ final class PocketWiFi: ObservableObject {
             videoOn = want
             statsLock.unlock()
             report("Pocket Wi-Fi: live view \(want ? "on" : "off")")
-            // A handshake ~1.5 s after closing a session went unanswered, one ~5 s after worked: pause 3 s.
-            if want, established, let host = currentHost { restart(host, why: "for the live view", after: 3) }
+            // The first handshake after closing a session goes unanswered however long the pause
+            // (1.5 s and 3 s both failed); the next one is answered within half a second. So:
+            // short tries, a short pause.
+            if want, established, let host = currentHost { restart(host, why: "for the live view", after: 0.5) }
         }
     }
 
@@ -630,14 +632,14 @@ final class PocketWiFi: ObservableObject {
             }
             return
         }
-        connect(host) { [weak self] ok in
+        connect(host, timeout: 1.5) { [weak self] ok in
             guard let self, !ok else { return }
             self.queue.async {
-                if attempt < 3 {
-                    self.report("Pocket Wi-Fi: no new session \(why) (try \(attempt)); again in 1 s")
-                    self.queue.asyncAfter(deadline: .now() + 1) { self.restart(host, why: why, attempt: attempt + 1) }
+                if attempt < 4 {
+                    self.report("Pocket Wi-Fi: no new session \(why) (try \(attempt)); again in 0.3 s")
+                    self.queue.asyncAfter(deadline: .now() + 0.3) { self.restart(host, why: why, attempt: attempt + 1) }
                 } else {
-                    self.report("Pocket Wi-Fi: no new session \(why) after 3 tries")
+                    self.report("Pocket Wi-Fi: no new session \(why) after 4 tries")
                     self.setStage(.notFound)
                 }
             }

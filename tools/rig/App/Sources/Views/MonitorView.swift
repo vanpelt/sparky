@@ -22,6 +22,11 @@ struct Monitor: View {
     @State private var focusPoint: CGPoint?
     /// The camera is holding a touch point (autofocus), until it's let go.
     @State private var pinned = false
+    @State private var lastTap = Date.distantPast
+
+    private var cameraTracking: [Int64?] {
+        [wifi.properties[0xD285]?.value, wifi.properties[0xD19F]?.value]
+    }
     @State private var tapCount = 0
 
     var body: some View {
@@ -89,6 +94,13 @@ struct Monitor: View {
         .onChange(of: wifi.connected) { _, connected in
             if !connected { focusPoint = nil }
         }
+        // The camera doesn't say where its own touch-tracking point is, only that tracking
+        // changed (D285, D19F). Changed well after Rig's own tap means a touch on the camera
+        // moved it: the mark here would be stale, so it goes.
+        .onChange(of: cameraTracking) {
+            guard focusPoint != nil, Date().timeIntervalSince(lastTap) > 1.5 else { return }
+            withAnimation { focusPoint = nil }
+        }
     }
 
     /// The frame, fitted inside the box. Before the first frame, assume 16:9.
@@ -110,6 +122,7 @@ struct Monitor: View {
         let manual = wifi.properties[SonyCode.focusMode]?.value == SonyValues.manualFocus
         withAnimation(.snappy) {
             focusPoint = point
+            lastTap = Date()
             pinned = !manual
             tapCount += 1
         }
@@ -286,7 +299,12 @@ private struct ZoomButton: View {
     let direction: Double
     let rig: Rig
     @State private var held = false
-    @State private var ramp: Task<Void, Never>?
+    @State private var pull: CGFloat = 0
+
+    /// How far a finger slides off the button for full speed.
+    private let reach: CGFloat = 140
+    /// Where the zoom starts: slowish.
+    private let gentle = 0.3
 
     var body: some View {
         Text(label)
@@ -295,37 +313,43 @@ private struct ZoomButton: View {
             .frame(width: 52, height: 52)
             .background(.black.opacity(held ? 0.45 : 0.15), in: .circle)
             .overlay(Circle().strokeBorder(.white.opacity(held ? 0.8 : 0.25), lineWidth: 1))
+            .overlay {
+                // How fast: a ring that fills as the finger slides away.
+                if held {
+                    Circle()
+                        .trim(from: 0, to: speed(for: pull))
+                        .stroke(.white, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                        .padding(-5)
+                }
+            }
             .contentShape(.circle)
             .highPriorityGesture(
                 DragGesture(minimumDistance: 0)
-                    .onChanged { _ in if !held { start() } }
-                    .onEnded { _ in stop() }
+                    .onChanged { value in
+                        if !held { held = true }
+                        pull = hypot(value.translation.width, value.translation.height)
+                        rig.zoom(direction * speed(for: pull))
+                    }
+                    .onEnded { _ in
+                        held = false
+                        pull = 0
+                        rig.zoomRelease()
+                    }
             )
             .sensoryFeedback(.impact(weight: .light), trigger: held)
             .accessibilityElement()
             .accessibilityLabel(direction > 0 ? "Zoom in" : "Zoom out")
             .accessibilityAddTraits(.isButton)
-            .accessibilityAction { start(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { stop() } }
-    }
-
-    private func start() {
-        held = true
-        ramp?.cancel()
-        ramp = Task { @MainActor in
-            let began = Date()
-            while !Task.isCancelled {
-                let speed = min(1, 0.35 + Date().timeIntervalSince(began) * 0.45)
-                rig.zoom(direction * speed)
-                try? await Task.sleep(for: .milliseconds(150))
+            .accessibilityAction {
+                rig.zoom(direction * gentle)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { rig.zoomRelease() }
             }
-        }
     }
 
-    private func stop() {
-        held = false
-        ramp?.cancel()
-        ramp = nil
-        rig.zoomRelease()
+    /// Slow on the button; faster the further the finger slides off it, in any direction.
+    private func speed(for pull: CGFloat) -> Double {
+        gentle + (1 - gentle) * Double(min(max(pull - 10, 0) / reach, 1))
     }
 }
 
@@ -376,9 +400,10 @@ private struct PocketMonitor: View {
     var body: some View {
         ZStack {
             Color.black
-            if pocketWiFi.isConnected {
+            // Live view starts the Pocket a new session: "Connecting" for a moment is expected.
+            if pocketWiFi.isConnected || pocketWiFi.stage == .connecting {
                 PocketPictureView(picture: picture)
-                if picture.size == nil {
+                if picture.size == nil || !pocketWiFi.isConnected {
                     VStack(spacing: 10) {
                         ProgressView()
                         Text("Starting the Pocket's picture…").font(.footnote)

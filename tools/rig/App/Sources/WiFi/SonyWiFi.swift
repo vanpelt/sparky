@@ -388,7 +388,7 @@ final class SonyWiFi: ObservableObject {
 
     private static let lastHostKey = "rig.sony.lastHost"
     /// Unnamed properties that change all the time on their own, kept out of the log.
-    private static let noisy: Set<UInt16> = []
+    private static let noisy: Set<UInt16> = [0xD004, 0xD00B, 0xD261, 0xD25D, 0xD1B5]
 
     private func find(_ host: String) -> String? {
         if !host.isEmpty { return cam_ssh_open(host, 2000) != 0 ? host : nil }
