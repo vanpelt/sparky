@@ -801,7 +801,7 @@ func startRunSession(creds []*credential, expires time.Time, verbose, docker boo
 	if err != nil {
 		return nil, err
 	}
-	if s.dir, err = os.MkdirTemp("", "prfect-run-"); err != nil {
+	if s.dir, err = newCADir("run"); err != nil {
 		s.close()
 		return nil, err
 	}
