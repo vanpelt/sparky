@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Sutro Tower · San Francisco</title>
+<link rel="canonical" href="https://vanpelt.github.io/sparky/tools/sutro/">
+<meta name="description" content="Orbit San Francisco’s Sutro Tower in 3D. Zoom into its steelwork and antennas, rise above the fog, or see it at sunset.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Sutro Tower · San Francisco in 3D">
+<meta property="og:description" content="Orbit San Francisco’s Sutro Tower in 3D. Zoom into its steelwork and antennas, rise above the fog, or see it at sunset.">
+<meta property="og:url" content="https://vanpelt.github.io/sparky/tools/sutro/">
+<meta property="og:image" content="https://vanpelt.github.io/sparky/tools/sutro/og-image.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The orange steel crown and antenna masts of Sutro Tower against a blue sky.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Sutro Tower · San Francisco in 3D">
+<meta name="twitter:description" content="Orbit San Francisco’s Sutro Tower in 3D. Zoom into its steelwork and antennas, rise above the fog, or see it at sunset.">
+<meta name="twitter:image" content="https://vanpelt.github.io/sparky/tools/sutro/og-image.png">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script type="importmap">{"imports":{"three":"./vendor/three.module.min.js"}}</script>
+</head>
+<body>
+<canvas aria-label="Interactive 3D model of Sutro Tower" tabindex="0"></canvas>
+<header><div class="eyebrow"><i></i>San Francisco, CA</div><h1>Sutro Tower</h1><div class="meta">977 ft <span>/</span> 298 m</div></header>
+<div id="weather" class="panel" role="group" aria-label="Atmosphere">
+<button data-icon="sun" aria-pressed="false">Day</button>
+<button data-icon="fog" aria-pressed="true">Fog</button>
+<button data-icon="sunset" aria-pressed="false">Sunset</button>
+</div>
+<aside class="panel" aria-label="Camera controls">
+<button data-icon="plus" title="Zoom in (+)"></button>
+<button data-icon="minus" title="Zoom out (−)"></button>
+<hr>
+<button data-icon="rotate" aria-pressed="false" title="Auto orbit (Space)"></button>
+<button data-icon="reset" title="Reset camera (R)"></button>
+<button data-icon="full" title="Fullscreen (F)"></button>
+</aside>
+<footer>
+<nav class="panel" aria-label="Camera views">
+<button aria-pressed="true">Overview</button><button>Structure</button><button>Crown</button><button>Antennas</button>
+</nav>
+<div id="help">Drag to orbit <b>·</b> Scroll to zoom <b>·</b> Double-click to focus</div>
+</footer>
+<div id="status" role="status">Loading tower…</div>
+<script type="module" src="./viewer.js"></script>
+</body></html>

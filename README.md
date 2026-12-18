@@ -12,6 +12,7 @@ A repository of experiments for the OpenClaw instance running on a DGX Spark. It
 | [klozar](tools/klozar/) | Turn a week of Clozemaster practice into a Serbian lesson sheet, weighted by what actually went wrong. |
 | [prfect](tools/prfect/) | End-to-end encryption where the passkey is the key: WebAuthn PRF unwraps a vault, files are sealed with HPKE, and the server only ever holds ciphertext. |
 | [slovo](tools/slovo/) | An interactive history of the Slavic languages: a phylogenetic tree, the dispersal of 500–800 CE, and cognates you can watch mutate. |
+| [sutro](tools/sutro/) | Orbit a 3D reconstruction of San Francisco’s Sutro Tower, inspect its antennas and steelwork, and watch the light change above the fog. |
 | [sol](tools/sol/) | Where sunlight comes from and what a photon is: the fusion chain, light's random walk out of the Sun, the double slit, and how a solar cell turns a photon into an electron. |
 | [spectrum](tools/spectrum/) | An interactive guide to the electromagnetic spectrum, from radio waves to gamma rays. |
 | [spencer](tools/spencer/) | The view from my childhood in Spencer, Iowa. A year of sunsets, storms and wildlife in an interactive backyard scene. |

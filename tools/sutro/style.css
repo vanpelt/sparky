@@ -1,0 +1,36 @@
+*{box-sizing:border-box}
+body{margin:0;background:linear-gradient(#5283ab,#e1d4c8);color:white;font:14px -apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;overflow:hidden}
+canvas{position:fixed;inset:0;width:100%;height:100%;touch-action:none;cursor:grab;outline-offset:-3px}
+canvas:active{cursor:grabbing}
+body:after{content:"";position:fixed;inset:0;pointer-events:none;background:linear-gradient(#09244538,transparent 24%,transparent 70%,#0c21394a)}
+header,footer,aside,#weather,#status{position:fixed;z-index:1}
+header{left:3.3vw;top:5vh;pointer-events:none;text-shadow:0 1px 14px #1235}
+.eyebrow,.meta{font:500 11px ui-monospace,monospace;letter-spacing:1.7px;text-transform:uppercase}
+i{display:inline-block;border-radius:50%;background:#ff724d;width:8px;height:8px;margin-right:10px}
+h1{font:normal clamp(38px,4vw,70px)/1.1 Georgia,"Times New Roman",serif;letter-spacing:-.047em;margin:10px 0}
+.meta{letter-spacing:1px}.meta span,b{margin:0 6px;opacity:.55}
+.panel,#status{display:flex;align-items:center;padding:5px;border-radius:30px;background:rgba(17,32,49,.74);border:1px solid #ffffff36;backdrop-filter:blur(18px);box-shadow:0 4px 18px #1223381a}
+button{font-family:inherit;font-size:14px;font-weight:500;cursor:pointer;color:#fffe;display:flex;align-items:center;justify-content:center;background:none;border:0;padding:0 18px;height:40px;border-radius:24px;gap:8px;transition:background .2s,color .2s}
+button:hover{background:#fff2}
+button[aria-pressed=true]{background:#faf9f4;color:#192936}
+svg{width:18px;height:18px;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round;fill:none}
+#weather{top:5vh;right:3.3vw}
+aside{right:3.3vw;top:50%;transform:translateY(-50%);flex-direction:column;gap:2px}
+aside button{width:40px;padding:0}
+aside svg{width:20px;height:20px}
+hr{width:25px;border:0;border-bottom:1px solid #fff4;margin:4px auto}
+footer{bottom:max(22px,env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);text-align:center;white-space:nowrap}
+nav button{padding:0 21px}
+#help{margin-top:13px;font-size:12px;text-shadow:0 1px 4px #112a46,0 1px 10px #112a4680}
+#status{top:50%;left:50%;transform:translate(-50%,-50%);padding:13px 22px}
+@media(max-width:760px){
+header{top:22px;left:18px}h1{font-size:30px;margin:6px 0}
+.eyebrow,.meta{font-size:9px}.meta{display:none}
+#weather{top:22px;right:14px}#weather button{font-size:0;width:36px;height:36px;padding:0;gap:0}
+aside{right:12px}aside button{width:34px;height:36px}
+nav button{padding:0 2.8vw;font-size:12px}
+#help{font-size:11px}b{margin:0 2px}
+}
+@media(max-height:530px){#help,.meta,.eyebrow{display:none}footer{bottom:8px}h1{font-size:30px}aside{top:56%}aside button{height:31px}}
+button:focus:not(:focus-visible){outline:0}
+@media(max-height:480px) and (min-width:761px){aside{top:58%}aside button{height:28px}}
