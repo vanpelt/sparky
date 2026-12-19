@@ -1,0 +1,2 @@
+MUGSHOT_BUNDLE_ID = org.example.mugshot
+#include? "Signing.local.xcconfig"

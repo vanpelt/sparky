@@ -1,0 +1,50 @@
+name: Mugshot
+configFiles:
+  Debug: Signing.xcconfig
+  Release: Signing.xcconfig
+targets:
+  Mugshot:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources: [App]
+    info:
+      path: Info.plist
+      properties:
+        NSLocalNetworkUsageDescription: Connect to your other phone for live camera monitoring and remote photo controls.
+        NSBonjourServices: ["_mugshot-cam._tcp"]
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+    settings:
+      ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+      MARKETING_VERSION: "2.12"
+      CURRENT_PROJECT_VERSION: "16"
+      PRODUCT_BUNDLE_IDENTIFIER: $(MUGSHOT_BUNDLE_ID)
+      SWIFT_VERSION: "5.0"
+      GENERATE_INFOPLIST_FILE: YES
+      INFOPLIST_KEY_NSCameraUsageDescription: Capture local color and depth frames for your 3D scan.
+      INFOPLIST_KEY_UILaunchScreen_Generation: YES
+      INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+      INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+      TARGETED_DEVICE_FAMILY: "1"
+  MugshotUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources: [UITests]
+    dependencies:
+      - target: Mugshot
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: $(MUGSHOT_BUNDLE_ID).tests
+      GENERATE_INFOPLIST_FILE: YES
+      SWIFT_VERSION: "5.0"
+      TARGETED_DEVICE_FAMILY: "1"
+schemes:
+  Mugshot:
+    build:
+      targets:
+        Mugshot: all
+    test:
+      targets: [MugshotUITests]
