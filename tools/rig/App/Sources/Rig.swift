@@ -10,6 +10,10 @@ final class Rig: ObservableObject {
     @Published private(set) var sonyReady = false
     @Published private(set) var sonyRecording: Bool?
     @Published private(set) var pocketStage = PocketLink.Stage.idle
+    /// The Pocket has hung up this many times in a row right after connecting: another phone has it.
+    @Published private(set) var pocketHangUps = 0
+    /// The cameras picked over Bluetooth, which Rig reconnects to whenever they're on.
+    @Published private(set) var paired: Set<BLEHub.Kind> = []
     @Published private(set) var pocket: OsmoStatus?
     @Published private(set) var pocketBattery: Int?
     @Published private(set) var pocketRecording: Bool?
@@ -57,7 +61,17 @@ final class Rig: ObservableObject {
         hub.pocket.log = hub.log
         wifi.log = { [weak self] text in DispatchQueue.main.async { self?.log(text) } }
 
-        hub.onPower = { [weak self] in self?.bluetooth = $0 }
+        hub.onPower = { [weak self] state in
+            guard let self else { return }
+            if state != self.bluetooth { self.log(state) }
+            self.bluetooth = state
+        }
+        paired = Set([BLEHub.Kind.sony, .pocket].filter(hub.hasSaved))
+        hub.pocket.onHangUp = { [weak self] in
+            guard let self else { return }
+            self.pocketHangUps += 1
+            if self.pocketHangUps == 2 { self.log("Pocket keeps hanging up right after connecting: another phone (Rig or DJI Mimo) may have it") }
+        }
         hub.onFound = { [weak self] found in
             guard let self else { return }
             self.found.removeAll { $0.id == found.id }
@@ -75,6 +89,7 @@ final class Rig: ObservableObject {
         hub.pocket.onStage = { [weak self] stage in
             guard let self else { return }
             self.pocketStage = stage
+            if stage != .idle, stage != .discovering { self.pocketHangUps = 0 }
             // Bluetooth can't make the Pocket record, so once it's paired, get it on Wi-Fi.
             if stage == .connectedDUML, !self.pocketWiFi.isConnected {
                 if !self.pocketWiFi.ssid.isEmpty { self.connectPocketWiFi() }
@@ -111,6 +126,14 @@ final class Rig: ObservableObject {
         }
         // While the Wi-Fi link is up its record state counts too: the fallback if Spike S2 fails.
         wifi.onRecording = { [weak self] in self?.sony(recording: $0) }
+        // A Sony plugged in over USB-C takes over from Wi-Fi: drop a Wi-Fi session or search,
+        // and `keepWiFiUp` connects over USB once that has wound down.
+        wifi.usb.log = { [weak self] text in DispatchQueue.main.async { self?.log(text) } }
+        wifi.usb.onChange = { [weak self] plugged in
+            guard let self, plugged else { return }
+            if self.wifi.busy, !self.wifi.overUSB { self.wifi.yieldToUSB() } else { self.connectSonyUSB() }
+        }
+        if !Self.isDemo { wifi.usb.start() }
 
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
@@ -270,6 +293,17 @@ final class Rig: ObservableObject {
 
     func use(_ found: BLEHub.Found) {
         hub.use(found.id, as: found.kind)
+        paired.insert(found.kind)
+        if found.kind == .pocket { pocketHangUps = 0 }
+    }
+
+    /// Stops using this camera over Bluetooth, so another can be picked.
+    func forget(_ kind: BLEHub.Kind) {
+        log("Forgot the \(kind == .sony ? "Sony" : "Pocket") over Bluetooth")
+        hub.forget(kind)
+        paired.remove(kind)
+        if kind == .pocket { pocketHangUps = 0 }
+        found = []
     }
 
     func pressSonyRecord() {
@@ -479,7 +513,9 @@ final class Rig: ObservableObject {
            now.timeIntervalSince(lastPocketWiFiTry) > (pocketConnected ? 10 : 30) {
             connectPocketWiFi(join: false)
         }
-        if wifi.wantsConnection, !wifi.connected, !wifi.busy, now.timeIntervalSince(lastSonyWiFiTry) > 30 {
+        if wifi.usb.camera != nil {
+            if now.timeIntervalSince(lastSonyWiFiTry) > 5 { connectSonyUSB() }
+        } else if wifi.wantsConnection, !wifi.connected, !wifi.busy, now.timeIntervalSince(lastSonyWiFiTry) > 30 {
             reconnectSonyWiFi()
         }
     }
@@ -488,6 +524,13 @@ final class Rig: ObservableObject {
     func connectSonyWiFi() {
         lastSonyWiFiTry = Date()
         wifi.connect(host: UserDefaults.standard.string(forKey: "rig.sony.host") ?? "")
+    }
+
+    /// The Sony on USB-C, if it's plugged in and nothing else is connecting.
+    private func connectSonyUSB() {
+        guard wifi.usb.camera != nil, !wifi.busy else { return }
+        lastSonyWiFiTry = Date()
+        wifi.connect(host: "")
     }
 
     private func reconnectSonyWiFi() {

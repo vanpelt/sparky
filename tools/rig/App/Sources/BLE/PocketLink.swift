@@ -36,6 +36,10 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
     var isConnected: Bool { stage == .connected || stage == .connectedDUML }
 
     var onStage: ((Stage) -> Void)?
+    /// The Pocket dropped the link within seconds of connecting, before pairing could start: it
+    /// does that when another phone (Rig elsewhere, or DJI Mimo) already has it.
+    var onHangUp: (() -> Void)?
+    private var connectedAt: Date?
     /// The link has gone quiet: drop the connection so iOS connects again from scratch.
     var onStale: (() -> Void)?
     var onStatus: ((OsmoStatus) -> Void)?
@@ -108,6 +112,7 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
     }
 
     func didConnect() {
+        connectedAt = Date()
         stage = .discovering
         write = nil
         notifying = false
@@ -125,6 +130,10 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
     }
 
     func didDisconnect() {
+        if let at = connectedAt, Date().timeIntervalSince(at) < 10, stage == .discovering || stage == .requesting {
+            onHangUp?()
+        }
+        connectedAt = nil
         write = nil
         notifying = false
         requested = false

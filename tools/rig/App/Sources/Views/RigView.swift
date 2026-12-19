@@ -68,7 +68,7 @@ struct RigView: View {
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(for: Screen.self) { screen in
                 switch screen {
-                case .sony: SonySettingsView(wifi: wifi)
+                case .sony: SonySettingsView(rig: rig, wifi: wifi)
                 case .pocket: PocketWiFiSettingsView(rig: rig, pocketWiFi: pocketWiFi)
                 }
             }
@@ -330,8 +330,8 @@ struct CameraState {
         } else if wifi.wantsConnection, !wifi.notFound {
             // Known over Wi-Fi: Rig reconnects a moment after launch, Bluetooth pairing or not.
             (status, lamp) = ("Connecting", .secondary)
-        } else if !rig.hub.hasSaved(.sony), !wifi.wantsConnection {
-            (status, lamp) = ("Not added", .secondary)
+        } else if !rig.paired.contains(.sony), !wifi.wantsConnection {
+            (status, lamp) = ("Not paired: tap to pair", .drift)
         } else {
             (status, lamp) = ("Off or out of range", .secondary)
         }
@@ -359,7 +359,13 @@ struct CameraState {
         case (_, .discovering, _), (_, .requesting, _): (status, lamp) = ("Connecting", .secondary)
         case (_, .rejected, _): (status, lamp) = ("Pairing refused", .tally)
         case (_, .idle, _):
-            (status, lamp) = rig.hub.hasSaved(.pocket) ? ("Off or out of range", .secondary) : ("Not added", .secondary)
+            if !rig.paired.contains(.pocket) {
+                (status, lamp) = ("Not paired: tap to pair", .drift)
+            } else if rig.pocketHangUps >= 2 {
+                (status, lamp) = ("Another phone has it", .drift)
+            } else {
+                (status, lamp) = ("Off or out of range", .secondary)
+            }
         }
         let fpsDiffers = rig.driftIDs.contains("fps")
         let readout = rig.pocket.map { pocket in

@@ -30,7 +30,7 @@ struct SyncPanel: View {
                 remedy(row).padding(.top, 12)
             }
             if !wifi.connected {
-                NavigationLink { SonySettingsView(wifi: wifi) } label: {
+                NavigationLink { SonySettingsView(rig: rig, wifi: wifi) } label: {
                     Label("Connect the a7 V over Wi-Fi to compare its settings", systemImage: "wifi")
                         .font(.footnote)
                 }

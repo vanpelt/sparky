@@ -5,6 +5,7 @@ import SwiftUI
 /// Also lists every property code the camera reports, to find the a7 V's picture profile,
 /// timecode and focus/zoom position codes.
 struct SonySettingsView: View {
+    @ObservedObject var rig: Rig
     @ObservedObject var wifi: SonyWiFi
     @AppStorage("rig.sony.host") private var host = ""
     @State private var user = ""
@@ -14,6 +15,18 @@ struct SonySettingsView: View {
 
     var body: some View {
         List {
+            PairingSection(rig: rig, kind: .sony)
+
+            if wifi.overUSB {
+                Section {
+                    Label("Connected to the \(wifi.model) over USB-C", systemImage: "cable.connector")
+                } header: {
+                    Text("USB")
+                } footer: {
+                    Text("Settings, focus and the picture go over the cable while it's plugged in; Wi-Fi takes over again when you unplug it.")
+                }
+            }
+
             Section {
                 if wifi.connected {
                     LabeledContent("Address", value: wifi.address ?? "")

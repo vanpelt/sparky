@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Which network the Pocket joins in station mode: what it's doing now, then the networks to
-/// send it to (the phone's, and every one with a saved password), then the details.
+/// The Pocket: its Bluetooth pairing, then which network it joins in station mode (what it's
+/// doing now, the networks to send it to, the details).
 struct PocketWiFiSettingsView: View {
     @ObservedObject var rig: Rig
     @ObservedObject var pocketWiFi: PocketWiFi
@@ -11,6 +11,7 @@ struct PocketWiFiSettingsView: View {
     @State private var password = ""
     @State private var other = false
     @State private var otherName = ""
+    @State private var showPassword = false
     @FocusState private var focus: Field?
 
     private enum Field { case password, otherName }
@@ -23,6 +24,8 @@ struct PocketWiFiSettingsView: View {
 
     var body: some View {
         List {
+            PairingSection(rig: rig, kind: .pocket)
+
             Section { now }
 
             Section {
@@ -58,7 +61,6 @@ struct PocketWiFiSettingsView: View {
             }
 
             Section("Details") {
-                row("Bluetooth", rig.pocketStage.rawValue)
                 row("Wi-Fi", pocketWiFi.stage.rawValue)
                 if let host = pocketWiFi.host, pocketWiFi.isConnected { row("Address", host) }
                 Button("Look for it again", systemImage: "arrow.clockwise") {
@@ -83,7 +85,7 @@ struct PocketWiFiSettingsView: View {
                 }
             }
         }
-        .navigationTitle("Pocket Wi-Fi")
+        .navigationTitle("Pocket")
         .onAppear { phone.refresh() }
     }
 
@@ -186,10 +188,26 @@ struct PocketWiFiSettingsView: View {
     }
 
     @ViewBuilder private func passwordEntry(for network: String) -> some View {
-        SecureField(network.isEmpty ? "Password" : "Password for \(network)", text: $password)
+        HStack {
+            Group {
+                if showPassword {
+                    TextField(network.isEmpty ? "Password" : "Password for \(network)", text: $password)
+                } else {
+                    SecureField(network.isEmpty ? "Password" : "Password for \(network)", text: $password)
+                }
+            }
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
             .focused($focus, equals: .password)
             .submitLabel(.join)
             .onSubmit { send(network) }
+            Button(showPassword ? "Hide password" : "Show password", systemImage: showPassword ? "eye.slash" : "eye") {
+                showPassword.toggle()
+            }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
+        }
         HStack {
             Button(rig.pocketConnected ? "Send the Pocket there" : "Save, and send it when it's on") { send(network) }
                 .disabled(network.isEmpty)

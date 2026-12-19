@@ -1,4 +1,5 @@
 import Foundation
+import ImageCaptureCore
 import RigKit
 import Security
 import UIKit
@@ -8,6 +9,8 @@ import UIKit
 /// published state is updated on the main queue.
 ///
 /// The camera takes one Wi-Fi remote at a time, so disconnect before opening Monitor & Control.
+/// A Sony plugged in over USB-C (USB mode PC Remote) goes over USB instead (`SonyUSB.swift`):
+/// same commands, no SSH or network, and a faster picture.
 final class SonyWiFi: ObservableObject {
     @Published private(set) var state = "Not connected"
     @Published private(set) var model = ""
@@ -20,6 +23,11 @@ final class SonyWiFi: ObservableObject {
     @Published private(set) var searching = false
     /// The last search came up empty: the settings screen shows what to check.
     @Published private(set) var notFound = false
+    /// Connected over USB rather than Wi-Fi.
+    @Published private(set) var overUSB = false
+
+    /// Sonys plugged in over USB; `Rig` starts it and connects when one appears.
+    let usb = USBCameras()
 
     /// How long to keep sweeping for a camera that isn't there yet, so switching Remote Shooting
     /// on connects without another tap.
@@ -66,6 +74,10 @@ final class SonyWiFi: ObservableObject {
         guard !running else { return }
         running = true
         stopping = false
+        if let camera = usb.camera {
+            Thread.detachNewThread { [weak self] in self?.runUSB(camera) }
+            return
+        }
         let typed = user.flatMap { user in password.map { Login(user: user, password: $0) } }
         Thread.detachNewThread { [weak self] in self?.run(host: host, typed: typed) }
     }
@@ -75,6 +87,13 @@ final class SonyWiFi: ObservableObject {
         lock.lock()
         stopping = true
         lock.unlock()
+    }
+
+    /// Ends a Wi-Fi session or search without forgetting to reconnect later, for a camera just
+    /// plugged in over USB.
+    func yieldToUSB() {
+        log("Sony plugged in over USB: leaving Wi-Fi")
+        lock.withLock { stopping = true }
     }
 
     func set(_ code: UInt16, _ value: Int64) {
@@ -217,7 +236,29 @@ final class SonyWiFi: ObservableObject {
         Logins.save(fingerprint, login)
         UserDefaults.standard.set(address, forKey: Self.lastHostKey)
 
-        let session = SonyPTPSession(channels: SSHChannels())
+        serve(SonyPTPSession(channels: SSHChannels()), over: "Wi-Fi", address: address)
+    }
+
+    private func runUSB(_ camera: ICCameraDevice) {
+        defer {
+            lock.withLock { running = false }
+            DispatchQueue.main.async {
+                self.connected = false
+                self.overUSB = false
+            }
+        }
+        DispatchQueue.main.async {
+            self.searching = false
+            self.notFound = false
+        }
+        show("Found \(camera.name ?? "a camera") on USB")
+        serve(SonyPTPSession(transport: USBTransport(camera: camera)), over: "USB", address: "USB-C")
+    }
+
+    /// Opens the session and runs it until `disconnect` or the link fails: actions from the UI,
+    /// settings, the record state, and live view while something shows it.
+    private func serve(_ session: SonyPTPSession, over link: String, address: String) {
+        let usb = link == "USB"
         session.log = log
         do {
             show("Opening the camera")
@@ -227,11 +268,12 @@ final class SonyWiFi: ObservableObject {
                 self.address = address
                 self.connected = true
                 self.needsLogin = false
-                self.wantsConnection = true
+                self.overUSB = usb
+                if !usb { self.wantsConnection = true }
             }
-            show("Connected to \(session.model)")
-            log(session.value(SonyCode.recording).map { String(format: "Sony (Wi-Fi) recording property %04X = %lld", SonyCode.recording, $0) }
-                ?? String(format: "Sony (Wi-Fi) reports no recording property (%04X): Rig can't see it roll over Wi-Fi", SonyCode.recording))
+            show("Connected to \(session.model)\(usb ? " over USB" : "")")
+            log(session.value(SonyCode.recording).map { String(format: "Sony (%@) recording property %04X = %lld", link, SonyCode.recording, $0) }
+                ?? String(format: "Sony (%@) reports no recording property (%04X): Rig can't see it roll", link, SonyCode.recording))
             publish(session)
             var lastRefresh = Date()
             var wasRecording = session.isRecording
@@ -268,7 +310,7 @@ final class SonyWiFi: ObservableObject {
                         }
                     }
                     if watched {
-                        try liveFrame(session, &live)
+                        try liveFrame(session, &live, wait: usb ? 0.005 : 0.05)
                     } else {
                         live.reset(feed)
                         Thread.sleep(forTimeInterval: 0.1)
@@ -304,7 +346,9 @@ final class SonyWiFi: ObservableObject {
 
     /// One frame, if the screen has drawn the last one; a slow screen drops frames rather than
     /// building a queue.
-    private func liveFrame(_ session: SonyPTPSession, _ live: inout LiveStats) throws {
+    /// `wait`: how long to leave the camera when it has no new frame yet. Over USB a poll costs
+    /// about a millisecond and the camera makes 30 frames a second; over SSH each poll is a round trip.
+    private func liveFrame(_ session: SonyPTPSession, _ live: inout LiveStats, wait: TimeInterval) throws {
         if !live.started {
             try session.startLiveView()
             live.started = true
@@ -317,7 +361,7 @@ final class SonyWiFi: ObservableObject {
         }
         guard let jpeg = try session.liveViewFrame(), let image = UIImage(data: Data(jpeg))?.preparingForDisplay() else {
             feed.freeSlot()
-            Thread.sleep(forTimeInterval: 0.05) // nothing ready yet
+            Thread.sleep(forTimeInterval: wait) // nothing ready yet
             return
         }
         live.frames += 1
