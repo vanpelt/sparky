@@ -87,13 +87,9 @@ struct Monitor: View {
             .contentShape(Rectangle())
             .onTapGesture { location in tapped(location, area: area) }
             .overlay(alignment: .bottom) {
-                // Full screen: above the exposure strip, and clear of the record button.
-                if rig.sonyReady {
-                    ZoomButtons(rig: rig)
-                        .padding(.horizontal, fullScreen ? 24 : 12)
-                        .padding(.leading, fullScreen ? 8 : 0)
-                        .padding(.trailing, fullScreen ? 84 : 0)
-                        .padding(.bottom, fullScreen ? 64 : 12)
+                // Full screen lays W and T out itself, in one row with the exposure strip.
+                if rig.sonyReady, !fullScreen {
+                    ZoomButtons(rig: rig).padding(12)
                 }
             }
             .accessibilityAction(named: "Focus in the middle") { focus(at: CGPoint(x: 0.5, y: 0.5)) }
@@ -634,20 +630,29 @@ struct LandscapeMonitor: View {
                 HStack(alignment: .top) {
                     Button("Close", systemImage: "xmark", action: close)
                         .labelStyle(.iconOnly)
-                        .font(.body.weight(.semibold))
-                        .frame(width: 40, height: 40)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
                         .glassEffect(.regular.interactive(), in: .circle)
                     take
                     Spacer()
                     cameras
                 }
                 Spacer()
-                HStack(alignment: .bottom) {
+                // W and T in the bottom corners, the exposure strip between: nothing on top of
+                // anything, whatever the screen's shape.
+                HStack(alignment: .bottom, spacing: 12) {
+                    if zooms { ZoomButton(label: "W", direction: -1, rig: rig) }
+                    Spacer(minLength: 0)
                     if wifi.connected { ExposureStrip(wifi: wifi, compact: true) }
-                    Spacer(minLength: 96)
+                    Spacer(minLength: 0)
+                    if zooms { ZoomButton(label: "T", direction: 1, rig: rig) }
                 }
             }
-            .padding(.vertical, 12)
+            // Clear of the screen's rounded corners, which the safe area doesn't cover sideways
+            // on every phone (the opened Duo among them).
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
             // In the black beside a 16:9 picture, clear of it.
             HStack {
                 Spacer()
@@ -660,6 +665,8 @@ struct LandscapeMonitor: View {
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
     }
+
+    private var zooms: Bool { rig.sonyReady && source == .sony }
 
     /// The take clock, red while rolling.
     @ViewBuilder private var take: some View {
@@ -694,6 +701,9 @@ struct LandscapeMonitor: View {
         HStack(spacing: 6) {
             Circle().fill(camera.lamp).frame(width: 7, height: 7)
             Text(camera.name)
+            if camera.usb {
+                Image(systemName: "cable.connector").foregroundStyle(.secondary).accessibilityLabel("over USB")
+            }
             if let fps = camera.readout.first {
                 Text(fps.text).font(.readout(13)).foregroundStyle(fps.differs ? Color.drift : .secondary)
             }

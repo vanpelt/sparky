@@ -312,6 +312,8 @@ struct CameraState {
     let battery: Int?
     let bluetooth: Bool
     let wifi: Bool
+    /// Connected over USB-C: shown only then, in place of Wi-Fi's place in the row.
+    var usb = false
     /// Something to do, when the camera needs it.
     let note: String?
 
@@ -339,7 +341,7 @@ struct CameraState {
         let readout = [fps.map { Part(text: "\($0)p", differs: fpsDiffers) },
                        format.map { Part(text: $0.contains("4K") ? "4K" : "HD") }].compactMap { $0 }
         return CameraState(name: "a7 V", shape: .big, status: status, lamp: lamp, readout: readout, battery: battery,
-                           bluetooth: rig.sonyReady, wifi: wifi.connected,
+                           bluetooth: rig.sonyReady, wifi: wifi.connected && !wifi.overUSB, usb: wifi.overUSB,
                            note: !rig.sonyReady && wifi.connected ? "Pair its Bluetooth so the Pocket follows its button"
                                 : rig.sonyReady && !wifi.connected && !wifi.searching ? "Settings need Wi-Fi" : nil)
     }
@@ -430,7 +432,11 @@ struct CameraCard: View {
     private var links: some View {
         HStack(spacing: 10) {
             link("dot.radiowaves.left.and.right", on: camera.bluetooth, label: "Bluetooth")
-            link("wifi", on: camera.wifi, label: "Wi-Fi")
+            if camera.usb {
+                link("cable.connector", on: true, label: "USB")
+            } else {
+                link("wifi", on: camera.wifi, label: "Wi-Fi")
+            }
             if !compact { Spacer(minLength: 0) }
             if let battery = camera.battery {
                 Label("\(battery)%", systemImage: Self.battery(battery))
