@@ -15,6 +15,10 @@ targets:
       - Sources
     dependencies:
       - package: RigKit
+    entitlements:
+      path: Sources/Rig.entitlements
+      properties:
+        com.apple.developer.networking.wifi-info: true
     info:
       path: Sources/Info.plist
       properties:
@@ -24,7 +28,10 @@ targets:
         UIBackgroundModes:
           - bluetooth-central
         NSBluetoothAlwaysUsageDescription: Rig talks to your Sony and your DJI Pocket over Bluetooth to keep them recording together.
-        NSLocalNetworkUsageDescription: Rig connects to your Sony over your hotspot or Wi-Fi to read and set its settings.
+        NSLocalNetworkUsageDescription: Rig finds your Sony and your Pocket on your hotspot or Wi-Fi to control them.
+        # iOS only tells an app the Wi-Fi network's name once location is allowed.
+        NSLocationWhenInUseUsageDescription: Rig reads the name of the Wi-Fi network you're on, to put your Pocket on the same one. Your location isn't used.
+        NSCameraUsageDescription: Rig controls your Sony over USB-C to show its picture and read and set its settings.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         # Documents/rig.log shows in the Files app, and devicectl can copy it off the phone.
@@ -32,6 +39,8 @@ targets:
         LSSupportsOpeningDocumentsInPlace: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+          # Mounted either way up on a rig.
+          - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
     settings:

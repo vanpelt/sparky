@@ -1,5 +1,6 @@
 import Foundation
 import RigKit
+import UIKit
 import UserNotifications
 
 /// The rig: both cameras' links, the record relay, the zoom rocker and the log.
@@ -9,11 +10,19 @@ final class Rig: ObservableObject {
     @Published private(set) var sonyReady = false
     @Published private(set) var sonyRecording: Bool?
     @Published private(set) var pocketStage = PocketLink.Stage.idle
+    /// The Pocket has hung up this many times in a row right after connecting: another phone has it.
+    @Published private(set) var pocketHangUps = 0
+    /// The cameras picked over Bluetooth, which Rig reconnects to whenever they're on.
+    @Published private(set) var paired: Set<BLEHub.Kind> = []
     @Published private(set) var pocket: OsmoStatus?
     @Published private(set) var pocketBattery: Int?
     @Published private(set) var pocketRecording: Bool?
     /// What the Pocket Wi-Fi setup is doing, while it runs.
     @Published private(set) var pocketWiFiNote: String?
+    /// Why the last Pocket Wi-Fi setup didn't work, until the next one starts.
+    @Published private(set) var pocketWiFiProblem: String?
+    /// Bumped to abandon the setup under way (`cancelPocketWiFi`).
+    private var pocketWiFiRun = 0
     /// The record-command probe's current step, while it runs.
     @Published var pocketProbe: String?
     @Published private(set) var found: [BLEHub.Found] = []
@@ -31,6 +40,10 @@ final class Rig: ObservableObject {
     let wifi = SonyWiFi()
     /// The Pocket over Wi-Fi (station mode): where Start/Stop and the relay go when it's up.
     let pocketWiFi = PocketWiFi()
+    /// The Pocket's live view, while a screen shows it.
+    let pocketPicture = PocketPicture()
+    /// The network the phone is on: the Pocket goes to the same one.
+    let phoneNetwork = PhoneNetwork()
     private var relay = RecordRelay()
     private var rocker = ZoomRocker()
     private var timer: Timer?
@@ -48,7 +61,17 @@ final class Rig: ObservableObject {
         hub.pocket.log = hub.log
         wifi.log = { [weak self] text in DispatchQueue.main.async { self?.log(text) } }
 
-        hub.onPower = { [weak self] in self?.bluetooth = $0 }
+        hub.onPower = { [weak self] state in
+            guard let self else { return }
+            if state != self.bluetooth { self.log(state) }
+            self.bluetooth = state
+        }
+        paired = Set([BLEHub.Kind.sony, .pocket].filter(hub.hasSaved))
+        hub.pocket.onHangUp = { [weak self] in
+            guard let self else { return }
+            self.pocketHangUps += 1
+            if self.pocketHangUps == 2 { self.log("Pocket keeps hanging up right after connecting: another phone (Rig or DJI Mimo) may have it") }
+        }
         hub.onFound = { [weak self] found in
             guard let self else { return }
             self.found.removeAll { $0.id == found.id }
@@ -66,12 +89,17 @@ final class Rig: ObservableObject {
         hub.pocket.onStage = { [weak self] stage in
             guard let self else { return }
             self.pocketStage = stage
+            if stage != .idle, stage != .discovering { self.pocketHangUps = 0 }
             // Bluetooth can't make the Pocket record, so once it's paired, get it on Wi-Fi.
-            if stage == .connectedDUML, !self.pocketWiFi.ssid.isEmpty, !self.pocketWiFi.isConnected {
-                self.connectPocketWiFi()
+            if stage == .connectedDUML, !self.pocketWiFi.isConnected {
+                if !self.pocketWiFi.ssid.isEmpty { self.connectPocketWiFi() }
             }
         }
         pocketWiFi.log = { [weak self] in self?.log($0) }
+        pocketPicture.log = { [weak self] in self?.log($0) }
+        let picture = pocketPicture
+        pocketWiFi.onVideo = { picture.ingest($0) }
+        pocketWiFi.onVideoStart = { picture.reset() }
         pocketWiFi.onStatus = { [weak self] status in
             guard let self else { return }
             self.pocket = status
@@ -98,13 +126,25 @@ final class Rig: ObservableObject {
         }
         // While the Wi-Fi link is up its record state counts too: the fallback if Spike S2 fails.
         wifi.onRecording = { [weak self] in self?.sony(recording: $0) }
+        // A Sony plugged in over USB-C takes over from Wi-Fi: drop a Wi-Fi session or search,
+        // and `keepWiFiUp` connects over USB once that has wound down.
+        wifi.usb.log = { [weak self] text in DispatchQueue.main.async { self?.log(text) } }
+        wifi.usb.onChange = { [weak self] plugged in
+            guard let self, plugged else { return }
+            if self.wifi.busy, !self.wifi.overUSB { self.wifi.yieldToUSB() } else { self.connectSonyUSB() }
+        }
+        if !Self.isDemo { wifi.usb.start() }
 
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
             let now = Date()
             self.perform(self.relay.tick(at: now))
+            // On Wi-Fi the Pocket goes quiet on Bluetooth and calls itself busy: not a dead link.
+            self.hub.pocket.heldElsewhere = self.pocketWiFi.isConnected
             self.hub.pocket.tick(at: now)
+            if UIApplication.shared.applicationState == .active { self.hub.watchdog(at: now) }
             self.keepWiFiUp(at: now)
+            self.watchPocketPicture()
             self.watchDrift()
             if self.pocketProbeOnLaunch, self.pocketConnected {
                 self.pocketProbeOnLaunch = false
@@ -126,8 +166,13 @@ final class Rig: ObservableObject {
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         }
         // The Pocket stays on the network between launches: look for it without waiting for Bluetooth.
-        if !pocketWiFi.ssid.isEmpty {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.connectPocketWiFi() }
+        // It goes back to the last network it came up on, whatever the phone is on.
+        if let good = pocketWiFi.goodNetwork, pocketWiFi.ssid != good { pocketWiFi.ssid = good }
+        if !Self.isDemo {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, !self.pocketWiFi.ssid.isEmpty else { return }
+                self.connectPocketWiFi()
+            }
         }
         // Back on the Sony's Wi-Fi if it was on it last time (the settings, for the sync check).
         if wifi.wantsConnection {
@@ -219,15 +264,21 @@ final class Rig: ObservableObject {
         wifi.set(fix.code, fix.value)
     }
 
-    /// The one record button: through the Sony when it's there, so the relay brings the Pocket
-    /// along; the Pocket on its own otherwise.
+    /// The one record button: starts (or stops) both cameras itself, rather than leaving the
+    /// Pocket to the relay, so one camera that doesn't hear the other still rolls. The Sony goes
+    /// over Bluetooth when it's paired, else over Wi-Fi.
     func roll() {
-        if sonyReady {
-            pressSonyRecord()
-        } else if wifi.connected {
-            wifi.toggleRecord()
-        } else if pocketWiFi.isConnected || pocketConnected {
-            pocketRecord(!(pocketRecording ?? false))
+        let start = !rolling
+        log("Record button: \(start ? "start" : "stop") both cameras")
+        if (sonyRecording ?? false) != start {
+            if sonyReady {
+                pressSonyRecord()
+            } else if wifi.connected {
+                wifi.toggleRecord()
+            }
+        }
+        if pocketWiFi.isConnected || pocketConnected, (pocketRecording ?? false) != start {
+            pocketRecord(start)
         }
     }
 
@@ -242,6 +293,17 @@ final class Rig: ObservableObject {
 
     func use(_ found: BLEHub.Found) {
         hub.use(found.id, as: found.kind)
+        paired.insert(found.kind)
+        if found.kind == .pocket { pocketHangUps = 0 }
+    }
+
+    /// Stops using this camera over Bluetooth, so another can be picked.
+    func forget(_ kind: BLEHub.Kind) {
+        log("Forgot the \(kind == .sony ? "Sony" : "Pocket") over Bluetooth")
+        hub.forget(kind)
+        paired.remove(kind)
+        if kind == .pocket { pocketHangUps = 0 }
+        found = []
     }
 
     func pressSonyRecord() {
@@ -263,8 +325,8 @@ final class Rig: ObservableObject {
         }
     }
 
-    /// Finds the Pocket on the phone's network; if it isn't there, asks it over Bluetooth to join
-    /// the network set in Pocket Wi-Fi settings, then looks again for up to a minute.
+    /// Finds the Pocket on the network; if it isn't there, asks it over Bluetooth to join the
+    /// network set in Pocket Wi-Fi settings, then looks again for about a minute.
     ///
     /// `join: false` only looks (the quiet retries). A join asked for while a look is under way
     /// still happens when that look comes up empty.
@@ -272,16 +334,15 @@ final class Rig: ObservableObject {
         if join { joinWanted = true }
         guard pocketWiFiNote == nil, !pocketWiFi.isConnected else { return }
         lastPocketWiFiTry = Date()
-        let sony = UserDefaults.standard.string(forKey: "rig.sony.lastHost")
+        let run = pocketWiFiRun
         pocketWiFiNote = "Looking for the Pocket on the network…"
-        pocketWiFi.find(exclude: sony) { [weak self] found in
-            guard let self else { return }
-            guard !found else {
-                self.pocketWiFiNote = nil
+        pocketWiFi.find(exclude: sonyHost) { [weak self] found in
+            guard let self, run == self.pocketWiFiRun else { return }
+            self.pocketWiFiNote = nil
+            if found {
                 self.joinWanted = false
                 return
             }
-            self.pocketWiFiNote = nil
             let ssid = self.pocketWiFi.ssid
             guard !ssid.isEmpty else {
                 self.log("Pocket Wi-Fi: not on the network, and no network set to send it to")
@@ -293,22 +354,152 @@ final class Rig: ObservableObject {
                 self.log("Pocket Wi-Fi: not on the network; connect it over Bluetooth so Rig can send it there")
                 return
             }
-            self.log("Pocket Wi-Fi: asking the Pocket to join \(ssid) (station mode)")
-            self.pocketWiFiNote = "Sending the Pocket to \(ssid). This takes about 20 s…"
-            self.hub.pocket.joinWiFi(ssid: ssid, password: self.pocketWiFi.password) { problem in
-                if let problem {
-                    self.pocketWiFiNote = nil
-                    self.log("Pocket Wi-Fi: \(problem)")
-                    self.alert = "Pocket Wi-Fi: \(problem)"
+            self.joinPocket(ssid)
+        }
+    }
+
+    /// Sends the Pocket to `ssid` over Bluetooth and looks for it there. If it never shows up,
+    /// that network is marked as one it can't use, and the Pocket goes back to the last one that
+    /// worked.
+    private func joinPocket(_ ssid: String, fallingBack: Bool = false) {
+        let run = pocketWiFiRun
+        log("Pocket Wi-Fi: asking the Pocket to join \(ssid) (station mode)")
+        pocketWiFiNote = "Sending the Pocket to \(ssid). This takes about 20 s…"
+        hub.pocket.joinWiFi(ssid: ssid, password: pocketWiFi.password(for: ssid)) { [weak self] problem in
+            guard let self, run == self.pocketWiFiRun else { return }
+            if let problem {
+                self.pocketWiFiNote = nil
+                self.log("Pocket Wi-Fi: \(problem)")
+                self.pocketWiFiProblem = problem.prefix(1).uppercased() + problem.dropFirst() + "."
+                return
+            }
+            self.pocketWiFiNote = "The Pocket took \(ssid). Looking for it there…"
+            self.pocketWiFi.find(exclude: self.sonyHost, attempts: 10, interval: 4) { found in
+                guard run == self.pocketWiFiRun else { return }
+                self.pocketWiFiNote = nil
+                if found {
+                    self.pocketWiFi.goodNetwork = ssid
+                    self.pocketWiFi.workedNetworks.insert(ssid)
+                    self.pocketWiFi.failedNetworks.remove(ssid)
+                    self.pocketWiFiProblem = nil
                     return
                 }
-                self.pocketWiFiNote = "The Pocket joined \(ssid). Looking for it…"
-                self.pocketWiFi.find(exclude: sony, attempts: 12, interval: 5) { found in
-                    self.pocketWiFiNote = nil
-                    if !found { self.alert = "The Pocket joined \(ssid) but Rig can't find it there" }
+                self.log("Pocket Wi-Fi: the Pocket took \(ssid) but never showed up on it")
+                self.pocketWiFi.failedNetworks.insert(ssid)
+                var problem = "The Pocket took \(ssid) but never showed up on it. Pockets can't join WPA3-only networks, and may not like some network names."
+                if !fallingBack, let good = self.pocketWiFi.goodNetwork, good != ssid, self.pocketWiFi.hasPassword(for: good),
+                   self.pocketStage == .connectedDUML {
+                    problem += " Sending it back to \(good)."
+                    self.pocketWiFi.ssid = good
+                    self.joinPocket(good, fallingBack: true)
+                } else {
+                    problem += " Try another network."
+                    // Next time it goes back to the last one that worked, not this one.
+                    if let good = self.pocketWiFi.goodNetwork, good != ssid { self.pocketWiFi.ssid = good }
                 }
+                self.pocketWiFiProblem = problem
             }
         }
+    }
+
+    private var sonyHost: String? { UserDefaults.standard.string(forKey: "rig.sony.lastHost") }
+
+    /// Stops whatever the Pocket Wi-Fi setup is doing: a later step of it does nothing.
+    func cancelPocketWiFi() {
+        pocketWiFiRun += 1
+        hub.pocket.cancelJoin()
+        pocketWiFi.cancelSearch()
+        pocketWiFiNote = nil
+        joinWanted = false
+        lastPocketWiFiTry = Date()
+    }
+
+    /// Forgets a network: its password, and that it worked or didn't.
+    func forgetPocketNetwork(_ network: String) {
+        pocketWiFi.forget(network)
+        log("Pocket Wi-Fi: forgot \(network)")
+    }
+
+    /// Chosen by hand: whatever was under way stops, the network (and password, if given) is
+    /// saved, and the Pocket goes there now if it's on Bluetooth, else as soon as it is.
+    func sendPocket(to network: String, password: String?) {
+        cancelPocketWiFi()
+        pocketWiFi.ssid = network
+        if let password { pocketWiFi.password = password }
+        pocketWiFi.failedNetworks.remove(network)
+        pocketWiFiProblem = nil
+        log("Pocket Wi-Fi: network set to \(network)")
+        guard pocketStage == .connectedDUML else {
+            pocketWiFiNote = nil
+            log("Pocket Wi-Fi: sending it to \(network) when it connects over Bluetooth")
+            return
+        }
+        // On another network now: a new join moves it. Its Wi-Fi session goes with it.
+        if pocketWiFi.isConnected { pocketWiFi.disconnect() }
+        joinPocket(network)
+    }
+
+    // MARK: The Pocket's picture
+
+    private var pictureFrames = 0
+    private var pictureStalled = 0
+    private var keyframeAsked = false
+    private var pictureRestarts = 0
+    /// The picture is being restored: the monitor says so.
+    @Published private(set) var pocketPictureLost = false
+
+    /// Once a second. Video arriving with nothing decoding means a lost packet broke the
+    /// stream, and the Pocket sends a keyframe only when a session starts (Nod's experience):
+    /// ask for one, then start a new session after a growing silence.
+    private func watchPocketPicture() {
+        let frames = pocketPicture.decodedFrames
+        let decoded = frames - pictureFrames
+        pictureFrames = frames
+        let bytes = pocketWiFi.takeVideoBytes()
+        guard pocketWiFi.isWatchingVideo, pocketWiFi.isConnected else {
+            pictureStalled = 0
+            return
+        }
+        if decoded > 0 {
+            pictureStalled = 0
+            keyframeAsked = false
+            pictureRestarts = 0
+            if pocketPictureLost { pocketPictureLost = false }
+            return
+        }
+        guard bytes > 2000 else { return }
+        pictureStalled += 1
+        // Right after a session starts the first keyframe can take a few seconds.
+        guard pictureStalled >= (pocketPicture.size == nil ? 12 : 4) else { return }
+        pictureStalled = 0
+        pocketPictureLost = true
+        guard pocketRecording != true else {
+            log("Pocket picture: lost while recording; leaving the session alone until the take ends")
+            return
+        }
+        if !keyframeAsked {
+            keyframeAsked = true
+            pocketWiFi.requestKeyframe()
+            return
+        }
+        let silences: [TimeInterval] = [3, 8, 12] // much longer and the Pocket switches its Wi-Fi off (Nod)
+        guard pictureRestarts < silences.count else {
+            if pictureRestarts == silences.count {
+                pictureRestarts += 1
+                log("Pocket picture: gave up restoring it; switch to the a7 V and back to try again")
+            }
+            return
+        }
+        pocketWiFi.restartForPicture(silence: silences[pictureRestarts])
+        pictureRestarts += 1
+    }
+
+    /// Switching to the Pocket's picture by hand starts the restoring over.
+    func resetPocketPictureWatch() {
+        pictureStalled = 0
+        keyframeAsked = false
+        pictureRestarts = 0
+        pocketPictureLost = false
     }
 
     // MARK: Keeping the links up
@@ -322,7 +513,9 @@ final class Rig: ObservableObject {
            now.timeIntervalSince(lastPocketWiFiTry) > (pocketConnected ? 10 : 30) {
             connectPocketWiFi(join: false)
         }
-        if wifi.wantsConnection, !wifi.connected, !wifi.busy, now.timeIntervalSince(lastSonyWiFiTry) > 30 {
+        if wifi.usb.camera != nil {
+            if now.timeIntervalSince(lastSonyWiFiTry) > 5 { connectSonyUSB() }
+        } else if wifi.wantsConnection, !wifi.connected, !wifi.busy, now.timeIntervalSince(lastSonyWiFiTry) > 30 {
             reconnectSonyWiFi()
         }
     }
@@ -331,6 +524,13 @@ final class Rig: ObservableObject {
     func connectSonyWiFi() {
         lastSonyWiFiTry = Date()
         wifi.connect(host: UserDefaults.standard.string(forKey: "rig.sony.host") ?? "")
+    }
+
+    /// The Sony on USB-C, if it's plugged in and nothing else is connecting.
+    private func connectSonyUSB() {
+        guard wifi.usb.camera != nil, !wifi.busy else { return }
+        lastSonyWiFiTry = Date()
+        wifi.connect(host: "")
     }
 
     private func reconnectSonyWiFi() {

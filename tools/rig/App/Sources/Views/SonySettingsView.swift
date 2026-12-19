@@ -5,24 +5,51 @@ import SwiftUI
 /// Also lists every property code the camera reports, to find the a7 V's picture profile,
 /// timecode and focus/zoom position codes.
 struct SonySettingsView: View {
+    @ObservedObject var rig: Rig
     @ObservedObject var wifi: SonyWiFi
     @AppStorage("rig.sony.host") private var host = ""
     @State private var user = ""
     @State private var password = ""
     @State private var showAll = false
+    @State private var loginHelp = false
 
     var body: some View {
         List {
+            PairingSection(rig: rig, kind: .sony)
+
+            if wifi.overUSB {
+                Section {
+                    Label("Connected to the \(wifi.model) over USB-C", systemImage: "cable.connector")
+                } header: {
+                    Text("USB")
+                } footer: {
+                    Text("Settings, focus and the picture go over the cable while it's plugged in; Wi-Fi takes over again when you unplug it.")
+                }
+            }
+
             Section {
-                TextField("Camera address (empty: find it)", text: $host)
-                    .keyboardType(.numbersAndPunctuation)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                if wifi.needsLogin {
-                    TextField("User (Access Authen. Info)", text: $user)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                    SecureField("Password", text: $password)
+                if wifi.connected {
+                    LabeledContent("Address", value: wifi.address ?? "")
+                } else {
+                    LabeledContent("Address") {
+                        TextField("Find it", text: $host)
+                            .keyboardType(.numbersAndPunctuation)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .multilineTextAlignment(.trailing)
+                    }
+                }
+                if !wifi.connected {
+                    LabeledContent("User") {
+                        TextField(wifi.needsLogin ? "Required" : "Saved, or type it", text: $user)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    LabeledContent("Password") {
+                        SecureField(wifi.needsLogin ? "Required" : "Saved, or type it", text: $password)
+                            .multilineTextAlignment(.trailing)
+                    }
                 }
                 if wifi.searching {
                     Button("Stop looking") { wifi.disconnect() }
@@ -31,11 +58,30 @@ struct SonySettingsView: View {
                     Button("Press Record (Wi-Fi)") { wifi.toggleRecord() }
                 } else {
                     Button("Connect") {
-                        wifi.connect(host: host, user: wifi.needsLogin ? user : nil, password: wifi.needsLogin ? password : nil)
+                        let typed = !user.isEmpty && !password.isEmpty
+                        wifi.connect(host: host, user: typed ? user : nil, password: typed ? password : nil)
                     }
                 }
+            } header: {
+                Text("Connect over Wi-Fi")
             } footer: {
                 Text(wifi.state + ". Rig reconnects on its own until you tap Disconnect. The camera takes one Wi-Fi remote at a time, so disconnect here before opening Monitor & Control.")
+            }
+
+            if !wifi.connected {
+                Section {
+                    DisclosureGroup(isExpanded: $loginHelp) {
+                        Label("On the camera: MENU › Network › Network Option › Access Authen. Settings.", systemImage: "1.circle")
+                        Label("Access Authen. is On. Access Authen. Info shows the User and Password, set at the factory. Or set your own under User and Password.",
+                              systemImage: "2.circle")
+                        Label("Type them above exactly, capitals included, and tap Connect. Rig keeps them for this camera.",
+                              systemImage: "3.circle")
+                        Text("Not the Wi-Fi Direct password (the DIRECT-… network's): that one joins the camera's own hotspot.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    } label: {
+                        Label("Where's the login?", systemImage: "key")
+                    }
+                }
             }
 
             if wifi.notFound, !wifi.connected {
@@ -76,6 +122,7 @@ struct SonySettingsView: View {
             }
         }
         .navigationTitle("a7 V")
+        .onChange(of: wifi.needsLogin, initial: true) { _, needs in if needs { loginHelp = true } }
     }
 
     @ViewBuilder

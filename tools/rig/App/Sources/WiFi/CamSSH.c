@@ -15,6 +15,7 @@
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <pthread.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -67,9 +68,36 @@ static long now_ms(void)
 // (bridge*). Networks bigger than a /23 are cut down to the /24 around the phone.
 static char g_swept[256]; // which networks the last sweep covered, for the log
 
+// Networks off the phone's own that a camera was last seen on (/24s, network order). Home
+// networks split into VLANs route between them, and a camera can sit on the other one.
+enum { MaxExtra = 4 };
+static uint32_t g_extra[MaxExtra];
+static int g_extra_count;
+static pthread_mutex_t g_extra_lock = PTHREAD_MUTEX_INITIALIZER; // the Sony and the Pocket look at once
+
+void cam_also_sweep(const char *host)
+{
+    struct in_addr address;
+    if (!host || inet_pton(AF_INET, host, &address) != 1) return;
+    uint32_t net = ntohl(address.s_addr) & 0xFFFFFF00u;
+    pthread_mutex_lock(&g_extra_lock);
+    int known = 0;
+    for (int k = 0; k < g_extra_count; k++) known |= g_extra[k] == net;
+    if (!known) {
+        if (g_extra_count == MaxExtra) {
+            memmove(g_extra, g_extra + 1, sizeof g_extra[0] * (MaxExtra - 1));
+            g_extra_count--;
+        }
+        g_extra[g_extra_count++] = net;
+    }
+    pthread_mutex_unlock(&g_extra_lock);
+}
+
 static int neighbours(uint32_t *hosts, int max)
 {
     g_swept[0] = 0;
+    uint32_t own[8];
+    int owned = 0;
     struct ifaddrs *list;
     if (getifaddrs(&list) != 0) return 0;
     int count = 0;
@@ -86,11 +114,29 @@ static int neighbours(uint32_t *hosts, int max)
         inet_ntop(AF_INET, &me, text, sizeof text);
         snprintf(line, sizeof line, "%s%s %s/%d", g_swept[0] ? ", " : "", i->ifa_name, text, 32 - __builtin_ctz(mask));
         if (strlen(g_swept) + strlen(line) < sizeof g_swept) strcat(g_swept, line);
+        if (owned < 8) own[owned++] = self & 0xFFFFFF00u;
         for (uint32_t host = net + 1; host < last && count < max; host++) {
             if (host != self) hosts[count++] = host;
         }
     }
     freeifaddrs(list);
+    // Only when the phone has a network: no Wi-Fi, no route to the others either.
+    uint32_t extra[MaxExtra];
+    pthread_mutex_lock(&g_extra_lock);
+    int extras = g_extra_count;
+    memcpy(extra, g_extra, sizeof extra);
+    pthread_mutex_unlock(&g_extra_lock);
+    for (int k = 0; k < extras && owned > 0; k++) {
+        int mine = 0;
+        for (int j = 0; j < owned; j++) mine |= own[j] == extra[k];
+        if (mine) continue;
+        char text[INET_ADDRSTRLEN], line[64];
+        struct in_addr net = {htonl(extra[k])};
+        inet_ntop(AF_INET, &net, text, sizeof text);
+        snprintf(line, sizeof line, ", %s/24", text);
+        if (strlen(g_swept) + strlen(line) < sizeof g_swept) strcat(g_swept, line);
+        for (uint32_t host = extra[k] + 1; host < extra[k] + 255 && count < max; host++) hosts[count++] = host;
+    }
     return count;
 }
 
@@ -172,11 +218,11 @@ static int sony_banner(uint32_t host, char *banner, int cap)
 
 int cam_discover(char *out, int cap)
 {
-    static uint32_t hosts[1024];
+    static uint32_t hosts[2048];
     uint32_t open[16];
     char text[INET_ADDRSTRLEN];
     out[0] = 0;
-    int count = neighbours(hosts, 1024);
+    int count = neighbours(hosts, 2048);
     if (count == 0) return 0;
 
     // Sony's own port first; then anything with SSH whose greeting looks like a Sony's.
@@ -212,11 +258,11 @@ int cam_is_sony(const char *host)
 // 7001 once it has joined the network in station mode).
 int cam_find_port(int port, char *out, int cap)
 {
-    static uint32_t hosts[1024];
+    static uint32_t hosts[2048];
     uint32_t open[16];
     char text[INET_ADDRSTRLEN];
     out[0] = 0;
-    int count = neighbours(hosts, 1024);
+    int count = neighbours(hosts, 2048);
     int found = count == 0 ? 0 : sweep(hosts, count, port, 700, open, 16);
     for (int k = 0; k < found; k++) {
         struct in_addr address = {htonl(open[k])};
@@ -305,8 +351,9 @@ int cam_ssh_login(const char *user, const char *password)
 static void wait_for_socket(int timeout_ms)
 {
     int directions = libssh2_session_block_directions(g_session);
-    struct pollfd p = {g_socket, 0, 0};
-    if (directions & LIBSSH2_SESSION_BLOCK_INBOUND) p.events |= POLLIN;
+    // Always wake for incoming data: with no events at all, poll sleeps the whole timeout, and
+    // a live view frame spans several SSH packets (that held live view to about 3 frames a second).
+    struct pollfd p = {g_socket, POLLIN, 0};
     if (directions & LIBSSH2_SESSION_BLOCK_OUTBOUND) p.events |= POLLOUT;
     poll(&p, 1, timeout_ms);
 }

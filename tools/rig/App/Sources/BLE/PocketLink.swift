@@ -18,7 +18,7 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
         case waitingForApproval = "Accept on the Pocket's screen"
         /// Already paired, but the Pocket isn't ready for us yet: just after it powers on it
         /// answers "waiting" (00 03) and takes ~20 s before a repeat request gets "paired".
-        case waking = "Waking up"
+        case waking = "Reconnecting"
         case connected = "Connected"
         case connectedDUML = "Connected over DUML"
         case rejected = "The Pocket said no"
@@ -36,6 +36,10 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
     var isConnected: Bool { stage == .connected || stage == .connectedDUML }
 
     var onStage: ((Stage) -> Void)?
+    /// The Pocket dropped the link within seconds of connecting, before pairing could start: it
+    /// does that when another phone (Rig elsewhere, or DJI Mimo) already has it.
+    var onHangUp: (() -> Void)?
+    private var connectedAt: Date?
     /// The link has gone quiet: drop the connection so iOS connects again from scratch.
     var onStale: (() -> Void)?
     var onStatus: ((OsmoStatus) -> Void)?
@@ -74,11 +78,17 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
     /// How often to repeat the pair request while a paired Pocket wakes up, and for how long.
     private static let wakeRetry: TimeInterval = 3
     private static let wakeGiveUp: TimeInterval = 120
+    /// An unanswered pair request is sent again after this long; a Pocket silent this long is reconnected.
+    private static let unanswered: TimeInterval = 5
+    private static let silentGiveUp: TimeInterval = 30
     /// The Pocket pushes state several times a second; this long without a word, ask if it's there.
     private static let quiet: TimeInterval = 8
     /// And this long without an answer to that, start the connection over.
     private static let pingTimeout: TimeInterval = 4
     private var wakingSince: Date?
+    /// The Pocket has a Wi-Fi session with Rig: it stops talking over Bluetooth and answers a
+    /// pair request "busy", so neither means the link is dead. Set by the rig every tick.
+    var heldElsewhere = false
 
     /// Our identity to the camera. It remembers it after the first approval, so keep it stable.
     private let deviceID: UInt32 = PocketLink.stableBytes("rig.pocket.deviceID", 4).reduce(0) { $0 << 8 | UInt32($1) }
@@ -102,6 +112,7 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
     }
 
     func didConnect() {
+        connectedAt = Date()
         stage = .discovering
         write = nil
         notifying = false
@@ -114,10 +125,15 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
         wakingSince = nil
         pingSent = nil
         lastHeard = Date()
+        lastPairRequest = .distantPast
         peripheral?.discoverServices(nil) // Moblin discovers everything too; FFF0 on the Action cameras
     }
 
     func didDisconnect() {
+        if let at = connectedAt, Date().timeIntervalSince(at) < 10, stage == .discovering || stage == .requesting {
+            onHangUp?()
+        }
+        connectedAt = nil
         write = nil
         notifying = false
         requested = false
@@ -135,6 +151,19 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
     ///   (a paired Pocket answers it at once); no answer, drop the link and let iOS reconnect.
     func tick(at now: Date) {
         guard write != nil else { return }
+        // A Pocket that has only just booted can take the connection and drop the first pair
+        // request without a word: ask again, and if it stays silent, start the connection over.
+        if stage == .requesting, lastPairRequest != .distantPast, now.timeIntervalSince(lastPairRequest) >= Self.unanswered {
+            if now.timeIntervalSince(lastHeard) > Self.silentGiveUp {
+                log("Pocket: nothing back for \(Int(Self.silentGiveUp)) s; starting the connection over")
+                lastPairRequest = .distantPast
+                onStale?()
+            } else {
+                log("Pocket: no answer to the pair request; asking again")
+                requestDUML(quietly: true)
+            }
+            return
+        }
         if stage == .waking, let since = wakingSince {
             if now.timeIntervalSince(since) > Self.wakeGiveUp {
                 log("Pocket: still not ready after \(Int(Self.wakeGiveUp)) s; starting over")
@@ -145,7 +174,10 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
             }
             return
         }
-        guard stage == .connectedDUML else { return }
+        guard stage == .connectedDUML, !heldElsewhere else {
+            pingSent = nil
+            return
+        }
         if let sent = pingSent {
             if now.timeIntervalSince(sent) > Self.pingTimeout, lastHeard < sent {
                 log("Pocket: no answer to the heartbeat for \(Int(Self.pingTimeout)) s; reconnecting")
@@ -235,11 +267,15 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
     private var replies: [UInt16: ([UInt8]?) -> Void] = [:]
 
     /// Sends a DUML request and hands its reply's payload to `reply` (nil after `timeout`).
-    func request(_ make: (UInt16) -> DUMLFrame, timeout: TimeInterval = 3, reply: @escaping ([UInt8]?) -> Void) {
+    /// `secret`: the frame carries a password, so the log names it instead of showing its bytes.
+    func request(_ make: (UInt16) -> DUMLFrame, timeout: TimeInterval = 3, secret: Bool = false,
+                 reply: @escaping ([UInt8]?) -> Void) {
         dumlID &+= 1
         let id = dumlID
         replies[id] = reply
-        send(make(id))
+        let frame = make(id)
+        if secret { log(String(format: "Pocket ← DUML %02X/%02X (password not logged)", frame.cmdSet, frame.cmdID)) }
+        send(frame, quiet: secret)
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
             self?.replies.removeValue(forKey: id)?(nil)
         }
@@ -250,6 +286,8 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
     /// then `07/47` with the network. `done` gets nil on success, else what went wrong.
     func joinWiFi(ssid: String, password: String, done: @escaping (String?) -> Void) {
         guard stage == .connectedDUML else { done("the Pocket isn't connected over Bluetooth"); return }
+        joinRun += 1
+        let run = joinRun
         func hex(_ payload: [UInt8]?) -> String { payload.map { Bytes.hex($0) } ?? "no answer" }
         request({ DUML.wifiRole(id: $0) }, timeout: 1.5) { [weak self] role in
             guard let self else { return }
@@ -263,8 +301,13 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
                         return
                     }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
+                        // Another network chosen meanwhile: that join carries on, this one stops.
+                        guard run == self.joinRun else {
+                            self.log("Pocket: not joining \(ssid), another network was chosen")
+                            return
+                        }
                         self.log("Pocket: join \(ssid)")
-                        self.request({ DUML.joinWiFi(ssid: ssid, password: password, id: $0) }, timeout: 30) { joined in
+                        self.request({ DUML.joinWiFi(ssid: ssid, password: password, id: $0) }, timeout: 30, secret: true) { joined in
                             self.log("Pocket join \(ssid) → \(hex(joined))")
                             guard let joined, joined.count >= 2, joined[0] == 0, joined[1] == 0 else {
                                 done(joined == nil ? "the Pocket didn't answer the join"
@@ -278,6 +321,11 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
             }
         }
     }
+
+    private var joinRun = 0
+
+    /// Abandons a join under way before it sends the network (the step 10 s in).
+    func cancelJoin() { joinRun += 1 }
 
     /// Sends any DUML command, for the probe.
     @discardableResult
@@ -394,11 +442,15 @@ final class PocketLink: NSObject, CBPeripheralDelegate {
             case .waitingForApproval where proto == .duml:
                 // Paired before: it's still booting, not showing a prompt. `tick` asks again.
                 if stage != .waking {
-                    log("Pocket is waking up; asking again every \(Int(Self.wakeRetry)) s")
+                    log("Pocket isn't ready yet; asking again every \(Int(Self.wakeRetry)) s")
                     wakingSince = Date()
                     stage = .waking
                 }
             case .waitingForApproval: stage = .waitingForApproval
+            case .busy where heldElsewhere:
+                // Its Wi-Fi session with Rig is the one it's busy with.
+                lastHeard = Date()
+                pingSent = nil
             case .busy:
                 busyRetries += 1
                 guard busyRetries <= 3 else { stage = .rejected; return }

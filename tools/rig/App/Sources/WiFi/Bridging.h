@@ -7,6 +7,8 @@
 // Sony cameras on every network the phone is on (home Wi-Fi or its own hotspot), as
 // comma-separated addresses in `out`. Returns how many. Takes about a second.
 int cam_discover(char *out, int cap);
+// Also sweep the /24 around `host` (where a camera was last seen), beside the phone's own networks.
+void cam_also_sweep(const char *host);
 // The networks the last cam_discover swept, e.g. "en0 10.0.0.42/24".
 const char *cam_swept(void);
 // Whether `host` looks like a Sony camera with Remote Shooting on (the same tests as cam_discover).

@@ -2,8 +2,23 @@ import Foundation
 
 // Sony's PTP/IP control (the "Camera Remote Command" protocol), ported from RemoteCam's iPhone app:
 // RemingtonWilcox/RemoteCam, app/CamRemote.iOS/Sources/Camera.swift, MIT, © 2026 Remington Wilcox.
-// The transport (SSH port forwarding to the camera's port 15740) stays in the app; this is the part
-// that only needs bytes in and out, so it can be tested without a camera.
+// The links themselves (SSH port forwarding to the camera's port 15740, or USB through
+// ImageCaptureCore) stay in the app; this is the part that only needs bytes in and out, so it can
+// be tested without a camera.
+
+/// How PTP transactions reach the camera: PTP/IP over the network (`PTPIPTransport`), or USB.
+/// The Sony commands on top are the same either way.
+public protocol PTPTransport: AnyObject {
+    /// Readies the link and a PTP session. Returns the camera's model code (`ILCE-7M5`), or "".
+    func connect(clientName: String) throws -> String
+    /// One transaction: `code` with `params`, and a data phase out when `dataOut` is given.
+    /// Returns the response code and whatever data came in.
+    func transact(_ code: UInt16, _ params: [UInt32], dataOut: [UInt8]?) throws -> (UInt16, [UInt8])
+    /// Handles the events that have arrived. Returns how many there were.
+    @discardableResult func pumpEvents() throws -> Int
+    /// Ends the PTP session.
+    func disconnect() throws
+}
 
 /// The camera's two PTP/IP streams: channel 0 carries commands, channel 1 carries events.
 public protocol PTPIPChannels: AnyObject {
@@ -99,7 +114,7 @@ public enum SonyValues {
         case SonyCode.whiteBalance: return whiteBalance[value] ?? hex(value)
         case SonyCode.recordSetting: return recordSetting[value] ?? hex(value)
         case SonyCode.colorTemp: return "\(value)K"
-        case SonyCode.recording: return value == 1 ? "Yes" : "No"
+        case SonyCode.recording: return value != 0 ? "Yes" : "No"
         case SonyCode.batteryPercent: return (0...100).contains(value) ? "\(value)%" : "--"
         case SonyCode.iso: return value & 0xFF_FFFF == 0xFF_FFFF ? "Auto" : "\(value & 0xFF_FFFF)"
         case SonyCode.shutter: return shutter(value)
@@ -287,41 +302,25 @@ public enum SonyPTP {
 
 /// One remote session with a Sony camera. Blocking: run it on its own thread, as RemoteCam does.
 public final class SonyPTPSession {
-    private let channels: PTPIPChannels
-    private var transaction: UInt32 = 0
-    private var events: [UInt8] = []
+    private let transport: PTPTransport
     public private(set) var properties: [UInt16: SonyProperty] = [:]
     public private(set) var model = ""
     public var log: (String) -> Void = { _ in }
 
-    public init(channels: PTPIPChannels) {
-        self.channels = channels
+    public init(transport: PTPTransport) {
+        self.transport = transport
     }
 
-    /// The PTP/IP handshake, the session, and Sony's three-step SDIO connect.
+    public convenience init(channels: PTPIPChannels) {
+        self.init(transport: PTPIPTransport(channels: channels))
+    }
+
+    /// The link's own start, then Sony's three-step SDIO connect.
     /// `takeOverDial` lets the remote set exposure even where the dial says otherwise;
     /// the camera hands control back to the dial when the session ends.
     public func open(clientName: String = "Rig", takeOverDial: Bool = false) throws {
-        transaction = 0
-        events = []
-        let name: [UInt8] = clientName.utf16.flatMap { (unit: UInt16) -> [UInt8] in Bytes.u16(unit) } + [0, 0]
-        let guid = (0..<16).map { _ in UInt8.random(in: 0...255) }
-        var hello: [UInt8] = guid
-        hello += name
-        hello += Bytes.u32(0x0001_0000) // protocol version 1.0
-        try sendPacket(0, SonyPTP.Packet.initCommandRequest, hello)
-        let (kind, body) = try readPacket(0)
-        if kind == SonyPTP.Packet.initFail { throw PTPError.busy }
-        guard kind == SonyPTP.Packet.initCommandAck, body.count >= 4 else {
-            throw PTPError("camera refused the start, type \(kind)")
-        }
-        model = Self.modelName(body)
-        try sendPacket(1, SonyPTP.Packet.initEventRequest, Array(body[0..<4]))
-        let (eventKind, _) = try readPacket(1)
-        guard eventKind == SonyPTP.Packet.initEventAck else { throw PTPError("camera refused the event channel, type \(eventKind)") }
-        _ = try operation(SonyPTP.Op.getDeviceInfo)
-        let (rc, _) = try operation(SonyPTP.Op.openSession, [1])
-        guard rc == SonyPTP.ok || rc == 0x201E else { throw PTPError(String(format: "open session said %04X", rc)) }
+        let code = try transport.connect(clientName: clientName)
+        model = SonyPTP.modelNames[code] ?? (code.isEmpty ? "Camera" : code)
         let steps: [(UInt16, [UInt32])] = [(SonyPTP.Op.sdioConnect, [1, 0, 0]), (SonyPTP.Op.sdioConnect, [2, 0, 0]),
                                            (SonyPTP.Op.sdioGetExtDeviceInfo, [0x012C, 0, 0]),
                                            (SonyPTP.Op.sdioConnect, [3, 0, 0]),
@@ -348,7 +347,8 @@ public final class SonyPTPSession {
     }
 
     public func value(_ code: UInt16) -> Int64? { properties[code]?.value }
-    public var isRecording: Bool { value(SonyCode.recording) == 1 }
+    /// 0 when stopped; the a7 V says 1 for a take started remotely and 3 for one from its own button.
+    public var isRecording: Bool { (value(SonyCode.recording) ?? 0) != 0 }
 
     @discardableResult
     public func set(_ code: UInt16, _ value: Int64) throws -> UInt16 {
@@ -402,8 +402,84 @@ public final class SonyPTPSession {
         return try send(SonyPTP.Op.controlDeviceB, SonyCode.nearFar, Bytes.u16(UInt16(bitPattern: step)))
     }
 
-    /// Drains the event channel and answers keep-alive probes. Returns the number of events seen.
+    /// Handles events that have arrived. Returns the number seen.
     /// (RemoteCam polls with `refresh` rather than decoding events; so does this, for now.)
+    @discardableResult
+    public func pumpEvents() throws -> Int {
+        try transport.pumpEvents()
+    }
+
+    public func close() throws {
+        try transport.disconnect()
+    }
+
+    private func operation(_ code: UInt16, _ params: [UInt32] = []) throws -> (UInt16, [UInt8]) {
+        let started = Date()
+        let result = try transport.transact(code, params, dataOut: nil)
+        slow(code, since: started)
+        return result
+    }
+
+    private func send(_ code: UInt16, _ param: UInt16, _ payload: [UInt8]) throws -> UInt16 {
+        let started = Date()
+        let rc = try transport.transact(code, [UInt32(param)], dataOut: payload).0
+        slow(code, since: started)
+        return rc
+    }
+
+    /// A camera that takes seconds to answer explains a stalled picture or a late tap.
+    private func slow(_ code: UInt16, since started: Date) {
+        let seconds = Date().timeIntervalSince(started)
+        if seconds > 1.5 { log(String(format: "Slow answer: %04X took %.1f s", code, seconds)) }
+    }
+}
+
+/// PTP/IP over two byte streams: the handshake, packets, and keep-alive probes on the event channel.
+public final class PTPIPTransport: PTPTransport {
+    private let channels: PTPIPChannels
+    private var transaction: UInt32 = 0
+    private var events: [UInt8] = []
+
+    public init(channels: PTPIPChannels) {
+        self.channels = channels
+    }
+
+    public func connect(clientName: String) throws -> String {
+        transaction = 0
+        events = []
+        let name: [UInt8] = clientName.utf16.flatMap { (unit: UInt16) -> [UInt8] in Bytes.u16(unit) } + [0, 0]
+        let guid = (0..<16).map { _ in UInt8.random(in: 0...255) }
+        var hello: [UInt8] = guid
+        hello += name
+        hello += Bytes.u32(0x0001_0000) // protocol version 1.0
+        try sendPacket(0, SonyPTP.Packet.initCommandRequest, hello)
+        let (kind, body) = try readPacket(0)
+        if kind == SonyPTP.Packet.initFail { throw PTPError.busy }
+        guard kind == SonyPTP.Packet.initCommandAck, body.count >= 4 else {
+            throw PTPError("camera refused the start, type \(kind)")
+        }
+        let model = Self.modelCode(body)
+        try sendPacket(1, SonyPTP.Packet.initEventRequest, Array(body[0..<4]))
+        let (eventKind, _) = try readPacket(1)
+        guard eventKind == SonyPTP.Packet.initEventAck else { throw PTPError("camera refused the event channel, type \(eventKind)") }
+        _ = try transact(SonyPTP.Op.getDeviceInfo, [], dataOut: nil)
+        let (rc, _) = try transact(SonyPTP.Op.openSession, [1], dataOut: nil)
+        guard rc == SonyPTP.ok || rc == 0x201E else { throw PTPError(String(format: "open session said %04X", rc)) }
+        return model
+    }
+
+    public func transact(_ code: UInt16, _ params: [UInt32], dataOut: [UInt8]?) throws -> (UInt16, [UInt8]) {
+        try request(dataOut == nil ? 1 : 2, code, params)
+        if let payload = dataOut {
+            try sendPacket(0, SonyPTP.Packet.startData, Bytes.u32(transaction) + Bytes.u64(UInt64(payload.count)))
+            var end: [UInt8] = Bytes.u32(transaction)
+            end += payload
+            try sendPacket(0, SonyPTP.Packet.endData, end)
+        }
+        return try response()
+    }
+
+    /// Drains the event channel and answers keep-alive probes.
     @discardableResult
     public func pumpEvents() throws -> Int {
         while true {
@@ -425,13 +501,12 @@ public final class SonyPTPSession {
         return count
     }
 
-    public func close() throws {
-        _ = try operation(SonyPTP.Op.closeSession)
+    public func disconnect() throws {
+        _ = try transact(SonyPTP.Op.closeSession, [], dataOut: nil)
     }
 
-    // MARK: Packets
-
-    static func modelName(_ body: [UInt8]) -> String {
+    /// The model code in the init ack, after its connection number and GUID.
+    static func modelCode(_ body: [UInt8]) -> String {
         var units: [UInt16] = []
         var pos = 20
         while pos + 1 < body.count {
@@ -440,8 +515,7 @@ public final class SonyPTPSession {
             units.append(unit)
             pos += 2
         }
-        let model = String(decoding: units, as: UTF16.self)
-        return SonyPTP.modelNames[model] ?? (model.isEmpty ? "Camera" : model)
+        return String(decoding: units, as: UTF16.self)
     }
 
     private func readPacket(_ channel: Int) throws -> (UInt32, [UInt8]) {
@@ -476,19 +550,5 @@ public final class SonyPTPSession {
             if kind == SonyPTP.Packet.operationResponse { return (Bytes.u16(body, 0), data) }
             if kind == SonyPTP.Packet.data || kind == SonyPTP.Packet.endData { data += body.dropFirst(4) }
         }
-    }
-
-    private func operation(_ code: UInt16, _ params: [UInt32] = []) throws -> (UInt16, [UInt8]) {
-        try request(1, code, params)
-        return try response()
-    }
-
-    private func send(_ code: UInt16, _ param: UInt16, _ payload: [UInt8]) throws -> UInt16 {
-        try request(2, code, [UInt32(param)])
-        try sendPacket(0, SonyPTP.Packet.startData, Bytes.u32(transaction) + Bytes.u64(UInt64(payload.count)))
-        var end: [UInt8] = Bytes.u32(transaction)
-        end += payload
-        try sendPacket(0, SonyPTP.Packet.endData, end)
-        return try response().0
     }
 }

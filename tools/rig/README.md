@@ -26,12 +26,17 @@ Run the library's tests:
 cd tools/rig/RigKit && swift test
 ```
 
-Build the app, sign it, and install it on the plugged-in iPhone (unlock it so it launches). The
+Build the app, sign it, and install it on every plugged-in iPhone (unlock them so it launches). The
 first run also builds libssh2 and Mbed TLS for iPhone into `App/deps/`:
 
 ```bash
-cd tools/rig/App && DEVELOPMENT_TEAM=QCUUU7QVF7 BUNDLE_ID=com.vanpelt.rig ./build-iphone.sh
+cd tools/rig/App && ./build-iphone.sh            # DEVICE=Duo ./build-iphone.sh for just one phone
 ```
+
+It signs for the repo's team (Dolores Labs, `QCUUU7QVF7`) as `com.vanpelt.rig` with the keychain's
+Apple Development certificate; `DEVELOPMENT_TEAM` and `BUNDLE_ID` pick others. The Developer ID
+certificate and the `sparky` notary profile are for the repo's Mac apps: an iPhone app isn't
+notarized. A new phone is added to the team's profile on its first build (Developer Mode on).
 
 Or run `xcodegen generate` in `App/` and open `Rig.xcodeproj` to run it on the phone from Xcode.
 The cameras need a real iPhone: the simulator has no Bluetooth.
@@ -39,7 +44,9 @@ The cameras need a real iPhone: the simulator has no Bluetooth.
 To look at the UI in the simulator, build the libraries for it once (`SIMULATOR=1 ./build-deps.sh`),
 then launch with a made-up rig: `--demo` (both rolling, frame rates differ), `--demo-calm` (standing
 by, matched) or `--demo-waking` (the Pocket just powered on); add `--demo-bottom` to start scrolled
-down:
+down. The headless simulator can't unfold an iPhone Duo, so to see the opened layout run an iPad
+simulator with `--demo-size=669x951` (opened, upright), `951x669` (opened, sideways) or `466x678`
+(closed):
 
 ```bash
 xcrun simctl launch booted com.vanpelt.rig --demo
@@ -88,9 +95,11 @@ cd tools/rig/App && BUNDLE_ID=com.vanpelt.rig ./pull-log.sh
 2. **S1 (Pocket):** the Pocket pairs over Bluetooth (DUML, the way Moblin and Nod do; accept on
    its screen the first time) and the Bluetooth row says *Connected over DUML*. Bluetooth can't
    make a Pocket 4 record (see [research/](research/pocket4-bluetooth-record.md)), so the first
-   time tap **Set up Pocket Wi-Fi** and enter the network the phone and the Sony are on (WPA2).
-   Rig sends the Pocket there over Bluetooth ("station mode"), finds it on the network (port 7001)
-   and opens DJI's Wi-Fi datalink to it. The Wi-Fi row then shows its address, and the Mode and
+   time tap the Pocket card: it shows the network the phone is on (allow location: iOS only gives
+   the network's name to apps that have it), so type its password once (WPA2) and tap **Send the
+   Pocket to …**. Rig sends the Pocket there over Bluetooth ("station mode"), finds it on the
+   network (port 7001) and opens DJI's Wi-Fi datalink to it. Rig keeps each network's password
+   and moves the Pocket when the phone changes networks; **Another network** takes any other. The Wi-Fi row then shows its address, and the Mode and
    Recording rows show what the Pocket itself reports. **Start**/**Stop** and the relay go over
    Wi-Fi. The Pocket stays on the network: later launches find it without Bluetooth. Quit Mimo and
    Nod first: the Pocket talks to one app.
@@ -99,9 +108,11 @@ cd tools/rig/App && BUNDLE_ID=com.vanpelt.rig ./pull-log.sh
 4. **S3 (Sony Wi-Fi):** *Sony settings over Wi-Fi*. Put the camera on the same network as the
    phone (home Wi-Fi, or the iPhone's Personal Hotspot) with *Remote Shooting* on. Leave the
    address empty and tap **Connect**: Rig tries where the camera was last time, else sweeps the
-   network for it (Sony's port 64321, then an SSH greeting that looks like a Sony's). The first
-   time, allow Local Network access and tap Connect again. Enter the user and password from
-   *Access Authen. Info*. Turn on *Show every property* to find the a7 V's picture profile,
+   phone's networks and the ones either camera was last seen on (VLANs that route to each other) (Sony's port 64321, then an SSH greeting that looks like a Sony's). The first
+   time, allow Local Network access and tap Connect again. Enter the camera's login from
+   *MENU › Network › Network Option › Access Authen. Settings* (Access Authen. On; *Access Authen.
+   Info* shows the factory User and Password, or set your own). It is not the Wi-Fi Direct
+   password: that one is for joining the camera's own DIRECT-… network. Turn on *Show every property* to find the a7 V's picture profile,
    timecode and focus/zoom codes.
 5. **S4/S6:** lock the phone, or open Monitor & Control, and roll the Sony from its button.
 6. **Zoom:** drag the rocker. Further from the centre is faster; let go to stop.

@@ -1,13 +1,20 @@
 import RigKit
 import SwiftUI
 
-/// The a7 V's picture, like a field monitor: always black, with a red frame while it rolls. Tap
-/// to focus there. With no picture it shows the mark instead, and what would bring the picture.
+/// Which camera the monitor shows.
+enum MonitorSource: String {
+    case sony, pocket
+}
+
+/// A camera's picture, like a field monitor: always black, with a red frame while it rolls.
+/// The a7 V's: tap to focus there, touch and hold then slide to zoom. The Pocket's: drag to turn
+/// the gimbal. With no picture it shows the mark instead, and what would bring the picture.
 struct Monitor: View {
     @ObservedObject var rig: Rig
     @ObservedObject var wifi: SonyWiFi
     @ObservedObject var feed: LiveFeed
     @ObservedObject var pocketWiFi: PocketWiFi
+    @Binding var source: MonitorSource
     /// Landscape: the picture fills the screen and the corners round off with it.
     var fullScreen = false
 
@@ -15,9 +22,42 @@ struct Monitor: View {
     @State private var focusPoint: CGPoint?
     /// The camera is holding a touch point (autofocus), until it's let go.
     @State private var pinned = false
+    @State private var lastTap = Date.distantPast
+
+    private var cameraTracking: [Int64?] {
+        [wifi.properties[0xD285]?.value, wifi.properties[0xD19F]?.value]
+    }
     @State private var tapCount = 0
 
     var body: some View {
+        ZStack(alignment: .topLeading) {
+            switch source {
+            case .sony: sony
+            case .pocket: PocketMonitor(rig: rig, pocketWiFi: pocketWiFi, picture: rig.pocketPicture)
+            }
+            // In full screen the close button has the corner: the picker goes top centre.
+            SourcePicker(source: $source)
+                .padding(fullScreen ? 12 : 10)
+                .frame(maxWidth: .infinity, alignment: fullScreen ? .top : .leading)
+        }
+        .environment(\.colorScheme, .dark)
+        .clipShape(.rect(cornerRadius: fullScreen ? 0 : 22))
+        .overlay {
+            RoundedRectangle(cornerRadius: fullScreen ? 0 : 22)
+                .strokeBorder(Color.tally, lineWidth: shownRolling ? 3 : 0)
+                .ignoresSafeArea()
+                .animation(.easeOut(duration: 0.2), value: shownRolling)
+        }
+        .modifier(WatchesFeed(active: source == .sony) { wifi.watch($0) })
+        .modifier(WatchesFeed(active: source == .pocket) { on in
+            if on { rig.resetPocketPictureWatch() }
+            pocketWiFi.watchVideo(on)
+        })
+    }
+
+    private var shownRolling: Bool { (source == .sony ? rig.sonyRecording : rig.pocketRecording) == true }
+
+    private var sony: some View {
         GeometryReader { box in
             let area = pictureArea(in: box.size)
             ZStack(alignment: .topLeading) {
@@ -46,19 +86,23 @@ struct Monitor: View {
             }
             .contentShape(Rectangle())
             .onTapGesture { location in tapped(location, area: area) }
+            .overlay(alignment: .bottom) {
+                // Full screen lays W and T out itself, in one row with the exposure strip.
+                if rig.sonyReady, !fullScreen {
+                    ZoomButtons(rig: rig).padding(12)
+                }
+            }
             .accessibilityAction(named: "Focus in the middle") { focus(at: CGPoint(x: 0.5, y: 0.5)) }
         }
-        .environment(\.colorScheme, .dark)
-        .clipShape(.rect(cornerRadius: fullScreen ? 0 : 22))
-        .overlay {
-            RoundedRectangle(cornerRadius: fullScreen ? 0 : 22)
-                .strokeBorder(Color.tally, lineWidth: rig.sonyRecording == true ? 3 : 0)
-                .ignoresSafeArea()
-                .animation(.easeOut(duration: 0.2), value: rig.sonyRecording)
-        }
-        .modifier(WatchesFeed(wifi: wifi))
         .onChange(of: wifi.connected) { _, connected in
             if !connected { focusPoint = nil }
+        }
+        // The camera doesn't say where its own touch-tracking point is, only that tracking
+        // changed (D285, D19F). Changed well after Rig's own tap means a touch on the camera
+        // moved it: the mark here would be stale, so it goes.
+        .onChange(of: cameraTracking) {
+            guard focusPoint != nil, Date().timeIntervalSince(lastTap) > 1.5 else { return }
+            withAnimation { focusPoint = nil }
         }
     }
 
@@ -81,6 +125,7 @@ struct Monitor: View {
         let manual = wifi.properties[SonyCode.focusMode]?.value == SonyValues.manualFocus
         withAnimation(.snappy) {
             focusPoint = point
+            lastTap = Date()
             pinned = !manual
             tapCount += 1
         }
@@ -154,11 +199,12 @@ private struct FocusMark: View {
 /// A picture that has stopped moving looks just like a live one, so say so.
 private struct Stalled: View {
     let arrived: Date
+    var waitingFor = "the a7 V"
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             if context.date.timeIntervalSince(arrived) > 2.5 {
-                Label("Waiting for the a7 V", systemImage: "hourglass")
+                Label("Waiting for \(waitingFor)", systemImage: "hourglass")
                     .font(.footnote.weight(.semibold))
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
@@ -207,21 +253,238 @@ private struct IdleScreen: View {
 
 /// Live view runs while a monitor is on screen and the app is in front.
 private struct WatchesFeed: ViewModifier {
-    let wifi: SonyWiFi
+    /// Whether this monitor is showing that camera.
+    let active: Bool
+    let watch: (Bool) -> Void
     @Environment(\.scenePhase) private var phase
     @State private var on = false
+    @State private var shown = false
 
     func body(content: Content) -> some View {
         content
-            .onAppear { set(phase == .active) }
-            .onDisappear { set(false) }
-            .onChange(of: phase) { _, phase in set(phase == .active) }
+            .onAppear {
+                shown = true
+                set()
+            }
+            .onDisappear {
+                shown = false
+                set()
+            }
+            .onChange(of: phase) { set() }
+            .onChange(of: active) { set() }
     }
 
-    private func set(_ want: Bool) {
+    private func set() {
+        let want = shown && active && phase == .active
         guard want != on else { return }
         on = want
-        wifi.watch(want)
+        watch(want)
+    }
+}
+
+/// The a7 V's power zoom, over the bottom corners of its picture: hold W to go wide, T to zoom
+/// in. Slow to start for small moves, faster after a second. Faint until touched; a tap
+/// anywhere else still focuses.
+private struct ZoomButtons: View {
+    let rig: Rig
+
+    var body: some View {
+        HStack {
+            ZoomButton(label: "W", direction: -1, rig: rig)
+            Spacer()
+            ZoomButton(label: "T", direction: 1, rig: rig)
+        }
+    }
+}
+
+private struct ZoomButton: View {
+    let label: String
+    let direction: Double
+    let rig: Rig
+    @State private var held = false
+    @State private var pull: CGFloat = 0
+
+    /// How far a finger slides off the button for full speed (the fastest the camera takes).
+    private let reach: CGFloat = 90
+    /// Where the zoom starts: slowish.
+    private let gentle = 0.3
+
+    var body: some View {
+        Text(label)
+            .font(.readout(17))
+            .foregroundStyle(.white.opacity(held ? 1 : 0.5))
+            .frame(width: 52, height: 52)
+            .background(.black.opacity(held ? 0.45 : 0.15), in: .circle)
+            .overlay(Circle().strokeBorder(.white.opacity(held ? 0.8 : 0.25), lineWidth: 1))
+            .overlay {
+                // How fast: a ring that fills as the finger slides away.
+                if held {
+                    Circle()
+                        .trim(from: 0, to: speed(for: pull))
+                        .stroke(.white, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                        .padding(-5)
+                }
+            }
+            .contentShape(.circle)
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        if !held { held = true }
+                        pull = hypot(value.translation.width, value.translation.height)
+                        rig.zoom(direction * speed(for: pull))
+                    }
+                    .onEnded { _ in
+                        held = false
+                        pull = 0
+                        rig.zoomRelease()
+                    }
+            )
+            .sensoryFeedback(.impact(weight: .light), trigger: held)
+            .accessibilityElement()
+            .accessibilityLabel(direction > 0 ? "Zoom in" : "Zoom out")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction {
+                rig.zoom(direction * gentle)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { rig.zoomRelease() }
+            }
+    }
+
+    /// Slow on the button; faster the further the finger slides off it, in any direction.
+    private func speed(for pull: CGFloat) -> Double {
+        gentle + (1 - gentle) * Double(min(max(pull - 10, 0) / reach, 1))
+    }
+}
+
+// MARK: - Choosing the camera
+
+/// a7 V | Pocket, over the picture's corner.
+private struct SourcePicker: View {
+    @Binding var source: MonitorSource
+
+    var body: some View {
+        HStack(spacing: 2) {
+            chip("a7 V", .sony)
+            chip("Pocket", .pocket)
+        }
+        .padding(3)
+        .glassEffect(.regular, in: .capsule)
+        .sensoryFeedback(.selection, trigger: source)
+    }
+
+    private func chip(_ title: String, _ value: MonitorSource) -> some View {
+        Button {
+            withAnimation(.snappy(duration: 0.2)) { source = value }
+        } label: {
+            Text(title)
+                .font(.footnote.weight(.semibold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .foregroundStyle(source == value ? Color.black : .white)
+                .background(source == value ? Color.white : .clear, in: .capsule)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(source == value ? .isSelected : [])
+    }
+}
+
+// MARK: - The Pocket's picture
+
+/// The Pocket's live view over Wi-Fi. Drag anywhere and a stick appears under the finger: pull
+/// it the way the gimbal should turn, further for faster (Nod's look-around).
+private struct PocketMonitor: View {
+    @ObservedObject var rig: Rig
+    @ObservedObject var pocketWiFi: PocketWiFi
+    @ObservedObject var picture: PocketPicture
+    @State private var anchor: CGPoint?
+    @State private var pull = CGSize.zero
+    private let reach: CGFloat = 110
+
+    var body: some View {
+        ZStack {
+            Color.black
+            // Live view starts the Pocket a new session: "Connecting" for a moment is expected.
+            if pocketWiFi.isConnected || pocketWiFi.stage == .connecting {
+                PocketPictureView(picture: picture)
+                if picture.size == nil || !pocketWiFi.isConnected {
+                    VStack(spacing: 10) {
+                        ProgressView()
+                        Text("Starting the Pocket's picture…").font(.footnote)
+                    }
+                    .foregroundStyle(.white.opacity(0.8))
+                } else if rig.pocketPictureLost {
+                    Label(rig.pocketRecording == true ? "Picture lost; it comes back after the take" : "Picture lost. Getting it back…",
+                          systemImage: "arrow.triangle.2.circlepath")
+                        .font(.footnote.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .glassEffect(.regular, in: .capsule)
+                } else {
+                    Stalled(arrived: picture.arrived, waitingFor: "the Pocket")
+                }
+                lookAround
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: "wifi.exclamationmark").font(.title2)
+                    Text(rig.pocketConnected ? "The Pocket isn't on Wi-Fi yet" : "The Pocket is off or out of range")
+                        .font(.footnote)
+                }
+                .foregroundStyle(.white.opacity(0.7))
+            }
+        }
+    }
+
+    private var lookAround: some View {
+        ZStack {
+            Color.clear
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 3)
+                        .onChanged { value in
+                            if anchor == nil { withAnimation(.snappy(duration: 0.18)) { anchor = value.startLocation } }
+                            var t = value.translation
+                            let length = hypot(t.width, t.height)
+                            if length > reach { t = CGSize(width: t.width / length * reach, height: t.height / length * reach) }
+                            pull = t
+                            // Fine near the middle, faster towards the edge (Nod's expo curve).
+                            // Fine near the middle; the outer fifth of the ring is the gimbal's
+                            // top speed.
+                            func shape(_ v: Double) -> Double {
+                                let c = max(-1, min(1, v / 0.8))
+                                return c * pow(abs(c), 0.6)
+                            }
+                            pocketWiFi.setGimbalSpeed(yaw: shape(t.width / reach), pitch: shape(-t.height / reach))
+                        }
+                        .onEnded { _ in
+                            pocketWiFi.setGimbalSpeed(yaw: 0, pitch: 0)
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.6)) { pull = .zero }
+                            withAnimation(.easeOut(duration: 0.25).delay(0.1)) { anchor = nil }
+                        }
+                )
+            if let anchor {
+                ZStack {
+                    Circle()
+                        .strokeBorder(.white.opacity(0.35), lineWidth: 1)
+                        .frame(width: reach * 2, height: reach * 2)
+                    Path { p in
+                        p.move(to: CGPoint(x: reach, y: reach))
+                        p.addLine(to: CGPoint(x: reach + pull.width, y: reach + pull.height))
+                    }
+                    .stroke(.white.opacity(0.5), lineWidth: 2)
+                    .frame(width: reach * 2, height: reach * 2)
+                    Circle()
+                        .fill(.white.opacity(0.9))
+                        .frame(width: 26, height: 26)
+                        .offset(pull)
+                }
+                .position(anchor)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+        }
+        .accessibilityElement()
+        .accessibilityLabel("The Pocket's picture")
+        .accessibilityHint("Drag to turn the gimbal.")
     }
 }
 
@@ -354,25 +617,42 @@ struct LandscapeMonitor: View {
     @ObservedObject var rig: Rig
     @ObservedObject var wifi: SonyWiFi
     @ObservedObject var pocketWiFi: PocketWiFi
+    @Binding var source: MonitorSource
+    /// Back to the rig screen.
+    var close: () -> Void
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            Monitor(rig: rig, wifi: wifi, feed: wifi.feed, pocketWiFi: pocketWiFi, fullScreen: true)
+            Monitor(rig: rig, wifi: wifi, feed: wifi.feed, pocketWiFi: pocketWiFi, source: $source, fullScreen: true)
                 .ignoresSafeArea()
             VStack(spacing: 0) {
                 HStack(alignment: .top) {
+                    Button("Close", systemImage: "xmark", action: close)
+                        .labelStyle(.iconOnly)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .glassEffect(.regular.interactive(), in: .circle)
                     take
                     Spacer()
                     cameras
                 }
                 Spacer()
-                HStack(alignment: .bottom) {
+                // W and T in the bottom corners, the exposure strip between: nothing on top of
+                // anything, whatever the screen's shape.
+                HStack(alignment: .bottom, spacing: 12) {
+                    if zooms { ZoomButton(label: "W", direction: -1, rig: rig) }
+                    Spacer(minLength: 0)
                     if wifi.connected { ExposureStrip(wifi: wifi, compact: true) }
-                    Spacer(minLength: 96)
+                    Spacer(minLength: 0)
+                    if zooms { ZoomButton(label: "T", direction: 1, rig: rig) }
                 }
             }
-            .padding(.vertical, 12)
+            // Clear of the screen's rounded corners, which the safe area doesn't cover sideways
+            // on every phone (the opened Duo among them).
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
             // In the black beside a 16:9 picture, clear of it.
             HStack {
                 Spacer()
@@ -385,6 +665,8 @@ struct LandscapeMonitor: View {
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
     }
+
+    private var zooms: Bool { rig.sonyReady && source == .sony }
 
     /// The take clock, red while rolling.
     @ViewBuilder private var take: some View {
@@ -419,6 +701,9 @@ struct LandscapeMonitor: View {
         HStack(spacing: 6) {
             Circle().fill(camera.lamp).frame(width: 7, height: 7)
             Text(camera.name)
+            if camera.usb {
+                Image(systemName: "cable.connector").foregroundStyle(.secondary).accessibilityLabel("over USB")
+            }
             if let fps = camera.readout.first {
                 Text(fps.text).font(.readout(13)).foregroundStyle(fps.differs ? Color.drift : .secondary)
             }
