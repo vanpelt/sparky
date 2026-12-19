@@ -349,6 +349,7 @@ final class PocketWiFi: ObservableObject {
         received += 1
         switch kind {
         case DJIDatalink.Kind.video:
+            videoPackets += 1
             if DJIDatalink.isAhead(seq, of: videoRx) { videoRx = seq }
             // 8-byte header, 8 of window info, 4 of frame info, then the HEVC stream (Nod).
             if videoWanted, b.count > 20 {
@@ -418,7 +419,8 @@ final class PocketWiFi: ObservableObject {
         defer { tick += 1 }
         // Every 30 s, what came back: a command channel that has stalled shows as no replies.
         if tick % 150 == 0, tick > 0 {
-            report("Pocket Wi-Fi: last 30 s, \(received) packets in, \(replies) replies to commands")
+            report("Pocket Wi-Fi: last 30 s, \(received) packets in (\(videoPackets) of them video\(videoWanted ? "" : ", none wanted")), \(replies) replies to commands")
+            videoPackets = 0
             received = 0
             replies = 0
         }
@@ -465,11 +467,18 @@ final class PocketWiFi: ObservableObject {
             // (1.5 s and 3 s both failed); the next one is answered within half a second. So:
             // short tries, a short pause.
             if want, established, let host = currentHost { restart(host, why: "for the live view", after: 0.5) }
+            // Off, a new session without video: on the old one Rig keeps acknowledging the video
+            // packets, and the Pocket went on encoding and sending them (~100 a second for minutes
+            // after the picture closed, and a hot Pocket).
+            if !want, established, let host = currentHost { restart(host, why: "without the live view", after: 0.5) }
         }
     }
 
     private let statsLock = NSLock()
     private var videoBytesIn = 0
+    /// Video packets this 30 s: with live view off there should be none. A Pocket that keeps
+    /// sending them is encoding for nobody, and runs hot.
+    private var videoPackets = 0
     private var videoOn = false
 
     /// Whether live view is on, from any thread.
