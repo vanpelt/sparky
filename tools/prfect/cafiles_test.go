@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -84,6 +85,7 @@ func TestKeepCAFilesRewritesWhatACleanerRemoved(t *testing.T) {
 	ca, bundle := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "bundle.pem")
 	writes := make(chan struct{}, 10)
 	write := func() {
+		os.MkdirAll(dir, 0o700)
 		os.WriteFile(ca, []byte("ca"), 0o644)
 		os.WriteFile(bundle, []byte("roots+ca"), 0o644)
 		writes <- struct{}{}
@@ -116,5 +118,72 @@ func TestKeepCAFilesRewritesWhatACleanerRemoved(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("keepCAFiles didn't stop")
+	}
+}
+
+// A catalog refresh and the repair loop both write prfectd's CA files. A
+// repair that took its snapshot before the refresh added a CA mustn't write
+// that older snapshot over the refresh's.
+func TestDaemonCAWritesKeepTheNewestCAs(t *testing.T) {
+	r := newDaemonRig(t)
+	snapshotted := make(chan struct{})
+	var held atomic.Bool // not sync.Once: its Do would hold the refresh's write too
+	before := len(r.d.proxy.caPEMs())
+	afterCASnapshot = func() {
+		if !held.CompareAndSwap(false, true) {
+			return
+		}
+		close(snapshotted)
+		// Hold this write until the refresh has added its CA, then a moment
+		// more: time for its own write, if nothing stops it.
+		for end := time.Now().Add(5 * time.Second); len(r.d.proxy.caPEMs()) == before && time.Now().Before(end); {
+			time.Sleep(time.Millisecond)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Cleanup(func() { afterCASnapshot = func() {} })
+
+	repaired := make(chan struct{})
+	go func() { r.d.writeCAs(); close(repaired) }() // keepCAFiles's write, snapshot taken
+	<-snapshotted
+	cat := append(githubCatalog(r.port), catalogEntry{ID: 11, Name: "OpenAI",
+		Hosts: []string{"api.openai.test:" + r.port}, Env: "OPENAI_API_KEY"})
+	if err := r.d.setCatalog(cat); err != nil { // adds a CA, writes the files
+		t.Fatal(err)
+	}
+	<-repaired
+
+	want := r.d.proxy.caPEMs()
+	if got, err := os.ReadFile(r.d.caFile); err != nil || string(got) != string(want) {
+		t.Fatalf("ca.pem is an older snapshot (%d bytes, want %d): %v", len(got), len(want), err)
+	}
+	if got, _ := os.ReadFile(r.d.bundle); !strings.HasSuffix(string(got), string(want)) {
+		t.Fatal("bundle.pem is an older snapshot")
+	}
+}
+
+// A repair that was already under way when prfectd or a broker closed
+// mustn't make their folder again.
+func TestClosedOwnersDontWriteCAFilesAgain(t *testing.T) {
+	r := newDaemonRig(t)
+	r.d.close()
+	repairCAFiles(r.d.writeCAs, r.d.caFile, r.d.bundle) // the check keepCAFiles was in the middle of
+	if _, err := os.Stat(r.d.dir); !os.IsNotExist(err) {
+		t.Fatalf("prfectd's CA folder is back after close: %v", err)
+	}
+
+	b := newBrokerRig(t, githubCatalog).b
+	if b.dir, _ = newCADir("rex"); b.dir == "" {
+		t.Fatal("no CA folder")
+	}
+	b.caFile, b.bundle = filepath.Join(b.dir, "ca.pem"), filepath.Join(b.dir, "bundle.pem")
+	b.writeCAs()
+	if caFilesMissing(b.caFile, b.bundle) {
+		t.Fatal("the broker didn't write its CA files")
+	}
+	b.close()
+	repairCAFiles(b.writeCAs, b.caFile, b.bundle)
+	if _, err := os.Stat(b.dir); !os.IsNotExist(err) {
+		t.Fatalf("the broker's CA folder is back after close: %v", err)
 	}
 }

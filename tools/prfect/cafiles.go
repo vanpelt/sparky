@@ -70,7 +70,9 @@ func alive(pid int) bool {
 }
 
 // keepCAFiles writes the CA files again if they go missing anyway (a cleaner,
-// an rm), checking every so often until stop closes.
+// an rm), checking every so often until stop closes. write makes the folder
+// again if it has to, and does nothing once its owner has closed, so a check
+// that's already under way when stop closes can't bring the folder back.
 func keepCAFiles(stop <-chan struct{}, every time.Duration, write func(), paths ...string) {
 	t := time.NewTicker(every)
 	defer t.Stop()
@@ -79,11 +81,15 @@ func keepCAFiles(stop <-chan struct{}, every time.Duration, write func(), paths 
 		case <-stop:
 			return
 		case <-t.C:
-			if caFilesMissing(paths...) {
-				os.MkdirAll(filepath.Dir(paths[0]), 0o700)
-				write()
-			}
+			repairCAFiles(write, paths...)
 		}
+	}
+}
+
+// repairCAFiles is one check: write them again if any is gone.
+func repairCAFiles(write func(), paths ...string) {
+	if caFilesMissing(paths...) {
+		write()
 	}
 }
 

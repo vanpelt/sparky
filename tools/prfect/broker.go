@@ -256,6 +256,12 @@ type broker struct {
 	caFile  string
 	bundle  string
 
+	// caMu serializes writing the CA files with removing them: close()
+	// sets caClosed under it, so a repair (keepCAFiles) already under way
+	// can't make the folder again after it's gone.
+	caMu     sync.Mutex
+	caClosed bool
+
 	mu      sync.Mutex
 	leases  map[string]*lease // leaseKey
 	pending map[string]*pendingGrant
@@ -1167,6 +1173,12 @@ func (b *broker) start(sock string) error {
 
 // writeCAs writes this broker's own CA files (one not in prfectd).
 func (b *broker) writeCAs() {
+	b.caMu.Lock()
+	defer b.caMu.Unlock()
+	if b.caClosed {
+		return
+	}
+	os.MkdirAll(b.dir, 0o700) // a cleaner may have taken the folder
 	writeAtomic(b.caFile, b.proxy.ca.pem, 0o644)
 	writeAtomic(b.bundle, append(append(systemRoots(), '\n'), b.proxy.ca.pem...), 0o644)
 }
@@ -1175,16 +1187,19 @@ func (b *broker) close() {
 	select {
 	case <-b.done:
 	default:
-		close(b.done) // stops keepCAFiles before the folder goes
+		close(b.done) // stops keepCAFiles
 	}
 	b.revoke(nil)
 	if b.sock != "" {
 		os.Remove(b.sock)
 		os.Remove(b.sock + ".gen")
 	}
+	b.caMu.Lock()
+	b.caClosed = true // and a repair it was in the middle of
 	if b.dir != "" {
 		os.RemoveAll(b.dir)
 	}
+	b.caMu.Unlock()
 }
 
 // tabAsker is the real thing: a pairing with your tab per question.
