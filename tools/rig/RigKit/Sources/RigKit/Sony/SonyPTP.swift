@@ -480,8 +480,17 @@ public final class SonyPTPSession {
     }
 
     private func operation(_ code: UInt16, _ params: [UInt32] = []) throws -> (UInt16, [UInt8]) {
+        let started = Date()
         try request(1, code, params)
-        return try response()
+        let result = try response()
+        slow(code, since: started)
+        return result
+    }
+
+    /// A camera that takes seconds to answer explains a stalled picture or a late tap.
+    private func slow(_ code: UInt16, since started: Date) {
+        let seconds = Date().timeIntervalSince(started)
+        if seconds > 1.5 { log(String(format: "Slow answer: %04X took %.1f s", code, seconds)) }
     }
 
     private func send(_ code: UInt16, _ param: UInt16, _ payload: [UInt8]) throws -> UInt16 {
@@ -489,7 +498,10 @@ public final class SonyPTPSession {
         try sendPacket(0, SonyPTP.Packet.startData, Bytes.u32(transaction) + Bytes.u64(UInt64(payload.count)))
         var end: [UInt8] = Bytes.u32(transaction)
         end += payload
+        let started = Date()
         try sendPacket(0, SonyPTP.Packet.endData, end)
-        return try response().0
+        let rc = try response().0
+        slow(code, since: started)
+        return rc
     }
 }

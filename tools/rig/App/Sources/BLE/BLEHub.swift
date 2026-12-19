@@ -29,6 +29,13 @@ final class BLEHub: NSObject, CBCentralManagerDelegate {
     private var central: CBCentralManager!
     private var discovered: [UUID: CBPeripheral] = [:]
     private var logged: Set<UUID> = []
+    /// The Add a camera sheet is scanning; the watchdog leaves the scan to it.
+    private var userScanning = false
+    /// The watchdog's own short scan, until this time.
+    private var checkUntil: Date?
+    private var lastCheck = Date.distantPast
+    /// When each camera's connect was last asked for: a fresh one is left to finish.
+    private var connectAsked: [UUID: Date] = [:]
 
     override init() {
         super.init()
@@ -44,11 +51,61 @@ final class BLEHub: NSObject, CBCentralManagerDelegate {
     func scan() {
         guard central.state == .poweredOn else { return }
         log("Scanning")
+        userScanning = true
         central.scanForPeripherals(withServices: nil, options: nil)
     }
 
     func stopScan() {
-        central.stopScan()
+        userScanning = false
+        if checkUntil == nil { central.stopScan() }
+    }
+
+    /// Once a second, with Rig on screen. A connect left pending can sit forever, after iOS
+    /// restores Rig or the camera drops away mid-connect. A camera that advertises isn't connected
+    /// to anyone, so every 20 s, while a saved camera isn't connected, scan for 4 s; one heard
+    /// advertising gets a fresh connect (see `didDiscover`).
+    func watchdog(at now: Date) {
+        guard central.state == .poweredOn else { return }
+        if let until = checkUntil, now >= until {
+            checkUntil = nil
+            if !userScanning { central.stopScan() }
+        }
+        let missing = [Kind.sony, .pocket].filter { kind in
+            guard savedID(kind) != nil else { return false }
+            return (kind == .sony ? sony.peripheral : pocket.peripheral)?.state != .connected
+        }
+        guard !missing.isEmpty, checkUntil == nil, now.timeIntervalSince(lastCheck) >= 20 else { return }
+        lastCheck = now
+        checkUntil = now.addingTimeInterval(4)
+        if !userScanning { central.scanForPeripherals(withServices: nil, options: nil) }
+    }
+
+    /// A saved camera is advertising, so it isn't connected to Rig: whatever connect is pending
+    /// has stalled. Start it again.
+    private func kick(_ peripheral: CBPeripheral) {
+        guard let kind = kind(of: peripheral), peripheral.state != .connected else { return }
+        let linked = kind == .sony ? sony.peripheral : pocket.peripheral
+        let target = linked ?? peripheral
+        if let asked = connectAsked[target.identifier], Date().timeIntervalSince(asked) < 10 { return }
+        log("\(kind == .sony ? "a7 V" : "Pocket") is advertising but not connected (\(Self.name(target.state))); connecting again")
+        central.cancelPeripheralConnection(target)
+        attach(target, kind)
+        connect(target)
+    }
+
+    private func connect(_ peripheral: CBPeripheral) {
+        connectAsked[peripheral.identifier] = Date()
+        central.connect(peripheral, options: nil)
+    }
+
+    static func name(_ state: CBPeripheralState) -> String {
+        switch state {
+        case .disconnected: "disconnected"
+        case .connecting: "connect pending"
+        case .connected: "connected"
+        case .disconnecting: "disconnecting"
+        @unknown default: "unknown"
+        }
     }
 
     /// Remember this peripheral as the rig's Sony or Pocket and connect to it now and from now on.
@@ -56,7 +113,7 @@ final class BLEHub: NSObject, CBCentralManagerDelegate {
         guard let peripheral = discovered[id] ?? central.retrievePeripherals(withIdentifiers: [id]).first else { return }
         UserDefaults.standard.set(id.uuidString, forKey: key(kind))
         attach(peripheral, kind)
-        central.connect(peripheral, options: nil)
+        connect(peripheral)
     }
 
     func forget(_ kind: Kind) {
@@ -92,8 +149,9 @@ final class BLEHub: NSObject, CBCentralManagerDelegate {
     private func reconnectSaved() {
         for kind in [Kind.sony, .pocket] {
             guard let id = savedID(kind), let peripheral = central.retrievePeripherals(withIdentifiers: [id]).first else { continue }
+            log("\(kind == .sony ? "a7 V" : "Pocket") over Bluetooth: \(Self.name(peripheral.state))")
             attach(peripheral, kind)
-            if peripheral.state == .disconnected { central.connect(peripheral, options: nil) }
+            if peripheral.state == .disconnected { connect(peripheral) }
         }
     }
 
@@ -136,6 +194,7 @@ final class BLEHub: NSObject, CBCentralManagerDelegate {
             return
         }
         discovered[peripheral.identifier] = peripheral
+        if checkUntil != nil, kind(of: peripheral) != nil { kick(peripheral) }
         onFound?(found)
     }
 
@@ -155,11 +214,11 @@ final class BLEHub: NSObject, CBCentralManagerDelegate {
         case .sony: sony.didDisconnect()
         case .pocket: pocket.didDisconnect()
         }
-        central.connect(peripheral, options: nil) // and wait for it to come back
+        connect(peripheral) // and wait for it to come back
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         log("Couldn't connect to \(peripheral.name ?? "camera"): \(error?.localizedDescription ?? "no reason given")")
-        if kind(of: peripheral) != nil { central.connect(peripheral, options: nil) }
+        if kind(of: peripheral) != nil { connect(peripheral) }
     }
 }

@@ -1,5 +1,6 @@
 import Foundation
 import RigKit
+import UIKit
 import UserNotifications
 
 /// The rig: both cameras' links, the record relay, the zoom rocker and the log.
@@ -118,6 +119,7 @@ final class Rig: ObservableObject {
             // On Wi-Fi the Pocket goes quiet on Bluetooth and calls itself busy: not a dead link.
             self.hub.pocket.heldElsewhere = self.pocketWiFi.isConnected
             self.hub.pocket.tick(at: now)
+            if UIApplication.shared.applicationState == .active { self.hub.watchdog(at: now) }
             self.keepWiFiUp(at: now)
             self.watchPocketPicture()
             self.watchDrift()

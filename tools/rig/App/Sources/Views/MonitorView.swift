@@ -497,7 +497,8 @@ private struct PocketMonitor: View {
 /// The a7 V's exposure and focus, each a menu of what the camera offers right now.
 struct ExposureStrip: View {
     @ObservedObject var wifi: SonyWiFi
-    var compact = false
+    /// A column, for the side of the landscape monitor.
+    var vertical = false
 
     private static let shown: [(code: UInt16, title: String)] = [
         (SonyCode.shutter, "Shutter"), (SonyCode.aperture, "Iris"), (SonyCode.iso, "ISO"), (SonyCode.exposure, "EV"),
@@ -505,8 +506,9 @@ struct ExposureStrip: View {
     ]
 
     var body: some View {
+        let layout = vertical ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 6))
         GlassEffectContainer(spacing: 6) {
-            HStack(spacing: 6) {
+            layout {
                 ForEach(Self.shown, id: \.code) { item in
                     if let property = wifi.properties[item.code] {
                         chip(item.title, property)
@@ -526,15 +528,15 @@ struct ExposureStrip: View {
             VStack(spacing: 1) {
                 Text(title).font(.caption2).foregroundStyle(.secondary)
                 Text(text(property.code, property.value))
-                    .font(.system(size: compact ? 14 : 15, weight: .semibold).monospacedDigit())
+                    .font(.system(size: vertical ? 14 : 15, weight: .semibold).monospacedDigit())
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
             }
-            .padding(.horizontal, compact ? 12 : 4)
-            .padding(.vertical, 6)
-            .frame(maxWidth: compact ? nil : .infinity)
-            .frame(minWidth: compact ? 56 : 0)
+            .padding(.horizontal, 4)
+            .padding(.vertical, vertical ? 5 : 6)
+            .frame(width: vertical ? 68 : nil)
+            .frame(maxWidth: vertical ? nil : .infinity)
             .glassEffect(.regular.interactive(), in: .capsule)
         }
         .tint(.primary)
@@ -625,6 +627,10 @@ struct LandscapeMonitor: View {
     /// Back to the rig screen.
     var close: () -> Void
 
+    /// Which side the Dynamic Island is on, turned sideways: controls on that side stay inside
+    /// the safe area; on the other they sit in the black beside the picture.
+    @State private var islandLeading = true
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -642,23 +648,40 @@ struct LandscapeMonitor: View {
                     cameras
                 }
                 Spacer()
-                HStack(alignment: .bottom) {
-                    if wifi.connected { ExposureStrip(wifi: wifi, compact: true) }
-                    Spacer(minLength: 96)
+                if rig.sonyReady {
+                    ZoomRockerView { rig.zoom($0) } onRelease: { rig.zoomRelease() }
+                        .frame(width: 320, height: 56)
+                        .transition(.opacity)
                 }
             }
             .padding(.vertical, 12)
-            // In the black beside a 16:9 picture, clear of it.
+            .animation(.smooth, value: rig.sonyReady)
             HStack {
+                if wifi.connected {
+                    ExposureStrip(wifi: wifi, vertical: true)
+                        .padding(.leading, islandLeading ? 0 : 10)
+                        .ignoresSafeArea(edges: islandLeading ? [] : .leading)
+                        .transition(.opacity)
+                }
                 Spacer()
                 RecordButton(rolling: rig.rolling, enabled: rig.canRoll, size: 70) { rig.roll() }
-                    .padding(.trailing, 14)
+                    .padding(.trailing, islandLeading ? 14 : 0)
+                    .ignoresSafeArea(edges: islandLeading ? .trailing : [])
             }
-            .ignoresSafeArea()
+            .padding(.top, 36) // under the take clock
+            .animation(.smooth, value: wifi.connected)
         }
         .environment(\.colorScheme, .dark)
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { _ in findIsland() }
+        .onAppear(perform: findIsland)
+    }
+
+    private func findIsland() {
+        let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
+        // Turned to the right (home button side right, in old terms), the top of the phone is on the left.
+        islandLeading = scene?.effectiveGeometry.interfaceOrientation != .landscapeLeft
     }
 
     /// The take clock, red while rolling.

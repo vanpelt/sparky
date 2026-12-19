@@ -351,8 +351,9 @@ int cam_ssh_login(const char *user, const char *password)
 static void wait_for_socket(int timeout_ms)
 {
     int directions = libssh2_session_block_directions(g_session);
-    struct pollfd p = {g_socket, 0, 0};
-    if (directions & LIBSSH2_SESSION_BLOCK_INBOUND) p.events |= POLLIN;
+    // Always wake for incoming data: with no events at all, poll sleeps the whole timeout, and
+    // a live view frame spans several SSH packets (that held live view to about 3 frames a second).
+    struct pollfd p = {g_socket, POLLIN, 0};
     if (directions & LIBSSH2_SESSION_BLOCK_OUTBOUND) p.events |= POLLOUT;
     poll(&p, 1, timeout_ms);
 }
