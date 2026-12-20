@@ -618,7 +618,10 @@ const REQUIRE_APPROVAL_HINT = "Off: a Rex session gets it while this tab is unlo
 function openCredential(b, content, title, version) {
   let c;
   try { c = JSON.parse(dec.decode(content)); } catch { throw new Error(`“${title}” isn't a valid credential`); }
-  // Re-seals it with require_approval flipped: a new version, like a set's edit.
+  // Re-seals it with require_approval flipped: a new version, like a set's
+  // edit. The label (its title) is left alone: it doesn't change, and a
+  // rename in another tab doesn't bump the version, so writing the title
+  // this preview opened with could undo it.
   const toggleApproval = async () => {
     const next = { ...c };
     if (c.require_approval) delete next.require_approval; else next.require_approval = true;
@@ -629,8 +632,9 @@ function openCredential(b, content, title, version) {
     const j = await r.json().catch(() => ({}));
     if (r.status === 409) throw new Error("This credential changed in another tab: close it and open it again");
     if (!r.ok) throw new Error(j.error || `save failed (${r.status})`);
-    await relabel(b, it.label, suite);
     trace(`Re-sealed credential “${title}”: ${next.require_approval ? "Rex sessions now ask you before using it" : "Rex sessions now get it without asking while this tab is unlocked"}`, "key");
+    // A session that already borrowed it keeps its lease until it ends.
+    if (next.require_approval) toast(`Rex sessions ask from now on. One that already has “${title}” keeps it until its lease ends: revoke it from that session's prfect pane (prfect rex revoke)`);
     await renderVault();
     const fresh = await findItem(b.id, b.team);
     if (fresh) await openBlob(fresh);
@@ -2358,7 +2362,7 @@ async function pairCatalog(pair) {
       ]),
       touch && h("label", { class: "optin" }, touch, h("span", {}, "Let me approve from the session's prfect pane with ", h("strong", {}, `Touch ID on ${approverName(pair, vouched)}`),
         h("span", { class: "muted" }, ` (a Secure Enclave key, ${rex.approver.slice(0, 8)}…, vouched for by that device; a keypress alone never approves, so agents can't)`))),
-      h("p", { class: "muted" }, "Only names, hosts and variable names. Each secret still needs its own approval, for as long as you choose, and closing the session's prfect pane ends them all."),
+      h("p", { class: "muted" }, "Only names, hosts and variable names. A secret is lent only when an agent asks for it: one marked Require approval asks you each time, for as long as you choose; the rest are lent for the session while this tab is unlocked. Closing the session's prfect pane ends them all."),
       h("label", { class: "optin" }, again, h("span", {}, `Share the list with ${pair.device.label}'s Rex sessions from now on without asking`,
         h("span", { class: "muted" }, " (this browser remembers; Trusted devices undoes it)"))),
     ],

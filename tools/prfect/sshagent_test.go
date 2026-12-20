@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -60,7 +61,7 @@ func sshTestBroker(t *testing.T, approver, ask bool) (*broker, agent.ExtendedAge
 		ak := testApprover{&fileKey{k}}
 		b.setApprover(ak, approverIdentity{Pub: b64u(ak.Public()), Label: "laptop"})
 	}
-	b.useSSH(keyringBackend{kr}, true)
+	b.useSSH(keyringBackend{kr}, sshPlan{ConfigAgent: true})
 	t.Cleanup(b.ssh.close)
 	env := b.sshEnv("")
 	if len(env) != 3 || !strings.HasPrefix(env[0], "SSH_AUTH_SOCK=") || env[2] != "GIT_SSH_COMMAND=ssh -o IdentityAgent=SSH_AUTH_SOCK" {
@@ -101,8 +102,9 @@ func waitPending(t *testing.T, b *broker) *pendingGrant {
 	return nil
 }
 
-// bindTo binds the agent connection to a host key, as ssh does.
-func bindTo(t *testing.T, a agent.ExtendedAgent, host ssh.Signer, forwarding bool) error {
+// bindTo binds the agent connection to a host key, as ssh does, and
+// returns the session id it bound.
+func bindTo(t *testing.T, a agent.ExtendedAgent, host ssh.Signer, forwarding bool) ([]byte, error) {
 	t.Helper()
 	sid := make([]byte, 32)
 	rand.Read(sid)
@@ -113,7 +115,32 @@ func bindTo(t *testing.T, a agent.ExtendedAgent, host ssh.Signer, forwarding boo
 		Forwarding                    bool
 	}{host.PublicKey().Marshal(), sid, ssh.Marshal(sig), forwarding})
 	_, err = a.Extension("session-bind@openssh.com", msg)
-	return err
+	return sid, err
+}
+
+// userauth is what ssh asks the agent to sign to log in (RFC 4252 7).
+func userauth(sid []byte, key ssh.PublicKey) []byte {
+	return ssh.Marshal(struct {
+		SessionID         []byte
+		Type              byte
+		User, Service, PK string
+		HasSig            bool
+		Alg               string
+		Key               []byte
+	}{sid, 50, "git", "ssh-connection", "publickey", true, key.Type(), key.Marshal()})
+}
+
+// testHost is a host key named in a known_hosts file the test uses.
+func testHost(t *testing.T, name string) ssh.Signer {
+	t.Helper()
+	_, hpriv, _ := ed25519.GenerateKey(rand.Reader)
+	host, _ := ssh.NewSignerFromKey(hpriv)
+	kh := filepath.Join(t.TempDir(), "known_hosts")
+	must(t, os.WriteFile(kh, []byte(name+" "+string(ssh.MarshalAuthorizedKey(host.PublicKey()))), 0o600))
+	oldKH := knownHostsFile
+	knownHostsFile = func() string { return kh }
+	t.Cleanup(func() { knownHostsFile = oldKH })
+	return host
 }
 
 // Listing passes through; a signature waits for your OK, then the lease
@@ -132,9 +159,10 @@ func TestSSHAgentSignsOnceApproved(t *testing.T) {
 	oldKH := knownHostsFile
 	knownHostsFile = func() string { return kh }
 	defer func() { knownHostsFile = oldKH }()
-	must(t, bindTo(t, a, host, false))
+	sid, err := bindTo(t, a, host, false)
+	must(t, err)
 
-	done := signAsync(a, key, []byte("challenge"))
+	done := signAsync(a, key, userauth(sid, key))
 	p := waitPending(t, b)
 	if !p.k.isSSH() || p.req.Repo != "build.example" || p.k.Name != "SSH key work@laptop" || p.req.Command != "ssh build.example" {
 		t.Fatalf("waiting on %+v for %q (%q)", p.k.catalogEntry, p.req.Repo, p.req.Command)
@@ -155,20 +183,36 @@ func TestSSHAgentSignsOnceApproved(t *testing.T) {
 		t.Fatalf("no 15-minute lease: %+v", l)
 	}
 
-	// The lease covers the next signature without asking.
-	if err := <-signAsync(a, key, []byte("again")); err != nil {
+	// The lease covers the next login without asking.
+	if err := <-signAsync(a, key, userauth(sid, key)); err != nil {
 		t.Fatal(err)
 	}
+	// It signs only a login for the session this connection is bound to.
+	if err := <-signAsync(a, key, []byte("anything else")); err == nil {
+		t.Fatal("signed arbitrary data under a host's lease")
+	}
+	other := make([]byte, 32)
+	if err := <-signAsync(a, key, userauth(other, key)); err == nil {
+		t.Fatal("signed a login for a session nobody bound")
+	}
 
-	// A new connection to another host asks again.
+	// A connection that never binds gets nothing, and nothing waits on you.
 	c2, err := net.Dial("unix", strings.TrimPrefix(b.sshEnv("")[0], "SSH_AUTH_SOCK="))
 	must(t, err)
 	defer c2.Close()
 	a2 := agent.NewClient(c2)
-	done = signAsync(a2, key, []byte("unbound"))
+	if err := <-signAsync(a2, key, userauth(sid, key)); err == nil || !strings.Contains(err.Error(), "agent") {
+		// The agent protocol carries only "failure"; the pane's log says why.
+		t.Fatalf("unbound connection: %v", err)
+	}
+
+	// Another host asks again, and a deny refuses it.
+	sid3, err := bindTo(t, a2, testHost(t, "other.example"), false)
+	must(t, err)
+	done = signAsync(a2, key, userauth(sid3, key))
 	p = waitPending(t, b)
-	if p.req.Repo != "an unknown host" {
-		t.Fatalf("unbound connection waits on %q", p.req.Repo)
+	if p.req.Repo != "other.example" {
+		t.Fatalf("second host waits on %q", p.req.Repo)
 	}
 	b.answer(p, 0)
 	if err := <-done; err == nil {
@@ -180,7 +224,9 @@ func TestSSHAgentSignsOnceApproved(t *testing.T) {
 // the request still waits (a deny or a timeout ends it).
 func TestSSHAgentNeedsAnApprover(t *testing.T) {
 	b, a, key := sshTestBroker(t, false, true)
-	done := signAsync(a, key, []byte("x"))
+	sid, err := bindTo(t, a, testHost(t, "build.example"), false)
+	must(t, err)
+	done := signAsync(a, key, userauth(sid, key))
 	p := waitPending(t, b)
 	b.answer(p, time.Hour)
 	b.mu.Lock()
@@ -338,9 +384,29 @@ func TestSSHPrefersTheForwardedAgent(t *testing.T) {
 	}
 	ln, err := net.Listen("unix", fwd)
 	must(t, err)
+	// A socket that's bound but doesn't answer (Rex keeps it after the
+	// Mac goes) isn't used.
+	if b.Where() != "/nowhere" {
+		t.Fatalf("a silent forward was picked: %q", b.Where())
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go agent.ServeAgent(agent.NewKeyring(), c)
+		}
+	}()
 	if b.Where() != fwd || !strings.Contains(b.Name(), "forwarded") {
 		t.Fatalf("forwarded: got %q at %q", b.Name(), b.Where())
 	}
+	up, closer, err := b.Open()
+	must(t, err)
+	if _, err := up.List(); err != nil {
+		t.Fatal(err)
+	}
+	closer.Close()
 	ln.Close()
 	if b.Where() != "/nowhere" {
 		t.Fatalf("forward gone: got %q", b.Where())
@@ -361,7 +427,8 @@ func TestSSHAgentSignsWithoutAskingByDefault(t *testing.T) {
 	oldKH := knownHostsFile
 	knownHostsFile = func() string { return kh }
 	defer func() { knownHostsFile = oldKH }()
-	must(t, bindTo(t, a, host, false))
+	_, err := bindTo(t, a, host, false)
+	must(t, err)
 	for range 2 {
 		sig, err := a.Sign(key, []byte("data"))
 		must(t, err)
@@ -388,17 +455,109 @@ func TestSSHRequireApprovalPolicy(t *testing.T) {
 	old := sshPolicyPath
 	sshPolicyPath = func() string { return filepath.Join(dir, "ssh.json") }
 	defer func() { sshPolicyPath = old }()
-	if sshRequiresApproval("SHA256:a") {
+	asks := func(fp string) bool {
+		t.Helper()
+		ok, err := sshRequiresApproval(fp)
+		must(t, err)
+		return ok
+	}
+	if asks("SHA256:a") {
 		t.Fatal("asks by default")
 	}
 	must(t, setSSHRequireApproval("SHA256:a", true))
 	must(t, setSSHRequireApproval("SHA256:a", true))
 	must(t, setSSHRequireApproval("SHA256:b", true))
-	if !sshRequiresApproval("SHA256:a") || len(readSSHPolicy().RequireApproval) != 2 {
-		t.Fatalf("policy: %+v", readSSHPolicy())
+	p, _ := readSSHPolicy()
+	if !asks("SHA256:a") || len(p.RequireApproval) != 2 {
+		t.Fatalf("policy: %+v", p)
 	}
 	must(t, setSSHRequireApproval("SHA256:a", false))
-	if sshRequiresApproval("SHA256:a") || !sshRequiresApproval("SHA256:b") {
-		t.Fatalf("policy: %+v", readSSHPolicy())
+	if asks("SHA256:a") || !asks("SHA256:b") {
+		t.Fatalf("policy: %+v", p)
 	}
+	// A file that can't be read is an error, never "doesn't ask", and it
+	// isn't overwritten.
+	must(t, os.WriteFile(sshPolicyPath(), []byte(`{"require_approval": ["SHA256:b"`), 0o600))
+	if _, err := sshRequiresApproval("SHA256:b"); err == nil {
+		t.Fatal("a torn policy file read as no policy")
+	}
+	if setSSHRequireApproval("SHA256:c", true) == nil {
+		t.Fatal("overwrote a policy file it couldn't read")
+	}
+}
+
+// A marked key's signature is refused, not let through, when the policy
+// file can't be read.
+func TestSSHAgentFailsClosedOnABadPolicy(t *testing.T) {
+	b, a, key := sshTestBroker(t, true, true)
+	must(t, os.WriteFile(sshPolicyPath(), []byte("{not json"), 0o600))
+	sid, err := bindTo(t, a, testHost(t, "build.example"), false)
+	must(t, err)
+	if err := <-signAsync(a, key, userauth(sid, key)); err == nil {
+		t.Fatal("signed with an unreadable policy")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.pending) != 0 || len(b.leases) != 0 {
+		t.Fatal("asked or leased anyway")
+	}
+}
+
+// Closing the gate ends connections it already accepted, and a signature
+// waiting on you; no socket opens after.
+func TestSSHGateCloseEndsConnections(t *testing.T) {
+	b, a, key := sshTestBroker(t, true, true)
+	sid, err := bindTo(t, a, testHost(t, "build.example"), false)
+	must(t, err)
+	done := signAsync(a, key, userauth(sid, key))
+	waitPending(t, b)
+	b.ssh.close()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("signed after close")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a waiting signature outlived close")
+	}
+	if _, err := a.List(); err == nil {
+		t.Fatal("an accepted connection still answers after close")
+	}
+	if s := b.sshAuthSock("another"); s != "" {
+		t.Fatalf("a closed gate opened %s", s)
+	}
+}
+
+// session-bind goes on to the backend too, which may hold keys constrained
+// to destinations; one that doesn't know the extension is fine.
+func TestSSHAgentRelaysSessionBind(t *testing.T) {
+	kr := &bindRecorder{ExtendedAgent: agent.NewKeyring().(agent.ExtendedAgent)}
+	g := &sshGate{b: newSessionBroker(rexInfo{SessionID: "session:t"}, nil, nil, "pw"), keys: map[string]*known{}}
+	a := &gatedAgent{g: g, up: kr}
+	if _, err := bindTo(t, a, testHost(t, "build.example"), false); err != nil {
+		t.Fatal(err)
+	}
+	if kr.binds != 1 || a.dest != "build.example" {
+		t.Fatalf("binds relayed: %d, dest %q", kr.binds, a.dest)
+	}
+	kr.fail = errors.New("constraint says no")
+	if _, err := bindTo(t, a, testHost(t, "x.example"), false); err == nil {
+		t.Fatal("ignored the backend refusing a bind")
+	}
+}
+
+type bindRecorder struct {
+	agent.ExtendedAgent
+	binds int
+	fail  error
+}
+
+func (r *bindRecorder) Extension(typ string, b []byte) ([]byte, error) {
+	if typ == "session-bind@openssh.com" {
+		r.binds++
+		if r.fail != nil {
+			return nil, r.fail
+		}
+	}
+	return nil, agent.ErrExtensionUnsupported
 }

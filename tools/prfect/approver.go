@@ -258,7 +258,7 @@ Touch ID on this Mac may approve for it.`,
 	host := c.Flags().String("host", "", "the Rex host to forward to, as rex -S takes it (default: rex's own default)")
 	session := c.Flags().String("session", "", "keep the forward's block in this Rex session")
 	socket := c.Flags().String("socket", "", "serve the approver on this socket instead of forwarding it (testing)")
-	withSSH := c.Flags().Bool("ssh", true, "also forward this Mac's SSH agent (Secretive…), for prfect's SSH agent there to sign with")
+	withSSH := c.Flags().Bool("ssh", true, "also forward this Mac's SSH agent (Secretive…), for prfect's SSH agent there to sign with; like ssh -A, the forwarded socket follows only that agent's own policy")
 	c.Run = func(*cobra.Command, []string) {
 		srv := strings.TrimRight(*server, "/")
 		var k approverKey
@@ -330,7 +330,7 @@ Touch ID on this Mac may approve for it.`,
 		if *withSSH {
 			if p := detectSSH("github.com"); p.Backend != nil {
 				args = append(args, "-R", "~/"+sshForwardName+":"+p.Backend.Where())
-				okf("forwarding %s too: SSH signatures there use this Mac's keys, after your OK", p.Backend.Name())
+				okf("forwarding %s too: prfect's SSH agent there signs with this Mac's keys. Like ssh -A, anything running as you there can reach it; only %s's own policy (Touch ID for a key) guards that. --ssh=false keeps it here", p.Backend.Name(), p.Backend.Name())
 			}
 		}
 		// And the host's prfectd back here, so the app shows its sessions

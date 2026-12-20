@@ -560,21 +560,25 @@ func (b *broker) resolve(k *known, key string, p *pendingGrant) {
 	// The pane shows it waits on you. A credential that doesn't require
 	// approval normally comes back at once, so the pane is only flagged if
 	// it hasn't after a moment (an older tab, or one that's locked, asks).
+	// That slow one may not be waiting on you at all (a slow connection to
+	// an unlocked tab), so it says it's waiting, not "approve".
 	var flagMu sync.Mutex
 	flagged, settled := false, false
-	flag := func() {
+	flag := func(msg string) {
 		flagMu.Lock()
 		defer flagMu.Unlock()
 		if !settled {
 			flagged = true
-			flagPane(p.req.Pane, key, "blocked", "auth", "prfect: "+name, fmt.Sprintf("Approve %s in prfect: %s", name, p.req.Command))
+			flagPane(p.req.Pane, key, "blocked", "auth", "prfect: "+name, msg)
 		}
 	}
 	if k.asks(p) {
-		flag()
+		flag(fmt.Sprintf("Approve %s in prfect: %s", name, p.req.Command))
 		b.logf(false, "asking for %s ← %s", name, who)
 	} else {
-		t := time.AfterFunc(2*time.Second, flag)
+		t := time.AfterFunc(2*time.Second, func() {
+			flag(fmt.Sprintf("Waiting for prfect to lend %s (if your tab asks, answer it there): %s", name, p.req.Command))
+		})
 		defer t.Stop()
 		b.logf(false, "getting %s ← %s", name, who)
 	}
@@ -1757,9 +1761,7 @@ func rexServeCommand() *cobra.Command {
 			serveFailed(err)
 		}
 		defer b.close()
-		if sb, configAgent := sessionSSH(); sb != nil {
-			b.useSSH(sb, configAgent)
-		}
+		b.useSSH(sessionSSH())
 		b.strict = *strict
 		b.localApprover, b.localID = local, localID
 		b.logf(true, "your tab shared %d credential%s; none are live yet", len(b.catalog()), pluralS(len(b.catalog())))
@@ -1876,8 +1878,16 @@ func rexSockCommand() *cobra.Command {
 // The shell hooks: a pane notices the session's broker at each prompt, so
 // panes opened before `prfect rex up` (and ones opened after) get its
 // variables without an eval, and lose them when the broker goes. Only a
-// file test runs per prompt; prfect runs when the broker appears.
+// file test runs per prompt; prfect runs when the broker appears. A
+// variable the pane had before (SSH_AUTH_SOCK, Rex's forwarded agent) is
+// kept and put back when the broker goes or its settings change; a
+// GIT_SSH_COMMAND it had gets prfect's option added rather than replaced.
 const zshHook = `# prfect: use this Rex session's credential broker (prfectd's, or the pane's), when there is one
+_prfect_rex_restore() {
+  [[ -n $_prfect_rex_vars ]] && unset $_prfect_rex_vars
+  local n; for n in ${(k)_prfect_rex_saved}; do export $n=${_prfect_rex_saved[$n]}; done
+  _prfect_rex_saved=(); _prfect_rex_vars=()
+}
 _prfect_rex_precmd() {
   [[ -n $REX_BLOCK ]] || return
   if [[ -z $_prfect_rex_socks ]]; then
@@ -1895,19 +1905,28 @@ _prfect_rex_precmd() {
     [[ -n $_prfect_rex_vars && $gen == $_prfect_rex_gen ]] && return
     local out; out=$(PRFECT_BROKER=$_prfect_rex_sock %[1]s rex env --quiet 2>/dev/null) || return
     [[ -n $out ]] || return
-    [[ -n $_prfect_rex_vars ]] && unset $_prfect_rex_vars
+    local vars=(${(f)"$(print -r -- "$out" | sed -n 's/^export \([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p')"})
+    _prfect_rex_restore
+    local n; for n in $vars; do (( ${(P)+n} )) && _prfect_rex_saved[$n]=${(P)n}; done
     eval "$out"
+    [[ -n ${_prfect_rex_saved[GIT_SSH_COMMAND]} && -n $GIT_SSH_COMMAND ]] && export GIT_SSH_COMMAND="${_prfect_rex_saved[GIT_SSH_COMMAND]} %[2]s"
     _prfect_rex_gen=$gen
-    _prfect_rex_vars=(${(f)"$(print -r -- "$out" | sed -n 's/^export \([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p')"})
+    _prfect_rex_vars=($vars)
   elif [[ -n $_prfect_rex_vars ]]; then
-    unset $_prfect_rex_vars; _prfect_rex_vars=()
+    _prfect_rex_restore
   fi
 }
 typeset -ga _prfect_rex_vars _prfect_rex_socks
+typeset -gA _prfect_rex_saved
 autoload -Uz add-zsh-hook && add-zsh-hook precmd _prfect_rex_precmd
 `
 
 const bashHook = `# prfect: use this Rex session's credential broker (prfectd's, or the pane's), when there is one
+_prfect_rex_restore() {
+  [ -n "$_prfect_rex_vars" ] && unset $_prfect_rex_vars
+  local n; for n in $_prfect_rex_had; do eval "export $n=\"\$_prfect_rex_was_$n\""; unset "_prfect_rex_was_$n"; done
+  _prfect_rex_had=; _prfect_rex_vars=
+}
 _prfect_rex_prompt() {
   [ -n "$REX_BLOCK" ] || return
   if [ -z "$_prfect_rex_d" ]; then
@@ -1924,12 +1943,17 @@ _prfect_rex_prompt() {
     [ -n "$_prfect_rex_vars" ] && [ "$gen" = "$_prfect_rex_gen" ] && return
     local out; out=$(PRFECT_BROKER=$_prfect_rex_sock %[1]s rex env --quiet 2>/dev/null) || return
     [ -n "$out" ] || return
-    [ -n "$_prfect_rex_vars" ] && unset $_prfect_rex_vars
+    local vars; vars=$(printf '%%s\n' "$out" | sed -n 's/^export \([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | tr '\n' ' ')
+    _prfect_rex_restore
+    local n; for n in $vars; do
+      if [ -n "${!n+x}" ]; then printf -v "_prfect_rex_was_$n" '%%s' "${!n}"; _prfect_rex_had="$_prfect_rex_had $n"; fi
+    done
     eval "$out"
+    if [ -n "$_prfect_rex_was_GIT_SSH_COMMAND" ] && [ -n "$GIT_SSH_COMMAND" ]; then export GIT_SSH_COMMAND="$_prfect_rex_was_GIT_SSH_COMMAND %[2]s"; fi
     _prfect_rex_gen=$gen
-    _prfect_rex_vars=$(printf '%%s\n' "$out" | sed -n 's/^export \([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | tr '\n' ' ')
+    _prfect_rex_vars=$vars
   elif [ -n "$_prfect_rex_vars" ]; then
-    unset $_prfect_rex_vars; _prfect_rex_vars=
+    _prfect_rex_restore
   fi
 }
 PROMPT_COMMAND="_prfect_rex_prompt${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
@@ -2054,9 +2078,9 @@ it's up, and stops when it closes. Print the line, or add it to
 		}
 		switch args[0] {
 		case "zsh":
-			fmt.Printf(zshHook, shellQuote(self))
+			fmt.Printf(zshHook, shellQuote(self), sshAgentOpt)
 		case "bash":
-			fmt.Printf(bashHook, shellQuote(self))
+			fmt.Printf(bashHook, shellQuote(self), sshAgentOpt)
 		case "claude":
 			srv := ""
 			if *start {

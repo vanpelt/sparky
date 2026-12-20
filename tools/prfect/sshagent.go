@@ -111,11 +111,30 @@ func sshForwardPath() string {
 // may be nil).
 type preferForwarded struct{ local sshBackend }
 
-func (p preferForwarded) current() sshBackend {
-	path := sshForwardPath()
-	if c, err := net.DialTimeout("unix", path, 500*time.Millisecond); err == nil {
+const sshForwardDesc = "the SSH agent forwarded from your Mac"
+
+// openForwarded connects to the forwarded agent if it answers. A socket
+// that accepts isn't enough: Rex keeps it bound after the Mac that
+// forwarded it has gone, so the agent has to list its keys, quickly.
+func openForwarded() (agent.ExtendedAgent, io.Closer, bool) {
+	c, err := net.DialTimeout("unix", sshForwardPath(), 500*time.Millisecond)
+	if err != nil {
+		return nil, nil, false
+	}
+	c.SetDeadline(time.Now().Add(time.Second))
+	a := agent.NewClient(c)
+	if _, err := a.List(); err != nil {
 		c.Close()
-		return agentSocket{"the SSH agent forwarded from your Mac", path}
+		return nil, nil, false
+	}
+	c.SetDeadline(time.Time{})
+	return a, c, true
+}
+
+func (p preferForwarded) current() sshBackend {
+	if _, c, ok := openForwarded(); ok {
+		c.Close()
+		return agentSocket{sshForwardDesc, sshForwardPath()}
 	}
 	return p.local
 }
@@ -135,22 +154,21 @@ func (p preferForwarded) Where() string {
 }
 
 func (p preferForwarded) Open() (agent.ExtendedAgent, io.Closer, error) {
-	b := p.current()
-	if b == nil {
+	if a, c, ok := openForwarded(); ok {
+		return a, c, nil
+	}
+	if p.local == nil {
 		return nil, nil, errors.New("no SSH agent here, and none forwarded (prfect rex approve --ssh on your Mac)")
 	}
-	return b.Open()
+	return p.local.Open()
 }
 
-// sessionSSH is the backend for a new session, or nil when there's
-// neither an agent here nor one forwarded.
-func sessionSSH() (sshBackend, bool) {
+// sessionSSH is the backend for a new session and what was found about
+// ssh here. There's always a backend: with no agent here, a forward that
+// arrives later (prfect rex approve --ssh) is used once it answers.
+func sessionSSH() (sshBackend, sshPlan) {
 	p := cachedSSHPlan()
-	b := preferForwarded{p.Backend}
-	if p.Backend == nil && b.current() == nil {
-		return nil, false
-	}
-	return b, p.ConfigAgent
+	return preferForwarded{p.Backend}, p
 }
 
 // ---- finding your setup ----
@@ -165,13 +183,25 @@ type sshPlan struct {
 	KeyFiles    []string   `json:"key_files,omitempty"` // identity files that exist: not covered yet
 	ConfigAgent bool       `json:"config_agent"`        // ssh_config sets IdentityAgent: SSH_AUTH_SOCK alone isn't enough
 	GitProtocol string     `json:"git_protocol"`        // gh's for the host: "https" (its default) or "ssh"
+	GitSSH      string     `json:"git_ssh,omitempty"`   // git's global core.sshCommand ("" none): kept when sessions point git at prfect
 	Note        string     `json:"note,omitempty"`      // why there's no backend
 }
 
-// sshG is what detectSSH reads; a test replaces it.
+// sshG is what detectSSH reads; a test replaces it. ssh -G can run your
+// config's Match exec commands, so it gets a deadline.
 var sshG = func(host string) (string, error) {
-	out, err := exec.Command("ssh", "-G", host).Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ssh", "-G", host).Output()
 	return string(out), err
+}
+
+// gitSSHCommand is git's global core.sshCommand, if any; a test replaces it.
+var gitSSHCommand = func() string {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, _ := exec.CommandContext(ctx, "git", "config", "--global", "--get", "core.sshCommand").Output()
+	return strings.TrimSpace(string(out))
 }
 
 // detectSSH works out host's SSH setup the way ssh would (ssh -G: your
@@ -209,6 +239,7 @@ func detectSSH(host string) sshPlan {
 		sock = os.Getenv("SSH_AUTH_SOCK")
 	default:
 		p.ConfigAgent = true
+		p.GitSSH = gitSSHCommand()
 		sock = os.ExpandEnv(strings.Replace(agentOpt, "~", home, 1))
 	}
 	if sock == "" {
@@ -289,8 +320,13 @@ type sshGate struct {
 	b           *broker
 	backend     sshBackend
 	configAgent bool
+	gitSSH      string // the ssh command git would run ("" plain ssh)
+	ctx         context.Context
+	cancel      context.CancelFunc // close: requests waiting on you end
 	mu          sync.Mutex
+	closed      bool
 	socks       map[string]net.Listener // block -> its socket
+	conns       map[io.Closer]bool      // open agent connections, both ends: close ends them
 	keys        map[string]*known       // fingerprint -> the key, as a known
 	used        map[string]bool         // pane, key and destination signed for (firstUse)
 }
@@ -315,6 +351,9 @@ func (b *broker) sshAuthSock(block string) string {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.closed {
+		return ""
+	}
 	h := sha256.Sum256([]byte(b.session.SessionID + "\x00" + b.pass + "\x00" + block))
 	path := filepath.Join(sshDir(), fmt.Sprintf("%x.sock", h[:6]))
 	if _, ok := g.socks[block]; ok {
@@ -334,21 +373,26 @@ func (b *broker) sshAuthSock(block string) string {
 }
 
 // useSSH puts an agent in front of backend for this session's panes.
-// configAgent: ssh_config names an IdentityAgent, which ssh prefers to
-// SSH_AUTH_SOCK, so git is told to use the session's (sshEnv).
-func (b *broker) useSSH(backend sshBackend, configAgent bool) {
+// When ssh_config names an IdentityAgent, which ssh prefers to
+// SSH_AUTH_SOCK, git is told to use the session's (sshEnv).
+func (b *broker) useSSH(backend sshBackend, p sshPlan) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.ssh == nil && backend != nil {
-		b.ssh = &sshGate{b: b, backend: backend, configAgent: configAgent, socks: map[string]net.Listener{}, keys: map[string]*known{}}
+		ctx, cancel := context.WithCancel(context.Background())
+		b.ssh = &sshGate{b: b, backend: backend, configAgent: p.ConfigAgent, gitSSH: p.GitSSH, ctx: ctx, cancel: cancel,
+			socks: map[string]net.Listener{}, conns: map[io.Closer]bool{}, keys: map[string]*known{}}
 	}
 }
 
 // sshEnv is what a pane needs to use the session's agent: SSH_AUTH_SOCK,
 // and, when ssh_config names an IdentityAgent (which ssh would use
-// instead), a GIT_SSH_COMMAND that points ssh back at it. Plain ssh still
-// follows your ssh_config: PRFECT_SSH_AUTH_SOCK is there for a Match block
-// (prfect ssh status shows it).
+// instead), a GIT_SSH_COMMAND that points ssh back at it: your global
+// core.sshCommand with the option added, else plain ssh. (The shell hooks
+// add it to a GIT_SSH_COMMAND the pane already had, and restore that when
+// the broker goes.) Plain ssh still follows your ssh_config:
+// PRFECT_SSH_AUTH_SOCK is there for a Match block (prfect ssh status
+// shows it).
 func (b *broker) sshEnv(block string) []string {
 	sock := b.sshAuthSock(block)
 	if sock == "" {
@@ -356,16 +400,22 @@ func (b *broker) sshEnv(block string) []string {
 	}
 	env := []string{"SSH_AUTH_SOCK=" + sock, "PRFECT_SSH_AUTH_SOCK=" + sock}
 	if b.ssh.configAgent {
-		env = append(env, "GIT_SSH_COMMAND=ssh -o IdentityAgent=SSH_AUTH_SOCK")
+		env = append(env, "GIT_SSH_COMMAND="+cmpStr(b.ssh.gitSSH, "ssh")+" "+sshAgentOpt)
 	}
 	return env
 }
 
+// sshAgentOpt points ssh at SSH_AUTH_SOCK, over ssh_config's IdentityAgent.
+const sshAgentOpt = "-o IdentityAgent=SSH_AUTH_SOCK"
+
 func (b *broker) sshBackendName() string {
-	if b.ssh == nil {
+	b.mu.Lock()
+	g := b.ssh
+	b.mu.Unlock()
+	if g == nil {
 		return "your SSH agent"
 	}
-	return b.ssh.backend.Name()
+	return g.backend.Name()
 }
 
 // decideSSH waits for your answer to one SSH key's request: a deny, or an
@@ -444,14 +494,44 @@ var sshPlanCache struct {
 	p  sshPlan
 }
 
+// close ends the session's agent: its sockets, the connections they
+// accepted (a pane's ssh, and the backend each one dialed), and any
+// signature waiting on you. Nothing opens again after.
 func (g *sshGate) close() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.closed = true
+	if g.cancel != nil {
+		g.cancel()
+	}
 	for _, ln := range g.socks {
 		os.Remove(ln.Addr().String())
 		ln.Close()
 	}
 	g.socks = map[string]net.Listener{}
+	for c := range g.conns {
+		c.Close()
+	}
+	g.conns = map[io.Closer]bool{}
+}
+
+// track keeps c until untrack, or closes it now if the gate is closed.
+func (g *sshGate) track(c io.Closer) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		c.Close()
+		return false
+	}
+	g.conns[c] = true
+	return true
+}
+
+func (g *sshGate) untrack(c io.Closer) {
+	g.mu.Lock()
+	delete(g.conns, c)
+	g.mu.Unlock()
+	c.Close()
 }
 
 func (g *sshGate) serve(ln net.Listener, block string) {
@@ -461,7 +541,10 @@ func (g *sshGate) serve(ln net.Listener, block string) {
 			return
 		}
 		go func() {
-			defer c.Close()
+			if !g.track(c) {
+				return
+			}
+			defer g.untrack(c)
 			if uc, ok := c.(*net.UnixConn); ok {
 				if uid, err := peerUID(uc); err != nil || uid != os.Getuid() {
 					return
@@ -472,28 +555,36 @@ func (g *sshGate) serve(ln net.Listener, block string) {
 				g.b.logf(false, "SSH: %v", err)
 				return
 			}
-			defer closer.Close()
+			if !g.track(closer) {
+				return
+			}
+			defer g.untrack(closer)
 			agent.ServeAgent(&gatedAgent{g: g, block: block, up: up}, c)
 		}()
 	}
 }
 
 // key is the known a public key is approved as: one per key, named by its
-// comment in the backend.
-func (g *sshGate) key(pub ssh.PublicKey, comment string) *known {
+// comment in the backend. Whether it requires approval is read once per
+// session; a policy file prfect can't read is an error, never "no".
+func (g *sshGate) key(pub ssh.PublicKey, comment string) (*known, error) {
 	fp := ssh.FingerprintSHA256(pub)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if k := g.keys[fp]; k != nil {
-		return k
+		return k, nil
+	}
+	ask, err := sshRequiresApproval(fp)
+	if err != nil {
+		return nil, err
 	}
 	h := sha256.Sum256([]byte(fp))
 	// Negative: never one of your vault's ids.
 	id := -int64(binary.BigEndian.Uint64(h[:8]) >> 1)
 	name := "SSH key " + cmpStr(comment, fp)
-	k := &known{catalogEntry: catalogEntry{ID: id, Name: name, Hosts: []string{}, Kind: sshKeyKind, RequireApproval: sshRequiresApproval(fp)}, shape: &credential{}}
+	k := &known{catalogEntry: catalogEntry{ID: id, Name: name, Hosts: []string{}, Kind: sshKeyKind, RequireApproval: ask}, shape: &credential{}}
 	g.keys[fp] = k
-	return k
+	return k, nil
 }
 
 // sshPolicy is which SSH keys wait for your OK: by SHA256 fingerprint.
@@ -505,27 +596,62 @@ type sshPolicy struct {
 // sshPolicyPath holds it. A test replaces it.
 var sshPolicyPath = func() string { return filepath.Join(configDir(), "ssh.json") }
 
-func readSSHPolicy() sshPolicy {
+// readSSHPolicy reads it. No file means no key requires approval; any
+// other failure is an error, so a key you marked never signs unasked
+// because the file couldn't be read.
+func readSSHPolicy() (sshPolicy, error) {
 	var p sshPolicy
-	if b, err := os.ReadFile(sshPolicyPath()); err == nil {
-		json.Unmarshal(b, &p)
+	b, err := os.ReadFile(sshPolicyPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return p, nil
 	}
-	return p
+	if err == nil {
+		err = json.Unmarshal(b, &p)
+	}
+	if err != nil {
+		return p, fmt.Errorf("can't read which SSH keys need your OK (%s): %v", sshPolicyPath(), err)
+	}
+	return p, nil
 }
 
-func sshRequiresApproval(fp string) bool {
-	return slices.Contains(readSSHPolicy().RequireApproval, fp)
+func sshRequiresApproval(fp string) (bool, error) {
+	p, err := readSSHPolicy()
+	return slices.Contains(p.RequireApproval, fp), err
 }
 
+var sshPolicyMu sync.Mutex
+
+// setSSHRequireApproval changes the policy file, replacing it whole (a
+// rename), so a session never reads half of it.
 func setSSHRequireApproval(fp string, on bool) error {
-	p := readSSHPolicy()
+	sshPolicyMu.Lock()
+	defer sshPolicyMu.Unlock()
+	p, err := readSSHPolicy()
+	if err != nil {
+		return err
+	}
 	p.RequireApproval = slices.DeleteFunc(p.RequireApproval, func(s string) bool { return s == fp })
 	if on {
 		p.RequireApproval = append(p.RequireApproval, fp)
 	}
 	b, _ := json.MarshalIndent(p, "", "  ")
-	os.MkdirAll(filepath.Dir(sshPolicyPath()), 0o700)
-	return os.WriteFile(sshPolicyPath(), append(b, '\n'), 0o600)
+	path := sshPolicyPath()
+	os.MkdirAll(filepath.Dir(path), 0o700)
+	f, err := os.CreateTemp(filepath.Dir(path), ".ssh-*.json")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(append(b, '\n')); err == nil {
+		err = f.Chmod(0o600)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 func cmpStr(a, b string) string {
@@ -538,10 +664,11 @@ func cmpStr(a, b string) string {
 // gatedAgent is one agent connection: what ssh bound it to, and the
 // backend it signs with once you approve.
 type gatedAgent struct {
-	g     *sshGate
-	block string
-	up    agent.ExtendedAgent
-	dest  string // where the signature is for: "github.com", or a host key
+	g        *sshGate
+	block    string
+	up       agent.ExtendedAgent
+	dest     string   // where the signature is for: "github.com", or a host key
+	sessions [][]byte // the session ids ssh bound this connection to, each checked against its host key
 }
 
 var errAgentReadOnly = errors.New("prfect's SSH agent doesn't change keys: do that in the agent that holds them")
@@ -567,13 +694,17 @@ func (a *gatedAgent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.S
 			}
 		}
 	}
-	k := a.g.key(key, comment)
+	k, err := a.g.key(key, comment)
+	if err != nil {
+		a.g.b.logf(false, "SSH: %v", err)
+		return nil, err
+	}
 	dest := cmpStr(a.dest, "an unknown host")
 	if !k.RequireApproval {
 		// Its agent decides; prfect says where it went, once per pane,
 		// key and destination.
 		sig, err := a.up.SignWithFlags(key, data, flags)
-		if a.g.firstUse(a.block, k.Name, dest) {
+		if a.g.firstUse(a.block, ssh.FingerprintSHA256(key), dest) {
 			who := describeRequester(grantRequest{Requester: userForBlock(a.block), Pane: rexPane(a.block), Command: "ssh " + dest})
 			if err != nil {
 				a.g.b.logf(false, "%s didn't sign for %s (%v) ← %s", k.Name, dest, err, who)
@@ -583,11 +714,47 @@ func (a *gatedAgent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.S
 		}
 		return sig, err
 	}
+	// A key that requires approval signs only an SSH login to the host
+	// this connection is bound to: the data must be a userauth request for
+	// one of the sessions ssh bound, so an approval for github.com can't
+	// sign for anything else, and a connection that never binds (older
+	// OpenSSH, or something that isn't ssh) gets nothing.
+	if a.dest == "" {
+		return nil, errSSHUnbound
+	}
+	if !a.boundLogin(data) {
+		return nil, errSSHNotLogin
+	}
 	req := grantRequest{Requester: userForBlock(a.block), Pane: rexPane(a.block), Command: "ssh " + dest, Repo: dest}
-	if _, err := a.g.b.acquire(context.Background(), k, req); err != nil {
+	if _, err := a.g.b.acquire(a.g.ctx, k, req); err != nil {
 		return nil, err
 	}
 	return a.up.SignWithFlags(key, data, flags)
+}
+
+var (
+	errSSHUnbound  = errors.New("this key needs your OK per host, and this connection didn't say which host (session-bind, OpenSSH 8.9+)")
+	errSSHNotLogin = errors.New("this key needs your OK per host, and signs only an SSH login to the host this connection is bound to")
+)
+
+// boundLogin says whether data is an SSH userauth request (RFC 4252 7:
+// string session id, byte SSH_MSG_USERAUTH_REQUEST, ...) for a session
+// this connection is bound to.
+func (a *gatedAgent) boundLogin(data []byte) bool {
+	if len(data) < 4 {
+		return false
+	}
+	n := binary.BigEndian.Uint32(data)
+	if uint64(len(data)) < 5+uint64(n) || data[4+n] != 50 {
+		return false
+	}
+	sid := data[4 : 4+n]
+	for _, s := range a.sessions {
+		if string(s) == string(sid) {
+			return true
+		}
+	}
+	return false
 }
 
 // firstUse says whether this is the first signature in the session for
@@ -607,15 +774,21 @@ func (g *sshGate) firstUse(block, key, dest string) bool {
 }
 
 // Extension takes session-bind@openssh.com (where this connection's
-// signatures are for); the rest go to the backend.
+// signatures are for), and passes it on: the backend may have keys
+// constrained to destinations, which it checks against the binds on its own
+// connection. The rest go to the backend.
 func (a *gatedAgent) Extension(typ string, contents []byte) ([]byte, error) {
 	if typ != "session-bind@openssh.com" {
 		return a.up.Extension(typ, contents)
 	}
-	dest, err := sessionBind(contents)
+	dest, sid, err := sessionBind(contents)
 	if err != nil {
 		return nil, err
 	}
+	if _, err := a.up.Extension(typ, contents); err != nil && !errors.Is(err, agent.ErrExtensionUnsupported) {
+		return nil, err
+	}
+	a.sessions = append(a.sessions, sid)
 	if a.dest != "" && a.dest != dest {
 		// ssh -J and friends bind one connection twice: the last hop is
 		// where the signature goes, and naming both is the honest label.
@@ -627,8 +800,8 @@ func (a *gatedAgent) Extension(typ string, contents []byte) ([]byte, error) {
 
 // sessionBind reads a session-bind request: the host key, the session id
 // it signed (checked here), and whether it's a forwarded agent's. It names
-// the host.
-func sessionBind(contents []byte) (string, error) {
+// the host, and returns the session id.
+func sessionBind(contents []byte) (string, []byte, error) {
 	var m struct {
 		HostKey    []byte
 		SessionID  []byte
@@ -636,24 +809,24 @@ func sessionBind(contents []byte) (string, error) {
 		Forwarding bool
 	}
 	if err := ssh.Unmarshal(contents, &m); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	hk, err := ssh.ParsePublicKey(m.HostKey)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	var sig ssh.Signature
 	if err := ssh.Unmarshal(m.Signature, &sig); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if err := hk.Verify(m.SessionID, &sig); err != nil {
-		return "", errors.New("session-bind: the host key's signature doesn't verify")
+		return "", nil, errors.New("session-bind: the host key's signature doesn't verify")
 	}
 	name := hostName(hk)
 	if m.Forwarding {
 		name += " (forwarded)"
 	}
-	return name, nil
+	return name, m.SessionID, nil
 }
 
 // githubHostKeys are github.com's published SSH host keys
@@ -754,13 +927,11 @@ keeps what it saw when the key was first used.`,
 			if s := os.Getenv("PRFECT_SSH_AUTH_SOCK"); s != "" && os.Getenv("SSH_AUTH_SOCK") == s {
 				os.Unsetenv("SSH_AUTH_SOCK")
 			}
-			p := detectSSH("github.com")
-			if p.Backend == nil {
-				return fmt.Errorf("no SSH agent to look %q up in: give its SHA256 fingerprint", fp)
-			}
-			up, closer, err := p.Backend.Open()
+			// The agent a session would sign with: the forwarded one first.
+			be := preferForwarded{detectSSH("github.com").Backend}
+			up, closer, err := be.Open()
 			if err != nil {
-				return err
+				return fmt.Errorf("no SSH agent to look %q up in (%v): give its SHA256 fingerprint", fp, err)
 			}
 			ks, _ := up.List()
 			closer.Close()
@@ -771,7 +942,7 @@ keeps what it saw when the key was first used.`,
 				}
 			}
 			if len(found) != 1 {
-				return fmt.Errorf("%d keys in %s are named %q: give its SHA256 fingerprint (prfect ssh status)", len(found), p.Backend.Name(), fp)
+				return fmt.Errorf("%d keys in %s are named %q: give its SHA256 fingerprint (prfect ssh status)", len(found), be.Name(), fp)
 			}
 			fp = found[0]
 		}
@@ -806,11 +977,13 @@ func sshStatusCommand() *cobra.Command {
 			return
 		}
 		fmt.Fprintf(stdout, "%s\n", boldStyle.Render("SSH to "+host))
-		if p.Backend == nil {
+		// What a session signs with: a forward from your Mac first.
+		be := preferForwarded{p.Backend}.current()
+		if be == nil {
 			fmt.Fprintf(stdout, "  %s no agent prfect can sit in front of: %s\n", warnStyle.Render("◆"), p.Note)
 		} else {
-			fmt.Fprintf(stdout, "  %s keys: %s %s\n", okStyle.Render("●"), boldStyle.Render(p.Backend.Name()), dimStyle.Render(p.Backend.Where()))
-			if up, closer, err := p.Backend.Open(); err != nil {
+			fmt.Fprintf(stdout, "  %s keys: %s %s\n", okStyle.Render("●"), boldStyle.Render(be.Name()), dimStyle.Render(be.Where()))
+			if up, closer, err := be.Open(); err != nil {
 				fmt.Fprintf(stdout, "    %s\n", warnStyle.Render(err.Error()))
 			} else {
 				ks, _ := up.List()
@@ -818,8 +991,10 @@ func sshStatusCommand() *cobra.Command {
 				for _, k := range ks {
 					fp := ssh.FingerprintSHA256(k)
 					how := "signs as its agent allows"
-					if sshRequiresApproval(fp) {
-						how = "asks you first (prfect ssh require-approval --off undoes it)"
+					if ask, err := sshRequiresApproval(fp); err != nil {
+						how = err.Error()
+					} else if ask {
+						how = "asks you first, per host (prfect ssh require-approval --off undoes it)"
 					}
 					fmt.Fprintf(stdout, "    %s %s %s\n", k.Comment, dimStyle.Render(fp), dimStyle.Render("· "+how))
 				}
