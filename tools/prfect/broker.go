@@ -68,6 +68,18 @@ type catalogEntry struct {
 	From       string   `json:"from,omitempty"`   // "" for your own vault, else e.g. team “infra”
 	Kind       string   `json:"kind,omitempty"`   // "" for a credential; "github-app": a lease mints a token for one repository (github.go)
 	AppID      int64    `json:"app_id,omitempty"` // github-app
+	// RequireApproval: a Rex session asks you before it gets this one. Off,
+	// your tab lends it for the session while it's unlocked, without a
+	// dialog (web/app.js pairOpen); this only says whether to show the pane
+	// as waiting. The tab decides, from the credential it opens.
+	RequireApproval bool `json:"require_approval,omitempty"`
+}
+
+// asks says whether a request for k may wait on you: it requires approval,
+// or it's lent by something that asks anyway (an App's token, the Mac
+// app's vault, an SSH key you said to ask for).
+func (k *known) asks(p *pendingGrant) bool {
+	return k.RequireApproval || k.isApp() || p.vault
 }
 
 // known is a catalog entry the broker can ask for: validated like a real
@@ -98,7 +110,8 @@ func (k *known) isGitHubToken() bool {
 
 // perRepo says whether a lease is for one repository: an App's token, or
 // a GitHub token the proxy pins. Each repository is its own approval.
-func (k *known) perRepo() bool { return k.isApp() || k.isGitHubToken() }
+// An SSH key's lease is per destination the same way (sshagent.go).
+func (k *known) perRepo() bool { return k.isApp() || k.isGitHubToken() || k.isSSH() }
 
 // needs says whether a request would carry this credential's secret: it
 // holds the placeholder, or the credential adds a header it doesn't have.
@@ -288,6 +301,10 @@ type broker struct {
 	allowed       map[string]bool
 	refused       map[string]bool
 	askAgain      map[string]time.Time // approvers to ask the tab about again, and when (refusedApprover)
+
+	// ssh is the session's SSH agent (sshagent.go), in front of where
+	// your keys live; nil when there's nowhere.
+	ssh *sshGate
 }
 
 func newBroker(session rexInfo, ask asker, entries []catalogEntry) (*broker, error) {
@@ -540,8 +557,37 @@ func (k *known) label(repo string) string {
 func (b *broker) resolve(k *known, key string, p *pendingGrant) {
 	who := describeRequester(p.req)
 	name := k.label(p.req.Repo)
-	flagPane(p.req.Pane, key, "blocked", "auth", "prfect: "+name, fmt.Sprintf("Approve %s in prfect: %s", name, p.req.Command))
-	b.logf(false, "asking for %s ← %s", name, who)
+	// The pane shows it waits on you. A credential that doesn't require
+	// approval normally comes back at once, so the pane is only flagged if
+	// it hasn't after a moment (an older tab, or one that's locked, asks).
+	// That slow one may not be waiting on you at all (a slow connection to
+	// an unlocked tab), so it says it's waiting, not "approve".
+	var flagMu sync.Mutex
+	flagged, settled := false, false
+	flag := func(msg string) {
+		flagMu.Lock()
+		defer flagMu.Unlock()
+		if !settled {
+			flagged = true
+			flagPane(p.req.Pane, key, "blocked", "auth", "prfect: "+name, msg)
+		}
+	}
+	if k.asks(p) {
+		flag(fmt.Sprintf("Approve %s in prfect: %s", name, p.req.Command))
+		b.logf(false, "asking for %s ← %s", name, who)
+	} else {
+		t := time.AfterFunc(2*time.Second, func() {
+			flag(fmt.Sprintf("Waiting for prfect to lend %s (if your tab asks, answer it there): %s", name, p.req.Command))
+		})
+		defer t.Stop()
+		b.logf(false, "getting %s ← %s", name, who)
+	}
+	settle := func() bool {
+		flagMu.Lock()
+		defer flagMu.Unlock()
+		settled = true
+		return flagged
+	}
 
 	b.mu.Lock()
 	info := b.session
@@ -561,6 +607,12 @@ func (b *broker) resolve(k *known, key string, p *pendingGrant) {
 	case k.isApp():
 		from = "minted by prfect, signed by your tab"
 		c, ttl, err = b.mintLease(k, l, &info, "")
+	case k.isSSH():
+		// Nothing to fetch: the key stays where it lives. Your OK is the
+		// approver's signature, checked here (sshagent.go).
+		from = "signed by " + info.ApproverLabel + "'s Touch ID; the key stays in " + b.sshBackendName()
+		ttl, err = b.decideSSH(k, p)
+		c = k.shape
 	case p.vault:
 		// The prfect app opens its box for it, after Touch ID or under an
 		// unlock you gave this session (vault.go).
@@ -605,6 +657,7 @@ func (b *broker) resolve(k *known, key string, p *pendingGrant) {
 	close(p.done)
 	b.mu.Unlock()
 
+	wasFlagged := settle()
 	if err != nil {
 		// error lasts until you've seen it (Rex decides when): the agent
 		// was refused, and may say why in its own words.
@@ -613,7 +666,9 @@ func (b *broker) resolve(k *known, key string, p *pendingGrant) {
 	} else {
 		// Approved: nothing left to show; the program carries on and
 		// reports its own status.
-		flagPane(p.req.Pane, key, "clear", "", "", "")
+		if wasFlagged {
+			flagPane(p.req.Pane, key, "clear", "", "", "")
+		}
 		extra := ""
 		if k.isApp() {
 			extra = " (" + permsText(l.perms) + ")"
@@ -1009,6 +1064,7 @@ func (b *broker) env(block string, all bool) []string {
 		// prfect want and friends say which of prfectd's sessions they're in.
 		env = append(env, "PRFECT_SESSION="+b.session.SessionID)
 	}
+	env = append(env, b.sshEnv(block)...)
 	// Two credentials for one variable (a GitHub token and a GitHub App):
 	// the App wins, since its tokens are the narrower ones.
 	owner := map[string]*known{}
@@ -1200,6 +1256,12 @@ func (b *broker) close() {
 		os.RemoveAll(b.dir)
 	}
 	b.caMu.Unlock()
+	b.mu.Lock()
+	g := b.ssh
+	b.mu.Unlock()
+	if g != nil {
+		g.close()
+	}
 }
 
 // tabAsker is the real thing: a pairing with your tab per question.
@@ -1699,6 +1761,7 @@ func rexServeCommand() *cobra.Command {
 			serveFailed(err)
 		}
 		defer b.close()
+		b.useSSH(sessionSSH())
 		b.strict = *strict
 		b.localApprover, b.localID = local, localID
 		b.logf(true, "your tab shared %d credential%s; none are live yet", len(b.catalog()), pluralS(len(b.catalog())))
@@ -1815,8 +1878,16 @@ func rexSockCommand() *cobra.Command {
 // The shell hooks: a pane notices the session's broker at each prompt, so
 // panes opened before `prfect rex up` (and ones opened after) get its
 // variables without an eval, and lose them when the broker goes. Only a
-// file test runs per prompt; prfect runs when the broker appears.
+// file test runs per prompt; prfect runs when the broker appears. A
+// variable the pane had before (SSH_AUTH_SOCK, Rex's forwarded agent) is
+// kept and put back when the broker goes or its settings change; a
+// GIT_SSH_COMMAND it had gets prfect's option added rather than replaced.
 const zshHook = `# prfect: use this Rex session's credential broker (prfectd's, or the pane's), when there is one
+_prfect_rex_restore() {
+  [[ -n $_prfect_rex_vars ]] && unset $_prfect_rex_vars
+  local n; for n in ${(k)_prfect_rex_saved}; do export $n=${_prfect_rex_saved[$n]}; done
+  _prfect_rex_saved=(); _prfect_rex_vars=()
+}
 _prfect_rex_precmd() {
   [[ -n $REX_BLOCK ]] || return
   if [[ -z $_prfect_rex_socks ]]; then
@@ -1834,19 +1905,28 @@ _prfect_rex_precmd() {
     [[ -n $_prfect_rex_vars && $gen == $_prfect_rex_gen ]] && return
     local out; out=$(PRFECT_BROKER=$_prfect_rex_sock %[1]s rex env --quiet 2>/dev/null) || return
     [[ -n $out ]] || return
-    [[ -n $_prfect_rex_vars ]] && unset $_prfect_rex_vars
+    local vars=(${(f)"$(print -r -- "$out" | sed -n 's/^export \([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p')"})
+    _prfect_rex_restore
+    local n; for n in $vars; do (( ${(P)+n} )) && _prfect_rex_saved[$n]=${(P)n}; done
     eval "$out"
+    [[ -n ${_prfect_rex_saved[GIT_SSH_COMMAND]} && -n $GIT_SSH_COMMAND ]] && export GIT_SSH_COMMAND="${_prfect_rex_saved[GIT_SSH_COMMAND]} %[2]s"
     _prfect_rex_gen=$gen
-    _prfect_rex_vars=(${(f)"$(print -r -- "$out" | sed -n 's/^export \([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p')"})
+    _prfect_rex_vars=($vars)
   elif [[ -n $_prfect_rex_vars ]]; then
-    unset $_prfect_rex_vars; _prfect_rex_vars=()
+    _prfect_rex_restore
   fi
 }
 typeset -ga _prfect_rex_vars _prfect_rex_socks
+typeset -gA _prfect_rex_saved
 autoload -Uz add-zsh-hook && add-zsh-hook precmd _prfect_rex_precmd
 `
 
 const bashHook = `# prfect: use this Rex session's credential broker (prfectd's, or the pane's), when there is one
+_prfect_rex_restore() {
+  [ -n "$_prfect_rex_vars" ] && unset $_prfect_rex_vars
+  local n; for n in $_prfect_rex_had; do eval "export $n=\"\$_prfect_rex_was_$n\""; unset "_prfect_rex_was_$n"; done
+  _prfect_rex_had=; _prfect_rex_vars=
+}
 _prfect_rex_prompt() {
   [ -n "$REX_BLOCK" ] || return
   if [ -z "$_prfect_rex_d" ]; then
@@ -1863,12 +1943,17 @@ _prfect_rex_prompt() {
     [ -n "$_prfect_rex_vars" ] && [ "$gen" = "$_prfect_rex_gen" ] && return
     local out; out=$(PRFECT_BROKER=$_prfect_rex_sock %[1]s rex env --quiet 2>/dev/null) || return
     [ -n "$out" ] || return
-    [ -n "$_prfect_rex_vars" ] && unset $_prfect_rex_vars
+    local vars; vars=$(printf '%%s\n' "$out" | sed -n 's/^export \([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | tr '\n' ' ')
+    _prfect_rex_restore
+    local n; for n in $vars; do
+      if [ -n "${!n+x}" ]; then printf -v "_prfect_rex_was_$n" '%%s' "${!n}"; _prfect_rex_had="$_prfect_rex_had $n"; fi
+    done
     eval "$out"
+    if [ -n "$_prfect_rex_was_GIT_SSH_COMMAND" ] && [ -n "$GIT_SSH_COMMAND" ]; then export GIT_SSH_COMMAND="$_prfect_rex_was_GIT_SSH_COMMAND %[2]s"; fi
     _prfect_rex_gen=$gen
-    _prfect_rex_vars=$(printf '%%s\n' "$out" | sed -n 's/^export \([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | tr '\n' ' ')
+    _prfect_rex_vars=$vars
   elif [ -n "$_prfect_rex_vars" ]; then
-    unset $_prfect_rex_vars; _prfect_rex_vars=
+    _prfect_rex_restore
   fi
 }
 PROMPT_COMMAND="_prfect_rex_prompt${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
@@ -1993,9 +2078,9 @@ it's up, and stops when it closes. Print the line, or add it to
 		}
 		switch args[0] {
 		case "zsh":
-			fmt.Printf(zshHook, shellQuote(self))
+			fmt.Printf(zshHook, shellQuote(self), sshAgentOpt)
 		case "bash":
-			fmt.Printf(bashHook, shellQuote(self))
+			fmt.Printf(bashHook, shellQuote(self), sshAgentOpt)
 		case "claude":
 			srv := ""
 			if *start {

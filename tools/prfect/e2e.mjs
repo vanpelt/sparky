@@ -238,6 +238,9 @@ console.log("3b. trusted device: prfect login, then prfect download through this
   await sleep(300);
   ok(await js(`document.querySelector('#modal').open && document.querySelector('#toast').textContent.includes("isn't a host name")`), "the form rejects a URL where a host belongs");
   await fill(["GitHub (e2e)", SECRET, "api.github.com", "GH_TOKEN", ""]);
+  // Require approval: the Rex checks below wait for its dialog.
+  const markAsk = () => js(`document.querySelector('#modal input[type=checkbox]').checked = true`);
+  await markAsk();
   await click("Seal credential");
   await waitFor(`[...document.querySelectorAll('#blobs .icon')].some(i => i.textContent === '🔑')`, "credential in the vault");
   const credId = (await js(`document.querySelector('#toast').textContent`)).match(/--cred (\d+)/)[1];
@@ -296,6 +299,7 @@ console.log("3b. trusted device: prfect login, then prfect download through this
   const preset = await js(`[...document.querySelectorAll('#modal input')].map(i => i.value)`);
   ok(preset[2] === "api.anthropic.com" && preset[3] === "ANTHROPIC_API_KEY" && preset[4] === "x-api-key: {secret}", "the Anthropic preset fills hosts, env variable and header");
   await fill(["Anthropic (e2e)", "sk-ant-e2eSECRET"]);
+  await markAsk();
   await click("Seal credential");
   const idOf = (title) => js(`[...document.querySelectorAll('#blobs li')].find(l => l.querySelector('button.linkish')?.textContent === ${JSON.stringify(title)})?.querySelector('.meta .id')?.textContent.slice(1)`);
   await waitFor(`[...document.querySelectorAll('#blobs button.linkish')].some(b => b.textContent === 'Anthropic (e2e)')`, "second credential");
@@ -407,6 +411,21 @@ console.log("3b. trusted device: prfect login, then prfect download through this
     ok((await want2.exited) === 1 && want2.stderr.includes("not approved"), "a denial tells the agent to explain, not retry");
 
     ok(execFileSync(BIN, ["rex", "revoke", "--all"], { encoding: "utf8", env: benv }).includes("ended 1"), "`prfect rex revoke --all` ends the lease early");
+
+    // A credential that doesn't require approval is lent for the session, without a dialog.
+    await openItem("GitHub (e2e)");
+    await waitFor(`[...document.querySelectorAll('#preview button')].some(b => b.textContent === 'Stop asking')`, "require-approval toggle");
+    await js(`[...document.querySelectorAll('#preview button')].find(b => b.textContent === 'Stop asking').click()`);
+    await waitFor(`[...document.querySelectorAll('#preview button')].some(b => b.textContent === 'Require approval')`, "re-sealed without approval");
+    const want3 = brun(["want", "github", "--why", "fetch the e2e branch"]);
+    ok((await want3.exited) === 0 && want3.stdout.includes("until the end of this session") && !(await js(`document.querySelector('#modal').open`)),
+      "an unmarked credential is lent for the session with no dialog: " + want3.stdout.trim());
+    ok((await trace()).includes("without asking: it doesn't require approval"), "the trace says it was lent without asking, and why");
+    ok(execFileSync(BIN, ["rex", "revoke", "--all"], { encoding: "utf8", env: benv }).includes("ended 1"), "and revoke ends that lease too");
+    // Back to requiring approval, which the prfectd checks below expect; the tab says a live lease isn't revoked.
+    await js(`[...document.querySelectorAll('#preview button')].find(b => b.textContent === 'Require approval').click()`);
+    await waitFor(`[...document.querySelectorAll('#preview button')].some(b => b.textContent === 'Stop asking')`, "re-sealed requiring approval");
+    ok((await js(`document.querySelector('#toast').textContent`)).includes("keeps it until its lease ends"), "turning approval on says an existing lease isn't revoked");
     broker.proc.kill("SIGTERM");
     await broker.exited;
     ok(!(await import("node:fs")).existsSync(sock) && broker.stdout.includes("every credential this session held is gone"), "closing the broker's pane ends everything it lent");

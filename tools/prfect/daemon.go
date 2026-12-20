@@ -303,7 +303,9 @@ func (d *daemon) setCatalog(entries []catalogEntry) error {
 		s.b.mu.Lock()
 		var gone []*lease
 		for _, l := range s.b.leases {
-			if !keep[l.known] {
+			// An SSH key's lease isn't from the catalog: it keeps to its
+			// own expiry and revocation.
+			if !keep[l.known] && !l.known.isSSH() {
 				gone = append(gone, l)
 			}
 		}
@@ -439,6 +441,9 @@ func (d *daemon) register(key string) (*dsession, error) {
 	if !sessionKeyRe.MatchString(key) {
 		return nil, errors.New("which session? Run it in a Rex pane, or set PRFECT_SESSION to a name for this terminal")
 	}
+	// Before the lock: finding the SSH setup can run ssh -G, which runs
+	// your config's Match exec commands (cached for a minute).
+	sshBack, sshPlan := sessionSSH()
 	d.mu.Lock()
 	if s := d.sessions[key]; s != nil {
 		d.mu.Unlock()
@@ -479,6 +484,7 @@ func (d *daemon) register(key string) (*dsession, error) {
 	b.now = d.now
 	b.setCatalog(d.known)
 	b.localApprover, b.localID = d.localApprover, d.localID
+	b.useSSH(sshBack, sshPlan)
 	if d.approver != nil && d.allowed[d.approverID.Pub] {
 		b.approver = d.approver
 		b.session.setApprover(d.approverID)
@@ -515,6 +521,9 @@ func (d *daemon) end(key, why string) bool {
 		return false
 	}
 	s.b.revoke(nil)
+	if s.b.ssh != nil {
+		s.b.ssh.close()
+	}
 	close(s.b.done)
 	d.logf(false, "session %s ended (%s)", key, why)
 	return true
@@ -1379,6 +1388,10 @@ Restarting it ends every lease, as closing a prfect pane does.`,
 		}()
 		if *touchID {
 			go d.watchApprover()
+		}
+		cleanSSHDir()
+		if p := cachedSSHPlan(); p.Backend != nil {
+			d.logf(true, "SSH: sessions get prfect's agent in front of %s", p.Backend.Name())
 		}
 		go d.lock.run(func(locked bool) {
 			switch {
