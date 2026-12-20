@@ -66,6 +66,7 @@ type catalogEntry struct {
 	BaseURL    string   `json:"base_url,omitempty"`
 	BaseURLEnv string   `json:"base_url_env,omitempty"`
 	Intercept  *bool    `json:"intercept,omitempty"` // credential.Intercept
+	Sign       string   `json:"sign,omitempty"`      // credential.Sign: "aws-sigv4"
 	Prefix     string   `json:"prefix,omitempty"`    // the secret's well-known prefix (ghp_, sk-ant-…), for the placeholder
 	From       string   `json:"from,omitempty"`      // "" for your own vault, else e.g. team “infra”
 	Kind       string   `json:"kind,omitempty"`      // "" for a credential; "github-app": a lease mints a token for one repository (github.go)
@@ -163,7 +164,7 @@ func validCatalog(entries []catalogEntry) ([]*known, error) {
 		default:
 			continue // a kind this prfect doesn't know
 		}
-		body, _ := json.Marshal(map[string]any{"v": 1, "secret": "catalog", "hosts": e.Hosts, "env": e.Env, "header": e.Header, "base_url": e.BaseURL, "base_url_env": e.BaseURLEnv, "intercept": e.Intercept})
+		body, _ := json.Marshal(map[string]any{"v": 1, "secret": "catalog", "hosts": e.Hosts, "env": e.Env, "header": e.Header, "base_url": e.BaseURL, "base_url_env": e.BaseURLEnv, "intercept": e.Intercept, "sign": e.Sign})
 		c, err := parseCredential(e.ID, SealMeta{Kind: credentialKind, Name: e.Name}, body)
 		if err != nil {
 			return nil, err
@@ -173,6 +174,9 @@ func validCatalog(entries []catalogEntry) ([]*known, error) {
 			prefix = e.Prefix
 		}
 		c.placeholder = prefix + "prfect_placeholder_" + randHex(16)
+		if c.Sign == signAWS {
+			c.placeholder = awsPlaceholder()
+		}
 		e.Hosts = c.Hosts
 		out = append(out, &known{catalogEntry: e, shape: c})
 	}
@@ -757,7 +761,7 @@ func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// base URL mode: /<password>/<host>/<path>
-	rest, ok := strings.CutPrefix(r.URL.Path, "/"+b.pass+"/")
+	rest, ok := strings.CutPrefix(r.URL.EscapedPath(), "/"+b.pass+"/")
 	if !ok {
 		http.NotFound(w, r)
 		return
@@ -814,13 +818,15 @@ func (b *broker) serveBase(w http.ResponseWriter, r *http.Request, rest string) 
 		}
 		requester, rest = u[1:], after
 	}
-	host, path, _ := strings.Cut(rest, "/")
+	host, r2, err := baseTarget(r, rest)
+	if err != nil {
+		http.Error(w, "prfect: "+err.Error(), http.StatusBadRequest)
+		return
+	}
 	if len(b.knownFor(host)) == 0 {
 		http.Error(w, "prfect: "+host+" isn't a host of any credential in this session", http.StatusForbidden)
 		return
 	}
-	r2 := r.Clone(r.Context())
-	r2.URL.Path, r2.URL.RawPath = "/"+path, ""
 	b.gated(host, host, requester).ServeHTTP(w, r2)
 }
 
@@ -1090,7 +1096,7 @@ func (b *broker) env(block string, all bool) []string {
 	env := []string{
 		"HTTPS_PROXY=" + proxyURL, "https_proxy=" + proxyURL, "HTTP_PROXY=" + proxyURL, "http_proxy=" + proxyURL,
 		"NO_PROXY=" + noProxy, "no_proxy=" + noProxy,
-		"SSL_CERT_FILE=" + b.bundle, "CURL_CA_BUNDLE=" + b.bundle, "REQUESTS_CA_BUNDLE=" + b.bundle, "GIT_SSL_CAINFO=" + b.bundle,
+		"SSL_CERT_FILE=" + b.bundle, "CURL_CA_BUNDLE=" + b.bundle, "REQUESTS_CA_BUNDLE=" + b.bundle, "GIT_SSL_CAINFO=" + b.bundle, "AWS_CA_BUNDLE=" + b.bundle,
 		"NODE_EXTRA_CA_CERTS=" + b.caFile, "NODE_USE_ENV_PROXY=1",
 		"PRFECT_RUN_BASE=" + base, "PRFECT_RUN_CA=" + b.caFile, "PRFECT_BROKER=" + b.sock,
 	}
@@ -1108,6 +1114,12 @@ func (b *broker) env(block string, all bool) []string {
 		}
 	}
 	for _, k := range b.catalog() {
+		if k.Sign == signAWS {
+			if owner[k.Env] == k {
+				env = append(env, awsEnv(k.shape, base)...)
+			}
+			continue
+		}
 		if k.Env != "" && owner[k.Env] == k && (all || !agentOwned(k.Env)) {
 			env = append(env, k.Env+"="+k.placeholder())
 			if k.Env == "GH_TOKEN" {

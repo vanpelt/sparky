@@ -120,6 +120,28 @@ http://127.0.0.1:PORT/<run password>/<host>/<path>   →   https://<host>/<path>
 - **`"intercept": true`** on the credential lends it through `HTTPS_PROXY` as well, for tools that don't read the variable. `prfect run` then notes when a tool used `HTTPS_PROXY` instead of the base URL. `"intercept": false` on a credential without a base URL means it's reached only at `$PRFECT_RUN_BASE`.
 - **In a Rex session,** each pane's base URL names the pane (`…/<password>/@rex-<block>/<host>/…`), the way its `HTTPS_PROXY` user does, so the request you're asked about says which pane wants it.
 
+## AWS (`"sign": "aws-sigv4"`)
+
+AWS SDKs never send their secret: they sign each request with it (Signature Version 4). So the proxy doesn't swap anything. It signs the request again with the real key.
+
+```sh
+prfect add aws --profile work          # or --from-env, or it prompts
+prfect run --cred 21 -- aws s3 ls
+```
+
+- **The command gets:**
+  - a placeholder access key ID (`AKIAPRFECT…`) and a throwaway secret, which it signs with;
+  - `AWS_SESSION_TOKEN` blanked, so a token from your shell can't go out with the placeholder;
+  - `AWS_ENDPOINT_URL=$PRFECT_RUN_BASE/aws`.
+- **The proxy finds the real host** from the region and service the request was signed for: `s3.us-west-2.amazonaws.com`, `sts.…`, `dynamodb.…`; global services such as IAM and Route 53 without a region; `.amazonaws.com.cn` in China. A few services sign under another service's name (Bedrock's runtime signs as `bedrock`), so they get their own variable naming the host: `AWS_ENDPOINT_URL_BEDROCK_RUNTIME=$PRFECT_RUN_BASE/aws=bedrock-runtime`, and the same for Bedrock agents and SageMaker runtime.
+- **It re-signs** with the same date, scope and signed headers the SDK chose, adds the credential's session token if it has one, and sends the request on. No certificate is involved.
+- **Checked with boto3** (S3 put and list with awkward keys, STS, Bedrock runtime, DynamoDB): botocore itself verifies each signature the upstream received (`PRFECT_TOOLS_TEST=1 go test -run AWSWithBoto3`).
+- **The credential** is `{"v":1, "sign":"aws-sigv4", "secret":"<secret access key>", "aws_access_key_id":"AKIA…", "aws_session_token":"…" (optional), "hosts":["*.amazonaws.com"]}`. `"intercept": true` also lends it through `HTTPS_PROXY`, with `AWS_CA_BUNDLE` set, for tools that ignore `AWS_ENDPOINT_URL`.
+- **Not yet:**
+  - chunk-signed uploads (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`), where each chunk carries its own signature. They're refused with a clear error. boto3 doesn't use them.
+  - presigned URLs: they'd point at the proxy, not AWS.
+  - SSO and role profiles, which hold no long-lived key.
+
 ## Who can use the proxy
 
 - **Your command and its children.** The proxy wants a password made for each run, which is in its `HTTPS_PROXY` (and in the base-URL path).

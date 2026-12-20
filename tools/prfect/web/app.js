@@ -2347,6 +2347,7 @@ async function pairCatalog(pair) {
     list.push({ id: c.id, name: c.title, hosts: cred.hosts, env: cred.env || "", header: cred.header || "",
       base_url: cred.base_url || "", base_url_env: cred.base_url_env || "",
       ...(typeof cred.intercept === "boolean" && { intercept: cred.intercept }),
+      ...(cred.sign && { sign: cred.sign }),
       ...(cred.require_approval && { require_approval: true }),
       prefix: KEY_PREFIXES.find((p) => cred.secret?.startsWith(p)) || "", from: c.from ? `team “${c.from}”` : "" });
   }

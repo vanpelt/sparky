@@ -71,6 +71,11 @@ type credential struct {
 	// own CA, so tools that only honor HTTPS_PROXY get the secret too. Left
 	// out, it's on only for a credential without a base URL (intercepted).
 	Intercept *bool `json:"intercept,omitempty"`
+	// Sign: the proxy signs requests instead of swapping a placeholder.
+	// "aws-sigv4": Secret is the secret access key (sigv4.go).
+	Sign            string `json:"sign,omitempty"`
+	AWSAccessKeyID  string `json:"aws_access_key_id,omitempty"`
+	AWSSessionToken string `json:"aws_session_token,omitempty"`
 	// RequireApproval: a Rex session asks you each time it wants this one
 	// (15 minutes, an hour, the session). Off, the default: lent without
 	// asking while your tab is unlocked (web/app.js pairOpen).
@@ -159,6 +164,23 @@ func parseCredential(id int64, meta SealMeta, content []byte) (*credential, erro
 		return nil, fmt.Errorf("#%d: %q isn't a variable name", id, c.BaseURLEnv)
 	case (c.BaseURL == "") != (c.BaseURLEnv == ""):
 		return nil, fmt.Errorf("#%d: base_url and base_url_env go together", id)
+	case c.Sign != "" && c.Sign != signAWS:
+		return nil, fmt.Errorf("#%d: unknown sign %q (this prfect knows %q)", id, c.Sign, signAWS)
+	case c.Sign == "" && (c.AWSAccessKeyID != "" || c.AWSSessionToken != ""):
+		return nil, fmt.Errorf("#%d: aws_access_key_id goes with \"sign\": %q", id, signAWS)
+	}
+	if c.Sign == signAWS {
+		switch {
+		case c.Secret != "catalog" && !awsKeyID.MatchString(c.AWSAccessKeyID):
+			return nil, fmt.Errorf("#%d: an AWS credential needs aws_access_key_id (AKIA…)", id)
+		case c.Header != "" || c.BaseURL != "":
+			return nil, fmt.Errorf("#%d: an AWS credential is signed, so it takes no header or base_url", id)
+		case strings.ContainsAny(c.AWSSessionToken, "\r\n\x00"):
+			return nil, fmt.Errorf("#%d: aws_session_token contains a line break", id)
+		}
+		if c.Env == "" {
+			c.Env = "AWS_SECRET_ACCESS_KEY"
+		}
 	}
 	for i, h := range c.Hosts {
 		h = strings.ToLower(strings.TrimSpace(h))
@@ -186,6 +208,9 @@ func parseCredential(id int64, meta SealMeta, content []byte) (*credential, erro
 		return nil, fmt.Errorf("#%d: credential needs an env variable or a header, or it can't be used", id)
 	}
 	c.placeholder = newPlaceholder(c.Secret)
+	if c.Sign == signAWS {
+		c.placeholder = awsPlaceholder()
+	}
 	return &c, nil
 }
 
@@ -220,7 +245,7 @@ func (c *credential) intercepted() bool {
 	if c.Intercept != nil {
 		return *c.Intercept
 	}
-	return c.BaseURL == ""
+	return c.BaseURL == "" && c.Sign != signAWS // AWS: $AWS_ENDPOINT_URL (sigv4.go)
 }
 
 func anyIntercepted(creds []*credential) bool {
@@ -236,6 +261,9 @@ func (p *credProxy) bypassed(hostport string, creds []*credential, tunneled bool
 	for _, c := range creds {
 		if c.BaseURLEnv != "" {
 			vars = append(vars, "$"+c.BaseURLEnv)
+		}
+		if c.Sign == signAWS {
+			vars = append(vars, "$AWS_ENDPOINT_URL")
 		}
 	}
 	if len(vars) == 0 {
@@ -449,22 +477,43 @@ func (p *credProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		p.reverse(r.URL.Scheme, r.URL.Host, nil).ServeHTTP(w, r)
 	default: // base URL mode: /<nonce>/<host>/<path>
-		rest, ok := strings.CutPrefix(r.URL.Path, "/"+p.nonce+"/")
+		rest, ok := strings.CutPrefix(r.URL.EscapedPath(), "/"+p.nonce+"/")
 		if !ok {
 			http.NotFound(w, r)
 			return
 		}
-		host, path, _ := strings.Cut(rest, "/")
+		host, r2, err := baseTarget(r, rest)
+		if err != nil {
+			http.Error(w, "prfect run: "+err.Error(), http.StatusBadRequest)
+			return
+		}
 		creds := p.credsFor(host)
 		if len(creds) == 0 {
 			http.Error(w, "prfect run: "+host+" isn't one of this run's credential hosts", http.StatusForbidden)
 			return
 		}
-		r2 := r.Clone(r.Context())
-		r2.URL.Path = "/" + path
-		r2.URL.RawPath = ""
 		p.reverse("https", host, creds).ServeHTTP(w, r2)
 	}
+}
+
+// baseTarget splits a base-URL path after the password, "<host>/<path>"
+// (still percent-encoded), into the real host and the request to send it.
+// The host may be "aws" or "aws=<prefix>" (sigv4.go).
+func baseTarget(r *http.Request, rest string) (string, *http.Request, error) {
+	host, path, _ := strings.Cut(rest, "/")
+	if h, ok, err := awsBaseHost(host, r); err != nil {
+		return "", nil, err
+	} else if ok {
+		host = h
+	}
+	r2 := r.Clone(r.Context())
+	r2.URL.RawPath = "/" + path
+	p, err := url.PathUnescape(r2.URL.RawPath)
+	if err != nil {
+		return "", nil, err
+	}
+	r2.URL.Path = p
+	return host, r2, nil
 }
 
 // reverse forwards to scheme://host, adding creds (nil: add nothing).
@@ -476,7 +525,7 @@ func (p *credProxy) reverse(scheme, host string, creds []*credential) *httputil.
 				p.inject(pr.Out, creds)
 			}
 		},
-		Transport:     p.upstream,
+		Transport:     failTransport{p.upstream},
 		FlushInterval: -1, // stream (server-sent events, long polls)
 		ModifyResponse: func(resp *http.Response) error {
 			for _, c := range creds { // an API that echoes the key back doesn't hand it to the command
@@ -509,6 +558,17 @@ func (p *credProxy) inject(r *http.Request, creds []*credential) {
 		return
 	}
 	for _, c := range creds {
+		if c.Sign == signAWS {
+			if !strings.Contains(r.Header.Get("Authorization"), c.placeholder) {
+				continue
+			}
+			if err := resignAWS(r, c); err != nil {
+				*r = *r.WithContext(context.WithValue(r.Context(), failKey{}, err))
+				return
+			}
+			p.count(c, r)
+			continue
+		}
 		used := false
 		for k, vs := range r.Header {
 			for i, v := range vs {
@@ -533,14 +593,31 @@ func (p *credProxy) inject(r *http.Request, creds []*credential) {
 			}
 		}
 		if used {
-			p.mu.Lock()
-			p.used[c.name+" → "+r.URL.Host]++
-			p.mu.Unlock()
-			if p.verbose {
-				log.Printf("%s %s %s://%s%s", dimStyle.Render("prfect run:"), c.name, r.Method, r.URL.Host, r.URL.Path)
-			}
+			p.count(c, r)
 		}
 	}
+}
+
+func (p *credProxy) count(c *credential, r *http.Request) {
+	p.mu.Lock()
+	p.used[c.name+" → "+r.URL.Host]++
+	p.mu.Unlock()
+	if p.verbose {
+		log.Printf("%s %s %s://%s%s", dimStyle.Render("prfect run:"), c.name, r.Method, r.URL.Host, r.URL.Path)
+	}
+}
+
+// failKey marks a request inject couldn't prepare (a signature it couldn't
+// make): failTransport refuses it with this error, never sending it.
+type failKey struct{}
+
+type failTransport struct{ http.RoundTripper }
+
+func (t failTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if err, ok := r.Context().Value(failKey{}).(error); ok {
+		return nil, err
+	}
+	return t.RoundTripper.RoundTrip(r)
 }
 
 type expiredKey struct{}
@@ -895,9 +972,13 @@ func startRunSession(creds []*credential, expires time.Time, verbose, docker boo
 			"NODE_USE_ENV_PROXY=1", "PRFECT_RUN_BASE=" + base,
 		}
 		if needCA {
-			env = append(env, "SSL_CERT_FILE="+ca, "CURL_CA_BUNDLE="+ca, "REQUESTS_CA_BUNDLE="+ca, "GIT_SSL_CAINFO="+ca)
+			env = append(env, "SSL_CERT_FILE="+ca, "CURL_CA_BUNDLE="+ca, "REQUESTS_CA_BUNDLE="+ca, "GIT_SSL_CAINFO="+ca, "AWS_CA_BUNDLE="+ca)
 		}
 		for _, c := range creds {
+			if c.Sign == signAWS {
+				env = append(env, awsEnv(c, base)...)
+				continue
+			}
 			if c.Env != "" {
 				env = append(env, c.Env+"="+c.placeholder)
 			}

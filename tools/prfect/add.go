@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -53,7 +54,7 @@ func addCommand() *cobra.Command {
 	}
 	slices.Sort(names)
 	c := &cobra.Command{
-		Use:   "add <" + strings.Join(names, "|") + "|custom|netrc|git-credentials>",
+		Use:   "add <" + strings.Join(names, "|") + "|aws|custom|netrc|git-credentials>",
 		Short: "Seal a credential into your vault",
 		Long: `Seal an API key or token into your vault as a credential: which hosts its
 secret may be sent to, and the variable tools read it from. Agents in a Rex
@@ -70,6 +71,11 @@ startup files, --from-gh in gh's keychain item or hosts.yml. Each move is
 recorded (moved.json, and in the sealed credential) so it can be put back.
 --keep leaves the original where it was.
 
+aws seals an access key (from --profile, --from-env's AWS_ACCESS_KEY_ID and
+AWS_SECRET_ACCESS_KEY, or prompts). Commands get a placeholder key and
+$AWS_ENDPOINT_URL pointing at prfect, which signs each request again with
+the real one: no certificate involved. The original is left where it was.
+
 netrc moves every password in ~/.netrc (or --host's) into the vault, as
 HTTP Basic auth to its host (GitHub's as a GitHub token), and leaves a
 placeholder of the same shape in its place. git-credentials does the same
@@ -83,6 +89,7 @@ agent here can't take the token from your keychain: your own gh then goes
 through prfect too, in a session with a broker.`,
 		Example: `  prfect add github --from-gh
   prfect add openai --from-env OPENAI_API_KEY
+  prfect add aws --profile work
   prfect add netrc
   prfect add custom --name "Linear" --hosts api.linear.app --env LINEAR_API_KEY --header "Authorization: {secret}"`,
 		GroupID: "vault",
@@ -100,11 +107,15 @@ through prfect too, in a session with a broker.`,
 	header := c.Flags().String("header", "", `custom: the header it goes in, e.g. "Authorization: Bearer {secret}"`)
 	baseURL := c.Flags().String("base-url", "", "custom: the service's https:// base URL, for tools that take one (e.g. https://api.example.com/v1)")
 	baseURLEnv := c.Flags().String("base-url-env", "", "custom: the variable those tools read the base URL from (e.g. EXAMPLE_BASE_URL)")
+	profile := c.Flags().String("profile", "", "aws: the profile in ~/.aws/credentials to take the key from")
 	onlyHosts, keep := addNetrcFlags(c)
 	c.Run = func(_ *cobra.Command, args []string) {
 		kind := strings.ToLower(args[0])
 		p, ok := credPresets[kind]
 		switch {
+		case kind == "aws":
+			addAWS(*server, *name, *profile, *fromEnv != "")
+			return
 		case kind == "netrc":
 			addNetrc(*server, *onlyHosts, *keep)
 			return
@@ -122,7 +133,7 @@ through prfect too, in a session with a broker.`,
 				log.Fatal("custom: give --name and --hosts, and --env or --header")
 			}
 		case !ok:
-			log.Fatalf("no preset %q: use one of %s, custom, netrc or git-credentials", kind, strings.Join(names, ", "))
+			log.Fatalf("no preset %q: use one of %s, aws, custom, netrc or git-credentials", kind, strings.Join(names, ", "))
 		}
 		if (*fromGH || *logoutGH || *fromGit) && kind != "github" {
 			log.Fatal("--from-gh and --from-git are for github")
@@ -313,4 +324,87 @@ func readSecret(prompt string) (string, error) {
 		return "", errors.New("no secret on stdin")
 	}
 	return s, nil
+}
+
+// addAWS seals an AWS access key as a credential prfect signs with
+// (sigv4.go). It doesn't move the original: ~/.aws/credentials and your
+// environment keep it, and prfect audit lists it.
+func addAWS(server, name, profile string, fromEnv bool) {
+	var id, secret, token string
+	var err error
+	switch {
+	case profile != "":
+		id, secret, token, err = awsProfileKey(profile)
+	case fromEnv:
+		id, secret, token = os.Getenv("AWS_ACCESS_KEY_ID"), os.Getenv("AWS_SECRET_ACCESS_KEY"), os.Getenv("AWS_SESSION_TOKEN")
+		if id == "" || secret == "" {
+			err = errors.New("$AWS_ACCESS_KEY_ID and $AWS_SECRET_ACCESS_KEY need to be set")
+		}
+	default:
+		notef("%s", dimStyle.Render("Get one: IAM → Users → Security credentials → Create access key"))
+		if id, err = readSecret("AWS access key ID: "); err == nil {
+			secret, err = readSecret("AWS secret access key: ")
+		}
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer func() { secret, token = "", "" }()
+	cred := map[string]any{"v": 1, "sign": signAWS, "secret": strings.TrimSpace(secret), "aws_access_key_id": strings.TrimSpace(id),
+		"hosts": []string{"*.amazonaws.com"}, "env": "AWS_SECRET_ACCESS_KEY"}
+	if token != "" {
+		cred["aws_session_token"] = strings.TrimSpace(token)
+		warnf("this key has a session token: it stops working when the token expires.")
+	}
+	title := cmp.Or(name, "AWS")
+	if profile != "" && name == "" {
+		title = "AWS (" + profile + ")"
+	}
+	n, err := sealCredential(server, title, cred)
+	if err != nil {
+		log.Fatal(err)
+	}
+	okf("sealed %s as #%d: prfect signs requests to *.amazonaws.com with it", boldStyle.Render(title), n)
+	notef("%s", dimStyle.Render("  Commands get $AWS_ENDPOINT_URL and a placeholder key, so they need no certificate. Bedrock and SageMaker runtime get their own AWS_ENDPOINT_URL_*."))
+	warnf("the key is still in %s: remove it there once prfect works for you.", map[bool]string{true: "~/.aws/credentials", false: "your environment"}[profile != ""])
+	refreshDaemonCatalog()
+}
+
+// awsProfileKey reads a profile's key from ~/.aws/credentials (or
+// $AWS_SHARED_CREDENTIALS_FILE).
+func awsProfileKey(profile string) (id, secret, token string, err error) {
+	path := os.Getenv("AWS_SHARED_CREDENTIALS_FILE")
+	if path == "" {
+		home, _ := os.UserHomeDir()
+		path = filepath.Join(home, ".aws", "credentials")
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", "", err
+	}
+	defer clear(b)
+	in := false
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			in = strings.TrimSpace(line[1:len(line)-1]) == profile
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !in || !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "aws_access_key_id":
+			id = strings.TrimSpace(v)
+		case "aws_secret_access_key":
+			secret = strings.TrimSpace(v)
+		case "aws_session_token":
+			token = strings.TrimSpace(v)
+		}
+	}
+	if id == "" || secret == "" {
+		return "", "", "", fmt.Errorf("no access key for profile %q in %s (SSO and role profiles have none: use a user's key)", profile, path)
+	}
+	return id, secret, token, nil
 }

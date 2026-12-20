@@ -720,7 +720,7 @@ func (d *daemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// base URL mode: /<session password>/<host>/<path>
-	pass, rest, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	pass, rest, _ := strings.Cut(strings.TrimPrefix(r.URL.EscapedPath(), "/"), "/")
 	s := d.byPass(pass)
 	if s == nil {
 		http.NotFound(w, r)
