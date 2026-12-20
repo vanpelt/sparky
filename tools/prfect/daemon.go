@@ -75,6 +75,14 @@ type daemon struct {
 	bundle string
 	ln     net.Listener
 
+	// caMu serializes writing the CA files: a catalog refresh and the
+	// repair loop (keepCAFiles) both write them, and each must take its
+	// snapshot and write both files without the other in between, or an
+	// older snapshot could land last. caClosed, set by close() under it,
+	// stops any write after the folder is removed.
+	caMu     sync.Mutex
+	caClosed bool
+
 	mu       sync.Mutex
 	known    []*known
 	catErr   string // why there's no catalog yet
@@ -333,7 +341,7 @@ func (d *daemon) startProxy(ks []*known) error {
 	if err != nil {
 		return err
 	}
-	dir, err := os.MkdirTemp("", "prfectd-")
+	dir, err := newCADir("prfectd")
 	if err != nil {
 		ln.Close()
 		return err
@@ -343,6 +351,7 @@ func (d *daemon) startProxy(ks []*known) error {
 	d.caFile, d.bundle = filepath.Join(dir, "ca.pem"), filepath.Join(dir, "bundle.pem")
 	d.mu.Unlock()
 	d.writeCAs()
+	go keepCAFiles(nil, time.Minute, d.writeCAs, d.caFile, d.bundle) // for as long as prfectd runs
 	go (&http.Server{Handler: d, ReadHeaderTimeout: time.Minute, ErrorLog: log.New(io.Discard, "", 0)}).Serve(ln)
 	return nil
 }
@@ -372,10 +381,21 @@ func (d *daemon) coverHosts(ks []*known) error {
 }
 
 func (d *daemon) writeCAs() {
+	d.caMu.Lock()
+	defer d.caMu.Unlock()
+	if d.caClosed {
+		return
+	}
 	pems := d.proxy.caPEMs()
+	afterCASnapshot()
+	os.MkdirAll(filepath.Dir(d.caFile), 0o700) // a cleaner may have taken the folder
 	writeAtomic(d.caFile, pems, 0o644)
 	writeAtomic(d.bundle, append(append(systemRoots(), '\n'), pems...), 0o644)
 }
+
+// afterCASnapshot runs between writeCAs's snapshot and its writes: tests
+// hold a write there to show a refresh can't slip in between.
+var afterCASnapshot = func() {}
 
 func writeAtomic(path string, b []byte, mode os.FileMode) error {
 	tmp := path + ".tmp"
@@ -1163,9 +1183,12 @@ func (d *daemon) close() {
 	}
 	os.Remove(d.sock)
 	os.Remove(d.sock + ".gen")
+	d.caMu.Lock()
+	d.caClosed = true
 	if d.dir != "" {
 		os.RemoveAll(d.dir)
 	}
+	d.caMu.Unlock()
 }
 
 // daemonConfig is what `prfect daemon config` saves, for a prfectd started

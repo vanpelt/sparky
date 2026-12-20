@@ -256,6 +256,12 @@ type broker struct {
 	caFile  string
 	bundle  string
 
+	// caMu serializes writing the CA files with removing them: close()
+	// sets caClosed under it, so a repair (keepCAFiles) already under way
+	// can't make the folder again after it's gone.
+	caMu     sync.Mutex
+	caClosed bool
+
 	mu      sync.Mutex
 	leases  map[string]*lease // leaseKey
 	pending map[string]*pendingGrant
@@ -1139,12 +1145,12 @@ func (b *broker) start(sock string) error {
 	b.addr = ln.Addr().String()
 	go (&http.Server{Handler: b, ReadHeaderTimeout: time.Minute, ErrorLog: log.New(io.Discard, "", 0)}).Serve(ln)
 
-	if b.dir, err = os.MkdirTemp("", "prfect-rex-"); err != nil {
+	if b.dir, err = newCADir("rex"); err != nil {
 		return err
 	}
 	b.caFile, b.bundle = filepath.Join(b.dir, "ca.pem"), filepath.Join(b.dir, "bundle.pem")
-	os.WriteFile(b.caFile, b.proxy.ca.pem, 0o644)
-	os.WriteFile(b.bundle, append(append(systemRoots(), '\n'), b.proxy.ca.pem...), 0o644)
+	b.writeCAs()
+	go keepCAFiles(b.done, time.Minute, b.writeCAs, b.caFile, b.bundle)
 
 	if c, err := net.DialTimeout("unix", sock, time.Second); err == nil {
 		c.Close()
@@ -1165,15 +1171,35 @@ func (b *broker) start(sock string) error {
 	return nil
 }
 
+// writeCAs writes this broker's own CA files (one not in prfectd).
+func (b *broker) writeCAs() {
+	b.caMu.Lock()
+	defer b.caMu.Unlock()
+	if b.caClosed {
+		return
+	}
+	os.MkdirAll(b.dir, 0o700) // a cleaner may have taken the folder
+	writeAtomic(b.caFile, b.proxy.ca.pem, 0o644)
+	writeAtomic(b.bundle, append(append(systemRoots(), '\n'), b.proxy.ca.pem...), 0o644)
+}
+
 func (b *broker) close() {
+	select {
+	case <-b.done:
+	default:
+		close(b.done) // stops keepCAFiles
+	}
 	b.revoke(nil)
 	if b.sock != "" {
 		os.Remove(b.sock)
 		os.Remove(b.sock + ".gen")
 	}
+	b.caMu.Lock()
+	b.caClosed = true // and a repair it was in the middle of
 	if b.dir != "" {
 		os.RemoveAll(b.dir)
 	}
+	b.caMu.Unlock()
 }
 
 // tabAsker is the real thing: a pairing with your tab per question.
