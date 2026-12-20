@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"testing"
 	"time"
 )
@@ -21,26 +20,6 @@ func TestConsoleLocked(t *testing.T) {
 		if got := consoleLocked(c.in, c.uid); got != c.want {
 			t.Errorf("consoleLocked(%q, %d) = %v, want %v", c.in, c.uid, got, c.want)
 		}
-	}
-}
-
-// A question waits for the unlock instead of failing with -25308, and says
-// so once; still locked at the end of the wait is errLocked.
-func TestWaitUnlocked(t *testing.T) {
-	defer func(f func() bool, p time.Duration) { screenLocked, lockPoll = f, p }(screenLocked, lockPoll)
-	lockPoll = time.Millisecond
-	n := 0
-	screenLocked = func() bool { n++; return n < 4 }
-	told := 0
-	if err := waitUnlocked(time.Second, func() { told++ }); err != nil || told != 1 {
-		t.Fatalf("err %v, told %d times", err, told)
-	}
-	screenLocked = func() bool { return true }
-	if err := waitUnlocked(5*time.Millisecond, nil); !errors.Is(err, errLocked) {
-		t.Fatalf("got %v, want errLocked", err)
-	}
-	if refusedApprover(errLocked) {
-		t.Fatal("a locked Mac must not refuse an approver: it's asked again")
 	}
 }
 

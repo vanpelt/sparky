@@ -165,7 +165,7 @@ One rule covers every setup: **the broker runs where the agents run, and the app
 | The Rex server (where agents run) | You're at | Touch ID comes from |
 |---|---|---|
 | your Mac, with a Touch ID sensor | that Mac | the broker's own approver: nothing to set up |
-| a Mac mini, or a Mac without a sensor | your laptop | `prfect rex approve --host <server>` on the laptop |
+| a Mac mini, or a Mac without a sensor | your laptop | `prfect rex approve --host <server>` on the laptop (and `prfect login --remote` on the Mac mini, so it works while its screen is locked: DAEMON.md) |
 | a Linux box | your Mac | `prfect rex approve --host <server>` on the Mac |
 | anywhere | a machine without Touch ID | nobody: approve in your prfect tab |
 

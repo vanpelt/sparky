@@ -534,6 +534,10 @@ func auditPrfect() []auditFinding {
 			out = append(out, auditFinding{Area: "prfect", Where: d.KeyFile, What: "prfect's device key for " + srv + " is a software key file",
 				Note: "anything running as you can copy it and act as this device (your tab still approves each download); prfect login --force --keystore secure-enclave"})
 		}
+		if d.Remote != nil {
+			out = append(out, auditFinding{Area: "prfect", Where: d.Remote.KeyFile, What: "this Mac has a remote key for " + srv + ": it signs while the screen is locked",
+				Note: "only while another Mac's Touch ID is forwarded here and in control, and your tab asks you each time; prfect logout --remote removes it"})
+		}
 	}
 	return out
 }

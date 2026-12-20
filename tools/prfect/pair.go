@@ -428,6 +428,7 @@ type pairOpts struct {
 	purpose string               // shown in the dialog (rex.go)
 	rex     *rexInfo             // the Rex session and pane asking (rex.go)
 	onHello func(browser string) // the tab answered (its browser), before anything is asked of it
+	as      *deviceConfig        // sign in as this device (prfect login --remote); nil: pickDevice
 }
 
 var errNoTab = errors.New("no unlocked prfect tab is open")
@@ -440,13 +441,19 @@ var errNoPQPin = errors.New("this device hasn't pinned your account's post-quant
 
 func startPairingWith(srv, cmd string, ids []int64, o pairOpts) (*tabLink, error) {
 	// The device key can't sign while the screen is locked (lock.go):
-	// wait for someone to unlock it, rather than fail with -25308.
-	if err := waitUnlocked(o.wait, func() {
-		notef("This Mac's screen is locked: waiting for someone to unlock it, so its device key can sign…")
-	}); err != nil {
-		return nil, err
+	// wait for someone to unlock it, rather than fail with -25308. A
+	// remote key signs for it meanwhile, while a forwarded approver is in
+	// control (remotekey.go).
+	as := o.as
+	if as == nil {
+		var err error
+		if as, err = waitSigner(srv, o.wait, func() {
+			notef("This Mac's screen is locked: waiting for someone to unlock it, so its device key can sign…")
+		}); err != nil {
+			return nil, err
+		}
 	}
-	dev, key, token, err := deviceSession(srv)
+	dev, key, token, err := deviceSessionAs(srv, as)
 	var moved *errPinMoved
 	if errors.As(err, &moved) {
 		// The key was rotated and no statement verified (no hand-off key yet).
@@ -614,9 +621,7 @@ func (s *tabLink) confirmPin(srv string, moved *errPinMoved) error {
 	d := s.dev
 	changed := reply.Pub != d.AccountPub
 	d.AccountPub, d.Suite, d.Follow = reply.Pub, reply.Suite, reply.Follow
-	devs := loadDevices()
-	devs[srv] = d
-	if err := saveDevices(devs); err != nil {
+	if err := saveDevice(srv, d); err != nil {
 		return err
 	}
 	if changed {
