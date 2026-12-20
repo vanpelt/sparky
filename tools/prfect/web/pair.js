@@ -44,13 +44,15 @@ export async function pqDecap(privateKey, pub, encap, info) {
 }
 
 /**
- * Parse "#enroll=<id>.<fingerprint>[.<secret>]" from `prfect login`. The
- * secret never reaches the server (it's in the #fragment): the tab MACs the
- * account key with it, so the device pins the key this vault holds (login.go).
+ * Parse "#enroll=<id>.<fingerprint>[.<secret>[.<storage>]]" from `prfect
+ * login`. The secret never reaches the server (it's in the #fragment): the
+ * tab MACs the account key with it, so the device pins the key this vault
+ * holds (login.go). The storage is there for a remote key only, so the
+ * server can't relabel one as a device key.
  */
 export function parseEnrollLink(hash) {
-  const m = /^#enroll=([A-Za-z0-9_-]{16,64})\.([0-9a-f]{20})(?:\.([A-Za-z0-9_-]{22}))?$/.exec(hash);
-  return m ? { id: m[1], fingerprint: m[2], secret: m[3] || null } : null;
+  const m = /^#enroll=([A-Za-z0-9_-]{16,64})\.([0-9a-f]{20})(?:\.([A-Za-z0-9_-]{22})(?:\.(secure-enclave-remote))?)?$/.exec(hash);
+  return m ? { id: m[1], fingerprint: m[2], secret: m[3] || null, storage: m[4] || null } : null;
 }
 
 /**

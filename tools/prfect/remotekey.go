@@ -73,21 +73,71 @@ func waitSigner(srv string, wait time.Duration, waiting func()) (*deviceConfig, 
 }
 
 // saveDevice writes d back where it came from: srv's device, or its remote
-// key. Saving the device keeps its remote key.
+// key. Saving the device keeps the remote key saved now, never the one d
+// was loaded with, which may have been replaced or removed since; and only
+// one of the same account, so a login --force into another account leaves
+// no key here that would upload to the old one. Saving a remote key needs
+// it to still be the one enrolled (enrollRemote replaces it).
 func saveDevice(srv string, d *deviceConfig) error {
 	devs := loadDevices()
 	cur := devs[srv]
 	if d.isRemote {
-		if cur == nil {
-			return fmt.Errorf("this machine isn't a trusted device of %s any more", srv)
+		if cur == nil || cur.Remote == nil || cur.Remote.ID != d.ID {
+			return fmt.Errorf("this Mac's remote key for %s was replaced or removed meanwhile", srv)
 		}
 		cur.Remote = d
-	} else {
-		if cur != nil && d.Remote == nil {
-			d.Remote = cur.Remote
-		}
-		devs[srv] = d
+		return saveDevices(devs)
 	}
+	d.Remote = nil
+	var dropped *deviceConfig
+	if cur != nil && cur.Remote != nil {
+		if cur.Remote.User == d.User {
+			d.Remote = cur.Remote
+		} else {
+			dropped = cur.Remote
+		}
+	}
+	devs[srv] = d
+	if err := saveDevices(devs); err != nil {
+		return err
+	}
+	if dropped != nil {
+		os.Remove(dropped.KeyFile)
+	}
+	return nil
+}
+
+// enrollRemote files r as srv's remote key, in place of any it had. It
+// must belong to the device's account: approved in another one, it would
+// upload to a different vault whenever the screen is locked.
+func enrollRemote(srv string, r *deviceConfig) error {
+	devs := loadDevices()
+	cur := devs[srv]
+	if cur == nil {
+		return fmt.Errorf("this machine isn't a trusted device of %s any more", srv)
+	}
+	if r.User != cur.User {
+		return fmt.Errorf("REFUSING: the remote key was approved in account %s, but this Mac is a device of %s", r.User, cur.User)
+	}
+	r.isRemote = true
+	cur.Remote = r
+	return saveDevices(devs)
+}
+
+// updateDevice applies set to the saved record of d (srv's device, or its
+// remote key) and saves it, leaving the rest of the record as it is now:
+// another instance of the device (a pairing, say) may have saved more
+// since d was loaded.
+func updateDevice(srv string, d *deviceConfig, set func(*deviceConfig)) error {
+	devs := loadDevices()
+	cur := devs[srv]
+	if cur != nil && d.isRemote {
+		cur = cur.Remote
+	}
+	if cur == nil || cur.ID != d.ID {
+		return fmt.Errorf("this machine's device key for %s was replaced or removed meanwhile", srv)
+	}
+	set(cur)
 	return saveDevices(devs)
 }
 
@@ -111,8 +161,12 @@ func newRemoteKey() (deviceKey, keyFile, error) {
 
 // remoteLogin checks prfect login --remote can go ahead: the device is
 // enrolled (the remote key is filed under it), and the remote key isn't,
-// unless force.
-func remoteLogin(devs map[string]*deviceConfig, srv string, force bool) error {
+// unless force. Touch ID is refused: a remote key signs with nobody at
+// the Mac, which is what it's for.
+func remoteLogin(devs map[string]*deviceConfig, srv string, force, touchID bool) error {
+	if touchID {
+		return errors.New("--touchid doesn't go with --remote: a remote key signs with nobody at this Mac")
+	}
 	d := devs[srv]
 	if d == nil {
 		return fmt.Errorf("enroll this Mac first (`%s`), then its remote key", cmdLine("login", srv))

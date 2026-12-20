@@ -364,7 +364,7 @@ prfect login --remote`,
 		var kf keyFile
 		var err error
 		if *remote {
-			if err := remoteLogin(devs, srv, *force); errors.Is(err, errAlreadyRemote) {
+			if err := remoteLogin(devs, srv, *force, *touchID); errors.Is(err, errAlreadyRemote) {
 				okf("this Mac's remote key is enrolled with %s as %q", srv, devs[srv].Remote.Label)
 				notef("%s", dimStyle.Render("To enroll it again: "+cmdLine("login --remote --force", srv)))
 				return
@@ -396,6 +396,13 @@ prfect login --remote`,
 		pinSecret := make([]byte, 16)
 		rand.Read(pinSecret)
 		link := fmt.Sprintf("%s/#enroll=%s.%s.%s", srv, started.ID, fp, b64u(pinSecret))
+		if key.Storage() == storageRemote {
+			// The tab checks the storage the server reports against this,
+			// so the server can't pass a remote key off as a device key,
+			// which the tab would auto-approve for. Only a remote key says
+			// so: a tab from before remote keys drops a link that does.
+			link += "." + storageRemote
+		}
 		where := map[string]string{"secure-enclave": "in the Secure Enclave", storageRemote: "in the Secure Enclave (a remote key: it signs while the screen is locked)", "file": "in a software key file"}[key.Storage()]
 		notef("Device key created %s.\n\n  fingerprint  %s\n\nApprove this device in your browser, and check it shows the same fingerprint.", where, boldStyle.Render(spaced(fp)))
 		if *browser && launchBrowser(link) == nil {
@@ -453,8 +460,12 @@ prfect login --remote`,
 			dc.Label += " (remote key)"
 			replaced = devs[srv].Remote
 		}
-		if err := saveDevice(srv, dc); err != nil {
-			log.Fatal(err)
+		save := saveDevice
+		if *remote {
+			save = enrollRemote
+		}
+		if err := save(srv, dc); err != nil {
+			log.Fatalf("%v\nRemove the new device under Trusted devices in your vault.", err)
 		}
 		if replaced != nil {
 			os.Remove(replaced.KeyFile)

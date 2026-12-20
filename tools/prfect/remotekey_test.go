@@ -3,6 +3,8 @@ package main
 import (
 	"crypto/elliptic"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -71,6 +73,93 @@ func TestSaveDeviceKeepsTheRemoteKey(t *testing.T) {
 	d = loadDevices()[srv]
 	if d.Follow != "device-follow" || d.Remote == nil || d.Remote.ID != "rem" {
 		t.Fatalf("saving the device dropped its remote key: %+v", d)
+	}
+}
+
+// Saving the device takes the remote key saved now, never a stale copy it
+// was loaded with; after a login --force into another account it keeps
+// none. A remote key saved after it was replaced is refused.
+func TestSaveDeviceTakesTheLatestRemoteKeyOfItsAccount(t *testing.T) {
+	const srv = "https://prfect.test"
+	locked, control := false, false
+	withRemoteKey(t, srv, true, &locked, &control)
+
+	stale := loadDevices()[srv] // still has its remote key
+	if _, err := forgetRemote(srv); err != nil {
+		t.Fatal(err)
+	}
+	stale.Follow = "f"
+	must(t, saveDevice(srv, stale))
+	if d := loadDevices()[srv]; d.Remote != nil || d.Follow != "f" {
+		t.Fatalf("a stale save brought back a removed remote key: %+v", d.Remote)
+	}
+
+	keyFile := filepath.Join(t.TempDir(), "remote.key")
+	must(t, os.WriteFile(keyFile, []byte("{}"), 0o600))
+	must(t, enrollRemote(srv, &deviceConfig{ID: "rem2", KeyFile: keyFile}))
+	old := &deviceConfig{ID: "rem", isRemote: true}
+	if err := saveDevice(srv, old); err == nil || loadDevices()[srv].Remote.ID != "rem2" {
+		t.Fatalf("saving a replaced remote key: %v, remote now %+v", err, loadDevices()[srv].Remote)
+	}
+
+	must(t, saveDevice(srv, &deviceConfig{ID: "dev2", User: "someone-else"}))
+	if d := loadDevices()[srv]; d.Remote != nil {
+		t.Fatalf("login --force into another account kept the old account's remote key: %+v", d.Remote)
+	}
+	if _, err := os.Stat(keyFile); !os.IsNotExist(err) {
+		t.Fatalf("the dropped remote key's file is still there: %v", err)
+	}
+}
+
+// A remote key approved in another account than its device's is refused,
+// and so is --touchid with --remote.
+func TestEnrollRemoteSameAccountOnly(t *testing.T) {
+	const srv = "https://prfect.test"
+	locked, control := false, false
+	withRemoteKey(t, srv, false, &locked, &control)
+	devs := loadDevices()
+	devs[srv].User = "alice"
+	must(t, saveDevices(devs))
+
+	if err := enrollRemote(srv, &deviceConfig{ID: "rem", User: "mallory"}); err == nil {
+		t.Fatal("a remote key from another account was filed under the device")
+	}
+	if loadDevices()[srv].Remote != nil {
+		t.Fatal("the refused remote key was saved")
+	}
+	must(t, enrollRemote(srv, &deviceConfig{ID: "rem", User: "alice"}))
+	if r := loadDevices()[srv].Remote; r == nil || r.ID != "rem" {
+		t.Fatalf("same account: got %+v", r)
+	}
+
+	if err := remoteLogin(loadDevices(), srv, true, true); err == nil {
+		t.Fatal("--remote --touchid went ahead")
+	}
+	if err := remoteLogin(loadDevices(), srv, true, false); err != nil {
+		t.Fatalf("--remote --force: %v", err)
+	}
+}
+
+// updateDevice changes only what it's asked to, keeping what another
+// instance of the device saved meanwhile (the hand-off key a pairing got).
+func TestUpdateDeviceKeepsWhatPairingSaved(t *testing.T) {
+	const srv = "https://prfect.test"
+	locked, control := true, true
+	withRemoteKey(t, srv, true, &locked, &control)
+
+	for _, dev := range []*deviceConfig{pickDevice(srv), func() *deviceConfig { locked = false; return pickDevice(srv) }()} {
+		paired := *dev
+		paired.Follow = "from-pairing"
+		must(t, saveDevice(srv, &paired))
+		dev.PQPub = "new-pq"
+		must(t, updateDevice(srv, dev, func(c *deviceConfig) { c.PQPub = dev.PQPub }))
+		got := loadDevices()[srv]
+		if dev.isRemote {
+			got = got.Remote
+		}
+		if got.ID != dev.ID || got.PQPub != "new-pq" || got.Follow != "from-pairing" {
+			t.Fatalf("remote %v: got %+v", dev.isRemote, got)
+		}
 	}
 }
 

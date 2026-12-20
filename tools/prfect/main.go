@@ -370,7 +370,9 @@ func newSealer(serverV, tokenV, pinV, pqPinV string) *sealer {
 			return link.pqKey()
 		})
 		if err == nil && changed {
-			err = saveDevice(*server, dev)
+			// Only the key: the pairing above may have saved this device's
+			// hand-off key, which dev doesn't have.
+			err = updateDevice(*server, dev, func(c *deviceConfig) { c.PQPub = dev.PQPub })
 		}
 	} else {
 		var n int

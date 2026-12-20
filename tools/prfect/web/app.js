@@ -1869,6 +1869,18 @@ async function reviewEnrollment() {
       body: h("p", {}, "The device key the server returned doesn't match the fingerprint your terminal put in the link. Someone may be trying to add their own device. It has been denied."),
       actions: [{ label: "Close", value: false, kind: "" }] });
   }
+  // The terminal's link names a remote key's storage. Without this check a
+  // server could report a remote key as "secure-enclave", and the record
+  // MAC'd below would then let it auto-approve.
+  if ((link.storage === REMOTE_KEY) !== (r.storage === REMOTE_KEY)) {
+    trace("Enrollment REFUSED: the server reported a different key storage than the terminal created", "bad");
+    await send("POST", `/api/enroll/${link.id}/deny`);
+    return modal({ tone: "danger", title: "Don't trust this request",
+      body: h("p", {}, link.storage
+        ? `Your terminal made a remote key, but the server says this one is "${storageShort(r.storage)}". Someone may be trying to get it auto-approved. It has been denied.`
+        : "The server says this is a remote key, but your terminal didn't make one. It has been denied."),
+      actions: [{ label: "Close", value: false, kind: "" }] });
+  }
   const host = r.info.host?.replace(/\.local$/, "") || "my device";
   const name = h("input", { value: r.storage === REMOTE_KEY ? `${host} (remote key)` : host, maxlength: 60 });
   const ok = await modal({
