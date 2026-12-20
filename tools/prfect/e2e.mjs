@@ -422,6 +422,10 @@ console.log("3b. trusted device: prfect login, then prfect download through this
       "an unmarked credential is lent for the session with no dialog: " + want3.stdout.trim());
     ok((await trace()).includes("without asking: it doesn't require approval"), "the trace says it was lent without asking, and why");
     ok(execFileSync(BIN, ["rex", "revoke", "--all"], { encoding: "utf8", env: benv }).includes("ended 1"), "and revoke ends that lease too");
+    // Back to requiring approval, which the prfectd checks below expect; the tab says a live lease isn't revoked.
+    await js(`[...document.querySelectorAll('#preview button')].find(b => b.textContent === 'Require approval').click()`);
+    await waitFor(`[...document.querySelectorAll('#preview button')].some(b => b.textContent === 'Stop asking')`, "re-sealed requiring approval");
+    ok((await js(`document.querySelector('#toast').textContent`)).includes("keeps it until its lease ends"), "turning approval on says an existing lease isn't revoked");
     broker.proc.kill("SIGTERM");
     await broker.exited;
     ok(!(await import("node:fs")).existsSync(sock) && broker.stdout.includes("every credential this session held is gone"), "closing the broker's pane ends everything it lent");
