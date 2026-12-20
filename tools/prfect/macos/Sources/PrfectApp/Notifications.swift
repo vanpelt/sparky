@@ -15,11 +15,14 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     private(set) var off = false
     static let category = "prfect.request"
     static let tabCategory = "prfect.tab"
+    static let reloginCategory = "prfect.relogin"
     @ObservationIgnored let daemon: Daemon
     /// Opens the request's window (the detail), for a click on the body.
     @ObservationIgnored var show: ((String, String) -> Void)?
     /// A remote host's Daemon, by name (Remotes), for answering its requests.
     @ObservationIgnored var remote: ((String) -> Daemon?)?
+    /// Shows the credentials, for a relogin notification.
+    @ObservationIgnored var reloginShown: ((Int64) -> Void)?
 
     init(daemon: Daemon) {
         self.daemon = daemon
@@ -48,6 +51,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         center.setNotificationCategories([
             UNNotificationCategory(identifier: Self.category, actions: actions, intentIdentifiers: []),
             UNNotificationCategory(identifier: Self.tabCategory, actions: tab, intentIdentifiers: []),
+            UNNotificationCategory(identifier: Self.reloginCategory, actions: [
+                UNNotificationAction(identifier: "relogin", title: "Sign In Again", options: [.foreground]),
+            ], intentIdentifiers: []),
         ])
         center.requestAuthorization(options: [.alert, .sound]) { _, _ in
             Task { @MainActor in self.check() }
@@ -84,7 +90,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         // A remote host's vault request is for the app there: no actions here.
         let theirs = r.vault == true && daemon.host != nil
         let here = !theirs && (r.vault == true || (s.approver ?? daemon.snapshot?.approver) != nil)
-        c.body = "\(r.who): \(why)" + (theirs ? "\nWaiting for the prfect app on \(daemon.host ?? "")" : here ? "" : "\nAnswer in your prfect tab")
+        // The classifier asked you: what it saw comes first.
+        let flagged = r.verdict.flatMap { v in v.ask ? v.reasons.first?.text : nil }
+        c.body = (flagged.map { "⚠︎ " + $0.prefix(1).uppercased() + $0.dropFirst() + "\n" } ?? "") + "\(r.who): \(why)" + (theirs ? "\nWaiting for the prfect app on \(daemon.host ?? "")" : here ? "" : "\nAnswer in your prfect tab")
         c.categoryIdentifier = theirs ? "" : here ? Self.category : Self.tabCategory
         c.sound = .default
         c.userInfo = ["session": s.key, "request": r.key, "tab": !here && !theirs, "host": daemon.host ?? ""]
@@ -110,6 +118,18 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     static func unlockID(_ host: String) -> String { "unlock:" + host }
 
+    /// A new session will likely want a credential that needs you to sign
+    /// in again: say so now, not when an agent hits it.
+    func postRelogin(_ s: Session, _ c: Clue, name: String) {
+        guard let center, let id = c.cred else { return }
+        let n = UNMutableNotificationContent()
+        n.title = "Sign in again for \(name)"
+        n.body = "\(s.title) will likely want \(name), and it needs you to sign in again."
+        n.categoryIdentifier = Self.reloginCategory
+        n.userInfo = ["relogin": NSNumber(value: id)]
+        center.add(UNNotificationRequest(identifier: "relogin:\(id)", content: n, trigger: nil))
+    }
+
     func remove(_ id: String) {
         center?.removeDeliveredNotifications(withIdentifiers: [id])
     }
@@ -120,6 +140,14 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         let info = response.notification.request.content.userInfo
+        if let id = (info["relogin"] as? NSNumber)?.int64Value {
+            let action = response.actionIdentifier
+            await MainActor.run {
+                if action == "relogin" { Relogin.shared.start(id) }
+                self.reloginShown?(id)
+            }
+            return
+        }
         guard let session = info["session"] as? String, let request = info["request"] as? String else { return }
         let action = response.actionIdentifier
         let tabOnly = info["tab"] as? Bool == true

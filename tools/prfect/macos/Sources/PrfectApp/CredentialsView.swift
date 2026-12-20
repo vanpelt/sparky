@@ -14,11 +14,17 @@ struct CredentialsView: View {
         let rows = search.isEmpty ? all : all.filter {
             $0.name.localizedCaseInsensitiveContains(search) || $0.hosts.joined().localizedCaseInsensitiveContains(search)
         }
+        VStack(spacing: 0) {
+        if let h = s?.health, !h.isEmpty { HealthBanner(health: h) }
         Table(rows, selection: $selection) {
             TableColumn("Name") { c in
                 HStack(spacing: 8) {
                     ServiceIcon(style: ServiceStyle.of(c), size: 20)
                     Text(c.name)
+                    if let h = s?.health?.first(where: { $0.id == c.id }) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                            .help(h.hint ?? h.problem)
+                    }
                 }
             }
             TableColumn("Sent to") { c in Text(c.hosts.joined(separator: ", ")).foregroundStyle(.secondary) }
@@ -45,6 +51,7 @@ struct CredentialsView: View {
                 ContentUnavailableView.search(text: search)
             }
         }
+        }
         .searchable(text: $search, placement: .toolbar, prompt: "Name or host")
         .navigationTitle("Credentials")
         .navigationSubtitle(all.isEmpty ? "" : "\(all.count) in your vault")
@@ -61,7 +68,7 @@ struct CredentialsView: View {
         }
         .inspector(isPresented: Binding(get: { selection != nil }, set: { if !$0 { selection = nil } })) {
             if let c = all.first(where: { $0.id == selection }) {
-                CredentialInspector(entry: c, holders: holders(c.id, s))
+                CredentialInspector(entry: c, holders: holders(c.id, s), health: s?.health?.first { $0.id == c.id }, classifying: s?.classifying == true)
                     .inspectorColumnWidth(min: 240, ideal: 280)
             }
         }
@@ -75,9 +82,18 @@ struct CredentialsView: View {
 struct CredentialInspector: View {
     let entry: CatalogEntry
     let holders: [(Session, Lease)]
+    var health: CredHealth?
+    var classifying = false
 
     var body: some View {
         Form {
+            if let h = health {
+                Section {
+                    Label((h.hint ?? h.problem).capitalizedFirst, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    if h.canRelogin { ReloginButton(id: h.id) }
+                }
+            }
             Section {
                 HStack(spacing: 10) {
                     ServiceIcon(style: ServiceStyle.of(entry), size: 34)
@@ -91,6 +107,15 @@ struct CredentialInspector: View {
                 if let b = entry.base_url_env { LabeledContent("Base URL") { Text("$" + b).font(.body.monospaced()) } }
                 if let p = entry.project { LabeledContent("Project", value: p) }
                 LabeledContent("Certificate", value: entry.needsCA ? "prfect's, per session" : "None needed")
+                if classifying && entry.kind != "github-app" {
+                    LabeledContent("Approval") {
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text("Automatic")
+                            Text("Lent without asking unless something about the program asking looks off. Mark it “always ask” in your tab to approve every session.")
+                                .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+                        }
+                    }
+                }
             }
             Section("Only sent to") {
                 ForEach(entry.hosts, id: \.self) { Text($0).font(.body.monospaced()) }

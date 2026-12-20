@@ -630,7 +630,7 @@ async function newCredential(team = null) {
   toast(`Sealed. Use it with: prfect run --cred ${item.id} -- <command>`);
 }
 
-const REQUIRE_APPROVAL_HINT = "Off: a Rex session gets it while this tab is unlocked, without asking. On: you approve each session's use for 15 minutes, an hour or the session.";
+const REQUIRE_APPROVAL_HINT = "Off: a Rex session gets it while this tab is unlocked, without asking, unless prfect's classifier finds something off about the program asking (an agent that runs commands without asking you, a binary in /tmp, another repository). On: you approve each session's use for 15 minutes, an hour or the session.";
 
 function openCredential(b, content, title, version) {
   let c;
@@ -666,7 +666,7 @@ function openCredential(b, content, title, version) {
       ["Sent only to", c.hosts.join(", ")],
       c.env && ["Env variable", h("code", {}, c.env), "gets a placeholder"],
       c.header && ["Header", h("code", {}, c.header)],
-      ["Rex sessions", h("span", {}, c.require_approval ? "ask you first" : "get it without asking while this tab is unlocked", " ",
+      ["Rex sessions", h("span", {}, c.require_approval ? "ask you first" : "get it without asking while this tab is unlocked, unless something about the program asking looks off", " ",
         !b.share && h("button", { class: "linkish", title: REQUIRE_APPROVAL_HINT, onclick: (e) => guard(e.target, toggleApproval) }, c.require_approval ? "Stop asking" : "Require approval"))],
       ["Secret", h("span", {}, shown, " ", h("button", { class: "linkish", onclick: (e) => {
         revealed = !revealed;
@@ -2164,7 +2164,7 @@ async function accept(x) {
       if (m.type === "decide") pair.onDecide?.(m);
       else if (m.type === "bye") break;
       else if (m.type === "info") run(() => { pair.info = m; renderConnections(); });
-      else if (m.type === "open") run(() => pairOpen(pair, m.id, m.ttl, m.nonce, m.repos));
+      else if (m.type === "open") run(() => pairOpen(pair, m.id, m.ttl, m.nonce, m.repos, m));
       else if (m.type === "pqkey") run(() => pairPQKey(pair));
       else if (m.type === "pin") run(() => pairPin(pair));
       else if (m.type === "catalog") run(() => pairCatalog(pair));
@@ -2198,7 +2198,7 @@ async function openForRequest(id) {
   } catch (e) { return { error: e.message }; }
 }
 
-async function pairOpen(pair, id, ttl, nonce, repos) {
+async function pairOpen(pair, id, ttl, nonce, repos, m = {}) {
   const deny = (reason) => { trace(`Denied #${id} to “${pair.device.label}”: ${reason}`, "bad"); return pair.send({ type: "deny", id, reason }); };
   if (!state.priv) return deny("the tab is locked");
   const { box, meta, content, key, secret: shared, from, vault, error } = await openForRequest(id);
@@ -2238,10 +2238,16 @@ async function pairOpen(pair, id, ttl, nonce, repos) {
   // git requests to it (broker.go perRepo).
   const repo = repos?.[0] || "";
   if (repo && (repos.length !== 1 || !/^[a-z0-9-]{1,39}\/[a-z0-9._-]{1,100}$/.test(repo))) return deny("a GitHub token is lent for exactly one repository");
-  if (rex && !req.creds[0].require_approval && pair.device.storage !== REMOTE_KEY) {
+  // prfect's classifier (classify.go) looked at the program asking: m.ask
+  // says something about it is off, so you're asked even for a credential
+  // that doesn't require approval; m.who and m.reasons say what it saw.
+  req.who = m.who || "";
+  req.reasons = Array.isArray(m.reasons) ? m.reasons.slice(0, 12) : [];
+  if (rex && !req.creds[0].require_approval && !m.ask && pair.device.storage !== REMOTE_KEY) {
     ok = -1;
-    trace(`Lent #${id} (${meta.name}${repo ? ` for ${repo}` : ""}) to ${rexWho(pair.info.rex) || pair.device.label} without asking: it doesn't require approval (open it to change that)`, "key");
+    trace(`Lent #${id} (${meta.name}${repo ? ` for ${repo}` : ""}) to ${req.who || rexWho(pair.info.rex) || pair.device.label} without asking: ${m.who ? "nothing about who asked looked off" : "it doesn't require approval"} (open it to change that)`, "key");
   } else if (rex) {
+    if (m.ask && !req.creds[0].require_approval) trace(`Asking about #${id} (${meta.name}): ${req.reasons.filter((r) => /^[AC]:/.test(r)).map((r) => r.slice(2)).join("; ")}`, "bad");
     ok = await askForRex(pair, req, ttl, nonce, repo);
   } else if (pair.approvedViaSet?.has(id) && meta.kind === "credential") {
     ok = true;
@@ -2352,8 +2358,19 @@ async function pairCatalog(pair) {
       // A Google credential's default project (not secret): the session's panes get it before any token.
       ...(cred.sign === "google" && { project: cred.google_project || (() => { try { const k = JSON.parse(cred.secret); return k.project_id || k.quota_project_id || ""; } catch { return ""; } })() }),
       ...(cred.require_approval && { require_approval: true }),
+      ...(Number.isInteger(cred.replaces) && !c.from && { replaces: cred.replaces }),
       prefix: KEY_PREFIXES.find((p) => cred.secret?.startsWith(p)) || "", from: c.from ? `team “${c.from}”` : "" });
   }
+  // prfect relogin seals a new login that "replaces" the old one's #id:
+  // the old one is left out, if the two have the same name (so a credential
+  // can't hide an unrelated one).
+  const replaced = new Set(list.filter((c) => c.replaces).map((c) => list.find((o) => o.id === c.replaces && o.name === c.name)?.id).filter(Boolean));
+  for (const id of replaced) {
+    const i = list.findIndex((c) => c.id === id);
+    trace(`Left #${id} (${list[i].name}) out of the list: a newer login replaces it (you can delete it)`);
+    list.splice(i, 1);
+  }
+  for (const c of list) delete c.replaces;
   if (!list.length) return deny("there are no credentials in the vault yet");
   const rex = pair.info?.rex || {};
   // The pane can approve with Touch ID if you allow its key (approve.go): on by default the first time, then as you left it.
@@ -2409,8 +2426,12 @@ function askForRex(pair, req, ttl, nonce, repo = "") {
     title: repo ? `${rex.app || "A program"} wants ${c.name} for ${repo}` : `${rex.app || "A program"} wants ${c.name}`,
     body: [
       pair.info.purpose && h("blockquote", { class: "why" }, pair.info.purpose),
+      req.reasons?.some((r) => /^[AC]:/.test(r)) && h("div", { class: "classified" },
+        h("strong", {}, "Why prfect asks"),
+        h("ul", {}, ...req.reasons.filter((r) => /^[AC]:/.test(r)).map((r) => h("li", { class: r[0] === "A" ? "bad" : "warn" }, r.slice(2))))),
       facts([
         ["Asking", h("strong", {}, rexWho(rex) || pair.device.label)],
+        req.who && ["Program", h("strong", {}, req.who), h("ul", { class: "clues" }, ...req.reasons.filter((r) => r.startsWith("I:")).map((r) => h("li", {}, r.slice(2))))],
         ["Request", h("code", {}, pair.info.cmd || "")],
         ["Sent only to", h("strong", {}, c.hosts.join(", "))],
         repo && ["Repository", h("strong", {}, repo), "REST and git requests to other repositories ask again. GraphQL (which gh uses for PRs) and account-wide calls aren't pinned: they can reach anything your token can."],

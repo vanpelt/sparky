@@ -195,6 +195,8 @@ type grantRequest struct {
 	Repo      string            // github-app, GitHub token: the one repository (owner/name)
 	Unpinned  bool              // a GitHub token's request the repository can't be told from (GraphQL)
 	Perms     map[string]string // github-app: the permissions (nil: leasePerms)
+	Peer      peerRef           // the connection it came on: who's asking (proc.go)
+	Verdict   *verdict          // what the classifiers made of it (classify.go), once they've looked
 
 	decide   <-chan paneChoice // the pane's keypresses for this request (approve.go)
 	approver approverKey       // who signs the pane's approvals for it, if anyone
@@ -222,6 +224,7 @@ type lease struct {
 	until     time.Time // zero: until the session ends
 	grantedAt time.Time
 	for_      string         // who it was granted to first
+	verdict   *verdict       // the classifiers', for the request that got it
 	panes     map[string]int // requester -> requests it went into
 
 	// github-app leases: a token for one repository, renewed before GitHub
@@ -315,6 +318,12 @@ type broker struct {
 	// ssh is the session's SSH agent (sshagent.go), in front of where
 	// your keys live; nil when there's nowhere.
 	ssh *sshGate
+
+	// The classifiers (classify.go): on in prfectd, which remembers.
+	mem     *memory
+	source  string // the repository the session started in
+	suggest []clue // what the session will likely want
+
 }
 
 func newBroker(session rexInfo, ask asker, entries []catalogEntry) (*broker, error) {
@@ -510,6 +519,14 @@ func (b *broker) acquire(ctx context.Context, k *known, req grantRequest) (*cred
 		return nil, errDeniedRecently
 	}
 	p := b.pending[key]
+	if p == nil && req.Verdict == nil && b.mem != nil && !k.isSSH() {
+		// A new lease: who's asking is looked at first (it runs a process
+		// or two, so not under the lock), then the request starts over.
+		b.mu.Unlock()
+		v := b.classifyRequest(k, &req)
+		req.Verdict = &v
+		return b.acquire(ctx, k, req)
+	}
 	if p == nil {
 		p = &pendingGrant{k: k, done: make(chan struct{}), req: req, since: b.now(), from: map[string]bool{}, decide: make(chan paneChoice, 1)}
 		p.req.decide, p.req.approver = p.decide, b.approver
@@ -582,9 +599,15 @@ func (b *broker) resolve(k *known, key string, p *pendingGrant) {
 			flagPane(p.req.Pane, key, "blocked", "auth", "prfect: "+name, msg)
 		}
 	}
-	if k.asks(p) {
-		flag(fmt.Sprintf("Approve %s in prfect: %s", name, p.req.Command))
-		b.logf(false, "asking for %s ← %s", name, who)
+	v := p.req.Verdict
+	if k.asks(p) || v != nil && v.Ask {
+		if v != nil && v.Ask && !k.asks(p) {
+			flag(fmt.Sprintf("Approve %s in prfect (%s): %s", name, v.Why, p.req.Command))
+			b.logf(false, "asking for %s, because %s ← %s", name, v.Why, who)
+		} else {
+			flag(fmt.Sprintf("Approve %s in prfect: %s", name, p.req.Command))
+			b.logf(false, "asking for %s ← %s", name, who)
+		}
 	} else {
 		t := time.AfterFunc(2*time.Second, func() {
 			flag(fmt.Sprintf("Waiting for prfect to lend %s (if your tab asks, answer it there): %s", name, p.req.Command))
@@ -605,7 +628,7 @@ func (b *broker) resolve(k *known, key string, p *pendingGrant) {
 	if p.req.Pane != nil {
 		info.Pane, info.App, info.Doing = p.req.Pane.Label, p.req.Pane.App, p.req.Pane.Doing
 	}
-	l := &lease{key: key, known: k, grantedAt: b.now(), for_: who, panes: map[string]int{}, repo: p.req.Repo, req: p.req}
+	l := &lease{key: key, known: k, grantedAt: b.now(), for_: who, panes: map[string]int{}, repo: p.req.Repo, req: p.req, verdict: v}
 	if p.req.Unpinned {
 		l.unpinned = 1
 	}
@@ -684,6 +707,7 @@ func (b *broker) resolve(k *known, key string, p *pendingGrant) {
 			extra = " (" + permsText(l.perms) + ")"
 		}
 		b.logf(true, "%s approved %s%s, %s ← %s", name, untilText(ttl), extra, from, who)
+		b.learn(k, p.req)
 		if k.isApp() {
 			go b.renewLoop(l)
 		}
@@ -705,6 +729,13 @@ func untilText(ttl time.Duration) string {
 }
 
 func describeRequester(r grantRequest) string {
+	if r.Verdict != nil && r.Verdict.PID != 0 {
+		who := r.Verdict.Summary
+		if r.Pane != nil && r.Pane.Label != "" {
+			who += " in “" + r.Pane.Label + "”"
+		}
+		return who
+	}
 	if r.Pane == nil {
 		return r.Command
 	}
@@ -863,7 +894,7 @@ func (b *broker) serveGCE(w http.ResponseWriter, r *http.Request, path, requeste
 		return
 	}
 	b.proxy.serveGCE(w, r, path, k.Project, func() (*credential, error) {
-		return b.acquire(r.Context(), k, grantRequest{Requester: requester, Pane: rexPane(blockFromUser(requester)), Command: "Google token (GCE metadata) for " + k.Name})
+		return b.acquire(r.Context(), k, grantRequest{Requester: requester, Pane: rexPane(blockFromUser(requester)), Command: "Google token (GCE metadata) for " + k.Name, Peer: peerOf(r)})
 	})
 }
 
@@ -900,7 +931,7 @@ func (b *broker) gated(target, hostport, requester string) http.Handler {
 			if len(path) > 60 {
 				path = path[:60] + "…"
 			}
-			req := grantRequest{Requester: requester, Pane: pane, Command: r.Method + " " + host + path}
+			req := grantRequest{Requester: requester, Pane: pane, Command: r.Method + " " + host + path, Peer: peerOf(r)}
 			if k.perRepo() {
 				req.Repo = b.repoFor(k, hostport, r.URL.Path, pane)
 				// GraphQL, /user, search: the path names no repository, so
@@ -1022,6 +1053,18 @@ func (b *broker) control() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/env", func(w http.ResponseWriter, r *http.Request) {
 		all := r.URL.Query().Get("all") == "1"
+		if cwd := r.URL.Query().Get("cwd"); cwd != "" && b.mem != nil {
+			b.mu.Lock()
+			known := b.source != ""
+			b.mu.Unlock()
+			if !known {
+				go func() {
+					if repo := repoOfDirCached(cwd); repo != "" {
+						b.setSource(repo)
+					}
+				}()
+			}
+		}
 		for _, kv := range b.env(r.URL.Query().Get("block"), all) {
 			k, v, _ := strings.Cut(kv, "=")
 			fmt.Fprintf(w, "export %s=%s\n", k, shellQuote(v))
@@ -1053,7 +1096,7 @@ func (b *broker) control() http.Handler {
 			return
 		}
 		pane := rexPane(q.Block)
-		req := grantRequest{Requester: userForBlock(q.Block), Pane: pane, Command: "prfect want " + k.Name, Why: q.Why, TTL: time.Duration(q.For) * time.Second}
+		req := grantRequest{Requester: userForBlock(q.Block), Pane: pane, Command: "prfect want " + k.Name, Why: q.Why, TTL: time.Duration(q.For) * time.Second, Peer: peerOf(r)}
 		if k.perRepo() {
 			req.Repo = normRepo(q.Repo)
 			if req.Repo == "" && pane != nil {
@@ -1420,7 +1463,14 @@ func (t tabAsker) grant(k *known, req grantRequest, info *rexInfo) (*credential,
 	if req.decide != nil {
 		go relayDecisions(link, req.approver, req.decide, stop, k.ID, req.Repo, nonce)
 	}
-	meta, content, reply, err := link.openReply(k.ID, req.TTL, nonce, req.Repo)
+	m := pairMsg{Type: "open", ID: k.ID, TTL: int64(req.TTL / time.Second), Nonce: nonce}
+	if req.Repo != "" {
+		m.Repos = []string{req.Repo}
+	}
+	if v := req.Verdict; v != nil {
+		m.Ask, m.Who, m.Reasons = v.Ask, v.Summary, v.reasons()
+	}
+	meta, content, reply, err := link.openWith(m)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1745,6 +1795,9 @@ print the variables for this shell once it's ready:
 
 func printEnv(sock, block string, all, quiet bool) {
 	q := url.Values{"block": {block}}
+	if wd, err := os.Getwd(); err == nil {
+		q.Set("cwd", wd) // where the session works: its repository (classify.go)
+	}
 	if all {
 		q.Set("all", "1")
 	}
@@ -2188,6 +2241,8 @@ it's up, and stops when it closes. Print the line, or add it to
 	server := serverFlag(c)
 	sessionStart := c.Flags().Bool("session-start", false, "claude: run as the hook itself (writes to $CLAUDE_ENV_FILE)")
 	c.Flags().MarkHidden("session-start")
+	report := c.Flags().Bool("report", false, "claude: run as the PreToolUse hook (tells prfectd Claude Code's permission mode)")
+	c.Flags().MarkHidden("report")
 	c.Run = func(_ *cobra.Command, args []string) {
 		self, err := os.Executable()
 		if err != nil {
@@ -2204,6 +2259,8 @@ it's up, and stops when it closes. Print the line, or add it to
 				srv = strings.TrimRight(*server, "/")
 			}
 			switch {
+			case *report:
+				claudeReport()
 			case *sessionStart:
 				claudeSessionStart(self, srv)
 			case *install:
@@ -2284,10 +2341,41 @@ func claudeHookCommand(self, startServer string) string {
 }
 
 func claudeHookJSON(self, startServer string) string {
-	b, _ := json.MarshalIndent(map[string]any{"hooks": map[string]any{"SessionStart": []any{map[string]any{
-		"hooks": []any{map[string]any{"type": "command", "command": claudeHookCommand(self, startServer)}},
-	}}}}, "", "  ")
+	b, _ := json.MarshalIndent(map[string]any{"hooks": map[string]any{
+		"SessionStart": []any{map[string]any{
+			"hooks": []any{map[string]any{"type": "command", "command": claudeHookCommand(self, startServer)}},
+		}},
+		"PreToolUse": []any{map[string]any{"matcher": "Bash",
+			"hooks": []any{map[string]any{"type": "command", "command": claudeReportCommand(self), "timeout": 2}},
+		}},
+	}}, "", "  ")
 	return string(b)
+}
+
+// claudeReportCommand is the PreToolUse hook (agent_report.go).
+func claudeReportCommand(self string) string { return shellQuote(self) + " rex hook claude --report" }
+
+// addClaudeReportHook adds or updates the PreToolUse hook in hooks; it says
+// whether anything changed.
+func addClaudeReportHook(hooks map[string]any, self string) bool {
+	cmd := claudeReportCommand(self)
+	pre, _ := hooks["PreToolUse"].([]any)
+	for _, s := range pre {
+		m, _ := s.(map[string]any)
+		hs, _ := m["hooks"].([]any)
+		for _, h := range hs {
+			if hm, _ := h.(map[string]any); hm != nil && strings.Contains(fmt.Sprint(hm["command"]), "rex hook claude --report") {
+				if hm["command"] == cmd {
+					return false
+				}
+				hm["command"] = cmd
+				return true
+			}
+		}
+	}
+	hooks["PreToolUse"] = append(pre, map[string]any{"matcher": "Bash",
+		"hooks": []any{map[string]any{"type": "command", "command": cmd, "timeout": 2}}})
+	return true
 }
 
 // installClaudeHook adds the SessionStart hook to ~/.claude/settings.json,
@@ -2312,6 +2400,7 @@ func installClaudeHook(self, startServer string) error {
 	if hooks == nil {
 		hooks = map[string]any{}
 	}
+	before, _ := json.Marshal(hooks)
 	starts, _ := hooks["SessionStart"].([]any)
 	cmd := claudeHookCommand(self, startServer)
 	found := false
@@ -2321,8 +2410,8 @@ func installClaudeHook(self, startServer string) error {
 		for _, h := range hs {
 			if hm, _ := h.(map[string]any); hm != nil && strings.Contains(fmt.Sprint(hm["command"]), "rex hook claude --session-start") {
 				if hm["command"] == cmd {
-					okf("Claude Code already has prfect's SessionStart hook (%s)", path)
-					return nil
+					found = true
+					continue
 				}
 				hm["command"], found = cmd, true
 			}
@@ -2330,6 +2419,11 @@ func installClaudeHook(self, startServer string) error {
 	}
 	if !found {
 		hooks["SessionStart"] = append(starts, map[string]any{"hooks": []any{map[string]any{"type": "command", "command": cmd}}})
+	}
+	addClaudeReportHook(hooks, self)
+	if after, _ := json.Marshal(hooks); found && string(after) == string(before) {
+		okf("Claude Code already has prfect's hooks (%s)", path)
+		return nil
 	}
 	settings["hooks"] = hooks
 	b, err := json.MarshalIndent(settings, "", "  ")

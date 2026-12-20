@@ -95,7 +95,7 @@ struct AgentSettings: View {
     var body: some View {
         Form {
             Section {
-                row("Claude Code", "Its commands use prfectd (a SessionStart hook).", state.claude) {
+                row("Claude Code", "Its commands use prfectd (a SessionStart hook), and it tells prfectd its permission mode before each command (PreToolUse).", state.claude) {
                     await run(["rex", "hook", "claude", "--install"])
                 }
                 row("Agent skill", "Agents learn to ask with prfect want, and not to retry.", state.skill) {
@@ -119,6 +119,7 @@ struct AgentSettings: View {
             } footer: {
                 if let note { Text(note).foregroundStyle(.secondary) }
             }
+            RememberedRepos()
         }
         .formStyle(.grouped)
     }
@@ -151,7 +152,8 @@ struct HookState {
         let home = FileManager.default.homeDirectoryForCurrentUser
         func text(_ p: String) -> String { (try? String(contentsOf: home.appendingPathComponent(p), encoding: .utf8)) ?? "" }
         var s = HookState()
-        s.claude = text(".claude/settings.json").contains("rex hook claude --session-start")
+        let claude = text(".claude/settings.json")
+        s.claude = claude.contains("rex hook claude --session-start") && claude.contains("rex hook claude --report")
         s.skill = FileManager.default.fileExists(atPath: home.appendingPathComponent(".claude/skills/prfect/SKILL.md").path)
         s.shell = [".zshrc", ".bashrc", ".bash_profile", ".zprofile"].contains { text($0).contains("prfect rex hook") }
         s.shellName = (ProcessInfo.processInfo.environment["SHELL"] ?? "zsh").hasSuffix("bash") ? "bash" : "zsh"

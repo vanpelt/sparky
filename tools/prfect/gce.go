@@ -345,7 +345,11 @@ func (p *credProxy) googleToken(ctx context.Context, c *credential, scopes []str
 	}
 	json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out)
 	if resp.StatusCode != http.StatusOK {
-		return googleTok{}, fmt.Errorf("Google refused the %s: %s %s (%d)", map[bool]string{true: "ID token", false: "token"}[audience != ""], out.Error, out.Description, resp.StatusCode)
+		err := fmt.Errorf("Google refused the %s: %s %s (%d)", map[bool]string{true: "ID token", false: "token"}[audience != ""], out.Error, out.Description, resp.StatusCode)
+		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized {
+			p.result(c, err)
+		}
+		return googleTok{}, err
 	}
 	t := googleTok{value: out.AccessToken, until: time.Now().Add(time.Duration(out.ExpiresIn) * time.Second)}
 	if audience != "" {
@@ -361,6 +365,7 @@ func (p *credProxy) googleToken(ctx context.Context, c *credential, scopes []str
 	p.gtoks[key] = t
 	p.used[c.name+" → "+req.URL.Host]++
 	p.mu.Unlock()
+	p.result(c, nil)
 	return t, nil
 }
 

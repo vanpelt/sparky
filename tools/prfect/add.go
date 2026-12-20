@@ -133,6 +133,7 @@ through prfect too, in a session with a broker.`,
 	jwtClaims := c.Flags().StringArray("claim", nil, "jwt: a claim, name=value (repeat; iat and exp are added)")
 	jwtTTL := c.Flags().Duration("ttl", 5*time.Minute, "jwt: how long each token lasts (at most 1h)")
 	onlyHosts, keep := addNetrcFlags(c)
+	c.Flags().Int64Var(&addReplaces, "replaces", 0, "the #id of a credential this one takes the place of (prfect relogin): sessions get the new one, and the old one stays in your vault, hidden")
 	c.Run = func(_ *cobra.Command, args []string) {
 		kind := strings.ToLower(args[0])
 		p, ok := credPresets[kind]
@@ -266,6 +267,9 @@ through prfect too, in a session with a broker.`,
 // sealCredential checks cred as the broker and the tab will, then seals it
 // into your vault as title.
 func sealCredential(server, title string, cred map[string]any) (int64, error) {
+	if addReplaces > 0 {
+		cred["replaces"] = addReplaces
+	}
 	content, _ := json.Marshal(cred)
 	defer clear(content)
 	if _, err := parseCredential(0, SealMeta{Kind: credentialKind, Name: title}, content); err != nil {
@@ -277,6 +281,11 @@ func sealCredential(server, title string, cred map[string]any) (int64, error) {
 		ItemLabel{Title: title, Kind: credentialKind}, content)
 	return id, err
 }
+
+// addReplaces is --replaces: the credential a new one takes the place of.
+// Your tab leaves the old one out of the list it shares (web/app.js
+// pairCatalog), if both have the same name.
+var addReplaces int64
 
 // refreshDaemonCatalog has prfectd fetch the list again, from your open
 // tab, so its sessions can ask for what was just added.
@@ -500,7 +509,7 @@ func addGoogle(server, name, file string, fromGcloud bool, project string) {
 	}
 	okf("sealed %s as #%d: prfect makes Google access tokens with it", boldStyle.Render(title), n)
 	notef("%s", dimStyle.Render("  Commands get GCE_METADATA_HOST: Google's libraries and gcloud ask prfect for tokens, with no key file and no certificate."))
-	if file != "-" {
+	if file != "-" && os.Getenv("PRFECT_QUIET_FILE_WARNING") == "" {
 		warnf("%s still holds the key: remove it once prfect works for you.", file)
 	}
 	refreshDaemonCatalog()

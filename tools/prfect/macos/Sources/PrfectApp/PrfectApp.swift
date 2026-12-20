@@ -129,6 +129,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { await AddCredentialTour.run(into: CommandLine.arguments[i + 1]) }
             return
         }
+        if let i = CommandLine.arguments.firstIndex(of: "--tour-classifier"), i + 1 < CommandLine.arguments.count {
+            Task { await ClassifierTour.run(into: CommandLine.arguments[i + 1]) }
+            return
+        }
         // One copy at a time. Two (say /Applications and a build, both
         // sh.cvp.prfect.app, the second launched by a notification's click)
         // each forward to the same remote hosts, and cut each other off.
@@ -157,6 +161,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.notifier.post(s, r)
         }
         daemon.onRequestGone = { [weak self] id in self?.notifier.remove(id) }
+        daemon.onRelogin = { [weak self] s, c, name in self?.notifier.postRelogin(s, c, name: name) }
+        notifier.reloginShown = { [weak self] _ in
+            self?.router.section = .credentials
+            self?.router.wantsWindow = true
+        }
         // A remote host's prfectd (through its forward): its requests notify
         // here too, and their answers go back to it (remote.go).
         notifier.remote = { [weak self] host in self?.remotes.daemon(host) }

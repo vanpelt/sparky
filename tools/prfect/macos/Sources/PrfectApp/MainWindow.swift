@@ -214,7 +214,7 @@ struct RequestCard: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("\(request.who) wants \(request.label)")
+                    Text("\(shortWho) wants \(request.label)")
                         .font(.title3.weight(.semibold))
                     Text(session.title + (daemon.host.map { " on \($0)" } ?? "")).foregroundStyle(.secondary)
                 }
@@ -230,6 +230,9 @@ struct RequestCard: View {
                 Label("\(host) is locked. It can't reach your prfect tab until someone unlocks it, so this waits.",
                       systemImage: "lock.fill")
                     .font(.callout).foregroundStyle(.orange)
+            }
+            if let v = request.verdict {
+                VerdictView(verdict: v)
             }
             if let why = request.why, !why.isEmpty {
                 Text("“\(why)”")
@@ -303,6 +306,12 @@ struct RequestCard: View {
         .padding(20)
         .background(.background, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(selected ? Color.accentColor : Color.secondary.opacity(0.2), lineWidth: selected ? 2 : 1))
+    }
+
+    /// Who's asking, without the agent's mode when the verdict below says it.
+    private var shortWho: String {
+        guard let s = request.verdict?.summary, request.who.hasPrefix(s), let open = s.lastIndex(of: "(") else { return request.who }
+        return String(s[..<open]).trimmingCharacters(in: .whitespaces) + request.who.dropFirst(s.count)
     }
 
     private func fact(_ k: String, _ v: String, mono: Bool = false) -> some View {

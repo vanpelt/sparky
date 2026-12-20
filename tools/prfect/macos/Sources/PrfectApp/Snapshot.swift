@@ -26,6 +26,11 @@ struct Snapshot: Decodable, Equatable {
     var catalog: [CatalogEntry]
     var sessions: [Session]
     var events: [Event]
+    /// Credentials that stopped working, and how to fix each (health.go).
+    var health: [CredHealth]?
+    /// Requests are looked at before they're lent, and ask only when
+    /// something's off (classify.go).
+    var classifying: Bool?
 
     var requests: [(Session, Request)] {
         sessions.flatMap { s in s.waiting.map { (s, $0) } }.sorted { $0.1.since < $1.1.since }
@@ -37,6 +42,7 @@ struct Snapshot: Decodable, Equatable {
     static func == (a: Snapshot, b: Snapshot) -> Bool {
         a.pid == b.pid && a.ready == b.ready && a.controlled_from == b.controlled_from && a.locked_since == b.locked_since && a.remote_key == b.remote_key && a.sessions == b.sessions && a.approver == b.approver
             && a.events == b.events && a.catalog == b.catalog && a.fetching == b.fetching && a.waiting == b.waiting
+            && a.health == b.health && a.classifying == b.classifying
     }
 }
 
@@ -64,6 +70,9 @@ struct Session: Decodable, Equatable, Identifiable {
     var leases: [Lease]
     var events: [Event]
     var seen: Date
+    /// The repository it started in, and what it'll likely want (classify.go).
+    var source: String?
+    var suggest: [Clue]?
     var id: String { key }
     var title: String { label.isEmpty ? key : label }
 }
@@ -87,6 +96,9 @@ struct Request: Decodable, Equatable, Identifiable {
     var touch: String?
     /// The vault on this Mac answers it (VaultService), not your tab.
     var vault: Bool?
+    /// What prfect's classifier made of who's asking. ask: it waits for
+    /// you because of that, though the credential doesn't require it.
+    var verdict: Verdict?
 }
 
 struct Pane: Decodable, Equatable {
@@ -112,6 +124,8 @@ struct Lease: Decodable, Equatable, Identifiable {
     var requests: Int
     var unpinned: Int?
     var token_exp: Date?
+    /// The program it was lent to, as the classifier saw it.
+    var who: String?
 }
 
 struct Event: Decodable, Equatable, Hashable {
@@ -145,4 +159,51 @@ func shortLeft(_ d: Date, now: Date = .now) -> String {
     let m = s / 60
     if m < 60 { return "\(m)m" }
     return m % 60 == 0 ? "\(m / 60)h" : "\(m / 60)h \(m % 60)m"
+}
+
+// ---- the classifier (classify.go) ----
+
+/// One thing a classifier noticed.
+struct Clue: Decodable, Equatable, Hashable {
+    var id: String
+    var level: String   // info, caution, ask
+    var text: String
+    var cred: Int64?    // session clues: which credential
+    var action: String? // relogin: it needs you to sign in again
+}
+
+struct Verdict: Decodable, Equatable {
+    var ask: Bool
+    var summary: String?
+    var why: String?
+    var signals: [Clue]
+    var agent: AgentInfo?
+    var requester: String?
+    var pid: Int?
+
+    /// The clues that made it ask: those that ask, then the cautions.
+    var reasons: [Clue] { signals.filter { $0.level == "ask" } + signals.filter { $0.level == "caution" } }
+    var infos: [Clue] { signals.filter { $0.level == "info" } }
+}
+
+struct AgentInfo: Decodable, Equatable {
+    var name: String
+    var pid: Int
+    var mode: String?
+    var mode_why: String?
+    var vendor: String?
+    var signed: Bool?
+    var cwd: String?
+    var command: String?
+}
+
+/// A credential that stopped working (health.go).
+struct CredHealth: Decodable, Equatable, Identifiable {
+    var id: Int64
+    var name: String
+    var problem: String
+    var since: Date
+    var fix: String?
+    var hint: String?
+    var canRelogin: Bool { fix == "relogin" }
 }

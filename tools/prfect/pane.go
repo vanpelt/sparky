@@ -56,7 +56,7 @@ func mirrorBroker(st daemonSnapshot, key string) *broker {
 		b.session.Approver, b.session.ApproverLabel = "prfectd", ss.Approver
 	}
 	for _, w := range ss.Waiting {
-		req := grantRequest{Pane: w.Pane, Command: w.Command, Why: w.Why, TTL: time.Duration(w.AskedFor) * time.Second, Repo: w.Repo, Perms: w.Perms}
+		req := grantRequest{Pane: w.Pane, Command: w.Command, Why: w.Why, TTL: time.Duration(w.AskedFor) * time.Second, Repo: w.Repo, Perms: w.Perms, Verdict: w.Verdict}
 		b.pending[w.Key] = &pendingGrant{k: knownOf(w.ID, w.Name, w.Kind, w.Hosts), req: req, since: w.Since, touch: w.Touch, from: map[string]bool{}}
 	}
 	for _, l := range ss.Leases {

@@ -21,6 +21,10 @@ final class Daemon {
     /// with false when the host is unlocked or nothing waits any more.
     var onNeedsUnlock: ((Bool) -> Void)?
     private var unlockNoticed: Date?
+    /// Called once per session that will likely want a credential that
+    /// needs you to sign in again (classify.go: a "relogin" suggestion).
+    var onRelogin: ((Session, Clue, String) -> Void)?
+    private var reloginNoticed = Set<String>()
 
     /// The vault on this Mac: requests prfectd holds for it are answered there.
     var vault: VaultService?
@@ -113,6 +117,15 @@ final class Daemon {
         }
         for gone in seen.subtracting(now) { onRequestGone?(gone) }
         seen = now
+        for session in s.sessions {
+            for c in session.suggest ?? [] where c.action == "relogin" {
+                let id = session.key + "\u{1f}" + String(c.cred ?? 0)
+                if reloginNoticed.insert(id).inserted {
+                    let name = s.catalog.first { $0.id == c.cred }?.name ?? "a credential"
+                    onRelogin?(session, c, name)
+                }
+            }
+        }
         if s.needsUnlock, let since = s.locked_since, unlockNoticed != since {
             unlockNoticed = since
             onNeedsUnlock?(true)

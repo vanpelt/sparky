@@ -74,12 +74,16 @@ struct SessionListRow: View {
             if !session.waiting.isEmpty {
                 Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
                     .help("\(session.waiting.count) waiting for you")
+            } else if session.suggest?.contains(where: { $0.action == "relogin" }) == true {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    .help("It will likely want a credential that needs you to sign in again")
             }
         }
         .padding(.vertical, 2)
     }
     private var summary: String {
         let n = session.leases.count
+        if let src = session.source, !src.isEmpty { return src + (n == 0 ? "" : " · \(n) lent") }
         return n == 0 ? (session.rex ? "Rex session" : "Session") + " · nothing lent" : "\(n) lent"
     }
 }
@@ -96,6 +100,14 @@ struct SessionDetail: View {
                 LabeledContent("ID") { Text(session.key).textSelection(.enabled).font(.callout.monospaced()) }
                 LabeledContent("Last request") { Text(session.seen, style: .relative) + Text(" ago") }
                 LabeledContent("Approves with", value: session.approver ?? "Your prfect tab")
+                if let src = session.source, !src.isEmpty {
+                    LabeledContent("Started in") { Text(src).font(.body.monospaced()).textSelection(.enabled) }
+                }
+            }
+            if let sug = session.suggest, !sug.isEmpty {
+                Section("Likely to Want") {
+                    ForEach(sug, id: \.self) { SuggestionRow(clue: $0) }
+                }
             }
             ForEach(session.waiting) { r in
                 Section("Waiting") { RequestCard(session: session, request: r) }
@@ -135,7 +147,7 @@ struct LeaseRow: View {
             Image(systemName: "circle.fill").font(.system(size: 8)).foregroundStyle(.green)
             VStack(alignment: .leading, spacing: 3) {
                 Text(lease.label)
-                Text("\(lease.for) · \(lease.requests) request\(lease.requests == 1 ? "" : "s")")
+                Text("\(lease.who ?? lease.for) · \(lease.requests) request\(lease.requests == 1 ? "" : "s")")
                     .font(.caption).foregroundStyle(.secondary)
                 if let p = lease.perms, !p.isEmpty {
                     Text(p.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: ", "))
