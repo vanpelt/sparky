@@ -47,6 +47,12 @@ struct CatalogEntry: Decodable, Equatable, Identifiable {
     var env: String?
     var kind: String?
     var from: String?
+    // How it's lent (broker.go catalogEntry), never the secret.
+    var sign: String?          // aws-sigv4, google, jwt
+    var base_url: String?
+    var base_url_env: String?
+    var intercept: Bool?
+    var project: String?
 }
 
 struct Session: Decodable, Equatable, Identifiable {
