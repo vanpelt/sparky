@@ -74,3 +74,31 @@ func TestInspectKey(t *testing.T) {
 		t.Errorf("encrypted: %+v", k)
 	}
 }
+
+// The audit reads the files prfect add will: the overrides win.
+func TestAuditHonoursAWSAndGcloudOverrides(t *testing.T) {
+	home := t.TempDir()
+	os.MkdirAll(filepath.Join(home, ".aws"), 0o700)
+	os.WriteFile(filepath.Join(home, ".aws", "credentials"), []byte("[default]\naws_access_key_id = AKIAHOMEHOMEHOMEHOME\naws_secret_access_key = x\n"), 0o600)
+	other := filepath.Join(t.TempDir(), "creds")
+	os.WriteFile(other, []byte("[default]\naws_access_key_id = AKIAOVEROVEROVEROVER\naws_secret_access_key = y\n"), 0o600)
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", other)
+	gdir := t.TempDir()
+	os.WriteFile(filepath.Join(gdir, "application_default_credentials.json"), []byte(`{"type":"authorized_user","client_id":"a","client_secret":"b","refresh_token":"c"}`), 0o600)
+	t.Setenv("CLOUDSDK_CONFIG", gdir)
+	var aws, google bool
+	for _, f := range auditFiles(home) {
+		if strings.HasPrefix(f.What, "an AWS") {
+			aws = true
+			if !strings.Contains(f.What, "AKIA…OVER") || strings.Contains(f.Where, "~/.aws") {
+				t.Errorf("AWS finding from the wrong file: %+v", f)
+			}
+		}
+		if strings.HasPrefix(f.What, "Google Cloud") {
+			google = strings.HasPrefix(f.Where, gdir) || strings.Contains(f.Where, filepath.Base(gdir))
+		}
+	}
+	if !aws || !google {
+		t.Fatalf("aws %v google %v", aws, google)
+	}
+}

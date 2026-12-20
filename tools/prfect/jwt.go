@@ -108,7 +108,8 @@ type jwtTok struct {
 // minute left.
 func (p *credProxy) mintJWT(c *credential) (string, error) {
 	p.mu.Lock()
-	if t, ok := p.jwts[c.id]; ok && time.Until(t.until) > time.Minute && !c.JWT.JTI {
+	key := c.fingerprint() // not its id alone: an item that changed keeps its id
+	if t, ok := p.jwts[key]; ok && time.Until(t.until) > time.Minute && !c.JWT.JTI {
 		p.mu.Unlock()
 		return t.value, nil
 	}
@@ -130,9 +131,9 @@ func (p *credProxy) mintJWT(c *credential) (string, error) {
 	}
 	p.mu.Lock()
 	if p.jwts == nil {
-		p.jwts = map[int64]jwtTok{}
+		p.jwts = map[string]jwtTok{}
 	}
-	p.jwts[c.id] = jwtTok{tok, now.Add(time.Duration(s.TTL) * time.Second)}
+	p.jwts[key] = jwtTok{tok, now.Add(time.Duration(s.TTL) * time.Second)}
 	p.mu.Unlock()
 	return tok, nil
 }

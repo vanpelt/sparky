@@ -292,7 +292,9 @@ func (p *credProxy) googleToken(ctx context.Context, c *credential, scopes []str
 	if len(scopes) == 0 {
 		scopes = []string{googleCloudScope}
 	}
-	key := fmt.Sprintf("%d|%s|%s", c.id, strings.Join(scopes, " "), audience)
+	// By the key itself, not the item's id: an item that changed (another
+	// account) keeps its id, and the daemon's proxy serves every session.
+	key := fmt.Sprintf("%s|%s|%s", c.fingerprint(), strings.Join(scopes, " "), audience)
 	p.mu.Lock()
 	if p.gtoks == nil {
 		p.gtoks = map[string]googleTok{}
@@ -331,7 +333,10 @@ func (p *credProxy) googleToken(ctx context.Context, c *credential, scopes []str
 	}
 	req, _ := http.NewRequestWithContext(ctx, "POST", g.TokenURI, strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := (&http.Client{Transport: p.upstream, Timeout: 30 * time.Second}).Do(req)
+	// No redirects: token_uri was checked (https, one of the credential's
+	// hosts); a redirect could carry the assertion or refresh token anywhere.
+	resp, err := (&http.Client{Transport: p.upstream, Timeout: 30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(req)
 	if err != nil {
 		return googleTok{}, err
 	}

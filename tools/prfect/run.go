@@ -22,6 +22,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
@@ -269,6 +270,14 @@ func (c *credential) intercepted() bool {
 	return c.BaseURL == "" && (c.Sign == "" || c.Sign == signJWT) // AWS: $AWS_ENDPOINT_URL (sigv4.go); Google: GCE_METADATA_HOST (gce.go)
 }
 
+// fingerprint identifies the credential's secret and how it's used, for
+// caches of what's made from it (Google tokens, JWTs).
+func (c *credential) fingerprint() string {
+	spec, _ := json.Marshal(c.JWT)
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d\x00%s\x00%s\x00%s", c.id, c.Sign, c.Secret, spec)))
+	return hex.EncodeToString(sum[:12])
+}
+
 func anyIntercepted(creds []*credential) bool {
 	return slices.ContainsFunc(creds, (*credential).intercepted)
 }
@@ -347,7 +356,7 @@ type credProxy struct {
 	used  map[string]int // "name → host" -> requests the secret went into
 	warn  map[string]bool
 	gtoks map[string]googleTok // Google tokens made for the command (gce.go)
-	jwts  map[int64]jwtTok     // tokens minted for "jwt" credentials (jwt.go)
+	jwts  map[string]jwtTok    // tokens minted for "jwt" credentials, by fingerprint (jwt.go)
 
 	// more: prfectd's CAs after the first, made when a catalog refresh
 	// brought hosts the first doesn't cover. A host's leaf comes from the
@@ -502,7 +511,9 @@ func (p *credProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.tunnel(w, r.Host)
 		default:
 			p.bypassed(r.Host, creds, false)
-			p.intercept(w, r.Host, creds)
+			// Only the ones lent through HTTPS_PROXY: one lent at its base
+			// URL alone (intercept: false) isn't added here.
+			p.intercept(w, r.Host, slices.DeleteFunc(slices.Clone(creds), func(c *credential) bool { return !c.intercepted() }))
 		}
 	case r.URL.IsAbs(): // plain http:// through the proxy: passed on, never given a secret
 		if !p.authorized(r) {
@@ -627,7 +638,9 @@ func (p *credProxy) inject(r *http.Request, creds []*credential) {
 	}
 	for _, c := range creds {
 		if c.Sign == signAWS {
-			if !strings.Contains(r.Header.Get("Authorization"), c.placeholder) {
+			// Signed with its placeholder: in the Authorization header, or
+			// a presigned URL's X-Amz-Credential (refused by resignAWS).
+			if !strings.Contains(r.Header.Get("Authorization"), c.placeholder) && !strings.Contains(r.URL.Query().Get("X-Amz-Credential"), c.placeholder) {
 				continue
 			}
 			if err := resignAWS(r, c); err != nil {

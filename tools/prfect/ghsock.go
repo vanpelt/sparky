@@ -63,9 +63,20 @@ func listenGH(key string, h http.Handler) (net.Listener, string, error) {
 		return nil, "", err
 	}
 	os.Chmod(sock, 0o600)
-	go (&http.Server{Handler: h, ReadHeaderTimeout: time.Minute, ConnContext: withPeerConn, ErrorLog: log.New(io.Discard, "", 0)}).Serve(ln)
-	return ln, cfg, nil
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: time.Minute, ConnContext: withPeerConn, ErrorLog: log.New(io.Discard, "", 0)}
+	go srv.Serve(ln)
+	return ghListener{ln, srv}, cfg, nil
 }
+
+// ghListener closes its server with it: the listener, and every
+// connection it accepted, so a keep-alive gh can't go on using a session
+// that ended.
+type ghListener struct {
+	net.Listener
+	srv *http.Server
+}
+
+func (l ghListener) Close() error { return l.srv.Close() }
 
 // closeGH stops a socket listenGH made and removes its config folder.
 func closeGH(ln net.Listener, cfg string) {
@@ -124,10 +135,14 @@ func ghTarget(r *http.Request) (string, error) {
 		return "", errors.New("gh's socket takes plain requests, not proxy requests")
 	}
 	host, _ := splitHostPort(r.Host)
+	host = strings.TrimSuffix(strings.ToLower(host), ".") // localhost. is localhost
 	if host == "" || net.ParseIP(host) != nil || host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return "", fmt.Errorf("gh's socket doesn't go to %q", r.Host)
 	}
-	return strings.ToLower(r.Host), nil
+	if _, port, err := net.SplitHostPort(r.Host); err == nil {
+		return net.JoinHostPort(host, port), nil
+	}
+	return host, nil
 }
 
 // serveGH: a run's gh socket.
@@ -153,7 +168,7 @@ func (b *broker) ghHandler(user string) http.Handler {
 			b.proxy.reverse("https", host, nil).ServeHTTP(w, r)
 			return
 		}
-		b.gated(host, host, user).ServeHTTP(w, r)
+		b.gated(host, host, user, false).ServeHTTP(w, r)
 	})
 }
 

@@ -205,7 +205,18 @@ func auditFiles(home string) []auditFinding {
 	}
 	// AWS keys and Google credentials stay where they are when prfect seals
 	// them (add.go), so the note says to remove them afterwards.
-	if a := findAWSSourceIn(filepath.Join(home, ".aws", "credentials"), "~/.aws/credentials", filepath.Join(home, ".aws", "config")); len(a.Profiles) > 0 {
+	// The files prfect add reads: AWS_SHARED_CREDENTIALS_FILE, AWS_CONFIG_FILE
+	// and CLOUDSDK_CONFIG win over home, as they do there.
+	awsCreds, awsShown := filepath.Join(home, ".aws", "credentials"), "~/.aws/credentials"
+	if f := os.Getenv("AWS_SHARED_CREDENTIALS_FILE"); f != "" {
+		awsCreds, awsShown = f, tildePath(f)
+	}
+	awsCfg := cmpOrStr(os.Getenv("AWS_CONFIG_FILE"), filepath.Join(home, ".aws", "config"))
+	gcloud, gcloudShown := filepath.Join(home, ".config", "gcloud"), "~/.config/gcloud"
+	if d := os.Getenv("CLOUDSDK_CONFIG"); d != "" {
+		gcloud, gcloudShown = d, tildePath(d)
+	}
+	if a := findAWSSourceIn(awsCreds, awsShown, awsCfg); len(a.Profiles) > 0 {
 		for _, p := range a.Profiles {
 			f := auditFinding{Area: "file", Where: a.File + " [" + p.Name + "]", What: "an AWS secret key (" + p.KeyID + ")", Lends: true,
 				Move: "prfect add aws --profile " + shellWord(p.Name),
@@ -217,7 +228,7 @@ func auditFiles(home string) []auditFinding {
 			add(f)
 		}
 	}
-	if g := findGoogleSourceIn(filepath.Join(home, ".config", "gcloud"), "~/.config/gcloud"); g.ADC != nil {
+	if g := findGoogleSourceIn(gcloud, gcloudShown); g.ADC != nil {
 		f := auditFinding{Area: "file", Where: g.ADC.File, What: "Google Cloud application default credentials (" + cmpOrStr(g.ADC.Email, cmpOrStr(g.Account, g.ADC.Type)) + ")"}
 		if g.ADC.Lends {
 			f.Move, f.Lends = "prfect add google --from-gcloud", true

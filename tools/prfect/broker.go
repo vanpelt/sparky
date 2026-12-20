@@ -179,7 +179,7 @@ func validCatalog(entries []catalogEntry) ([]*known, error) {
 		if c.Sign == signAWS {
 			c.placeholder = awsPlaceholder()
 		}
-		e.Hosts = c.Hosts
+		e.Hosts, e.Env = c.Hosts, c.Env // parseCredential's defaults (AWS: AWS_SECRET_ACCESS_KEY)
 		out = append(out, &known{catalogEntry: e, shape: c})
 	}
 	return out, nil
@@ -846,7 +846,7 @@ func (b *broker) serveProxy(w http.ResponseWriter, r *http.Request, user string)
 		b.proxy.bypassed(r.Host, shapes, false)
 	}
 	hostport := r.Host
-	b.proxy.interceptWith(w, hostport, func(target string) http.Handler { return b.gated(target, hostport, user) })
+	b.proxy.interceptWith(w, hostport, func(target string) http.Handler { return b.gated(target, hostport, user, true) })
 }
 
 // serveBase handles a base-URL request, rest being what follows the
@@ -874,7 +874,7 @@ func (b *broker) serveBase(w http.ResponseWriter, r *http.Request, rest string) 
 		http.Error(w, "prfect: "+host+" isn't a host of any credential in this session", http.StatusForbidden)
 		return
 	}
-	b.gated(host, host, requester).ServeHTTP(w, r2)
+	b.gated(host, host, requester, false).ServeHTTP(w, r2)
 }
 
 var paneUser = regexp.MustCompile(`^rex-[A-Za-z0-9-]{1,80}$`)
@@ -899,13 +899,19 @@ func (b *broker) serveGCE(w http.ResponseWriter, r *http.Request, path, requeste
 }
 
 // gated serves the requests inside a credential host's TLS: each one that
-// needs a secret waits for its lease.
-func (b *broker) gated(target, hostport, requester string) http.Handler {
+// needs a secret waits for its lease. intercepted: this came through
+// HTTPS_PROXY, so a credential that's only lent at its base URL
+// (intercept: false) isn't added here, even when another credential for
+// the same host is.
+func (b *broker) gated(target, hostport, requester string, intercepted bool) http.Handler {
 	pane := (*paneInfo)(nil)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, _ := splitHostPort(hostport)
 		var creds []*credential
 		ks := b.knownFor(hostport)
+		if intercepted {
+			ks = slices.DeleteFunc(ks, func(k *known) bool { return !k.shape.intercepted() })
+		}
 		if b.strict {
 			// Not for the agent's own API (ANTHROPIC_*, CLAUDE_*): rex env
 			// leaves its key alone, so it calls with that key, as it should.

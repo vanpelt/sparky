@@ -160,6 +160,10 @@ enum CredSource: Hashable {
         }
     }
 
+    /// Whether adding kind from here moves it. AWS keys never move: prfect
+    /// add aws leaves them where they are (and takes no --keep).
+    func moves(for kind: CredKind) -> Bool { moves && kind != .aws }
+
     /// prfect add runs in your login shell, to see your shell's variables.
     var needsLoginShell: Bool { if case .env = self { true } else { false } }
 }
@@ -192,7 +196,7 @@ struct FoundItem: Identifiable {
 
     /// Reads a suggested `prfect add …` command.
     static func parse(_ move: String, sources: AddSources?) -> FoundItem? {
-        let w = move.split(separator: " ").map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: "'")) }
+        let w = shellWords(move)
         guard w.count >= 3, w[0] == "prfect", w[1] == "add", let kind = CredKind(rawValue: w[2]) else { return nil }
         func after(_ flag: String) -> String? {
             guard let i = w.firstIndex(of: flag), i + 1 < w.count else { return nil }
@@ -226,6 +230,41 @@ struct FoundItem: Identifiable {
     }
 }
 
+/// Splits a command the way a shell would, without running anything:
+/// 'single' and "double" quotes, and backslash escapes ('work team' is one
+/// word; 'it'\''s' is it's).
+func shellWords(_ s: String) -> [String] {
+    var words: [String] = []
+    var cur = ""
+    var inWord = false
+    var quote: Character?
+    var escape = false
+    for ch in s {
+        if escape {
+            cur.append(ch); escape = false; inWord = true
+            continue
+        }
+        switch (quote, ch) {
+        case ("'", "'"), ("\"", "\""):
+            quote = nil
+        case ("'", _):
+            cur.append(ch)
+        case ("\"", "\\"), (nil, "\\"):
+            escape = true
+        case ("\"", _):
+            cur.append(ch)
+        case (nil, "'"), (nil, "\""):
+            quote = ch; inWord = true
+        case (nil, " "), (nil, "\t"), (nil, "\n"):
+            if inWord { words.append(cur); cur = ""; inWord = false }
+        default:
+            cur.append(ch); inWord = true
+        }
+    }
+    if inWord { words.append(cur) }
+    return words
+}
+
 // MARK: - The draft: everything the forms fill in
 
 @MainActor @Observable
@@ -252,6 +291,7 @@ final class CredDraft {
     var algs: [String] = []
     var alg = "ES256"
     var kid = ""
+    var kidFromFile: String?  // the kid taken from an AuthKey_<id>.p8 name, so a new file replaces it
     var claims: [Claim] = [Claim(name: "iss", value: "")]
     var ttl = 5             // minutes
     var keep = false        // leave the original where it was
@@ -269,7 +309,7 @@ final class CredDraft {
         name = ""; secret = ""; hosts = ""; env = ""; baseURL = ""; baseURLEnv = ""
         header = "Authorization: Bearer {secret}"
         keyID = ""; project = ""; file = nil; fileInfo = nil; fileError = nil
-        algs = []; alg = "ES256"; kid = ""; claims = [Claim(name: "iss", value: "")]; ttl = 5; keep = false
+        algs = []; alg = "ES256"; kid = ""; kidFromFile = nil; claims = [Claim(name: "iss", value: "")]; ttl = 5; keep = false
         switch (kind, source) {
         case (.custom, .env(let v)):
             env = v
@@ -312,7 +352,7 @@ final class CredDraft {
             if name.isEmpty { return "Name it" }
             if hostList.isEmpty { return "Say which hosts it's for" }
             if file == nil { return "Choose the private key" }
-            if fileError != nil { return fileError }
+            if fileError != nil && alg != "HS256" { return fileError }
             if !header.contains("{secret}") { return "The header needs {secret} where the token goes" }
             if claims.contains(where: { $0.name.isEmpty != $0.value.isEmpty }) { return "Every claim needs a name and a value" }
             if claims.contains(where: { $0.name == "iat" || $0.name == "exp" }) { return "iat and exp are made for each token" }
@@ -360,7 +400,7 @@ final class CredDraft {
             if !kid.isEmpty { a += ["--kid", kid] }
             for c in claims where !c.name.isEmpty { a += ["--claim", "\(c.name)=\(c.value)"] }
         }
-        if keep && source.moves { a.append("--keep") }
+        if keep && source.moves(for: kind) { a.append("--keep") }
         return (a, stdin)
     }
 
@@ -369,6 +409,10 @@ final class CredDraft {
         file = url
         fileInfo = nil
         fileError = nil
+        let kind = self.kind
+        // Another file, or another service, may be chosen while this one is
+        // looked at: only the latest inspection writes.
+        let current = { [weak self] in self?.file == url && self?.kind == kind }
         switch kind {
         case .google:
             struct SA: Decodable { var type: String?; var client_email: String?; var project_id: String? }
@@ -384,8 +428,19 @@ final class CredDraft {
         case .jwt:
             // App Store Connect names its keys AuthKey_<key ID>.p8.
             let base = url.deletingPathExtension().lastPathComponent
-            if base.hasPrefix("AuthKey_") && kid.isEmpty { kid = String(base.dropFirst("AuthKey_".count)) }
-            guard let k = await AddSources.load(key: url)?.key else {
+            if base.hasPrefix("AuthKey_") && (kid.isEmpty || kid == kidFromFile) {
+                kid = String(base.dropFirst("AuthKey_".count))
+                kidFromFile = kid
+            }
+            // Not PEM: HS256's shared secret, which prfect add takes as is.
+            if let d = try? Data(contentsOf: url), !d.isEmpty, !String(decoding: d.prefix(64), as: UTF8.self).contains("-----BEGIN") {
+                algs = ["HS256"]; alg = "HS256"
+                fileInfo = "A shared secret (HS256), \(d.count) bytes"
+                return
+            }
+            let k = await AddSources.load(key: url)?.key
+            guard current() else { return }
+            guard let k else {
                 fileError = "Couldn't read the key"
                 return
             }
@@ -430,7 +485,8 @@ struct AddCredentialSheet: View {
                 case .gallery:
                     Gallery(found: found, search: $search, pick: pick)
                 case .form:
-                    CredentialForm(draft: draft, sources: sources)
+                    // While it's sealed, the draft stays as it was sent.
+                    CredentialForm(draft: draft, sources: sources).disabled(running)
                 case .done(let id, let notes):
                     Done(style: draft.kind.style, name: draft.name.isEmpty ? draft.kind.style.name : draft.name, id: id, notes: notes)
                 }
@@ -478,6 +534,7 @@ struct AddCredentialSheet: View {
                 }
                 .buttonStyle(.borderless)
                 .help("All services")
+                .disabled(running)
                 .keyboardShortcut("[", modifiers: .command)
                 ServiceIcon(style: draft.kind.style, size: 30)
             } else {
@@ -531,8 +588,8 @@ struct AddCredentialSheet: View {
             case .gallery:
                 Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
             case .form:
-                Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(draft.source.moves ? "Move into prfect" : "Add Credential") { Task { await add() } }
+                Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction).disabled(running)
+                Button(draft.source.moves(for: draft.kind) ? "Move into prfect" : "Add Credential") { Task { await add() } }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
                     .disabled(blocker != nil || running)
@@ -553,7 +610,7 @@ struct AddCredentialSheet: View {
     /// moved leaves a placeholder, and only prfectd lends the real one).
     private var blocker: String? {
         if let p = draft.problem(sources) { return p }
-        if draft.source.moves && !draft.keep && !daemon.connected { return "Moving it needs prfectd running on this Mac" }
+        if draft.source.moves(for: draft.kind) && !draft.keep && !daemon.connected { return "Moving it needs prfectd running on this Mac" }
         return nil
     }
 
@@ -704,9 +761,9 @@ private struct FoundCard: View {
                         .font(item.detail == nil ? .caption.monospaced() : .caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 }
                 Spacer(minLength: 0)
-                Image(systemName: item.source.moves ? "arrow.right.to.line" : "plus")
+                Image(systemName: item.source.moves(for: item.kind) ? "arrow.right.to.line" : "plus")
                     .foregroundStyle(.tint)
-                    .help(item.source.moves ? "Move into prfect" : "Add to prfect")
+                    .help(item.source.moves(for: item.kind) ? "Move into prfect" : "Add to prfect")
             }
             .modifier(CardBackground(tint: .accentColor))
         }
@@ -731,7 +788,7 @@ private struct CredentialForm: View {
             case .netrc, .gitCredentials: ImportFields(draft: draft)
             default: TokenFields(draft: draft, sources: sources)
             }
-            if draft.source.moves && draft.kind != .netrc && draft.kind != .gitCredentials {
+            if draft.source.moves(for: draft.kind) && draft.kind != .netrc && draft.kind != .gitCredentials {
                 Section {
                     Toggle("Leave the original where it is", isOn: $draft.keep)
                 } footer: {
