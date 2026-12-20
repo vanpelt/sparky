@@ -177,9 +177,9 @@ func TestGCEMetadataUserLogin(t *testing.T) {
 
 func TestGoogleCredentialChecks(t *testing.T) {
 	for name, secret := range map[string]string{
-		"not JSON":      "ya29.x",
-		"unknown type":  `{"type":"external_account"}`,
-		"no key":        `{"type":"service_account","client_email":"a@b"}`,
+		"not JSON":     "ya29.x",
+		"unknown type": `{"type":"external_account"}`,
+		"no key":       `{"type":"service_account","client_email":"a@b"}`,
 	} {
 		body, _ := json.Marshal(map[string]any{"v": 1, "sign": "google", "secret": secret, "hosts": []string{"oauth2.googleapis.com"}})
 		if _, err := parseCredential(1, SealMeta{Name: "g", Kind: credentialKind}, body); err == nil {

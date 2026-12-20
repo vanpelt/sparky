@@ -527,6 +527,7 @@ func (d *daemon) end(key, why string) bool {
 	if s.b.ssh != nil {
 		s.b.ssh.close()
 	}
+	s.b.closeGH()
 	close(s.b.done)
 	d.logf(false, "session %s ended (%s)", key, why)
 	return true

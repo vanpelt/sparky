@@ -938,7 +938,9 @@ func systemRoots() []byte {
 type runSession struct {
 	proxy  *credProxy
 	lns    []net.Listener
-	dir    string // CA files and the Docker env file; removed at the end
+	gh     net.Listener // gh's socket (ghsock.go), nil without a GitHub credential
+	ghCfg  string       // its GH_CONFIG_DIR
+	dir    string       // CA files and the Docker env file; removed at the end
 	env    []string
 	docker *dockerSetup
 	track  *runTracker  // the record `prfect runs` reads
@@ -1028,7 +1030,9 @@ func startRunSession(creds []*credential, expires time.Time, verbose, docker boo
 	vars := func(addr, ca, extraNoProxy string, local bool) []string {
 		proxyURL := fmt.Sprintf("http://prfect:%s@%s", p.nonce, addr)
 		base := fmt.Sprintf("http://%s/%s", addr, p.nonce)
-		noProxy := "localhost,.localhost,127.0.0.1,::1" + extraNoProxy
+		// Yours too: whatever you keep off proxies (local services, a
+		// corporate network) stays off prfect's.
+		noProxy := mergeNoProxy("localhost,.localhost,127.0.0.1,::1"+extraNoProxy, yourNoProxy())
 		env := []string{
 			"HTTPS_PROXY=" + proxyURL, "https_proxy=" + proxyURL, "HTTP_PROXY=" + proxyURL, "http_proxy=" + proxyURL,
 			"NO_PROXY=" + noProxy, "no_proxy=" + noProxy,
@@ -1059,6 +1063,15 @@ func startRunSession(creds []*credential, expires time.Time, verbose, docker boo
 		return env
 	}
 	s.env = vars(ln.Addr().String(), bundle, "", true)
+	// gh goes over its own socket, without the CA. Not in containers: a
+	// Unix socket doesn't reach one through Docker Desktop's VM.
+	if len(p.credsFor(ghAPIHost)) > 0 {
+		if s.gh, s.ghCfg, err = listenGH("run\x00"+p.nonce, http.HandlerFunc(p.serveGH)); err != nil {
+			warnf("prfect run: gh goes through HTTPS_PROXY: no socket for it (%v)", err)
+		} else {
+			s.env = append(s.env, ghSockEnv(s.ghCfg)...)
+		}
+	}
 	if needCA {
 		s.env = append(s.env, "NODE_EXTRA_CA_CERTS="+caFile, "PRFECT_RUN_CA="+caFile)
 	}
@@ -1104,6 +1117,9 @@ func (s *runSession) close() {
 	s.track.close()
 	for _, ln := range s.lns {
 		ln.Close()
+	}
+	if s.gh != nil {
+		closeGH(s.gh, s.ghCfg)
 	}
 	if s.dir != "" {
 		os.RemoveAll(s.dir)

@@ -16,6 +16,7 @@ eval "$(prfect run --cred 12 --for 6h)"                # no command: print the v
 3. **The command gets a placeholder.** The env variable holds something like `ghp_prfect_placeholder_3f9c…`. It keeps a well-known prefix such as `ghp_` or `sk-ant-` so tools that check it are happy. The placeholder is never part of the real secret.
 4. **A proxy on 127.0.0.1 makes the swap.** There are two ways in:
    - **A credential with a base URL** (OpenAI, Anthropic, any SDK that takes one): its variable, such as `OPENAI_BASE_URL`, points the tool at the proxy over plain HTTP. The proxy makes the real HTTPS request with the secret. No certificate is involved. See [Base-URL mode](#base-url-mode).
+   - **gh:** its own config sends everything over a Unix socket prfect listens on, also without a certificate. See [gh](#gh-no-ca).
    - **Every other credential:** `HTTPS_PROXY` points the command at the proxy, as described below.
    - **The credential's hosts, through `HTTPS_PROXY`:** the proxy answers the TLS connection itself, with a certificate from a CA made for this run. It replaces the placeholder with the secret in headers, Basic auth (for git) and the query string, adds the header if the credential has one, and makes the real HTTPS request, checking the real certificate as usual.
    - **Every other host:** tunnelled untouched. A placeholder sent anywhere else is worthless.
@@ -120,6 +121,25 @@ http://127.0.0.1:PORT/<run password>/<host>/<path>   →   https://<host>/<path>
 - **`"intercept": true`** on the credential lends it through `HTTPS_PROXY` as well, for tools that don't read the variable. `prfect run` then notes when a tool used `HTTPS_PROXY` instead of the base URL. `"intercept": false` on a credential without a base URL means it's reached only at `$PRFECT_RUN_BASE`.
 - **In a Rex session,** each pane's base URL names the pane (`…/<password>/@rex-<block>/<host>/…`), the way its `HTTPS_PROXY` user does, so the request you're asked about says which pane wants it.
 
+## gh (no CA)
+
+gh doesn't use `HTTPS_PROXY` or the CA. gh's own config has `http_unix_socket`, which sends every request gh makes over a Unix socket, as plain HTTP, `https://api.github.com` included. When a run (or a Rex session) has a credential for `api.github.com`:
+
+- **gh gets its own config folder.** `GH_CONFIG_DIR` points at a copy of your `config.yml` (aliases, editor, `git_protocol`) with `http_unix_socket` set to a socket prfect listens on. In a Rex session each pane has its own, so the request you're asked about says which pane wants it.
+- **prfect forwards each request over TLS** to the host it names, adding the credential to the credential's hosts only, as it would through `HTTPS_PROXY`. It won't go to `localhost`, `*.localhost` or an IP address: the socket is gh's way to GitHub, not to your own services.
+- **Your gh login stays out of it.** The copy has no `hosts.yml`, so gh uses `GH_TOKEN` (the placeholder), never your keychain login.
+- **git remotes don't change.** gh still recognises `github.com` remotes, and `gh repo clone` saves normal URLs.
+- **Not in containers.** Docker Desktop can't reliably carry a Unix socket from the Mac into a container, so gh in a container uses `HTTPS_PROXY` and the CA as before.
+- **git itself isn't covered.** It has its own transport, so over HTTPS it still goes through `HTTPS_PROXY` and the CA. Over SSH it goes through prfect's agent, with no CA.
+
+Why not `GH_HOST=github.localhost`, which gh also calls over plain HTTP? It would need `github.localhost` taken out of `NO_PROXY`. Go, curl and Python treat a `localhost` entry as covering every `*.localhost` name, so that would mean sending your local services through prfect too. gh would also skip the proxy and call port 80, where something else (OrbStack, a dev server) may be listening.
+
+Checked with the real gh, whose `HTTPS_PROXY` pointed nowhere and whose `SSL_CERT_FILE` was missing (`PRFECT_TOOLS_TEST=1 go test -run GHOverItsSocket`).
+
+## `NO_PROXY`
+
+prfect sets `NO_PROXY` (and `no_proxy`) to `localhost,.localhost,127.0.0.1,::1`, so requests to this machine's own services never go through the proxy, and then adds the entries of yours it lacks: whatever you already keep off proxies (a corporate network, local service names) stays off prfect's. In a Rex session, your own value comes back when the broker goes.
+
 ## AWS (`"sign": "aws-sigv4"`)
 
 AWS SDKs never send their secret: they sign each request with it (Signature Version 4). So the proxy doesn't swap anything. It signs the request again with the real key.
@@ -223,7 +243,7 @@ The sealed content of an item of kind `credential` (`application/vnd.prfect.cred
 
 ## Next steps
 
-- git by base URL, with no CA. `url.<base>.insteadOf` in `GIT_CONFIG_*` would send git to the proxy, but git then asks its credential helpers and `.netrc` about `127.0.0.1`, not `github.com`, so the placeholders they hold would stop reaching the proxy. It needs a credential helper for the rewritten URLs first.
+- git over HTTPS with no CA. `url.<base>.insteadOf` can send git to the proxy, but gh reads remotes with the rewrite applied: it then only recognises the repository when the remote is exactly `http://github.localhost/…`, on port 80. git honours `NO_PROXY` even for a URL given its own `http.<url>.proxy`, so it can't be routed to prfect from there. The options are SSH through prfect's agent (`url.git@github.com:.insteadOf`), or short-lived GitHub App tokens given to git directly.
 - Body rewriting for form-encoded and JSON bodies.
 - Chaining an existing `HTTPS_PROXY`.
 - Credentials that always ask, ignoring the trust window.

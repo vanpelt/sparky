@@ -283,13 +283,15 @@ type broker struct {
 	caMu     sync.Mutex
 	caClosed bool
 
-	mu      sync.Mutex
-	leases  map[string]*lease // leaseKey
-	pending map[string]*pendingGrant
-	denied  map[string]time.Time
-	events  []brokerEvent
-	changed chan struct{}
-	now     func() time.Time
+	mu       sync.Mutex
+	ghSocks  map[string]ghSock // block -> gh's socket (ghsock.go)
+	ghClosed bool
+	leases   map[string]*lease // leaseKey
+	pending  map[string]*pendingGrant
+	denied   map[string]time.Time
+	events   []brokerEvent
+	changed  chan struct{}
+	now      func() time.Time
 
 	// strict: a credential's hosts get prfect's placeholder or nothing; a
 	// request carrying some other token (gh's keychain login, say) is
@@ -1138,6 +1140,7 @@ func (b *broker) env(block string, all bool) []string {
 		env = append(env, "PRFECT_SESSION="+b.session.SessionID)
 	}
 	env = append(env, b.sshEnv(block)...)
+	env = append(env, b.ghEnv(block)...)
 	// Two credentials for one variable (a GitHub token and a GitHub App):
 	// the App wins, since its tokens are the narrower ones.
 	owner := map[string]*known{}
@@ -1351,6 +1354,7 @@ func (b *broker) close() {
 	if g != nil {
 		g.close()
 	}
+	b.closeGH()
 }
 
 // tabAsker is the real thing: a pairing with your tab per question.
@@ -1759,7 +1763,31 @@ func printEnv(sock, block string, all, quiet bool) {
 		}
 		os.Exit(1)
 	}
-	io.Copy(os.Stdout, resp.Body)
+	body, _ := io.ReadAll(resp.Body)
+	os.Stdout.Write(withYourNoProxy(body, yourNoProxy()))
+}
+
+// withYourNoProxy adds yours (this shell's NO_PROXY) to the broker's
+// NO_PROXY and no_proxy lines. The shell hooks put back what the pane had
+// when the broker goes, and an entry already there isn't added twice, so
+// loading the variables again doesn't grow it.
+func withYourNoProxy(exports []byte, yours string) []byte {
+	if yours == "" {
+		return exports
+	}
+	lines := strings.Split(string(exports), "\n")
+	for i, line := range lines {
+		for _, name := range []string{"NO_PROXY", "no_proxy"} {
+			v, ok := strings.CutPrefix(line, "export "+name+"=")
+			if !ok {
+				continue
+			}
+			if q, ok := strings.CutPrefix(v, "'"); ok && strings.HasSuffix(q, "'") && !strings.Contains(q[:len(q)-1], "'") {
+				lines[i] = "export " + name + "=" + shellQuote(mergeNoProxy(q[:len(q)-1], yours))
+			}
+		}
+	}
+	return []byte(strings.Join(lines, "\n"))
 }
 
 // isDaemonSock says whether sock is prfectd's, which serves many sessions
