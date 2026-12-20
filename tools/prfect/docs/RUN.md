@@ -142,6 +142,46 @@ prfect run --cred 21 -- aws s3 ls
   - presigned URLs: they'd point at the proxy, not AWS.
   - SSO and role profiles, which hold no long-lived key.
 
+## Google (`"sign": "google"`)
+
+Google's client libraries never send a key either: they trade it for a short-lived access token. On Google Cloud they get that token from the GCE metadata server. prfect plays that server.
+
+```sh
+prfect add google --file deployer-key.json     # a service account key
+prfect add google --from-gcloud                # your gcloud application default credentials
+prfect run --cred 22 -- python list_buckets.py
+```
+
+- **The command gets `GCE_METADATA_HOST`** (and `GCE_METADATA_IP`) pointing at the proxy, over plain HTTP. It gets no key file and needs no CA. Also:
+  - `GOOGLE_APPLICATION_CREDENTIALS` is blanked;
+  - `CLOUDSDK_CONFIG` points at an empty folder, so your own gcloud login and ADC file aren't found ahead of prfect;
+  - `METADATA_SERVER_DETECTION=assume-present`, so Node doesn't probe;
+  - `GOOGLE_CLOUD_PROJECT` and `CLOUDSDK_CORE_PROJECT` are set when the key names a project (or with `--project`).
+- **The proxy makes the token:**
+  - for a service account, it signs the JWT assertion with the real key;
+  - for a gcloud user login, it sends the refresh token.
+
+  Either way it asks `oauth2.googleapis.com` and hands the command the access token, kept until 5 minutes before it expires. ID tokens for an audience (`…/identity?audience=`) work for service accounts.
+- **The command holds an access token (an hour at most), never the key.** The token goes straight to Google's APIs, gRPC included, so nothing else passes through prfect. In a Rex session, the first token request is what asks you; the project and account names don't.
+- **The password:** `GCE_METADATA_HOST` is a host, not a URL, and Node's library drops any path in it. Locally the run's password is the first label of a `*.localhost` name, `<password>[.<pane>].gce.localhost:PORT`, which resolves to loopback. Containers can't resolve that to the host, so they get `host.docker.internal:PORT/<password>/gce`, which Python's and Go's libraries keep but Node's doesn't.
+- **Checked** with Python's `google-auth` and Node's `google-auth-library` against a fake token endpoint that verifies the assertion (`PRFECT_TOOLS_TEST=1 go test -run GCEWithGoogleAuth`). gcloud reads the metadata server the same way, but wasn't installed to check.
+- **Not covered:** workload identity federation and other `external_account` credentials.
+
+## JWTs (`"sign": "jwt"`)
+
+Some APIs want a short-lived JWT signed with a private key you hold: App Store Connect, Snowflake key-pair auth, Tableau connected apps. The secret is the key, and the proxy mints the token.
+
+```sh
+prfect add jwt --name "App Store Connect" --hosts api.appstoreconnect.apple.com \
+  --file AuthKey_ABC123.p8 --alg ES256 --kid ABC123 \
+  --claim iss=<issuer id> --claim aud=appstoreconnect-v1 --ttl 20m
+```
+
+- **Minting:** a request to the credential's hosts gets a fresh token in its header (default `Authorization: Bearer {secret}`), or in place of the placeholder wherever the command put it. The token is kept until a minute before its `exp`.
+- **Algorithms:** RS256, ES256, ES384, EdDSA, and HS256 for a shared secret. `iat` (30 seconds early, for clock drift) and `exp` (`--ttl`, at most an hour) are added; `"jti": true` adds a random `jti` to each token.
+- **Lent like any header credential:** through `HTTPS_PROXY` with the CA, or by base URL with `--base-url`.
+- **The credential:** `{"v":1, "sign":"jwt", "secret":"<PEM>", "hosts":[…], "header":"Authorization: Bearer {secret}", "jwt":{"alg":"ES256", "kid":"…", "claims":{"iss":"…", "aud":"…"}, "ttl":1200}}`. The tab's **+ New credential** form can't take a multi-line PEM yet, so use `prfect add jwt`.
+
 ## Who can use the proxy
 
 - **Your command and its children.** The proxy wants a password made for each run, which is in its `HTTPS_PROXY` (and in the base-URL path).

@@ -58,7 +58,7 @@ func (f *fakeTab) grant(k *known, req grantRequest, info *rexInfo) (*credential,
 	if f.deny {
 		return nil, 0, errDenied{"denied in the browser"}
 	}
-	body, _ := json.Marshal(map[string]any{"v": 1, "secret": f.secret, "hosts": k.Hosts, "env": k.Env, "header": k.Header})
+	body, _ := json.Marshal(map[string]any{"v": 1, "secret": f.secret, "hosts": k.Hosts, "env": k.Env, "header": k.Header, "sign": k.Sign})
 	c, err := parseCredential(k.ID, SealMeta{Kind: credentialKind, Name: k.Name}, body)
 	return c, f.ttl, err
 }

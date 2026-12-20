@@ -66,7 +66,9 @@ type catalogEntry struct {
 	BaseURL    string   `json:"base_url,omitempty"`
 	BaseURLEnv string   `json:"base_url_env,omitempty"`
 	Intercept  *bool    `json:"intercept,omitempty"` // credential.Intercept
-	Sign       string   `json:"sign,omitempty"`      // credential.Sign: "aws-sigv4"
+	Sign       string   `json:"sign,omitempty"`      // credential.Sign: "aws-sigv4", "google"
+	Project    string   `json:"project,omitempty"`   // google: the default project (not secret)
+	JWT        *jwtSpec `json:"jwt,omitempty"`       // jwt: how its tokens are made (no key)
 	Prefix     string   `json:"prefix,omitempty"`    // the secret's well-known prefix (ghp_, sk-ant-…), for the placeholder
 	From       string   `json:"from,omitempty"`      // "" for your own vault, else e.g. team “infra”
 	Kind       string   `json:"kind,omitempty"`      // "" for a credential; "github-app": a lease mints a token for one repository (github.go)
@@ -164,7 +166,7 @@ func validCatalog(entries []catalogEntry) ([]*known, error) {
 		default:
 			continue // a kind this prfect doesn't know
 		}
-		body, _ := json.Marshal(map[string]any{"v": 1, "secret": "catalog", "hosts": e.Hosts, "env": e.Env, "header": e.Header, "base_url": e.BaseURL, "base_url_env": e.BaseURLEnv, "intercept": e.Intercept, "sign": e.Sign})
+		body, _ := json.Marshal(map[string]any{"v": 1, "secret": "catalog", "hosts": e.Hosts, "env": e.Env, "header": e.Header, "base_url": e.BaseURL, "base_url_env": e.BaseURLEnv, "intercept": e.Intercept, "sign": e.Sign, "google_project": e.Project, "jwt": e.JWT})
 		c, err := parseCredential(e.ID, SealMeta{Kind: credentialKind, Name: e.Name}, body)
 		if err != nil {
 			return nil, err
@@ -751,6 +753,14 @@ func (b *broker) authorized(r *http.Request) (string, bool) {
 }
 
 func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if pass, user, ok := gceHost(r.Host); ok && r.Method != http.MethodConnect && !r.URL.IsAbs() {
+		if !samePass(pass, b.pass) {
+			http.NotFound(w, r)
+			return
+		}
+		b.serveGCE(w, r, r.URL.Path, cmp.Or(user, "prfect"))
+		return
+	}
 	if r.Method == http.MethodConnect || r.URL.IsAbs() {
 		user, ok := b.authorized(r)
 		if !ok {
@@ -818,6 +828,10 @@ func (b *broker) serveBase(w http.ResponseWriter, r *http.Request, rest string) 
 		}
 		requester, rest = u[1:], after
 	}
+	if after, ok := strings.CutPrefix(rest, "gce"); ok && (after == "" || after[0] == '/') {
+		b.serveGCE(w, r, after, requester)
+		return
+	}
 	host, r2, err := baseTarget(r, rest)
 	if err != nil {
 		http.Error(w, "prfect: "+err.Error(), http.StatusBadRequest)
@@ -831,6 +845,25 @@ func (b *broker) serveBase(w http.ResponseWriter, r *http.Request, rest string) 
 }
 
 var paneUser = regexp.MustCompile(`^rex-[A-Za-z0-9-]{1,80}$`)
+
+// serveGCE is the metadata server for the session's Google credential: a
+// token request leases it like any other request that needs a secret.
+func (b *broker) serveGCE(w http.ResponseWriter, r *http.Request, path, requester string) {
+	var k *known
+	for _, c := range b.catalog() {
+		if c.Sign == signGoogle {
+			k = c
+			break
+		}
+	}
+	if k == nil {
+		http.Error(w, "prfect: no Google credential in this session", http.StatusNotFound)
+		return
+	}
+	b.proxy.serveGCE(w, r, path, k.Project, func() (*credential, error) {
+		return b.acquire(r.Context(), k, grantRequest{Requester: requester, Pane: rexPane(blockFromUser(requester)), Command: "Google token (GCE metadata) for " + k.Name})
+	})
+}
 
 // gated serves the requests inside a credential host's TLS: each one that
 // needs a secret waits for its lease.
@@ -1092,7 +1125,7 @@ func (b *broker) env(block string, all bool) []string {
 	if u := userForBlock(block); u != "prfect" {
 		base += "/@" + u // serveBase: which pane asks
 	}
-	noProxy := "localhost,127.0.0.1,::1"
+	noProxy := "localhost,.localhost,127.0.0.1,::1"
 	env := []string{
 		"HTTPS_PROXY=" + proxyURL, "https_proxy=" + proxyURL, "HTTP_PROXY=" + proxyURL, "http_proxy=" + proxyURL,
 		"NO_PROXY=" + noProxy, "no_proxy=" + noProxy,
@@ -1113,10 +1146,20 @@ func (b *broker) env(block string, all bool) []string {
 			owner[k.Env] = k
 		}
 	}
+	gce := false
 	for _, k := range b.catalog() {
 		if k.Sign == signAWS {
 			if owner[k.Env] == k {
 				env = append(env, awsEnv(k.shape, base)...)
+			}
+			continue
+		}
+		if k.Sign == signGoogle {
+			if !gce { // one metadata server: the first Google credential
+				gce = true
+				dir := filepath.Join(filepath.Dir(b.caFile), "gcloud")
+				os.Mkdir(dir, 0o700) // empty: your own gcloud login isn't found first
+				env = append(env, gceEnv(k.Project, b.addr, b.pass, userForBlock(block), true, dir)...)
 			}
 			continue
 		}

@@ -706,6 +706,14 @@ func (d *daemon) watchApprover() {
 // ---- the proxy: every session's, told apart by password ----
 
 func (d *daemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if pass, user, ok := gceHost(r.Host); ok && r.Method != http.MethodConnect && !r.URL.IsAbs() {
+		if s := d.byPass(pass); s != nil {
+			s.b.serveGCE(w, r, r.URL.Path, cmp.Or(user, "prfect"))
+		} else {
+			http.NotFound(w, r)
+		}
+		return
+	}
 	if r.Method == http.MethodConnect || r.URL.IsAbs() {
 		user, pass, ok := parseBasic(r.Header.Get("Proxy-Authorization"))
 		var s *dsession

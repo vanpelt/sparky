@@ -6,6 +6,7 @@ package main
 // repository at a time (broker.go perRepo).
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -54,7 +56,7 @@ func addCommand() *cobra.Command {
 	}
 	slices.Sort(names)
 	c := &cobra.Command{
-		Use:   "add <" + strings.Join(names, "|") + "|aws|custom|netrc|git-credentials>",
+		Use:   "add <" + strings.Join(names, "|") + "|aws|google|jwt|custom|netrc|git-credentials>",
 		Short: "Seal a credential into your vault",
 		Long: `Seal an API key or token into your vault as a credential: which hosts its
 secret may be sent to, and the variable tools read it from. Agents in a Rex
@@ -76,6 +78,17 @@ AWS_SECRET_ACCESS_KEY, or prompts). Commands get a placeholder key and
 $AWS_ENDPOINT_URL pointing at prfect, which signs each request again with
 the real one: no certificate involved. The original is left where it was.
 
+google seals a service account key (--file) or your gcloud application
+default credentials (--from-gcloud). Commands get GCE_METADATA_HOST, so
+Google's libraries and gcloud ask prfect for access tokens the way they
+would on Google Cloud: no key file, no certificate. They hold an access
+token (an hour), never the key.
+
+jwt seals a private key that tokens are minted from: prfect signs a fresh
+JWT (--alg, --kid, --claim, --ttl) and puts it in --header (default
+"Authorization: Bearer {secret}") on requests to --hosts. For App Store
+Connect, Snowflake key-pair auth and the like.
+
 netrc moves every password in ~/.netrc (or --host's) into the vault, as
 HTTP Basic auth to its host (GitHub's as a GitHub token), and leaves a
 placeholder of the same shape in its place. git-credentials does the same
@@ -90,6 +103,9 @@ through prfect too, in a session with a broker.`,
 		Example: `  prfect add github --from-gh
   prfect add openai --from-env OPENAI_API_KEY
   prfect add aws --profile work
+  prfect add google --file ~/keys/deployer.json
+  prfect add jwt --name "App Store Connect" --hosts api.appstoreconnect.apple.com --file AuthKey_ABC123.p8 \
+      --alg ES256 --kid ABC123 --claim iss=<issuer id> --claim aud=appstoreconnect-v1 --ttl 20m
   prfect add netrc
   prfect add custom --name "Linear" --hosts api.linear.app --env LINEAR_API_KEY --header "Authorization: {secret}"`,
 		GroupID: "vault",
@@ -108,6 +124,13 @@ through prfect too, in a session with a broker.`,
 	baseURL := c.Flags().String("base-url", "", "custom: the service's https:// base URL, for tools that take one (e.g. https://api.example.com/v1)")
 	baseURLEnv := c.Flags().String("base-url-env", "", "custom: the variable those tools read the base URL from (e.g. EXAMPLE_BASE_URL)")
 	profile := c.Flags().String("profile", "", "aws: the profile in ~/.aws/credentials to take the key from")
+	keyFile := c.Flags().String("file", "", "google: a service account key (JSON); jwt: the private key (PEM), or HS256's secret")
+	fromGcloud := c.Flags().Bool("from-gcloud", false, "google: your gcloud application default credentials (gcloud auth application-default login)")
+	project := c.Flags().String("project", "", "google: the default project commands get (default: the key's)")
+	jwtAlg := c.Flags().String("alg", "", "jwt: RS256, ES256, ES384, EdDSA or HS256")
+	jwtKid := c.Flags().String("kid", "", "jwt: the key ID for the token's header")
+	jwtClaims := c.Flags().StringArray("claim", nil, "jwt: a claim, name=value (repeat; iat and exp are added)")
+	jwtTTL := c.Flags().Duration("ttl", 5*time.Minute, "jwt: how long each token lasts (at most 1h)")
 	onlyHosts, keep := addNetrcFlags(c)
 	c.Run = func(_ *cobra.Command, args []string) {
 		kind := strings.ToLower(args[0])
@@ -115,6 +138,18 @@ through prfect too, in a session with a broker.`,
 		switch {
 		case kind == "aws":
 			addAWS(*server, *name, *profile, *fromEnv != "")
+			return
+		case kind == "google":
+			addGoogle(*server, *name, *keyFile, *fromGcloud, *project)
+			return
+		case kind == "jwt":
+			p := credPreset{Name: *name, Env: *env, Header: cmp.Or(*header, "Authorization: Bearer {secret}"), BaseURL: *baseURL, BaseURLEnv: *baseURLEnv}
+			for _, h := range strings.Split(*hosts, ",") {
+				if h = strings.TrimSpace(h); h != "" {
+					p.Hosts = append(p.Hosts, h)
+				}
+			}
+			addJWT(*server, p, *keyFile, *jwtAlg, *jwtKid, *jwtClaims, *jwtTTL)
 			return
 		case kind == "netrc":
 			addNetrc(*server, *onlyHosts, *keep)
@@ -133,7 +168,7 @@ through prfect too, in a session with a broker.`,
 				log.Fatal("custom: give --name and --hosts, and --env or --header")
 			}
 		case !ok:
-			log.Fatalf("no preset %q: use one of %s, aws, custom, netrc or git-credentials", kind, strings.Join(names, ", "))
+			log.Fatalf("no preset %q: use one of %s, aws, google, jwt, custom, netrc or git-credentials", kind, strings.Join(names, ", "))
 		}
 		if (*fromGH || *logoutGH || *fromGit) && kind != "github" {
 			log.Fatal("--from-gh and --from-git are for github")
@@ -407,4 +442,85 @@ func awsProfileKey(profile string) (id, secret, token string, err error) {
 		return "", "", "", fmt.Errorf("no access key for profile %q in %s (SSO and role profiles have none: use a user's key)", profile, path)
 	}
 	return id, secret, token, nil
+}
+
+// addGoogle seals a Google credential (gce.go): a service account key, or
+// gcloud's application default credentials. The file is left where it is.
+func addGoogle(server, name, file string, fromGcloud bool, project string) {
+	if (file == "") == !fromGcloud {
+		log.Fatal("google: give --file <service account key.json> or --from-gcloud")
+	}
+	if fromGcloud {
+		dir := os.Getenv("CLOUDSDK_CONFIG")
+		if dir == "" {
+			home, _ := os.UserHomeDir()
+			dir = filepath.Join(home, ".config", "gcloud")
+		}
+		file = filepath.Join(dir, "application_default_credentials.json")
+	}
+	b, err := os.ReadFile(file)
+	if err != nil {
+		if fromGcloud {
+			log.Fatalf("%v (run gcloud auth application-default login first)", err)
+		}
+		log.Fatal(err)
+	}
+	defer clear(b)
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, b); err != nil {
+		log.Fatalf("%s isn't JSON: %v", file, err)
+	}
+	defer func() { clear(compact.Bytes()) }()
+	var k googleKey
+	json.Unmarshal(compact.Bytes(), &k)
+	cred := map[string]any{"v": 1, "sign": signGoogle, "secret": compact.String(), "hosts": []string{"oauth2.googleapis.com"}}
+	if project != "" {
+		cred["google_project"] = project
+	}
+	title := name
+	if title == "" {
+		title = "Google"
+		if who := cmp.Or(k.ClientEmail, k.QuotaProjectID); who != "" {
+			title = "Google (" + who + ")"
+		}
+	}
+	n, err := sealCredential(server, title, cred)
+	if err != nil {
+		log.Fatal(err)
+	}
+	okf("sealed %s as #%d: prfect makes Google access tokens with it", boldStyle.Render(title), n)
+	notef("%s", dimStyle.Render("  Commands get GCE_METADATA_HOST: Google's libraries and gcloud ask prfect for tokens, with no key file and no certificate."))
+	warnf("%s still holds the key: remove it once prfect works for you.", file)
+	refreshDaemonCatalog()
+}
+
+// addJWT seals a key that tokens are minted from (jwt.go).
+func addJWT(server string, p credPreset, file, alg, kid string, claims []string, ttl time.Duration) {
+	if p.Name == "" || len(p.Hosts) == 0 || file == "" || alg == "" {
+		log.Fatal("jwt: give --name, --hosts, --file and --alg")
+	}
+	b, err := os.ReadFile(file)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer clear(b)
+	cl, err := jwtClaimsFlag(claims)
+	if err != nil {
+		log.Fatal(err)
+	}
+	cred := map[string]any{"v": 1, "sign": signJWT, "secret": strings.TrimSpace(string(b)), "hosts": p.Hosts, "header": p.Header,
+		"jwt": map[string]any{"alg": alg, "kid": kid, "claims": cl, "ttl": int(ttl.Seconds())}}
+	if p.Env != "" {
+		cred["env"] = p.Env
+	}
+	if p.BaseURL != "" {
+		cred["base_url"], cred["base_url_env"] = p.BaseURL, p.BaseURLEnv
+	}
+	n, err := sealCredential(server, p.Name, cred)
+	if err != nil {
+		log.Fatal(err)
+	}
+	okf("sealed %s as #%d: prfect mints a %s token for each request to %s", boldStyle.Render(p.Name), n, alg, strings.Join(p.Hosts, ", "))
+	warnf("%s still holds the key: remove it once prfect works for you.", file)
+	refreshDaemonCatalog()
 }

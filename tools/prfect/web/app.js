@@ -2348,6 +2348,9 @@ async function pairCatalog(pair) {
       base_url: cred.base_url || "", base_url_env: cred.base_url_env || "",
       ...(typeof cred.intercept === "boolean" && { intercept: cred.intercept }),
       ...(cred.sign && { sign: cred.sign }),
+      ...(cred.jwt && { jwt: cred.jwt }),
+      // A Google credential's default project (not secret): the session's panes get it before any token.
+      ...(cred.sign === "google" && { project: cred.google_project || (() => { try { const k = JSON.parse(cred.secret); return k.project_id || k.quota_project_id || ""; } catch { return ""; } })() }),
       ...(cred.require_approval && { require_approval: true }),
       prefix: KEY_PREFIXES.find((p) => cred.secret?.startsWith(p)) || "", from: c.from ? `team “${c.from}”` : "" });
   }

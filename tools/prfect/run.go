@@ -72,10 +72,16 @@ type credential struct {
 	// out, it's on only for a credential without a base URL (intercepted).
 	Intercept *bool `json:"intercept,omitempty"`
 	// Sign: the proxy signs requests instead of swapping a placeholder.
-	// "aws-sigv4": Secret is the secret access key (sigv4.go).
+	// "aws-sigv4": Secret is the secret access key (sigv4.go). "google":
+	// Secret is a service account key's JSON or a gcloud login's, lent as
+	// a GCE metadata server (gce.go).
 	Sign            string `json:"sign,omitempty"`
 	AWSAccessKeyID  string `json:"aws_access_key_id,omitempty"`
 	AWSSessionToken string `json:"aws_session_token,omitempty"`
+	GoogleProject   string `json:"google_project,omitempty"` // the command's default project (else the key's)
+	// "jwt": Secret is a private key (PEM), or HS256's shared secret; the
+	// header or placeholder gets a token minted from it (jwt.go).
+	JWT *jwtSpec `json:"jwt,omitempty"`
 	// RequireApproval: a Rex session asks you each time it wants this one
 	// (15 minutes, an hour, the session). Off, the default: lent without
 	// asking while your tab is unlocked (web/app.js pairOpen).
@@ -84,7 +90,8 @@ type credential struct {
 	id          int64
 	name        string
 	placeholder string
-	from        string // "" for your own vault, else e.g. team “infra” (preferOwn)
+	from        string     // "" for your own vault, else e.g. team “infra” (preferOwn)
+	google      *googleKey // sign "google", parsed from Secret
 }
 
 // preferOwn drops a team's (or a share's) credential that one of your own
@@ -154,7 +161,7 @@ func parseCredential(id int64, meta SealMeta, content []byte) (*credential, erro
 		return nil, fmt.Errorf("#%d: unknown credential version %d", id, c.V)
 	case c.Secret == "":
 		return nil, fmt.Errorf("#%d: credential has no secret", id)
-	case strings.ContainsAny(c.Secret, "\r\n\x00"):
+	case strings.ContainsAny(c.Secret, "\r\n\x00") && c.Sign != signJWT: // a PEM key has them; it never goes in a header
 		return nil, fmt.Errorf("#%d: credential secret contains a line break", id)
 	case len(c.Hosts) == 0:
 		return nil, fmt.Errorf("#%d: credential has no hosts, so it could never be used", id)
@@ -164,8 +171,12 @@ func parseCredential(id int64, meta SealMeta, content []byte) (*credential, erro
 		return nil, fmt.Errorf("#%d: %q isn't a variable name", id, c.BaseURLEnv)
 	case (c.BaseURL == "") != (c.BaseURLEnv == ""):
 		return nil, fmt.Errorf("#%d: base_url and base_url_env go together", id)
-	case c.Sign != "" && c.Sign != signAWS:
-		return nil, fmt.Errorf("#%d: unknown sign %q (this prfect knows %q)", id, c.Sign, signAWS)
+	case c.Sign != "" && c.Sign != signAWS && c.Sign != signGoogle && c.Sign != signJWT:
+		return nil, fmt.Errorf("#%d: unknown sign %q (this prfect knows %q, %q and %q)", id, c.Sign, signAWS, signGoogle, signJWT)
+	case (c.JWT != nil) != (c.Sign == signJWT):
+		return nil, fmt.Errorf("#%d: \"jwt\" and \"sign\": %q go together", id, signJWT)
+	case (c.Sign == signAWS || c.Sign == signGoogle) && (c.Header != "" || c.BaseURL != ""):
+		return nil, fmt.Errorf("#%d: a %s credential is signed, so it takes no header or base_url", id, c.Sign)
 	case c.Sign == "" && (c.AWSAccessKeyID != "" || c.AWSSessionToken != ""):
 		return nil, fmt.Errorf("#%d: aws_access_key_id goes with \"sign\": %q", id, signAWS)
 	}
@@ -173,8 +184,6 @@ func parseCredential(id int64, meta SealMeta, content []byte) (*credential, erro
 		switch {
 		case c.Secret != "catalog" && !awsKeyID.MatchString(c.AWSAccessKeyID):
 			return nil, fmt.Errorf("#%d: an AWS credential needs aws_access_key_id (AKIA…)", id)
-		case c.Header != "" || c.BaseURL != "":
-			return nil, fmt.Errorf("#%d: an AWS credential is signed, so it takes no header or base_url", id)
 		case strings.ContainsAny(c.AWSSessionToken, "\r\n\x00"):
 			return nil, fmt.Errorf("#%d: aws_session_token contains a line break", id)
 		}
@@ -204,7 +213,19 @@ func parseCredential(id int64, meta SealMeta, content []byte) (*credential, erro
 			return nil, fmt.Errorf("#%d: base_url must be an https:// URL on one of the credential's hosts", id)
 		}
 	}
-	if c.Env == "" && c.Header == "" {
+	if c.Sign == signGoogle && c.Secret != "catalog" { // "catalog": the broker's shape, with no secret
+		g, err := parseGoogleKey(c.Secret, &c)
+		if err != nil {
+			return nil, fmt.Errorf("#%d: %v", id, err)
+		}
+		c.google = g
+	}
+	if c.Sign == signJWT {
+		if err := parseJWTSpec(&c); err != nil {
+			return nil, fmt.Errorf("#%d: %v", id, err)
+		}
+	}
+	if c.Env == "" && c.Header == "" && (c.Sign == "" || c.Sign == signJWT) {
 		return nil, fmt.Errorf("#%d: credential needs an env variable or a header, or it can't be used", id)
 	}
 	c.placeholder = newPlaceholder(c.Secret)
@@ -245,7 +266,7 @@ func (c *credential) intercepted() bool {
 	if c.Intercept != nil {
 		return *c.Intercept
 	}
-	return c.BaseURL == "" && c.Sign != signAWS // AWS: $AWS_ENDPOINT_URL (sigv4.go)
+	return c.BaseURL == "" && (c.Sign == "" || c.Sign == signJWT) // AWS: $AWS_ENDPOINT_URL (sigv4.go); Google: GCE_METADATA_HOST (gce.go)
 }
 
 func anyIntercepted(creds []*credential) bool {
@@ -257,6 +278,10 @@ func anyIntercepted(creds []*credential) bool {
 // read the variable, so it got no secret (tunneled), or it got one only
 // because the credential also says "intercept" (not tunneled).
 func (p *credProxy) bypassed(hostport string, creds []*credential, tunneled bool) {
+	creds = slices.DeleteFunc(slices.Clone(creds), func(c *credential) bool { return c.Sign == signGoogle }) // lent as tokens, never on the wire
+	if len(creds) == 0 {
+		return
+	}
 	var vars []string
 	for _, c := range creds {
 		if c.BaseURLEnv != "" {
@@ -318,9 +343,11 @@ type credProxy struct {
 	expires  time.Time // zero: until the command exits
 	verbose  bool
 
-	mu   sync.Mutex
-	used map[string]int // "name → host" -> requests the secret went into
-	warn map[string]bool
+	mu    sync.Mutex
+	used  map[string]int // "name → host" -> requests the secret went into
+	warn  map[string]bool
+	gtoks map[string]googleTok // Google tokens made for the command (gce.go)
+	jwts  map[int64]jwtTok     // tokens minted for "jwt" credentials (jwt.go)
 
 	// more: prfectd's CAs after the first, made when a catalog refresh
 	// brought hosts the first doesn't cover. A host's leaf comes from the
@@ -476,10 +503,22 @@ func (p *credProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.note("plain:"+r.URL.Host, "not adding credentials to plain http://%s (use https)", r.URL.Host)
 		}
 		p.reverse(r.URL.Scheme, r.URL.Host, nil).ServeHTTP(w, r)
-	default: // base URL mode: /<nonce>/<host>/<path>
+	default: // base URL mode: /<nonce>/<host>/<path>, or the GCE metadata server
+		if pass, _, ok := gceHost(r.Host); ok {
+			if !samePass(pass, p.nonce) {
+				http.NotFound(w, r)
+				return
+			}
+			p.serveRunGCE(w, r, r.URL.Path)
+			return
+		}
 		rest, ok := strings.CutPrefix(r.URL.EscapedPath(), "/"+p.nonce+"/")
 		if !ok {
 			http.NotFound(w, r)
+			return
+		}
+		if after, ok := strings.CutPrefix(rest, "gce"); ok && (after == "" || after[0] == '/') {
+			p.serveRunGCE(w, r, after)
 			return
 		}
 		host, r2, err := baseTarget(r, rest)
@@ -494,6 +533,16 @@ func (p *credProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		p.reverse("https", host, creds).ServeHTTP(w, r2)
 	}
+}
+
+// serveRunGCE: the metadata server, for a run's own Google credential.
+func (p *credProxy) serveRunGCE(w http.ResponseWriter, r *http.Request, path string) {
+	c := gceCred(p.creds)
+	if c == nil {
+		http.Error(w, "prfect run: this run has no Google credential", http.StatusNotFound)
+		return
+	}
+	p.serveGCE(w, r, path, c.project(), func() (*credential, error) { return c, nil })
 }
 
 // baseTarget splits a base-URL path after the password, "<host>/<path>"
@@ -569,26 +618,35 @@ func (p *credProxy) inject(r *http.Request, creds []*credential) {
 			p.count(c, r)
 			continue
 		}
+		secret := c.Secret
+		if c.Sign == signJWT {
+			tok, err := p.mintJWT(c)
+			if err != nil {
+				*r = *r.WithContext(context.WithValue(r.Context(), failKey{}, fmt.Errorf("%s: minting its token: %v", c.name, err)))
+				return
+			}
+			secret = tok
+		}
 		used := false
 		for k, vs := range r.Header {
 			for i, v := range vs {
 				if strings.Contains(v, c.placeholder) {
-					r.Header[k][i], used = strings.ReplaceAll(v, c.placeholder, c.Secret), true
+					r.Header[k][i], used = strings.ReplaceAll(v, c.placeholder, secret), true
 				} else if k == "Authorization" {
 					if u, pw, ok := parseBasic(v); ok && strings.Contains(u+":"+pw, c.placeholder) {
-						up := strings.ReplaceAll(u+":"+pw, c.placeholder, c.Secret)
+						up := strings.ReplaceAll(u+":"+pw, c.placeholder, secret)
 						r.Header[k][i], used = "Basic "+base64.StdEncoding.EncodeToString([]byte(up)), true
 					}
 				}
 			}
 		}
 		if strings.Contains(r.URL.RawQuery, c.placeholder) {
-			r.URL.RawQuery, used = strings.ReplaceAll(r.URL.RawQuery, c.placeholder, url.QueryEscape(c.Secret)), true
+			r.URL.RawQuery, used = strings.ReplaceAll(r.URL.RawQuery, c.placeholder, url.QueryEscape(secret)), true
 		}
 		if c.Header != "" {
 			name, tmpl, _ := strings.Cut(c.Header, ":")
 			if v := r.Header.Get(name); v == "" || holdsStandIn(v) {
-				r.Header.Set(name, strings.TrimSpace(strings.ReplaceAll(tmpl, "{secret}", c.Secret)))
+				r.Header.Set(name, strings.TrimSpace(strings.ReplaceAll(tmpl, "{secret}", secret)))
 				used = true
 			}
 		}
@@ -962,10 +1020,15 @@ func startRunSession(creds []*credential, expires time.Time, verbose, docker boo
 	}
 
 	// The variables for a command at addr that trusts the CA bundle at ca.
-	vars := func(addr, ca, extraNoProxy string) []string {
+	gcloudDir := ""
+	if gceCred(creds) != nil {
+		gcloudDir = filepath.Join(s.dir, "gcloud") // empty: your own gcloud login isn't found first
+		os.Mkdir(gcloudDir, 0o700)
+	}
+	vars := func(addr, ca, extraNoProxy string, local bool) []string {
 		proxyURL := fmt.Sprintf("http://prfect:%s@%s", p.nonce, addr)
 		base := fmt.Sprintf("http://%s/%s", addr, p.nonce)
-		noProxy := "localhost,127.0.0.1,::1" + extraNoProxy
+		noProxy := "localhost,.localhost,127.0.0.1,::1" + extraNoProxy
 		env := []string{
 			"HTTPS_PROXY=" + proxyURL, "https_proxy=" + proxyURL, "HTTP_PROXY=" + proxyURL, "http_proxy=" + proxyURL,
 			"NO_PROXY=" + noProxy, "no_proxy=" + noProxy,
@@ -979,6 +1042,12 @@ func startRunSession(creds []*credential, expires time.Time, verbose, docker boo
 				env = append(env, awsEnv(c, base)...)
 				continue
 			}
+			if c.Sign == signGoogle {
+				if c == gceCred(creds) { // one metadata server: the first Google credential
+					env = append(env, gceEnv(c.project(), addr, p.nonce, "", local, map[bool]string{true: gcloudDir}[local])...)
+				}
+				continue
+			}
 			if c.Env != "" {
 				env = append(env, c.Env+"="+c.placeholder)
 			}
@@ -989,7 +1058,7 @@ func startRunSession(creds []*credential, expires time.Time, verbose, docker boo
 		}
 		return env
 	}
-	s.env = vars(ln.Addr().String(), bundle, "")
+	s.env = vars(ln.Addr().String(), bundle, "", true)
 	if needCA {
 		s.env = append(s.env, "NODE_EXTRA_CA_CERTS="+caFile, "PRFECT_RUN_CA="+caFile)
 	}
@@ -1010,7 +1079,7 @@ func startRunSession(creds []*credential, expires time.Time, verbose, docker boo
 			addr = dl.Addr().String()
 		}
 		_, port, _ := net.SplitHostPort(addr)
-		cenv := vars(net.JoinHostPort(host, port), containerBundle, ","+host)
+		cenv := vars(net.JoinHostPort(host, port), containerBundle, ","+host, false)
 		s.docker = &dockerSetup{envFile: filepath.Join(s.dir, "docker.env")}
 		if needCA {
 			cenv = append(cenv, "NODE_EXTRA_CA_CERTS="+containerBundle)
