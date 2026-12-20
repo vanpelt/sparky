@@ -59,6 +59,7 @@ struct CatalogEntry: Decodable, Equatable, Identifiable {
     var base_url_env: String?
     var intercept: Bool?
     var project: String?
+    var require_approval: Bool?  // "always ask", set in your tab
 }
 
 struct Session: Decodable, Equatable, Identifiable {

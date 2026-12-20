@@ -107,7 +107,15 @@ struct CredentialInspector: View {
                 if let b = entry.base_url_env { LabeledContent("Base URL") { Text("$" + b).font(.body.monospaced()) } }
                 if let p = entry.project { LabeledContent("Project", value: p) }
                 LabeledContent("Certificate", value: entry.needsCA ? "prfect's, per session" : "None needed")
-                if classifying && entry.kind != "github-app" {
+                if entry.require_approval == true {
+                    LabeledContent("Approval") {
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text("Always ask")
+                            Text("Every session asks you before it gets this one, whatever the program asking looks like. Change it in your tab.")
+                                .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+                        }
+                    }
+                } else if classifying && entry.kind != "github-app" {
                     LabeledContent("Approval") {
                         VStack(alignment: .trailing, spacing: 2) {
                             Text("Automatic")
