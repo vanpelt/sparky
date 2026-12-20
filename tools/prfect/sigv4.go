@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"sort"
@@ -203,8 +204,13 @@ func resignAWS(r *http.Request, c *credential) error {
 	}
 
 	// The path as it goes upstream, encoded the way SigV4 wants it.
-	segs := strings.Split(r.URL.Path, "/")
+	// Split the path as sent, so an encoded "/" inside a segment (a
+	// Bedrock inference profile's ARN) stays one segment.
+	segs := strings.Split(r.URL.EscapedPath(), "/")
 	for i, s := range segs {
+		if u, err := url.PathUnescape(s); err == nil {
+			s = u
+		}
 		segs[i] = awsEscape(s)
 	}
 	path := strings.Join(segs, "/")
@@ -270,18 +276,28 @@ func awsCanonicalQuery(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	var pairs []string
+	type pair struct{ k, v string }
+	var pairs []pair
 	for _, kv := range strings.Split(raw, "&") {
 		if kv == "" {
 			continue
 		}
 		k, v, _ := strings.Cut(kv, "=")
-		k = awsUnescape(k)
-		v = awsUnescape(v)
-		pairs = append(pairs, awsEscape(k)+"="+awsEscape(v))
+		pairs = append(pairs, pair{awsEscape(awsUnescape(k)), awsEscape(awsUnescape(v))})
 	}
-	sort.Strings(pairs)
-	return strings.Join(pairs, "&")
+	// By encoded name, then value: sorting "a=1" against "a0=2" as whole
+	// strings would put a0 first.
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].k != pairs[j].k {
+			return pairs[i].k < pairs[j].k
+		}
+		return pairs[i].v < pairs[j].v
+	})
+	out := make([]string, len(pairs))
+	for i, p := range pairs {
+		out[i] = p.k + "=" + p.v
+	}
+	return strings.Join(out, "&")
 }
 
 // awsUnescape undoes percent-encoding, leaving "+" alone (SDKs send a

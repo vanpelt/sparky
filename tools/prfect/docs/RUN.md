@@ -145,7 +145,7 @@ prfect sets `NO_PROXY` (and `no_proxy`) to `localhost,.localhost,127.0.0.1,::1`,
 AWS SDKs never send their secret: they sign each request with it (Signature Version 4). So the proxy doesn't swap anything. It signs the request again with the real key.
 
 ```sh
-prfect add aws --profile work          # or --from-env, or it prompts
+prfect add aws --profile work          # or --from-env AWS_SECRET_ACCESS_KEY, or it prompts
 prfect run --cred 21 -- aws s3 ls
 ```
 

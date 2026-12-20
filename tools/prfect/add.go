@@ -73,8 +73,8 @@ startup files, --from-gh in gh's keychain item or hosts.yml. Each move is
 recorded (moved.json, and in the sealed credential) so it can be put back.
 --keep leaves the original where it was.
 
-aws seals an access key (from --profile, --from-env's AWS_ACCESS_KEY_ID and
-AWS_SECRET_ACCESS_KEY, or prompts). Commands get a placeholder key and
+aws seals an access key (from --profile; --from-env AWS_SECRET_ACCESS_KEY,
+which reads AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY; or prompts). Commands get a placeholder key and
 $AWS_ENDPOINT_URL pointing at prfect, which signs each request again with
 the real one: no certificate involved. The original is left where it was.
 
@@ -138,6 +138,9 @@ through prfect too, in a session with a broker.`,
 		p, ok := credPresets[kind]
 		switch {
 		case kind == "aws":
+			if *fromEnv != "" && !strings.HasPrefix(*fromEnv, "AWS_") {
+				log.Fatalf("aws: --from-env reads AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY: give --from-env AWS_SECRET_ACCESS_KEY, not %s", *fromEnv)
+			}
 			addAWS(*server, *name, *profile, *keyID, *fromEnv != "")
 			return
 		case kind == "google":
@@ -391,7 +394,7 @@ func addAWS(server, name, profile, keyID string, fromEnv bool) {
 	}
 	defer func() { secret, token = "", "" }()
 	cred := map[string]any{"v": 1, "sign": signAWS, "secret": strings.TrimSpace(secret), "aws_access_key_id": strings.TrimSpace(id),
-		"hosts": []string{"*.amazonaws.com"}, "env": "AWS_SECRET_ACCESS_KEY"}
+		"hosts": []string{"*.amazonaws.com", "*.amazonaws.com.cn"}, "env": "AWS_SECRET_ACCESS_KEY"}
 	if token != "" {
 		cred["aws_session_token"] = strings.TrimSpace(token)
 		warnf("this key has a session token: it stops working when the token expires.")
