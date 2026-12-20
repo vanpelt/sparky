@@ -485,3 +485,59 @@ func TestInstallClaudeHookStartUpdatesInPlace(t *testing.T) {
 		t.Fatalf("installing without --start didn't switch it back:\n%s", s)
 	}
 }
+
+func baseURLCatalog(port string) []catalogEntry {
+	return []catalogEntry{{ID: 5, Name: "OpenAI", Hosts: []string{"llm.example.test:" + port}, Env: "OPENAI_API_KEY",
+		Header: "Authorization: Bearer {secret}", BaseURL: "https://llm.example.test:" + port + "/v1", BaseURLEnv: "OPENAI_BASE_URL"}}
+}
+
+// A pane's base URL names the pane, so what it asks for says which one, as
+// its HTTPS_PROXY user does.
+func TestBrokerBaseURLNamesThePane(t *testing.T) {
+	r := newBrokerRig(t, baseURLCatalog)
+	r.b.sock, r.b.bundle, r.b.caFile = "/s", "/b", "/c"
+	var base string
+	for _, kv := range r.b.env("block:01a2", false) {
+		if v, ok := strings.CutPrefix(kv, "OPENAI_BASE_URL="); ok {
+			base = v
+		}
+	}
+	if want := "http://" + r.b.addr + "/" + r.b.pass + "/@rex-01a2/llm.example.test:" + r.port + "/v1"; base != want {
+		t.Fatalf("OPENAI_BASE_URL=%q, want %q", base, want)
+	}
+	resp, err := http.Get(base + "/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(string(b), "Bearer "+testSecret) {
+		t.Fatalf("got %d %s", resp.StatusCode, b)
+	}
+	if r.tab.last.Requester != "rex-01a2" {
+		t.Fatalf("the tab was asked for %q, want the pane", r.tab.last.Requester)
+	}
+	resp, err = http.Get("http://" + r.b.addr + "/" + r.b.pass + "/@evil/llm.example.test:" + r.port + "/v1/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("a made-up pane user: %d", resp.StatusCode)
+	}
+}
+
+// Through HTTPS_PROXY, a credential lent by base URL is tunneled: no CA
+// covers it, and no secret is asked for.
+func TestBrokerTunnelsABaseURLCredentialsHost(t *testing.T) {
+	r := newBrokerRig(t, baseURLCatalog)
+	if r.b.proxy.ca.covers("llm.example.test") {
+		t.Fatal("the CA covers a base-URL credential's host")
+	}
+	c := r.client("rex-01a2")
+	c.Transport.(*http.Transport).TLSClientConfig.ServerName = "example.com" // only a tunnel gets past it
+	code, body := r.get(t, c, "llm.example.test", "/v1/models", nil)
+	if code != 200 || strings.Contains(body, testSecret) || r.tab.asks.Load() != 0 {
+		t.Fatalf("got %d %s, asked %d times", code, body, r.tab.asks.Load())
+	}
+}

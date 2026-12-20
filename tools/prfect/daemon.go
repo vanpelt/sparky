@@ -362,6 +362,9 @@ func (d *daemon) startProxy(ks []*known) error {
 func (d *daemon) coverHosts(ks []*known) error {
 	var missing []*credential
 	for _, k := range ks {
+		if !k.shape.intercepted() {
+			continue // lent by base URL: no CA covers it
+		}
 		for _, h := range k.Hosts {
 			h, _ := splitHostPort(h)
 			if !d.proxy.caFor(strings.TrimPrefix(h, "*.")).covers(strings.TrimPrefix(h, "*.")) {

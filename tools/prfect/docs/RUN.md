@@ -14,8 +14,10 @@ eval "$(prfect run --cred 12 --for 6h)"                # no command: print the v
 1. **You make a credential** in the vault with **+ New credential**. It holds the secret, the **hosts** it may be sent to, and how the tool reads it: an env variable (`GH_TOKEN`), a header (`Authorization: Bearer {secret}`), or both. It's sealed like any other item, so the server learns nothing about it, not even the hosts.
 2. **The tab approves it.** `prfect run` is a trusted device asking over the same channel as `prfect download` (see `pair.go`). The dialog names the command and the hosts. The secret is decrypted into the CLI's memory only, never to disk.
 3. **The command gets a placeholder.** The env variable holds something like `ghp_prfect_placeholder_3f9c…`. It keeps a well-known prefix such as `ghp_` or `sk-ant-` so tools that check it are happy. The placeholder is never part of the real secret.
-4. **A proxy on 127.0.0.1 makes the swap.** `HTTPS_PROXY` points the command at it.
-   - **The credential's hosts:** the proxy answers the TLS connection itself, with a certificate from a CA made for this run. It replaces the placeholder with the secret in headers, Basic auth (for git) and the query string, adds the header if the credential has one, and makes the real HTTPS request, checking the real certificate as usual.
+4. **A proxy on 127.0.0.1 makes the swap.** There are two ways in:
+   - **A credential with a base URL** (OpenAI, Anthropic, any SDK that takes one): its variable, such as `OPENAI_BASE_URL`, points the tool at the proxy over plain HTTP. The proxy makes the real HTTPS request with the secret. No certificate is involved. See [Base-URL mode](#base-url-mode).
+   - **Every other credential:** `HTTPS_PROXY` points the command at the proxy, as described below.
+   - **The credential's hosts, through `HTTPS_PROXY`:** the proxy answers the TLS connection itself, with a certificate from a CA made for this run. It replaces the placeholder with the secret in headers, Basic auth (for git) and the query string, adds the header if the credential has one, and makes the real HTTPS request, checking the real certificate as usual.
    - **Every other host:** tunnelled untouched. A placeholder sent anywhere else is worthless.
    - **Responses:** if an API echoes the key back in a header, it's swapped back to the placeholder.
 5. **It works until the command exits.** That ends everything the run made, because each run gets its own placeholders, proxy password and CA, and none of them work after it. A timer on top would mostly break long jobs.
@@ -67,7 +69,8 @@ Runs also show up in the vault under **Trusted devices**, under the device runni
 
 `--docker` lets containers use the proxy:
 
-- **`docker run …` is rewritten automatically.** That includes `docker container run`, `create`, podman and nerdctl. Two things are added: `--env-file` with the proxy, the placeholders and the CA variables, and a read-only mount of the CA bundle (system roots plus this run's CA) over `/etc/ssl/certs/ca-certificates.crt`. That's the standard bundle on Debian, Ubuntu and Alpine images, and `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS` and friends point at it for everything else. Nothing in the image changes, and nothing is installed into it.
+- **With only base-URL credentials, a container needs nothing but the env file.** No bundle is mounted and no CA variable is set, so the image's own trust store is left alone.
+- **`docker run …` is rewritten automatically.** That includes `docker container run`, `create`, podman and nerdctl. Two things are added: `--env-file` with the proxy, the placeholders and the CA variables, and, when a credential is intercepted, a read-only mount of the CA bundle (system roots plus this run's CA) over `/etc/ssl/certs/ca-certificates.crt`. That's the standard bundle on Debian, Ubuntu and Alpine images, and `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS` and friends point at it for everything else. Nothing in the image changes, and nothing is installed into it.
 - **Detached containers (`docker run -d`):** the `docker` CLI exits right away while the container keeps running, so `prfect run` keeps the proxy up for `--for`, 1 hour by default (Ctrl-C to stop sooner). Only the options before the image count, so `docker run img ls -d` isn't treated as detached.
 - **Other tools** (Compose, scripts) get `$PRFECT_DOCKER_ENV`, `$PRFECT_DOCKER_CA_BUNDLE` and `$PRFECT_DOCKER_ARGS` to wire in themselves.
 - **How the container reaches the proxy:**
@@ -82,7 +85,8 @@ Checked on OrbStack with a `FROM scratch` image holding only a static Go client,
 The CA is generated in memory for each run, and its private key never touches disk. Its certificate is written to a temporary folder that is removed afterwards.
 
 - **P-384.** The CA and its leaf certificates use ECDSA P-384, past the 256-bit curves the NSA advisory flags ([POST-QUANTUM.md](POST-QUANTUM.md)).
-- **Name-constrained.** The CA is valid only for the credential's hosts, and for no IP address, so even a leaked copy can't vouch for any other site.
+- **Name-constrained.** The CA is valid only for the hosts of the credentials it intercepts, and for no IP address, so even a leaked copy can't vouch for any other site. With nothing intercepted, it's limited to `.invalid` (RFC 6761) and vouches for nothing real.
+- **Only when something needs it.** A run whose credentials all have a base URL writes no CA file and sets none of the variables below.
 - **Added for the command only, not system-wide.** The command trusts it through these variables:
 
 | Variable | Used by |
@@ -102,15 +106,19 @@ This test sends a made-up token to httpbin.org and api.github.com. With Docker r
 
 ## Base-URL mode
 
-For tools that take a base URL instead of honoring `HTTPS_PROXY`, the proxy also answers plain HTTP:
+The tool calls the proxy directly, over plain HTTP, instead of being intercepted on its way to the real host:
 
 ```
 http://127.0.0.1:PORT/<run password>/<host>/<path>   →   https://<host>/<path>, with the secret
 ```
 
-- `PRFECT_RUN_BASE` holds the address prefix.
-- A credential can set `base_url` and `base_url_env`, e.g. `https://api.openai.com/v1` and `OPENAI_BASE_URL`, and the variable is filled in for you.
-- No certificate is involved, but only hosts the credential names are forwarded.
+- **A credential sets `base_url` and `base_url_env`,** for example `https://api.openai.com/v1` and `OPENAI_BASE_URL`, and the variable is filled in for you. The OpenAI and Anthropic presets (`prfect add`, and **+ New credential** in the tab) set them. `prfect add custom` takes `--base-url` and `--base-url-env`.
+- **`PRFECT_RUN_BASE`** holds the address prefix, for anything else: `$PRFECT_RUN_BASE/<host>/<path>`.
+- **No certificate is involved.** Plain HTTP on 127.0.0.1 is safe here: only root can watch loopback traffic, and root could read the secret anyway. Containers reach the proxy at `host.docker.internal` (or `docker0`), and need no CA either.
+- **Only hosts the credential names are forwarded.**
+- **This is the default for such a credential.** Its hosts aren't in the run's CA, so `HTTPS_PROXY` never adds its secret. A tool that ignores the variable and goes through `HTTPS_PROXY` anyway is tunneled to the real host with its placeholder. It gets a `401` from there, and `prfect run` says once which variable the tool ignored.
+- **`"intercept": true`** on the credential lends it through `HTTPS_PROXY` as well, for tools that don't read the variable. `prfect run` then notes when a tool used `HTTPS_PROXY` instead of the base URL. `"intercept": false` on a credential without a base URL means it's reached only at `$PRFECT_RUN_BASE`.
+- **In a Rex session,** each pane's base URL names the pane (`…/<password>/@rex-<block>/<host>/…`), the way its `HTTPS_PROXY` user does, so the request you're asked about says which pane wants it.
 
 ## Who can use the proxy
 
@@ -139,9 +147,12 @@ The sealed content of an item of kind `credential` (`application/vnd.prfect.cred
   "env": "GH_TOKEN",
   "header": "Authorization: Bearer {secret}",
   "base_url": "https://api.openai.com/v1",
-  "base_url_env": "OPENAI_BASE_URL"
+  "base_url_env": "OPENAI_BASE_URL",
+  "intercept": false
 }
 ```
+
+- `intercept` is optional. Left out, it's `true` for a credential without a base URL, and `false` for one with a base URL ([Base-URL mode](#base-url-mode)).
 
 - `env` and `header` are each optional, but one is required.
 - **A credential set** (kind `credential-set`, `application/vnd.prfect.credential-set+json`) is `{"v": 1, "members": [12, 13]}`.
@@ -150,6 +161,7 @@ The sealed content of an item of kind `credential` (`application/vnd.prfect.cred
 
 ## Next steps
 
+- git by base URL, with no CA. `url.<base>.insteadOf` in `GIT_CONFIG_*` would send git to the proxy, but git then asks its credential helpers and `.netrc` about `127.0.0.1`, not `github.com`, so the placeholders they hold would stop reaching the proxy. It needs a credential helper for the rewritten URLs first.
 - Body rewriting for form-encoded and JSON bodies.
 - Chaining an existing `HTTPS_PROXY`.
 - Credentials that always ask, ignoring the trust window.

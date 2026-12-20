@@ -67,6 +67,10 @@ type credential struct {
 	Header     string   `json:"header,omitempty"`       // "Authorization: Bearer {secret}": added when a request lacks it
 	BaseURL    string   `json:"base_url,omitempty"`     // https://api.openai.com/v1, for tools that take a base URL...
 	BaseURLEnv string   `json:"base_url_env,omitempty"` // ...from this variable: set to the proxy's plain-HTTP address for it
+	// Intercept: the proxy answers TLS for the credential's hosts with its
+	// own CA, so tools that only honor HTTPS_PROXY get the secret too. Left
+	// out, it's on only for a credential without a base URL (intercepted).
+	Intercept *bool `json:"intercept,omitempty"`
 	// RequireApproval: a Rex session asks you each time it wants this one
 	// (15 minutes, an hour, the session). Off, the default: lent without
 	// asking while your tab is unlocked (web/app.js pairOpen).
@@ -205,6 +209,46 @@ func randHex(n int) string {
 	b := make([]byte, n)
 	rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+// intercepted says whether the proxy answers TLS for the credential's hosts
+// with its CA (HTTPS_PROXY). A credential with a base URL isn't, unless it
+// says so: tools reach it at $base_url_env, plain HTTP to 127.0.0.1, and
+// nothing has to trust a certificate. A tool that goes through HTTPS_PROXY
+// anyway is tunneled to the real host with its placeholder (bypassed).
+func (c *credential) intercepted() bool {
+	if c.Intercept != nil {
+		return *c.Intercept
+	}
+	return c.BaseURL == ""
+}
+
+func anyIntercepted(creds []*credential) bool {
+	return slices.ContainsFunc(creds, (*credential).intercepted)
+}
+
+// bypassed notes, once per host, a tool that reached a credential's host
+// through HTTPS_PROXY when the credential is lent by base URL: it didn't
+// read the variable, so it got no secret (tunneled), or it got one only
+// because the credential also says "intercept" (not tunneled).
+func (p *credProxy) bypassed(hostport string, creds []*credential, tunneled bool) {
+	var vars []string
+	for _, c := range creds {
+		if c.BaseURLEnv != "" {
+			vars = append(vars, "$"+c.BaseURLEnv)
+		}
+	}
+	if len(vars) == 0 {
+		if tunneled {
+			p.note("bypass:"+hostport, "%s went through HTTPS_PROXY, passed on without a credential: its credential is lent only by base URL ($PRFECT_RUN_BASE/%s/…)", hostport, hostport)
+		}
+		return
+	}
+	if tunneled {
+		p.note("bypass:"+hostport, "a tool reached %s through HTTPS_PROXY, not %s, so it was passed on without a secret. Point the tool at %s, or set \"intercept\": true on the credential", hostport, strings.Join(vars, " or "), strings.Join(vars, " or "))
+	} else {
+		p.note("bypass:"+hostport, "a tool reached %s through HTTPS_PROXY and the run's CA, not %s", hostport, strings.Join(vars, " or "))
+	}
 }
 
 // matches reports whether hostport (host or host:port) is one of the
@@ -383,10 +427,16 @@ func (p *credProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "prfect run: proxy password required", http.StatusProxyAuthRequired)
 			return
 		}
-		if creds := p.credsFor(r.Host); len(creds) > 0 {
-			p.intercept(w, r.Host, creds)
-		} else {
+		creds := p.credsFor(r.Host)
+		switch {
+		case len(creds) == 0:
 			p.tunnel(w, r.Host)
+		case !anyIntercepted(creds):
+			p.bypassed(r.Host, creds, true)
+			p.tunnel(w, r.Host)
+		default:
+			p.bypassed(r.Host, creds, false)
+			p.intercept(w, r.Host, creds)
 		}
 	case r.URL.IsAbs(): // plain http:// through the proxy: passed on, never given a secret
 		if !p.authorized(r) {
@@ -627,7 +677,7 @@ func (c *closeNotifyConn) Close() error {
 // ---- a CA for this run only ----
 
 // localCA lives in memory and dies with the process. It's name-constrained
-// to the credentials' hosts, so even if a command trusted it beyond this run
+// to the hosts of the credentials it intercepts, so even if a command trusted it beyond this run
 // it couldn't vouch for any other site. Its keys are P-384, past the 256-bit
 // curves the NSA advisory flags (POST-QUANTUM.md).
 type localCA struct {
@@ -645,6 +695,9 @@ func newLocalCA(creds []*credential, expires time.Time) (*localCA, error) {
 	}
 	var domains []string
 	for _, c := range creds {
+		if !c.intercepted() {
+			continue // lent by base URL: the CA never vouches for its hosts
+		}
 		for _, h := range c.Hosts {
 			h, _ := splitHostPort(h)
 			domains = append(domains, strings.TrimPrefix(h, "*."))
@@ -652,6 +705,11 @@ func newLocalCA(creds []*credential, expires time.Time) (*localCA, error) {
 	}
 	sort.Strings(domains)
 	domains = slices.Compact(domains)
+	if len(domains) == 0 {
+		// No constraint at all would mean every name: ".invalid" is reserved
+		// (RFC 6761), so this CA can vouch for nothing real.
+		domains = []string{"invalid"}
+	}
 	notAfter := time.Now().Add(30 * 24 * time.Hour) // no limit: until the command exits (the key dies with the process)
 	if !expires.IsZero() {
 		notAfter = expires.Add(time.Hour)
@@ -754,12 +812,15 @@ type runSession struct {
 
 // dockerSetup is what `docker run` needs to use the proxy from a container.
 type dockerSetup struct {
-	envFile, bundle string
+	envFile, bundle string // bundle: "" when no credential is intercepted, so nothing is mounted
 }
 
 const containerBundle = "/etc/ssl/certs/ca-certificates.crt" // Debian, Ubuntu and Alpine's bundle; SSL_CERT_FILE covers the rest
 
 func (d *dockerSetup) args() []string {
+	if d.bundle == "" {
+		return []string{"--env-file", d.envFile}
+	}
 	return []string{"--env-file", d.envFile, "-v", d.bundle + ":" + containerBundle + ":ro"}
 }
 
@@ -809,13 +870,19 @@ func startRunSession(creds []*credential, expires time.Time, verbose, docker boo
 		s.close()
 		return nil, err
 	}
+	// Only credentials lent through HTTPS_PROXY need the run's CA. With
+	// every one lent by base URL, nothing has to trust a certificate: no
+	// CA files, no SSL_CERT_FILE and friends, no bundle in containers.
+	needCA := anyIntercepted(creds)
 	caFile, bundle := filepath.Join(s.dir, "ca.pem"), filepath.Join(s.dir, "bundle.pem")
-	roots := systemRoots()
-	if roots == nil {
-		warnf("prfect run: no system CA bundle found, so tools that read SSL_CERT_FILE may reject other hosts")
+	if needCA {
+		roots := systemRoots()
+		if roots == nil {
+			warnf("prfect run: no system CA bundle found, so tools that read SSL_CERT_FILE may reject other hosts")
+		}
+		os.WriteFile(caFile, p.ca.pem, 0o644)
+		os.WriteFile(bundle, append(append(roots, '\n'), p.ca.pem...), 0o644)
 	}
-	os.WriteFile(caFile, p.ca.pem, 0o644)
-	os.WriteFile(bundle, append(append(roots, '\n'), p.ca.pem...), 0o644)
 
 	// The variables for a command at addr that trusts the CA bundle at ca.
 	vars := func(addr, ca, extraNoProxy string) []string {
@@ -825,8 +892,10 @@ func startRunSession(creds []*credential, expires time.Time, verbose, docker boo
 		env := []string{
 			"HTTPS_PROXY=" + proxyURL, "https_proxy=" + proxyURL, "HTTP_PROXY=" + proxyURL, "http_proxy=" + proxyURL,
 			"NO_PROXY=" + noProxy, "no_proxy=" + noProxy,
-			"SSL_CERT_FILE=" + ca, "CURL_CA_BUNDLE=" + ca, "REQUESTS_CA_BUNDLE=" + ca, "GIT_SSL_CAINFO=" + ca,
 			"NODE_USE_ENV_PROXY=1", "PRFECT_RUN_BASE=" + base,
+		}
+		if needCA {
+			env = append(env, "SSL_CERT_FILE="+ca, "CURL_CA_BUNDLE="+ca, "REQUESTS_CA_BUNDLE="+ca, "GIT_SSL_CAINFO="+ca)
 		}
 		for _, c := range creds {
 			if c.Env != "" {
@@ -839,7 +908,10 @@ func startRunSession(creds []*credential, expires time.Time, verbose, docker boo
 		}
 		return env
 	}
-	s.env = append(vars(ln.Addr().String(), bundle, ""), "NODE_EXTRA_CA_CERTS="+caFile, "PRFECT_RUN_CA="+caFile)
+	s.env = vars(ln.Addr().String(), bundle, "")
+	if needCA {
+		s.env = append(s.env, "NODE_EXTRA_CA_CERTS="+caFile, "PRFECT_RUN_CA="+caFile)
+	}
 
 	if docker {
 		listen, host, err := dockerHost()
@@ -857,16 +929,22 @@ func startRunSession(creds []*credential, expires time.Time, verbose, docker boo
 			addr = dl.Addr().String()
 		}
 		_, port, _ := net.SplitHostPort(addr)
-		cenv := append(vars(net.JoinHostPort(host, port), containerBundle, ","+host), "NODE_EXTRA_CA_CERTS="+containerBundle)
-		s.docker = &dockerSetup{envFile: filepath.Join(s.dir, "docker.env"), bundle: bundle}
+		cenv := vars(net.JoinHostPort(host, port), containerBundle, ","+host)
+		s.docker = &dockerSetup{envFile: filepath.Join(s.dir, "docker.env")}
+		if needCA {
+			cenv = append(cenv, "NODE_EXTRA_CA_CERTS="+containerBundle)
+			s.docker.bundle = bundle
+		}
 		// --env-file: KEY=VALUE per line, no quoting. It holds the run's proxy
 		// password and placeholders, never a secret.
 		if err := os.WriteFile(s.docker.envFile, []byte(strings.Join(cenv, "\n")+"\n"), 0o600); err != nil {
 			s.close()
 			return nil, err
 		}
-		s.env = append(s.env, "PRFECT_DOCKER_ENV="+s.docker.envFile, "PRFECT_DOCKER_CA_BUNDLE="+bundle,
-			"PRFECT_DOCKER_ARGS="+strings.Join(s.docker.args(), " "))
+		s.env = append(s.env, "PRFECT_DOCKER_ENV="+s.docker.envFile, "PRFECT_DOCKER_ARGS="+strings.Join(s.docker.args(), " "))
+		if needCA {
+			s.env = append(s.env, "PRFECT_DOCKER_CA_BUNDLE="+bundle)
+		}
 	}
 	return s, nil
 }

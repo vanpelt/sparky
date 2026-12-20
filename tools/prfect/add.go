@@ -32,15 +32,18 @@ type credPreset struct {
 	Env    string
 	Header string
 	Hint   string // where to get one
+	// BaseURL and BaseURLEnv: the service's SDKs take a base URL from this
+	// variable, so prfect lends it that way, with no CA (run.go intercepted).
+	BaseURL, BaseURLEnv string
 }
 
 var credPresets = map[string]credPreset{
-	"github":      {"GitHub", []string{"api.github.com", "github.com", "uploads.github.com"}, "GH_TOKEN", "Authorization: Bearer {secret}", "--from-gh moves your gh login; or a token from github.com/settings/tokens"},
-	"openai":      {"OpenAI", []string{"api.openai.com"}, "OPENAI_API_KEY", "Authorization: Bearer {secret}", "platform.openai.com/api-keys"},
-	"anthropic":   {"Anthropic", []string{"api.anthropic.com"}, "ANTHROPIC_API_KEY", "x-api-key: {secret}", "console.anthropic.com/settings/keys"},
-	"cloudflare":  {"Cloudflare", []string{"api.cloudflare.com"}, "CLOUDFLARE_API_TOKEN", "Authorization: Bearer {secret}", "dash.cloudflare.com/profile/api-tokens"},
-	"huggingface": {"Hugging Face", []string{"huggingface.co"}, "HF_TOKEN", "Authorization: Bearer {secret}", "huggingface.co/settings/tokens"},
-	"npm":         {"npm", []string{"registry.npmjs.org"}, "NPM_TOKEN", "Authorization: Bearer {secret}", "npmjs.com → Access Tokens"},
+	"github":      {"GitHub", []string{"api.github.com", "github.com", "uploads.github.com"}, "GH_TOKEN", "Authorization: Bearer {secret}", "--from-gh moves your gh login; or a token from github.com/settings/tokens", "", ""},
+	"openai":      {"OpenAI", []string{"api.openai.com"}, "OPENAI_API_KEY", "Authorization: Bearer {secret}", "platform.openai.com/api-keys", "https://api.openai.com/v1", "OPENAI_BASE_URL"},
+	"anthropic":   {"Anthropic", []string{"api.anthropic.com"}, "ANTHROPIC_API_KEY", "x-api-key: {secret}", "console.anthropic.com/settings/keys", "https://api.anthropic.com", "ANTHROPIC_BASE_URL"},
+	"cloudflare":  {"Cloudflare", []string{"api.cloudflare.com"}, "CLOUDFLARE_API_TOKEN", "Authorization: Bearer {secret}", "dash.cloudflare.com/profile/api-tokens", "", ""},
+	"huggingface": {"Hugging Face", []string{"huggingface.co"}, "HF_TOKEN", "Authorization: Bearer {secret}", "huggingface.co/settings/tokens", "", ""},
+	"npm":         {"npm", []string{"registry.npmjs.org"}, "NPM_TOKEN", "Authorization: Bearer {secret}", "npmjs.com → Access Tokens", "", ""},
 }
 
 func addCommand() *cobra.Command {
@@ -95,6 +98,8 @@ through prfect too, in a session with a broker.`,
 	hosts := c.Flags().String("hosts", "", "custom: hosts the secret may go to, comma separated")
 	env := c.Flags().String("env", "", "custom: the variable tools read it from")
 	header := c.Flags().String("header", "", `custom: the header it goes in, e.g. "Authorization: Bearer {secret}"`)
+	baseURL := c.Flags().String("base-url", "", "custom: the service's https:// base URL, for tools that take one (e.g. https://api.example.com/v1)")
+	baseURLEnv := c.Flags().String("base-url-env", "", "custom: the variable those tools read the base URL from (e.g. EXAMPLE_BASE_URL)")
 	onlyHosts, keep := addNetrcFlags(c)
 	c.Run = func(_ *cobra.Command, args []string) {
 		kind := strings.ToLower(args[0])
@@ -107,7 +112,7 @@ through prfect too, in a session with a broker.`,
 			addGitCredentials(*server, *onlyHosts, *keep)
 			return
 		case kind == "custom":
-			p = credPreset{Name: *name, Env: *env, Header: *header}
+			p = credPreset{Name: *name, Env: *env, Header: *header, BaseURL: *baseURL, BaseURLEnv: *baseURLEnv}
 			for _, h := range strings.Split(*hosts, ",") {
 				if h = strings.TrimSpace(h); h != "" {
 					p.Hosts = append(p.Hosts, h)
@@ -158,6 +163,9 @@ through prfect too, in a session with a broker.`,
 		}
 		if p.Header != "" {
 			cred["header"] = p.Header
+		}
+		if p.BaseURL != "" {
+			cred["base_url"], cred["base_url_env"] = p.BaseURL, p.BaseURLEnv
 		}
 		// Where it was: replaced by a placeholder once it's sealed.
 		var moves []movedSecret

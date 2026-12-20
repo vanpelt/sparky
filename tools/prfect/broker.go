@@ -42,6 +42,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -64,10 +65,11 @@ type catalogEntry struct {
 	Header     string   `json:"header,omitempty"`
 	BaseURL    string   `json:"base_url,omitempty"`
 	BaseURLEnv string   `json:"base_url_env,omitempty"`
-	Prefix     string   `json:"prefix,omitempty"` // the secret's well-known prefix (ghp_, sk-ant-…), for the placeholder
-	From       string   `json:"from,omitempty"`   // "" for your own vault, else e.g. team “infra”
-	Kind       string   `json:"kind,omitempty"`   // "" for a credential; "github-app": a lease mints a token for one repository (github.go)
-	AppID      int64    `json:"app_id,omitempty"` // github-app
+	Intercept  *bool    `json:"intercept,omitempty"` // credential.Intercept
+	Prefix     string   `json:"prefix,omitempty"`    // the secret's well-known prefix (ghp_, sk-ant-…), for the placeholder
+	From       string   `json:"from,omitempty"`      // "" for your own vault, else e.g. team “infra”
+	Kind       string   `json:"kind,omitempty"`      // "" for a credential; "github-app": a lease mints a token for one repository (github.go)
+	AppID      int64    `json:"app_id,omitempty"`    // github-app
 	// RequireApproval: a Rex session asks you before it gets this one. Off,
 	// your tab lends it for the session while it's unlocked, without a
 	// dialog (web/app.js pairOpen); this only says whether to show the pane
@@ -154,14 +156,14 @@ func validCatalog(entries []catalogEntry) ([]*known, error) {
 		case "":
 		case githubAppKind:
 			// Its token only ever goes to GitHub, whatever the entry says.
-			e.Hosts, e.Header, e.BaseURL, e.BaseURLEnv, e.Prefix = githubAppHosts, "", "", "", "ghs_"
+			e.Hosts, e.Header, e.BaseURL, e.BaseURLEnv, e.Intercept, e.Prefix = githubAppHosts, "", "", "", nil, "ghs_"
 			if e.Env == "" {
 				e.Env = "GH_TOKEN"
 			}
 		default:
 			continue // a kind this prfect doesn't know
 		}
-		body, _ := json.Marshal(map[string]any{"v": 1, "secret": "catalog", "hosts": e.Hosts, "env": e.Env, "header": e.Header, "base_url": e.BaseURL, "base_url_env": e.BaseURLEnv})
+		body, _ := json.Marshal(map[string]any{"v": 1, "secret": "catalog", "hosts": e.Hosts, "env": e.Env, "header": e.Header, "base_url": e.BaseURL, "base_url_env": e.BaseURLEnv, "intercept": e.Intercept})
 		c, err := parseCredential(e.ID, SealMeta{Kind: credentialKind, Name: e.Name}, body)
 		if err != nil {
 			return nil, err
@@ -774,17 +776,44 @@ func (b *broker) serveProxy(w http.ResponseWriter, r *http.Request, user string)
 		b.proxy.reverse(r.URL.Scheme, r.URL.Host, nil).ServeHTTP(w, r)
 		return
 	}
-	if len(b.knownFor(r.Host)) == 0 {
+	ks := b.knownFor(r.Host)
+	if len(ks) == 0 {
 		b.proxy.tunnel(w, r.Host)
 		return
+	}
+	shapes, ours := make([]*credential, len(ks)), false
+	for i, k := range ks {
+		shapes[i] = k.shape
+		ours = ours || !agentOwned(k.Env)
+	}
+	// The agent's own API (ANTHROPIC_*) goes through HTTPS_PROXY with its
+	// own key, as it should: no note for that.
+	if !anyIntercepted(shapes) {
+		if ours {
+			b.proxy.bypassed(r.Host, shapes, true)
+		}
+		b.proxy.tunnel(w, r.Host)
+		return
+	}
+	if ours {
+		b.proxy.bypassed(r.Host, shapes, false)
 	}
 	hostport := r.Host
 	b.proxy.interceptWith(w, hostport, func(target string) http.Handler { return b.gated(target, hostport, user) })
 }
 
 // serveBase handles a base-URL request, rest being what follows the
-// password: <host>/<path>.
+// password: [@<pane user>/]<host>/<path>. A pane's base URLs name it (env),
+// the way its HTTPS_PROXY user does, so what it asks for says which pane.
 func (b *broker) serveBase(w http.ResponseWriter, r *http.Request, rest string) {
+	requester := "prfect"
+	if u, after, ok := strings.Cut(rest, "/"); ok && strings.HasPrefix(u, "@") {
+		if !paneUser.MatchString(u[1:]) {
+			http.NotFound(w, r)
+			return
+		}
+		requester, rest = u[1:], after
+	}
 	host, path, _ := strings.Cut(rest, "/")
 	if len(b.knownFor(host)) == 0 {
 		http.Error(w, "prfect: "+host+" isn't a host of any credential in this session", http.StatusForbidden)
@@ -792,8 +821,10 @@ func (b *broker) serveBase(w http.ResponseWriter, r *http.Request, rest string) 
 	}
 	r2 := r.Clone(r.Context())
 	r2.URL.Path, r2.URL.RawPath = "/"+path, ""
-	b.gated(host, host, "prfect").ServeHTTP(w, r2)
+	b.gated(host, host, requester).ServeHTTP(w, r2)
 }
+
+var paneUser = regexp.MustCompile(`^rex-[A-Za-z0-9-]{1,80}$`)
 
 // gated serves the requests inside a credential host's TLS: each one that
 // needs a secret waits for its lease.
@@ -1052,6 +1083,9 @@ func (b *broker) control() http.Handler {
 func (b *broker) env(block string, all bool) []string {
 	proxyURL := fmt.Sprintf("http://%s:%s@%s", userForBlock(block), b.pass, b.addr)
 	base := fmt.Sprintf("http://%s/%s", b.addr, b.pass)
+	if u := userForBlock(block); u != "prfect" {
+		base += "/@" + u // serveBase: which pane asks
+	}
 	noProxy := "localhost,127.0.0.1,::1"
 	env := []string{
 		"HTTPS_PROXY=" + proxyURL, "https_proxy=" + proxyURL, "HTTP_PROXY=" + proxyURL, "http_proxy=" + proxyURL,
