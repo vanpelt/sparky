@@ -56,7 +56,7 @@ func addCommand() *cobra.Command {
 	}
 	slices.Sort(names)
 	c := &cobra.Command{
-		Use:   "add <" + strings.Join(names, "|") + "|aws|google|jwt|custom|netrc|git-credentials>",
+		Use:   "add <" + strings.Join(names, "|") + "|aws|google|jwt|oauth|custom|netrc|git-credentials> [url]",
 		Short: "Seal a credential into your vault",
 		Long: `Seal an API key or token into your vault as a credential: which hosts its
 secret may be sent to, and the variable tools read it from. Agents in a Rex
@@ -89,6 +89,13 @@ JWT (--alg, --kid, --claim, --ttl) and puts it in --header (default
 "Authorization: Bearer {secret}") on requests to --hosts. For App Store
 Connect, Snowflake key-pair auth and the like.
 
+oauth <url> signs in to a service that speaks OAuth 2.1, as MCP servers do:
+prfect finds its authorization server from the URL, registers itself (a
+client ID metadata document, or dynamic registration; --client-id for one
+you registered), and opens your browser to sign in. The refresh token is
+sealed; sessions' requests to the server get short-lived access tokens
+prfect refreshes, so an MCP client needs no login of its own.
+
 netrc moves every password in ~/.netrc (or --host's) into the vault, as
 HTTP Basic auth to its host (GitHub's as a GitHub token), and leaves a
 placeholder of the same shape in its place. git-credentials does the same
@@ -106,10 +113,21 @@ through prfect too, in a session with a broker.`,
   prfect add google --file ~/keys/deployer.json
   prfect add jwt --name "App Store Connect" --hosts api.appstoreconnect.apple.com --file AuthKey_ABC123.p8 \
       --alg ES256 --kid ABC123 --claim iss=<issuer id> --claim aud=appstoreconnect-v1 --ttl 20m
+  prfect add oauth https://mcp.linear.app/mcp
   prfect add netrc
   prfect add custom --name "Linear" --hosts api.linear.app --env LINEAR_API_KEY --header "Authorization: {secret}"`,
 		GroupID: "vault",
-		Args:    cobra.ExactArgs(1),
+		Args: func(_ *cobra.Command, args []string) error {
+			switch {
+			case len(args) == 2 && strings.EqualFold(args[0], "oauth"):
+				return nil
+			case len(args) == 1 && strings.EqualFold(args[0], "oauth"):
+				return errors.New("oauth: give the server's URL, e.g. prfect add oauth https://mcp.example.com/mcp")
+			case len(args) == 1:
+				return nil
+			}
+			return errors.New("give one kind of credential (only oauth takes a URL too)")
+		},
 	}
 	server := serverFlag(c)
 	name := c.Flags().String("name", "", "the name in your vault (default: the service's)")
@@ -132,6 +150,10 @@ through prfect too, in a session with a broker.`,
 	jwtKid := c.Flags().String("kid", "", "jwt: the key ID for the token's header")
 	jwtClaims := c.Flags().StringArray("claim", nil, "jwt: a claim, name=value (repeat; iat and exp are added)")
 	jwtTTL := c.Flags().Duration("ttl", 5*time.Minute, "jwt: how long each token lasts (at most 1h)")
+	clientID := c.Flags().String("client-id", "", "oauth: a client you registered for prfect yourself (when the server registers none)")
+	clientSecret := c.Flags().Bool("client-secret", false, "oauth: prompt for that client's secret (a confidential client)")
+	scope := c.Flags().String("scope", "", "oauth: the scopes to ask for (default: what the server says it supports)")
+	noBrowser := c.Flags().Bool("no-browser", false, "oauth: print the sign-in link instead of opening your browser")
 	onlyHosts, keep := addNetrcFlags(c)
 	c.Flags().Int64Var(&addReplaces, "replaces", 0, "the #id of a credential this one takes the place of (prfect relogin): sessions get the new one, and the old one stays in your vault, hidden")
 	c.Run = func(_ *cobra.Command, args []string) {
@@ -146,6 +168,9 @@ through prfect too, in a session with a broker.`,
 			return
 		case kind == "google":
 			addGoogle(*server, *name, *keyFile, *fromGcloud, *project)
+			return
+		case kind == "oauth":
+			addOAuth(*server, args[1], *name, *clientID, *clientSecret, *scope, *noBrowser)
 			return
 		case kind == "jwt":
 			p := credPreset{Name: *name, Env: *env, Header: cmp.Or(*header, "Authorization: Bearer {secret}"), BaseURL: *baseURL, BaseURLEnv: *baseURLEnv}
@@ -173,7 +198,7 @@ through prfect too, in a session with a broker.`,
 				log.Fatal("custom: give --name and --hosts, and --env or --header")
 			}
 		case !ok:
-			log.Fatalf("no preset %q: use one of %s, aws, google, jwt, custom, netrc or git-credentials", kind, strings.Join(names, ", "))
+			log.Fatalf("no preset %q: use one of %s, aws, google, jwt, oauth, custom, netrc or git-credentials", kind, strings.Join(names, ", "))
 		}
 		if (*fromGH || *logoutGH || *fromGit) && kind != "github" {
 			log.Fatal("--from-gh and --from-git are for github")

@@ -32,6 +32,7 @@ enum AddCredentialTour {
             Stop(name: "10-custom", kind: .custom) { d in
                 d.name = "Linear"; d.hosts = "api.linear.app"; d.env = "LINEAR_API_KEY"; d.header = "Authorization: {secret}"; d.secret = "lin_api_xxxxxxxxxxxxxxxx"
             },
+            Stop(name: "10b-oauth", kind: .oauth, source: .url("https://mcp.linear.app/mcp")),
             Stop(name: "11-failure", kind: .cloudflare, fill: { $0.secret = "abcdefabcdefabcdefabcdefabcdefabcdef1234" }, failure: "your prfect tab isn't open: open it and try again"),
             Stop(name: "12-done", kind: .aws, done: ("14", ["Commands get $AWS_ENDPOINT_URL and a placeholder key, so they need no certificate. Bedrock and SageMaker runtime get their own AWS_ENDPOINT_URL_*.",
                                                            "the key is still in ~/.aws/credentials: remove it there once prfect works for you.",
@@ -52,7 +53,7 @@ enum AddCredentialTour {
         let daemon = Daemon()
         daemon.connected = true
         for stop in stops(key: key) {
-            for dark in [false, true] where !(dark && !["1-gallery", "2-openai", "9-jwt", "12-done"].contains(stop.name)) {
+            for dark in [false, true] where !(dark && !["1-gallery", "2-openai", "9-jwt", "10b-oauth", "12-done"].contains(stop.name)) {
                 // The window's background: an offscreen render doesn't draw one.
                 let view = AddCredentialSheet(tour: stop).environment(daemon).background(Color(nsColor: .windowBackgroundColor))
                 let host = NSHostingView(rootView: view)

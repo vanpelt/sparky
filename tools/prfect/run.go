@@ -83,6 +83,9 @@ type credential struct {
 	// "jwt": Secret is a private key (PEM), or HS256's shared secret; the
 	// header or placeholder gets a token minted from it (jwt.go).
 	JWT *jwtSpec `json:"jwt,omitempty"`
+	// "oauth": Secret is a refresh token; the header gets an access token
+	// refreshed from it (oauth.go).
+	OAuth *oauthSpec `json:"oauth,omitempty"`
 	// RequireApproval: a Rex session asks you each time it wants this one
 	// (15 minutes, an hour, the session). Off, the default: lent without
 	// asking while your tab is unlocked (web/app.js pairOpen).
@@ -172,8 +175,10 @@ func parseCredential(id int64, meta SealMeta, content []byte) (*credential, erro
 		return nil, fmt.Errorf("#%d: %q isn't a variable name", id, c.BaseURLEnv)
 	case (c.BaseURL == "") != (c.BaseURLEnv == ""):
 		return nil, fmt.Errorf("#%d: base_url and base_url_env go together", id)
-	case c.Sign != "" && c.Sign != signAWS && c.Sign != signGoogle && c.Sign != signJWT:
-		return nil, fmt.Errorf("#%d: unknown sign %q (this prfect knows %q, %q and %q)", id, c.Sign, signAWS, signGoogle, signJWT)
+	case c.Sign != "" && c.Sign != signAWS && c.Sign != signGoogle && c.Sign != signJWT && c.Sign != signOAuth:
+		return nil, fmt.Errorf("#%d: unknown sign %q (this prfect knows %q, %q, %q and %q)", id, c.Sign, signAWS, signGoogle, signJWT, signOAuth)
+	case (c.OAuth != nil) != (c.Sign == signOAuth) && !(c.Secret == "catalog" && c.OAuth == nil): // an older tab's catalog leaves the spec out
+		return nil, fmt.Errorf("#%d: \"oauth\" and \"sign\": %q go together", id, signOAuth)
 	case (c.JWT != nil) != (c.Sign == signJWT):
 		return nil, fmt.Errorf("#%d: \"jwt\" and \"sign\": %q go together", id, signJWT)
 	case (c.Sign == signAWS || c.Sign == signGoogle) && (c.Header != "" || c.BaseURL != ""):
@@ -226,7 +231,12 @@ func parseCredential(id int64, meta SealMeta, content []byte) (*credential, erro
 			return nil, fmt.Errorf("#%d: %v", id, err)
 		}
 	}
-	if c.Env == "" && c.Header == "" && (c.Sign == "" || c.Sign == signJWT) {
+	if c.OAuth != nil {
+		if err := parseOAuthSpec(&c); err != nil {
+			return nil, fmt.Errorf("#%d: %v", id, err)
+		}
+	}
+	if c.Env == "" && c.Header == "" && (c.Sign == "" || c.Sign == signJWT || c.Sign == signOAuth) {
 		return nil, fmt.Errorf("#%d: credential needs an env variable or a header, or it can't be used", id)
 	}
 	c.placeholder = newPlaceholder(c.Secret)
@@ -267,14 +277,15 @@ func (c *credential) intercepted() bool {
 	if c.Intercept != nil {
 		return *c.Intercept
 	}
-	return c.BaseURL == "" && (c.Sign == "" || c.Sign == signJWT) // AWS: $AWS_ENDPOINT_URL (sigv4.go); Google: GCE_METADATA_HOST (gce.go)
+	return c.BaseURL == "" && (c.Sign == "" || c.Sign == signJWT || c.Sign == signOAuth) // AWS: $AWS_ENDPOINT_URL (sigv4.go); Google: GCE_METADATA_HOST (gce.go)
 }
 
 // fingerprint identifies the credential's secret and how it's used, for
 // caches of what's made from it (Google tokens, JWTs).
 func (c *credential) fingerprint() string {
 	spec, _ := json.Marshal(c.JWT)
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%d\x00%s\x00%s\x00%s", c.id, c.Sign, c.Secret, spec)))
+	ospec, _ := json.Marshal(c.OAuth)
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d\x00%s\x00%s\x00%s\x00%s", c.id, c.Sign, c.Secret, spec, ospec)))
 	return hex.EncodeToString(sum[:12])
 }
 
@@ -357,6 +368,7 @@ type credProxy struct {
 	warn  map[string]bool
 	gtoks map[string]googleTok // Google tokens made for the command (gce.go)
 	jwts  map[string]jwtTok    // tokens minted for "jwt" credentials, by fingerprint (jwt.go)
+	oauth oauthState           // access tokens and rotated refresh tokens for "oauth" credentials (oauth.go)
 
 	// more: prfectd's CAs after the first, made when a catalog refresh
 	// brought hosts the first doesn't cover. A host's leaf comes from the
@@ -368,6 +380,9 @@ type credProxy struct {
 	// onResult hears whether a lent credential worked: nil, or what the
 	// service said when it refused it (prfectd's health, health.go).
 	onResult func(c *credential, err error)
+	// onRotate keeps a refresh token the server replaced: prfectd and prfect
+	// run seal it in the old one's place (oauth.go: oauthResealer).
+	onRotate func(c *credential, refreshToken string)
 }
 
 // result tells onResult, if anyone listens.
@@ -602,6 +617,9 @@ func (p *credProxy) reverse(scheme, host string, creds []*credential) *httputil.
 			if len(creds) == 1 && p.onResult != nil {
 				switch {
 				case resp.StatusCode == http.StatusUnauthorized:
+					if creds[0].Sign == signOAuth {
+						p.forgetOAuth(creds[0]) // revoked early, perhaps: the next request refreshes
+					}
 					p.result(creds[0], fmt.Errorf("%s answered 401 %s", host, strings.TrimSpace(resp.Header.Get("WWW-Authenticate"))))
 				case resp.StatusCode < 300:
 					p.result(creds[0], nil)
@@ -655,6 +673,14 @@ func (p *credProxy) inject(r *http.Request, creds []*credential) {
 			tok, err := p.mintJWT(c)
 			if err != nil {
 				*r = *r.WithContext(context.WithValue(r.Context(), failKey{}, fmt.Errorf("%s: minting its token: %v", c.name, err)))
+				return
+			}
+			secret = tok
+		}
+		if c.Sign == signOAuth {
+			tok, err := p.oauthToken(r.Context(), c)
+			if err != nil {
+				*r = *r.WithContext(context.WithValue(r.Context(), failKey{}, err))
 				return
 			}
 			secret = tok
@@ -1417,6 +1443,9 @@ eval "$(prfect run --cred 12 --for 6h)"              # no command: print exports
 			expires = time.Now().Add(limit)
 		}
 		s, err := startRunSession(creds, expires, *verbose, *docker)
+		if err == nil {
+			s.proxy.onRotate = oauthResealer(strings.TrimRight(*server, "/"), func(f string, a ...any) { log.Printf("prfect run: "+f, a...) })
+		}
 		if err != nil {
 			log.Fatal(err)
 		}

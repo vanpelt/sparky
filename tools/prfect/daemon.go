@@ -360,6 +360,7 @@ func (d *daemon) startProxy(ks []*known) error {
 		return err
 	}
 	p.onResult = d.credResult
+	p.onRotate = oauthResealer(d.srv, func(f string, a ...any) { d.logf(false, f, a...) })
 	d.mu.Lock()
 	d.proxy, d.ln, d.addr, d.dir = p, ln, ln.Addr().String(), dir
 	d.caFile, d.bundle = filepath.Join(dir, "ca.pem"), filepath.Join(dir, "bundle.pem")
