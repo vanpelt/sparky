@@ -140,10 +140,7 @@ func peerPIDTCP(remote, local string) (int, error) {
 		}
 		for _, e := range ents {
 			if l, _ := os.Readlink(fd + "/" + e.Name()); l == want {
-				pid, _ := strconv.Atoi(strings.Split(fd, "/")[2])
-				if pid != os.Getpid() {
-					return pid, nil
-				}
+				return strconv.Atoi(strings.Split(fd, "/")[2])
 			}
 		}
 	}
