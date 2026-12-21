@@ -58,21 +58,22 @@ import (
 // catalogEntry describes one credential without its secret: what the tab
 // shares when a broker starts (pairMsg.Catalog).
 type catalogEntry struct {
-	ID         int64    `json:"id"`
-	Name       string   `json:"name"`
-	Hosts      []string `json:"hosts"`
-	Env        string   `json:"env,omitempty"`
-	Header     string   `json:"header,omitempty"`
-	BaseURL    string   `json:"base_url,omitempty"`
-	BaseURLEnv string   `json:"base_url_env,omitempty"`
-	Intercept  *bool    `json:"intercept,omitempty"` // credential.Intercept
-	Sign       string   `json:"sign,omitempty"`      // credential.Sign: "aws-sigv4", "google"
-	Project    string   `json:"project,omitempty"`   // google: the default project (not secret)
-	JWT        *jwtSpec `json:"jwt,omitempty"`       // jwt: how its tokens are made (no key)
-	Prefix     string   `json:"prefix,omitempty"`    // the secret's well-known prefix (ghp_, sk-ant-…), for the placeholder
-	From       string   `json:"from,omitempty"`      // "" for your own vault, else e.g. team “infra”
-	Kind       string   `json:"kind,omitempty"`      // "" for a credential; "github-app": a lease mints a token for one repository (github.go)
-	AppID      int64    `json:"app_id,omitempty"`    // github-app
+	ID         int64      `json:"id"`
+	Name       string     `json:"name"`
+	Hosts      []string   `json:"hosts"`
+	Env        string     `json:"env,omitempty"`
+	Header     string     `json:"header,omitempty"`
+	BaseURL    string     `json:"base_url,omitempty"`
+	BaseURLEnv string     `json:"base_url_env,omitempty"`
+	Intercept  *bool      `json:"intercept,omitempty"` // credential.Intercept
+	Sign       string     `json:"sign,omitempty"`      // credential.Sign: "aws-sigv4", "google"
+	Project    string     `json:"project,omitempty"`   // google: the default project (not secret)
+	JWT        *jwtSpec   `json:"jwt,omitempty"`       // jwt: how its tokens are made (no key)
+	OAuth      *oauthSpec `json:"oauth,omitempty"`     // oauth: where it signs in (no tokens, no client secret)
+	Prefix     string     `json:"prefix,omitempty"`    // the secret's well-known prefix (ghp_, sk-ant-…), for the placeholder
+	From       string     `json:"from,omitempty"`      // "" for your own vault, else e.g. team “infra”
+	Kind       string     `json:"kind,omitempty"`      // "" for a credential; "github-app": a lease mints a token for one repository (github.go)
+	AppID      int64      `json:"app_id,omitempty"`    // github-app
 	// RequireApproval: a Rex session asks you before it gets this one. Off,
 	// your tab lends it for the session while it's unlocked, without a
 	// dialog (web/app.js pairOpen); this only says whether to show the pane
@@ -166,7 +167,7 @@ func validCatalog(entries []catalogEntry) ([]*known, error) {
 		default:
 			continue // a kind this prfect doesn't know
 		}
-		body, _ := json.Marshal(map[string]any{"v": 1, "secret": "catalog", "hosts": e.Hosts, "env": e.Env, "header": e.Header, "base_url": e.BaseURL, "base_url_env": e.BaseURLEnv, "intercept": e.Intercept, "sign": e.Sign, "google_project": e.Project, "jwt": e.JWT})
+		body, _ := json.Marshal(map[string]any{"v": 1, "secret": "catalog", "hosts": e.Hosts, "env": e.Env, "header": e.Header, "base_url": e.BaseURL, "base_url_env": e.BaseURLEnv, "intercept": e.Intercept, "sign": e.Sign, "google_project": e.Project, "jwt": e.JWT, "oauth": e.OAuth})
 		c, err := parseCredential(e.ID, SealMeta{Kind: credentialKind, Name: e.Name}, body)
 		if err != nil {
 			return nil, err

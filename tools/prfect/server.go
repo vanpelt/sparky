@@ -132,6 +132,7 @@ func (s *Server) Routes() http.Handler {
 	s.runRoutes(mux)
 	s.teamRoutes(mux) // teams.go: team vaults and shared items
 	mux.HandleFunc("GET /.well-known/apple-app-site-association", serveAppSiteAssociation)
+	mux.HandleFunc("GET "+oauthCIMDPath, serveCIMD) // prfect's OAuth client (oauth.go)
 	mux.HandleFunc("GET /install", serveInstall)
 	mux.HandleFunc("GET /install.sh", serveInstall)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })

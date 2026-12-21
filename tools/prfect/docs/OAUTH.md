@@ -1,0 +1,61 @@
+# OAuth: sign in once, lend short-lived tokens
+
+`prfect add oauth <url>` signs in to a service that speaks OAuth 2.1, the way remote MCP servers do, and keeps the **refresh token** sealed in your vault. A session never holds a login of its own. When a request to the server needs one, prfect trades the refresh token for a short-lived **access token** and puts it in the request's `Authorization` header. An agent that copies what it was given has a token that expires within the hour, for that one server.
+
+This is prfect acting as the OAuth client that agents aren't: the standards in the [MCP authorization spec](https://modelcontextprotocol.io/specification/draft/basic/authorization) (and the wider agent-auth work it builds on) assume a client that keeps its tokens safe. Coding agents keep them in files and environment variables any process running as you can read.
+
+```
+$ prfect add oauth https://mcp.linear.app/mcp
+Sign in at:
+  https://mcp.linear.app/authorize?client_id=…&code_challenge=…&resource=…
+✓ sealed Linear as #31: prfect refreshes its tokens for requests to mcp.linear.app
+  Signed in with https://mcp.linear.app (client registered: dynamic). Sessions get short-lived access tokens, never the refresh token.
+```
+
+The prfect app has the same thing under **New Credential → MCP Server (OAuth)**, and `prfect audit` (and the app's "On This Mac") suggests it for each remote MCP server in Claude Code's `~/.claude.json` or Codex's `~/.codex/config.toml`.
+
+`oauth.go` has all of it.
+
+## Signing in: from the URL alone
+
+| Step | What prfect does | Standard |
+| --- | --- | --- |
+| Discovery | Asks the URL without a token. Its 401's `WWW-Authenticate: Bearer resource_metadata="…"` says where the server's metadata is; else the well-known URL (with the path, then without). The metadata names its authorization server and scopes. | RFC 9728 |
+| | Reads the authorization server's metadata (`oauth-authorization-server`, then OpenID Connect's `openid-configuration`), and checks it names the issuer prfect asked for. | RFC 8414 §3.3 |
+| | A server with no metadata at all gets MCP's first spec's defaults: `/authorize`, `/token`, `/register` at its own origin. | MCP 2025-03-26 |
+| Registration | If the server takes client ID metadata documents, prfect's client ID is a URL: `<vault>/oauth/client.json` (`https://prfect.cvp.sh/oauth/client.json`), which `prfect serve` answers. The server's consent screen then names prfect's domain. prfect uses it only if the document answers and the fixed loopback port is free. | CIMD (draft) |
+| | Else dynamic registration: a public client (`token_endpoint_auth_method: none`), for this sign-in's redirect URI. | RFC 7591 |
+| | Else a client you registered yourself: `--client-id` (and `--client-secret` to be prompted for its secret). | |
+| Sign-in | The authorization code flow with PKCE (S256) in your browser, back to `http://127.0.0.1:47614/callback` (any free port when that's taken). prfect refuses a server that doesn't say it does S256. | OAuth 2.1, RFC 7636, RFC 8252 |
+| | The answer must carry the right `state`, and, when the server sends one, the right `iss`. | RFC 9207 |
+| | Every authorization and token request names the server the tokens are for: `resource`, as the server's metadata wrote it. | RFC 8707 |
+| | `offline_access` is added to the scopes when the server lists it: a refresh token is the point. A server that issues none is refused, with that hint. | |
+
+What's sealed: `{"sign": "oauth", "secret": <refresh token>, "hosts": [<server's host>], "header": "Authorization: Bearer {secret}", "oauth": {issuer, token_endpoint, client_id, resource, scope, registration, …}}`. A client secret, if there is one, is in `oauth` too, so it's sealed with the rest.
+
+Checked against real servers (discovery only): Linear, Notion and Sentry offer both CIMD and dynamic registration; Atlassian offers dynamic registration; GitHub's MCP server (`api.githubcopilot.com/mcp/`) signs in at `github.com/login/oauth`, which offers neither, so it needs an OAuth App you register (`--client-id`).
+
+## Lending
+
+The credential is intercepted (`HTTPS_PROXY`, prfect's per-session CA), like any header credential. For each request to its host that has no `Authorization` of its own, the proxy adds `Bearer <access token>`:
+
+- **Refreshing.** An access token is used until a minute before it expires (ten minutes when the server didn't say). Requests that need one at the same moment wait for one refresh, never several: a rotating server accepts each refresh token once, and some revoke the whole login when one is used twice.
+- **Rotation.** A server that returns a new refresh token gets it used at once, in memory, and sealed in the old one's place by `prfect oauth-reseal` (a process of its own, signed in as this machine's device). The new item says `"rotated": true`. Your tab then keeps only the newest of a login (same name, server and client) and deletes the ones before it, which were used up. Until the tab hears of the new one, prfectd keeps following the chain from whichever item the tab lends.
+- **Refused.** A 401 from the server drops the access token, so the next request refreshes. `invalid_grant` (or `invalid_client`) when refreshing means the login expired or was revoked: prfectd's health says so, the app offers **Sign In Again**, and `prfect relogin <name>` runs the sign-in again and seals the result with `replaces`.
+- **A client's own login wins.** A request that already carries an `Authorization` header (an MCP client that signed in by itself) is left alone. To let prfect lend, remove the client's own login for that server (in Claude Code, from `/mcp`).
+
+What your tab shares with prfectd for the catalog is where the credential signs in (issuer, token endpoint, client ID, resource, scope), never a token or a client secret.
+
+## Limits
+
+- **Your MCP client has to go through prfect.** Sessions get `HTTPS_PROXY`, `NODE_USE_ENV_PROXY=1` and `NODE_EXTRA_CA_CERTS`, which Node's `fetch` honors. That Claude Code's and Codex's MCP clients do too is expected but not yet verified.
+- **Bearer tokens.** The access token is still a bearer token while it lasts. Binding it to a key the agent can't reach (DPoP, RFC 9449) is the next step where servers support it.
+- **Rotation adds items.** Each rotation seals a new item; the tab deletes the used-up one only when it builds the catalog, so between tab visits the vault holds a few extra hidden items. Only your own items are deleted, never a team's.
+- **One server per credential.** The credential is for the server you signed in to, and its tokens name it (`resource`). A second MCP server, even on the same authorization server, is another `prfect add oauth`.
+- **CIMD needs the deployed vault.** prfect's client ID metadata document is served by `prfect serve`; until the vault you use serves it, prfect registers dynamically.
+
+## Next
+
+- Step-up: a server's `403 insufficient_scope` could ask you, in the tab, for the extra scope, and retry, so the agent never sees a consent flow.
+- Revoke at the server (RFC 7009) when a credential is deleted, and when a session ends for tokens minted only for it.
+- Narrower tokens per session: token exchange (RFC 8693) or `authorization_details` (RFC 9396) where servers support them, with the session as the actor.

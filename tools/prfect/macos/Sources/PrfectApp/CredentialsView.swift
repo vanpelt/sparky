@@ -156,6 +156,7 @@ extension CatalogEntry {
         case "aws-sigv4": return "Each request signed again"
         case "google": return "Access tokens (metadata server)"
         case "jwt": return "A fresh token per request"
+        case "oauth": return "Short-lived access tokens"
         default: return base_url_env != nil ? "Base URL, and a placeholder" : "A placeholder"
         }
     }

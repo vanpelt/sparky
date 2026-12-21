@@ -2355,6 +2355,9 @@ async function pairCatalog(pair) {
       ...(typeof cred.intercept === "boolean" && { intercept: cred.intercept }),
       ...(cred.sign && { sign: cred.sign }),
       ...(cred.jwt && { jwt: cred.jwt }),
+      // OAuth: where it signs in, never its tokens or a client secret.
+      ...(cred.sign === "oauth" && cred.oauth && { oauth: { issuer: cred.oauth.issuer, token_endpoint: cred.oauth.token_endpoint, client_id: cred.oauth.client_id, resource: cred.oauth.resource || "", scope: cred.oauth.scope || "", registration: cred.oauth.registration || "" } }),
+      ...(cred.rotated && { rotated: true }),
       // A Google credential's default project (not secret): the session's panes get it before any token.
       ...(cred.sign === "google" && { project: cred.google_project || (() => { try { const k = JSON.parse(cred.secret); return k.project_id || k.quota_project_id || ""; } catch { return ""; } })() }),
       ...(cred.require_approval && { require_approval: true }),
@@ -2365,12 +2368,24 @@ async function pairCatalog(pair) {
   // the old one is left out, if the two have the same name (so a credential
   // can't hide an unrelated one).
   const replaced = new Set(list.filter((c) => c.replaces).map((c) => list.find((o) => o.id === c.replaces && o.name === c.name)?.id).filter(Boolean));
+  // An OAuth server that rotates refresh tokens: prfect sealed each new one
+  // ("rotated"). The newest of a login (same name, server and client) is
+  // the one that works; the ones before it were used up, so they go.
+  const login = (c) => c.oauth && `${c.name}\0${c.oauth.issuer}\0${c.oauth.client_id}\0${c.oauth.resource}`;
+  const newest = new Map();
+  for (const c of list) if (login(c) && !c.from && c.id > (newest.get(login(c))?.id ?? -1)) newest.set(login(c), c);
+  const usedUp = list.filter((c) => login(c) && !c.from && newest.get(login(c)).rotated && newest.get(login(c)).id !== c.id).map((c) => c.id);
+  for (const id of usedUp) {
+    replaced.add(id);
+    send("DELETE", `/api/blobs/${id}`).then(() => trace(`Deleted #${id}: its OAuth server replaced that refresh token`)).catch(() => {});
+  }
   for (const id of replaced) {
     const i = list.findIndex((c) => c.id === id);
-    trace(`Left #${id} (${list[i].name}) out of the list: a newer login replaces it (you can delete it)`);
+    if (i < 0) continue;
+    if (!usedUp.includes(id)) trace(`Left #${id} (${list[i].name}) out of the list: a newer login replaces it (you can delete it)`);
     list.splice(i, 1);
   }
-  for (const c of list) delete c.replaces;
+  for (const c of list) { delete c.replaces; delete c.rotated; }
   if (!list.length) return deny("there are no credentials in the vault yet");
   const rex = pair.info?.rex || {};
   // The pane can approve with Touch ID if you allow its key (approve.go): on by default the first time, then as you left it.

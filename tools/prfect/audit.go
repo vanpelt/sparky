@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,7 +27,7 @@ import (
 )
 
 type auditFinding struct {
-	Area  string `json:"area"`            // env, shell, file, keychain, ssh, prfect
+	Area  string `json:"area"`            // env, shell, file, keychain, ssh, mcp, prfect
 	Where string `json:"where"`           // a variable, file:line, keychain item
 	What  string `json:"what"`            // what it is, never the secret
 	Move  string `json:"move,omitempty"`  // a command that moves it behind prfect
@@ -590,6 +591,7 @@ it changes nothing. For each finding it says how to move it behind prfect
 			all = append(all, auditDotenv(*dir, *protected)...)
 		}
 		all = append(all, auditSSH(home)...)
+		all = append(all, auditMCP(home)...)
 		var kcErr error
 		if !*noKeychain {
 			var kc []auditFinding
@@ -676,4 +678,81 @@ func shellWord(s string) string {
 		return s
 	}
 	return shellQuote(s)
+}
+
+// auditMCP finds the remote MCP servers Claude Code and Codex are set up to
+// use: prfect add oauth signs in to one for every session, so no agent keeps
+// a login of its own. A static Authorization header in the config is a
+// secret in plain text, and said so.
+func auditMCP(home string) []auditFinding {
+	type server struct {
+		name, url, where string
+		header           bool
+	}
+	var found []server
+	if b, err := os.ReadFile(filepath.Join(home, ".claude.json")); err == nil {
+		var cfg struct {
+			MCPServers map[string]json.RawMessage `json:"mcpServers"`
+			Projects   map[string]struct {
+				MCPServers map[string]json.RawMessage `json:"mcpServers"`
+			} `json:"projects"`
+		}
+		json.Unmarshal(b, &cfg)
+		read := func(m map[string]json.RawMessage, where string) {
+			for name, raw := range m {
+				var s struct {
+					Type    string            `json:"type"`
+					URL     string            `json:"url"`
+					Headers map[string]string `json:"headers"`
+				}
+				if json.Unmarshal(raw, &s) != nil || s.URL == "" || (s.Type != "http" && s.Type != "sse" && s.Type != "") {
+					continue
+				}
+				_, auth := s.Headers["Authorization"]
+				if !auth {
+					_, auth = s.Headers["authorization"]
+				}
+				found = append(found, server{name, s.URL, where, auth})
+			}
+		}
+		read(cfg.MCPServers, "~/.claude.json")
+		for p, pc := range cfg.Projects {
+			read(pc.MCPServers, "~/.claude.json ("+tildePath(p)+")")
+		}
+	}
+	// Codex: [mcp_servers.<name>] tables with a url.
+	if b, err := os.ReadFile(filepath.Join(home, ".codex", "config.toml")); err == nil {
+		name := ""
+		for _, line := range strings.Split(string(b), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "[") {
+				name = ""
+				if t, ok := strings.CutPrefix(strings.Trim(line, "[]"), "mcp_servers."); ok && !strings.Contains(t, ".") {
+					name = strings.Trim(t, `"`)
+				}
+				continue
+			}
+			if k, v, ok := strings.Cut(line, "="); ok && name != "" && strings.TrimSpace(k) == "url" {
+				found = append(found, server{name: name, url: strings.Trim(strings.TrimSpace(v), `"'`), where: "~/.codex/config.toml"})
+			}
+		}
+	}
+	var out []auditFinding
+	slices.SortFunc(found, func(a, b server) int { return strings.Compare(a.where+a.name, b.where+b.name) })
+	for _, s := range found {
+		u, err := url.Parse(s.url)
+		if err != nil || u.Scheme != "https" || isLoopbackHost(u.Hostname()) {
+			continue // a local server: nothing to sign in to
+		}
+		f := auditFinding{Area: "mcp", Where: s.where, What: fmt.Sprintf("the MCP server %q (%s)", s.name, s.url),
+			Move: "prfect add oauth " + shellWord(s.url), Lends: true,
+			Note: "prfect signs in to it once and lends short-lived tokens to every session; prfect add oauth says so if it doesn't sign in with OAuth"}
+		if s.header {
+			f.What += ", with a key in its Authorization header"
+			f.Move, f.Lends = "", false
+			f.Note = "the key is in plain text in that file: if the server signs in with OAuth, use prfect add oauth instead; else prfect add custom --hosts " + u.Host + ` --header "Authorization: Bearer {secret}"`
+		}
+		out = append(out, f)
+	}
+	return out
 }

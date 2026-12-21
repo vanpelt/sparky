@@ -48,7 +48,7 @@ struct AddSources: Decodable {
 // MARK: - Kinds of credential, and how each looks
 
 enum CredKind: String, CaseIterable, Identifiable {
-    case openai, anthropic, github, npm, huggingface, aws, google, cloudflare, jwt, custom
+    case openai, anthropic, github, npm, huggingface, aws, google, cloudflare, oauth, jwt, custom
     case netrc, gitCredentials = "git-credentials"
     var id: String { rawValue }
 
@@ -61,7 +61,7 @@ enum CredKind: String, CaseIterable, Identifiable {
         case .openai, .anthropic: .ai
         case .github, .npm, .huggingface: .code
         case .aws, .google, .cloudflare: .cloud
-        case .jwt, .custom: .other
+        case .oauth, .jwt, .custom: .other
         case .netrc, .gitCredentials: nil // only from what's on this Mac
         }
     }
@@ -79,6 +79,7 @@ enum CredKind: String, CaseIterable, Identifiable {
         case .aws: ServiceStyle(name: "AWS", symbol: "server.rack", tint: .orange, blurb: "Signed per request, no certificate", keyURL: "https://console.aws.amazon.com/iam/home#/security_credentials")
         case .google: ServiceStyle(name: "Google Cloud", symbol: "cloud", tint: .blue, blurb: "Access tokens, never the key", keyURL: "https://console.cloud.google.com/iam-admin/serviceaccounts")
         case .cloudflare: ServiceStyle(name: "Cloudflare", symbol: "bolt.horizontal.circle", tint: .orange, blurb: "API token", keyURL: "https://dash.cloudflare.com/profile/api-tokens")
+        case .oauth: ServiceStyle(name: "MCP Server (OAuth)", symbol: "person.badge.key", tint: .green, blurb: "Sign in once, short-lived tokens", keyURL: nil)
         case .jwt: ServiceStyle(name: "Signed Tokens (JWT)", symbol: "signature", tint: .purple, blurb: "Minted per request from your key", keyURL: nil)
         case .custom: ServiceStyle(name: "Other API", symbol: "puzzlepiece.extension", tint: .gray, blurb: "Any key in a header or variable", keyURL: nil)
         case .netrc: ServiceStyle(name: ".netrc", symbol: "doc.text", tint: .brown, blurb: "Passwords by host", keyURL: nil)
@@ -104,6 +105,7 @@ struct ServiceStyle {
         case "aws-sigv4": return CredKind.aws.style
         case "google": return CredKind.google.style
         case "jwt": return CredKind.jwt.style
+        case "oauth": return CredKind.oauth.style
         default: break
         }
         let hosts = Set(e.hosts)
@@ -151,6 +153,7 @@ enum CredSource: Hashable {
     case gcloud                  // application default credentials
     case file                    // google, jwt: a key file
     case importFile              // netrc, git-credentials: the whole file
+    case url(String)             // oauth: the server to sign in to (an MCP server in Claude Code's config)
 
     /// Takes the secret from where it was, leaving a placeholder there.
     var moves: Bool {
@@ -204,6 +207,10 @@ struct FoundItem: Identifiable {
         }
         let source: CredSource
         var title = kind.style.name
+        if kind == .oauth, w.count >= 4 {
+            let u = w[3]
+            return FoundItem(kind: kind, source: .url(u), title: URL(string: u)?.host() ?? u, places: [])
+        }
         if let v = after("--from-env") {
             source = kind == .aws ? .env("AWS_ACCESS_KEY_ID") : .env(kind == .custom ? (after("--env") ?? v) : v)
             title = kind == .aws ? "AWS keys in your shell" : "$" + (kind == .custom ? (after("--env") ?? v) : v)
@@ -295,6 +302,8 @@ final class CredDraft {
     var claims: [Claim] = [Claim(name: "iss", value: "")]
     var ttl = 5             // minutes
     var keep = false        // leave the original where it was
+    // oauth
+    var url = ""
 
     struct Claim: Identifiable {
         var id = UUID()
@@ -310,7 +319,10 @@ final class CredDraft {
         header = "Authorization: Bearer {secret}"
         keyID = ""; project = ""; file = nil; fileInfo = nil; fileError = nil
         algs = []; alg = "ES256"; kid = ""; kidFromFile = nil; claims = [Claim(name: "iss", value: "")]; ttl = 5; keep = false
+        url = ""
         switch (kind, source) {
+        case (.oauth, .url(let u)):
+            url = u
         case (.custom, .env(let v)):
             env = v
         case (.aws, .paste):
@@ -342,6 +354,10 @@ final class CredDraft {
     /// Why Add is off, if it is.
     func problem(_ s: AddSources?) -> String? {
         switch kind {
+        case .oauth:
+            let u = URL(string: url.trimmingCharacters(in: .whitespaces))
+            if url.isEmpty { return "Give the server's URL" }
+            if u?.scheme != "https" || u?.host() == nil { return "The URL is https://…" }
         case .custom:
             if name.isEmpty { return "Name it" }
             if hostList.isEmpty { return "Say which hosts it's for" }
@@ -371,6 +387,11 @@ final class CredDraft {
 
     /// The prfect add command: its arguments, and what goes on stdin.
     var command: (args: [String], stdin: Data?) {
+        if kind == .oauth { // it signs in, in your browser: nothing to paste
+            var a = ["add", "oauth", url.trimmingCharacters(in: .whitespaces)]
+            if !name.isEmpty { a += ["--name", name] }
+            return (a, nil)
+        }
         var a = ["add", kind.rawValue]
         var stdin: Data?
         if !name.isEmpty && kind != .netrc && kind != .gitCredentials { a += ["--name", name] }
@@ -392,7 +413,7 @@ final class CredDraft {
         case .awsProfile(let p): a += ["--profile", p]
         case .gcloud: a.append("--from-gcloud")
         case .file: if let file { a += ["--file", file.path] }
-        case .importFile: break
+        case .importFile, .url: break
         }
         if kind == .google && !project.isEmpty { a += ["--project", project] }
         if kind == .jwt {
@@ -571,7 +592,7 @@ struct AddCredentialSheet: View {
         HStack(spacing: 10) {
             if running {
                 ProgressView().controlSize(.small)
-                Text("Sealing…").foregroundStyle(.secondary)
+                Text(draft.kind == .oauth ? "Sign in in your browser…" : "Sealing…").foregroundStyle(.secondary)
             } else if let failure {
                 Label(failure, systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.red)
@@ -589,7 +610,7 @@ struct AddCredentialSheet: View {
                 Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
             case .form:
                 Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction).disabled(running)
-                Button(draft.source.moves(for: draft.kind) ? "Move into prfect" : "Add Credential") { Task { await add() } }
+                Button(draft.kind == .oauth ? "Sign In" : draft.source.moves(for: draft.kind) ? "Move into prfect" : "Add Credential") { Task { await add() } }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
                     .disabled(blocker != nil || running)
@@ -784,6 +805,7 @@ private struct CredentialForm: View {
             case .aws: AWSFields(draft: draft, sources: sources)
             case .google: GoogleFields(draft: draft, sources: sources)
             case .jwt: JWTFields(draft: draft)
+            case .oauth: OAuthFields(draft: draft)
             case .custom: CustomFields(draft: draft)
             case .netrc, .gitCredentials: ImportFields(draft: draft)
             default: TokenFields(draft: draft, sources: sources)
@@ -1029,6 +1051,20 @@ private struct KeyDrop: View {
     }
 }
 
+private struct OAuthFields: View {
+    @Bindable var draft: CredDraft
+
+    var body: some View {
+        Section {
+            TextField("Server URL", text: $draft.url, prompt: Text("https://mcp.example.com/mcp"))
+            TextField("Name", text: $draft.name, prompt: Text("Its own name"))
+        } footer: {
+            Text("prfect finds where the server signs in, registers itself, and opens your browser. The refresh token is sealed in your vault; sessions' MCP clients and tools get short-lived access tokens and need no login of their own.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
 private struct JWTFields: View {
     @Bindable var draft: CredDraft
 
@@ -1190,6 +1226,12 @@ private struct LendingSummary: View {
             r.append(Row(label: "Sent only to", symbol: "network", value: hostsText(draft.hostList), mono: true))
             r.append(Row(label: "Each request", symbol: "signature", value: "a fresh \(draft.alg) token, \(draft.ttl == 60 ? "1 hour" : "\(draft.ttl) min")"))
             r.append(certificate(baseURL: !draft.baseURL.isEmpty))
+        case .oauth:
+            let host = URL(string: draft.url)?.host() ?? "the server"
+            r.append(Row(label: "They see", symbol: "eye", value: "nothing: no login of their own"))
+            r.append(Row(label: "Sent only to", symbol: "network", value: host, mono: true))
+            r.append(Row(label: "Each request", symbol: "clock", value: "a short-lived access token prfect refreshes; the refresh token stays sealed"))
+            r.append(certificate(baseURL: false))
         case .netrc, .gitCredentials:
             r.append(Row(label: "They see", symbol: "eye", value: "the file, with placeholders"))
             r.append(Row(label: "Sent only to", symbol: "network", value: "each password's own host"))

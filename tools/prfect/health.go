@@ -64,6 +64,8 @@ func diagnose(c *credential, err error) credHealth {
 		h.Fix, h.Hint = "relogin", "its gcloud login expired: sign in again"
 	case c.Sign == signGoogle && c.google != nil && c.google.Type == "service_account":
 		h.Hint = "Google refused the service account's key: it was disabled, deleted or replaced. Add a new key"
+	case c.Sign == signOAuth && (strings.Contains(msg, "invalid_grant") || strings.Contains(msg, "invalid_client")):
+		h.Fix, h.Hint = "relogin", "its login expired or was revoked: sign in again"
 	case strings.HasPrefix(c.Secret, "gho_"):
 		h.Fix, h.Hint = "relogin", "GitHub no longer accepts your gh login: sign in again"
 	default:
@@ -89,6 +91,7 @@ with the result.
                             removed (--keep-file keeps it)
   GitHub (your gh login)    gh auth login --web; the new token moves in as
                             with prfect add github --from-gh
+  OAuth (an MCP server…)    prfect add oauth signs in again, in your browser
 
 prfectd says which credentials need it (prfect daemon status, the prfect app).
 The old item stays in your vault, hidden from sessions: your tab can delete it.`,
@@ -114,6 +117,8 @@ The old item stays in your vault, hidden from sessions: your tab can delete it.`
 				reloginGoogle(self, e, keepFile)
 			case k.isGitHubToken():
 				reloginGitHub(self, e)
+			case e.Sign == signOAuth:
+				reloginOAuth(self, e)
 			default:
 				log.Fatalf("prfect can't sign in for %s by itself: add it again with prfect add … --replaces %d", e.Name, e.ID)
 			}
