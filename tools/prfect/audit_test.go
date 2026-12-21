@@ -128,8 +128,11 @@ func TestAuditShellAndFiles(t *testing.T) {
 			t.Fatalf("a finding holds the secret: %+v", f)
 		}
 	}
-	if strings.Join(where, " ") != "~/.git-credentials ~/.aws/credentials" {
+	if strings.Join(where, " ") != "~/.git-credentials ~/.aws/credentials [default]" {
 		t.Fatalf("file findings: %v", where)
+	}
+	if aws := files[1]; aws.Move != "prfect add aws --profile default" || !aws.Lends || strings.Contains(aws.What, "AKIAEXAMPLE") {
+		t.Fatalf("the AWS finding: %+v", aws)
 	}
 }
 

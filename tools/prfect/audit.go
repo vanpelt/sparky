@@ -43,7 +43,7 @@ var secretPrefixes = []struct{ prefix, service, preset string }{
 	{"sk-ant-", "Anthropic key", "anthropic"}, {"sk-proj-", "OpenAI key", "openai"}, {"sk-", "OpenAI-style key", "openai"},
 	{"hf_", "Hugging Face token", "huggingface"}, {"npm_", "npm token", "npm"},
 	{"glpat-", "GitLab token", ""}, {"xoxb-", "Slack bot token", ""}, {"xoxp-", "Slack user token", ""},
-	{"AKIA", "AWS access key", ""}, {"ASIA", "AWS session key", ""}, {"AIza", "Google API key", ""},
+	{"AKIA", "AWS access key", "aws"}, {"ASIA", "AWS session key", "aws"}, {"AIza", "Google API key", ""},
 	{"sk_live_", "Stripe secret key", ""}, {"rk_live_", "Stripe restricted key", ""},
 	{"dop_v1_", "DigitalOcean token", ""}, {"SG.", "SendGrid key", ""},
 }
@@ -52,6 +52,7 @@ var secretPrefixes = []struct{ prefix, service, preset string }{
 var envPresets = map[string]string{
 	"GH_TOKEN": "github", "GITHUB_TOKEN": "github", "OPENAI_API_KEY": "openai", "ANTHROPIC_API_KEY": "anthropic",
 	"CLOUDFLARE_API_TOKEN": "cloudflare", "HF_TOKEN": "huggingface", "HUGGING_FACE_HUB_TOKEN": "huggingface", "NPM_TOKEN": "npm",
+	"AWS_ACCESS_KEY_ID": "aws", "AWS_SECRET_ACCESS_KEY": "aws",
 }
 
 var secretName = regexp.MustCompile(`(?i)(token|secret|passw(or)?d|api_?key|access_?key|private_?key|credential|_auth$|_pat$)`)
@@ -101,6 +102,9 @@ func shape(v string) string {
 }
 
 func moveFromEnv(name, preset string) string {
+	if preset == "aws" { // both variables, AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY
+		return "prfect add aws --from-env AWS_SECRET_ACCESS_KEY"
+	}
 	if preset != "" {
 		return "prfect add " + preset + " --from-env " + name
 	}
@@ -199,29 +203,44 @@ func auditFiles(home string) []auditFinding {
 	if b, where := read(".npmrc"); b != nil && bytes.Contains(b, []byte("_authToken=")) && !bytes.Contains(b, []byte("_authToken=${")) {
 		add(auditFinding{Area: "file", Where: where, What: "an npm registry token", Note: "prfect add npm (paste it), then set _authToken=${NPM_TOKEN} in .npmrc", Lends: true})
 	}
-	if b, where := read(".aws/credentials"); b != nil {
-		var profiles []string
-		cur := ""
-		for _, line := range strings.Split(string(b), "\n") {
-			line = strings.TrimSpace(line)
-			if strings.HasPrefix(line, "[") {
-				cur = strings.Trim(line, "[]")
-			} else if strings.HasPrefix(line, "aws_secret_access_key") {
-				profiles = append(profiles, cur)
+	// AWS keys and Google credentials stay where they are when prfect seals
+	// them (add.go), so the note says to remove them afterwards.
+	// The files prfect add reads: AWS_SHARED_CREDENTIALS_FILE, AWS_CONFIG_FILE
+	// and CLOUDSDK_CONFIG win over home, as they do there.
+	awsCreds, awsShown := filepath.Join(home, ".aws", "credentials"), "~/.aws/credentials"
+	if f := os.Getenv("AWS_SHARED_CREDENTIALS_FILE"); f != "" {
+		awsCreds, awsShown = f, tildePath(f)
+	}
+	awsCfg := cmpOrStr(os.Getenv("AWS_CONFIG_FILE"), filepath.Join(home, ".aws", "config"))
+	gcloud, gcloudShown := filepath.Join(home, ".config", "gcloud"), "~/.config/gcloud"
+	if d := os.Getenv("CLOUDSDK_CONFIG"); d != "" {
+		gcloud, gcloudShown = d, tildePath(d)
+	}
+	if a := findAWSSourceIn(awsCreds, awsShown, awsCfg); len(a.Profiles) > 0 {
+		for _, p := range a.Profiles {
+			f := auditFinding{Area: "file", Where: a.File + " [" + p.Name + "]", What: "an AWS secret key (" + p.KeyID + ")", Lends: true,
+				Move: "prfect add aws --profile " + shellWord(p.Name),
+				Note: "prfect signs requests with it, so commands get only a placeholder key and need no certificate; remove it from the file once prfect works for you"}
+			if p.Session {
+				f.What = "an AWS session key (" + p.KeyID + ")"
+				f.Note = "it has a session token, so it expires; prefer IAM Identity Center (aws sso login)"
 			}
-		}
-		if len(profiles) > 0 {
-			add(auditFinding{Area: "file", Where: where, What: "AWS secret keys for profiles " + strings.Join(profiles, ", "),
-				Note: "prfect can't lend AWS keys yet (requests are signed, not sent with a header). Prefer IAM Identity Center (aws sso login): short-lived, and nothing long-lived on disk"})
+			add(f)
 		}
 	}
-	if _, where := read(".config/gcloud/application_default_credentials.json"); where != "" {
-		add(auditFinding{Area: "file", Where: where, What: "Google Cloud application-default credentials (a long-lived refresh token or key)",
-			Note: "prfect can't lend Google Cloud credentials yet; gcloud auth application-default revoke removes it"})
+	if g := findGoogleSourceIn(gcloud, gcloudShown); g.ADC != nil {
+		f := auditFinding{Area: "file", Where: g.ADC.File, What: "Google Cloud application default credentials (" + cmpOrStr(g.ADC.Email, cmpOrStr(g.Account, g.ADC.Type)) + ")"}
+		if g.ADC.Lends {
+			f.Move, f.Lends = "prfect add google --from-gcloud", true
+			f.Note = "commands ask prfect for access tokens as they would a Google Cloud metadata server: no key file, no certificate; gcloud auth application-default revoke removes the file afterwards"
+		} else {
+			f.Note = "prfect lends user logins and service account keys, not " + g.ADC.Type + " credentials"
+		}
+		add(f)
 	}
 	if _, where := read(".config/gcloud/credentials.db"); where != "" {
 		add(auditFinding{Area: "file", Where: where, What: "gcloud's refresh tokens for every account you've logged in with",
-			Note: "prfect can't lend these yet; gcloud auth revoke <account> for accounts you don't need here"})
+			Note: "gcloud's own logins (gcloud auth login); prfect lends application default credentials instead. gcloud auth revoke <account> for accounts you don't need here"})
 	}
 	if b, where := read(".docker/config.json"); b != nil {
 		var cfg struct {
@@ -647,4 +666,14 @@ func ghHostsHasToken(b []byte) bool {
 		}
 	}
 	return false
+}
+
+var plainWord = regexp.MustCompile(`^[A-Za-z0-9_.@%+=:,/-]+$`)
+
+// shellWord quotes s for a shell only if it needs it.
+func shellWord(s string) string {
+	if plainWord.MatchString(s) {
+		return s
+	}
+	return shellQuote(s)
 }

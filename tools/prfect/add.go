@@ -124,7 +124,8 @@ through prfect too, in a session with a broker.`,
 	baseURL := c.Flags().String("base-url", "", "custom: the service's https:// base URL, for tools that take one (e.g. https://api.example.com/v1)")
 	baseURLEnv := c.Flags().String("base-url-env", "", "custom: the variable those tools read the base URL from (e.g. EXAMPLE_BASE_URL)")
 	profile := c.Flags().String("profile", "", "aws: the profile in ~/.aws/credentials to take the key from")
-	keyFile := c.Flags().String("file", "", "google: a service account key (JSON); jwt: the private key (PEM), or HS256's secret")
+	keyID := c.Flags().String("key-id", "", "aws: the access key ID (the secret access key then comes from the prompt or stdin)")
+	keyFile := c.Flags().String("file", "", "google: a service account key (JSON); jwt: the private key (PEM), or HS256's secret; - reads it from stdin")
 	fromGcloud := c.Flags().Bool("from-gcloud", false, "google: your gcloud application default credentials (gcloud auth application-default login)")
 	project := c.Flags().String("project", "", "google: the default project commands get (default: the key's)")
 	jwtAlg := c.Flags().String("alg", "", "jwt: RS256, ES256, ES384, EdDSA or HS256")
@@ -140,7 +141,7 @@ through prfect too, in a session with a broker.`,
 			if *fromEnv != "" && !strings.HasPrefix(*fromEnv, "AWS_") {
 				log.Fatalf("aws: --from-env reads AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY: give --from-env AWS_SECRET_ACCESS_KEY, not %s", *fromEnv)
 			}
-			addAWS(*server, *name, *profile, *fromEnv != "")
+			addAWS(*server, *name, *profile, *keyID, *fromEnv != "")
 			return
 		case kind == "google":
 			addGoogle(*server, *name, *keyFile, *fromGcloud, *project)
@@ -271,7 +272,8 @@ func sealCredential(server, title string, cred map[string]any) (int64, error) {
 	content, _ := json.Marshal(cred)
 	defer clear(content)
 	if _, err := parseCredential(0, SealMeta{Kind: credentialKind, Name: title}, content); err != nil {
-		return 0, err // the same checks the broker and the tab make
+		// The same checks the broker and the tab make. It has no number yet.
+		return 0, errors.New(strings.TrimPrefix(err.Error(), "#0: "))
 	}
 	sl := newSealer(strings.TrimRight(server, "/"), "", "", "")
 	id, _, err := sl.put(SealMeta{Name: title, Type: credentialType, Kind: credentialKind, Size: len(content), Source: "prfect add"},
@@ -367,10 +369,13 @@ func readSecret(prompt string) (string, error) {
 // addAWS seals an AWS access key as a credential prfect signs with
 // (sigv4.go). It doesn't move the original: ~/.aws/credentials and your
 // environment keep it, and prfect audit lists it.
-func addAWS(server, name, profile string, fromEnv bool) {
+func addAWS(server, name, profile, keyID string, fromEnv bool) {
 	var id, secret, token string
 	var err error
 	switch {
+	case keyID != "":
+		id = keyID
+		secret, err = readSecret("AWS secret access key: ")
 	case profile != "":
 		id, secret, token, err = awsProfileKey(profile)
 	case fromEnv:
@@ -404,7 +409,12 @@ func addAWS(server, name, profile string, fromEnv bool) {
 	}
 	okf("sealed %s as #%d: prfect signs requests to *.amazonaws.com with it", boldStyle.Render(title), n)
 	notef("%s", dimStyle.Render("  Commands get $AWS_ENDPOINT_URL and a placeholder key, so they need no certificate. Bedrock and SageMaker runtime get their own AWS_ENDPOINT_URL_*."))
-	warnf("the key is still in %s: remove it there once prfect works for you.", map[bool]string{true: "~/.aws/credentials", false: "your environment"}[profile != ""])
+	switch {
+	case profile != "":
+		warnf("the key is still in ~/.aws/credentials: remove it there once prfect works for you.")
+	case fromEnv && keyID == "":
+		warnf("the key is still in your environment: remove it there once prfect works for you.")
+	}
 	refreshDaemonCatalog()
 }
 
@@ -461,7 +471,7 @@ func addGoogle(server, name, file string, fromGcloud bool, project string) {
 		}
 		file = filepath.Join(dir, "application_default_credentials.json")
 	}
-	b, err := os.ReadFile(file)
+	b, err := readKeyFile(file)
 	if err != nil {
 		if fromGcloud {
 			log.Fatalf("%v (run gcloud auth application-default login first)", err)
@@ -493,7 +503,9 @@ func addGoogle(server, name, file string, fromGcloud bool, project string) {
 	}
 	okf("sealed %s as #%d: prfect makes Google access tokens with it", boldStyle.Render(title), n)
 	notef("%s", dimStyle.Render("  Commands get GCE_METADATA_HOST: Google's libraries and gcloud ask prfect for tokens, with no key file and no certificate."))
-	warnf("%s still holds the key: remove it once prfect works for you.", file)
+	if file != "-" {
+		warnf("%s still holds the key: remove it once prfect works for you.", file)
+	}
 	refreshDaemonCatalog()
 }
 
@@ -502,7 +514,7 @@ func addJWT(server string, p credPreset, file, alg, kid string, claims []string,
 	if p.Name == "" || len(p.Hosts) == 0 || file == "" || alg == "" {
 		log.Fatal("jwt: give --name, --hosts, --file and --alg")
 	}
-	b, err := os.ReadFile(file)
+	b, err := readKeyFile(file)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -524,6 +536,21 @@ func addJWT(server string, p credPreset, file, alg, kid string, claims []string,
 		log.Fatal(err)
 	}
 	okf("sealed %s as #%d: prfect mints a %s token for each request to %s", boldStyle.Render(p.Name), n, alg, strings.Join(p.Hosts, ", "))
-	warnf("%s still holds the key: remove it once prfect works for you.", file)
+	if file != "-" {
+		warnf("%s still holds the key: remove it once prfect works for you.", file)
+	}
 	refreshDaemonCatalog()
+}
+
+// readKeyFile reads a key file, or stdin for "-" (the app pipes a pasted
+// key, so it's never in an argument or a file of its own).
+func readKeyFile(path string) ([]byte, error) {
+	if path == "-" {
+		b, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+		if err == nil && len(bytes.TrimSpace(b)) == 0 {
+			err = errors.New("nothing on stdin")
+		}
+		return b, err
+	}
+	return os.ReadFile(path)
 }

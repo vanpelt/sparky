@@ -123,6 +123,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     lazy var notifier = Notifier(daemon: daemon)
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        // Renders the New Credential sheet's steps to PNGs, then quits: a
+        // look at the UI without clicking through it.
+        if let i = CommandLine.arguments.firstIndex(of: "--tour-add-credential"), i + 1 < CommandLine.arguments.count {
+            Task { await AddCredentialTour.run(into: CommandLine.arguments[i + 1]) }
+            return
+        }
         // One copy at a time. Two (say /Applications and a build, both
         // sh.cvp.prfect.app, the second launched by a notification's click)
         // each forward to the same remote hosts, and cut each other off.

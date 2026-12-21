@@ -16,10 +16,13 @@ struct CredentialsView: View {
         }
         Table(rows, selection: $selection) {
             TableColumn("Name") { c in
-                Label(c.name, systemImage: c.kind == "github-app" ? "app.badge" : "key")
+                HStack(spacing: 8) {
+                    ServiceIcon(style: ServiceStyle.of(c), size: 20)
+                    Text(c.name)
+                }
             }
             TableColumn("Sent to") { c in Text(c.hosts.joined(separator: ", ")).foregroundStyle(.secondary) }
-            TableColumn("Variable") { c in Text(c.env.map { "$" + $0 } ?? "").font(.body.monospaced()) }
+            TableColumn("Variable") { c in Text(c.variable.map { "$" + $0 } ?? "").font(.body.monospaced()) }
                 .width(min: 90, ideal: 150)
             TableColumn("Lent to") { c in
                 let n = holders(c.id, s).count
@@ -76,10 +79,18 @@ struct CredentialInspector: View {
     var body: some View {
         Form {
             Section {
-                LabeledContent("Name", value: entry.name)
-                LabeledContent("Kind", value: entry.kind == "github-app" ? "GitHub App" : "API credential")
-                if let env = entry.env { LabeledContent("Variable") { Text("$" + env).font(.body.monospaced()) } }
-                LabeledContent("Number", value: "#\(entry.id)")
+                HStack(spacing: 10) {
+                    ServiceIcon(style: ServiceStyle.of(entry), size: 34)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(entry.name).font(.headline)
+                        Text("#\(entry.id) · " + ServiceStyle.of(entry).name).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                LabeledContent("Lent as", value: entry.lentAs)
+                if let env = entry.variable { LabeledContent("Variable") { Text("$" + env).font(.body.monospaced()) } }
+                if let b = entry.base_url_env { LabeledContent("Base URL") { Text("$" + b).font(.body.monospaced()) } }
+                if let p = entry.project { LabeledContent("Project", value: p) }
+                LabeledContent("Certificate", value: entry.needsCA ? "prfect's, per session" : "None needed")
             }
             Section("Only sent to") {
                 ForEach(entry.hosts, id: \.self) { Text($0).font(.body.monospaced()) }
@@ -95,113 +106,33 @@ struct CredentialInspector: View {
     }
 }
 
-/// New Credential: prfect add's presets. The secret goes to the bundled
-/// binary on stdin; it's sealed for your vault and prfectd fetches the list
-/// again.
-struct AddCredentialSheet: View {
-    struct Preset: Identifiable {
-        var id: String
-        var name: String
-        var hint: String
-    }
-    static let presets = [
-        Preset(id: "github", name: "GitHub", hint: "A token from github.com/settings/tokens, or your gh login"),
-        Preset(id: "openai", name: "OpenAI", hint: "platform.openai.com/api-keys"),
-        Preset(id: "anthropic", name: "Anthropic", hint: "console.anthropic.com/settings/keys"),
-        Preset(id: "cloudflare", name: "Cloudflare", hint: "dash.cloudflare.com/profile/api-tokens"),
-        Preset(id: "huggingface", name: "Hugging Face", hint: "huggingface.co/settings/tokens"),
-        Preset(id: "npm", name: "npm", hint: "npmjs.com → Access Tokens"),
-        Preset(id: "custom", name: "Other Service", hint: "Any API that takes a key in a header"),
-    ]
-    @Environment(\.dismiss) private var dismiss
-    @Environment(Daemon.self) private var daemon
-    @State private var preset = "github"
-    @State private var name = ""
-    @State private var secret = ""
-    @State private var fromGH = false
-    @State private var hosts = ""
-    @State private var env = ""
-    @State private var header = "Authorization: Bearer {secret}"
-    @State private var running = false
-    @State private var failure: String?
-
-    var body: some View {
-        let p = Self.presets.first { $0.id == preset }!
-        VStack(spacing: 0) {
-            Form {
-                Section {
-                    Picker("Service", selection: $preset) {
-                        ForEach(Self.presets) { Text($0.name).tag($0.id) }
-                    }
-                    TextField("Name", text: $name, prompt: Text(preset == "custom" ? "Required" : p.name))
-                } footer: {
-                    Text(p.hint).foregroundStyle(.secondary)
-                }
-                Section {
-                    if preset == "github" {
-                        Toggle("Use my gh login", isOn: $fromGH)
-                    }
-                    if !(preset == "github" && fromGH) {
-                        SecureField("Secret", text: $secret, prompt: Text("Paste the key"))
-                    }
-                } footer: {
-                    Text(preset == "github" && fromGH
-                         ? "Moves the token gh uses (gh auth token) into your vault. GitHub tokens are lent one repository at a time."
-                         : "Sealed on this Mac for your vault. Only your prfect tab can open it.")
-                        .foregroundStyle(.secondary)
-                }
-                if preset == "custom" {
-                    Section("Where it goes") {
-                        TextField("Hosts", text: $hosts, prompt: Text("api.example.com, uploads.example.com"))
-                        TextField("Variable", text: $env, prompt: Text("EXAMPLE_API_KEY"))
-                        TextField("Header", text: $header)
-                    }
-                }
-                if let failure {
-                    Label(failure, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
-                }
-            }
-            .formStyle(.grouped)
-            .scrollDisabled(true)
-            Divider()
-            HStack {
-                if running { ProgressView().controlSize(.small) }
-                Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Add Credential") { Task { await add() } }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(!valid || running)
-            }
-            .padding(16)
+extension CatalogEntry {
+    /// The variable tools read it from (AWS's own pair, Google's metadata
+    /// server: none of theirs is the secret).
+    var variable: String? {
+        switch sign {
+        case "aws-sigv4": "AWS_ACCESS_KEY_ID"
+        case "google": nil
+        default: env
         }
-        .frame(width: 480)
-        .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var valid: Bool {
-        if preset == "custom" && (name.isEmpty || hosts.isEmpty || (env.isEmpty && header.isEmpty)) { return false }
-        return !secret.isEmpty || (preset == "github" && fromGH)
-    }
-
-    private func add() async {
-        running = true
-        failure = nil
-        defer { running = false }
-        var args = ["add", preset]
-        if !name.isEmpty { args += ["--name", name] }
-        if preset == "github" && fromGH { args.append("--from-gh") }
-        if preset == "custom" {
-            args += ["--hosts", hosts]
-            if !env.isEmpty { args += ["--env", env] }
-            if !header.isEmpty { args += ["--header", header] }
+    var lentAs: String {
+        if kind == "github-app" { return "A token for one repository" }
+        switch sign {
+        case "aws-sigv4": return "Each request signed again"
+        case "google": return "Access tokens (metadata server)"
+        case "jwt": return "A fresh token per request"
+        default: return base_url_env != nil ? "Base URL, and a placeholder" : "A placeholder"
         }
-        let input = (preset == "github" && fromGH) ? Data() : Data(secret.utf8)
-        let r = await CLI.run(args, stdin: input)
-        secret = ""
-        if r.ok {
-            dismiss()
-        } else {
-            failure = r.message
+    }
+
+    /// Lent through HTTPS_PROXY, so tools trust prfect's per-session CA.
+    var needsCA: Bool {
+        if let intercept { return intercept }
+        switch sign {
+        case "aws-sigv4", "google": return false
+        default: return base_url == nil
         }
     }
 }
