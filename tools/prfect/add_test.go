@@ -8,7 +8,8 @@ import (
 )
 
 // TestAddPresetsMatchTheTab: prfect add and the tab's "new credential"
-// form offer the same services, with the same hosts, variable and header.
+// form offer the same services, with the same hosts, variable, header and
+// base URL.
 func TestAddPresetsMatchTheTab(t *testing.T) {
 	js, err := os.ReadFile("web/app.js")
 	if err != nil {
@@ -18,17 +19,17 @@ func TestAddPresetsMatchTheTab(t *testing.T) {
 	if block == nil {
 		t.Fatal("no CRED_PRESETS in web/app.js")
 	}
-	line := regexp.MustCompile(`(?m)^[ \t]*"?([A-Za-z][A-Za-z ]*)"?: \{ hosts: "([^"]*)", env: "([^"]*)", header: "([^"]*)" \},`)
-	tab := map[string][3]string{}
+	line := regexp.MustCompile(`(?m)^[ \t]*"?([A-Za-z][A-Za-z ]*)"?: \{ hosts: "([^"]*)", env: "([^"]*)", header: "([^"]*)"(?:, base_url: "([^"]*)", base_url_env: "([^"]*)")? \},`)
+	tab := map[string][5]string{}
 	for _, m := range line.FindAllStringSubmatch(string(block[1]), -1) {
-		tab[m[1]] = [3]string{m[2], m[3], m[4]}
+		tab[m[1]] = [5]string{m[2], m[3], m[4], m[5], m[6]}
 	}
 	if len(tab) != len(credPresets) {
 		t.Errorf("the tab has %d presets, prfect add %d", len(tab), len(credPresets))
 	}
 	for key, p := range credPresets {
 		got, ok := tab[p.Name]
-		want := [3]string{strings.Join(p.Hosts, ", "), p.Env, p.Header}
+		want := [5]string{strings.Join(p.Hosts, ", "), p.Env, p.Header, p.BaseURL, p.BaseURLEnv}
 		if !ok || got != want {
 			t.Errorf("preset %s: tab %q, prfect add %q", key, got, want)
 		}

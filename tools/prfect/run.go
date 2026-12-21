@@ -22,6 +22,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
@@ -67,6 +68,21 @@ type credential struct {
 	Header     string   `json:"header,omitempty"`       // "Authorization: Bearer {secret}": added when a request lacks it
 	BaseURL    string   `json:"base_url,omitempty"`     // https://api.openai.com/v1, for tools that take a base URL...
 	BaseURLEnv string   `json:"base_url_env,omitempty"` // ...from this variable: set to the proxy's plain-HTTP address for it
+	// Intercept: the proxy answers TLS for the credential's hosts with its
+	// own CA, so tools that only honor HTTPS_PROXY get the secret too. Left
+	// out, it's on only for a credential without a base URL (intercepted).
+	Intercept *bool `json:"intercept,omitempty"`
+	// Sign: the proxy signs requests instead of swapping a placeholder.
+	// "aws-sigv4": Secret is the secret access key (sigv4.go). "google":
+	// Secret is a service account key's JSON or a gcloud login's, lent as
+	// a GCE metadata server (gce.go).
+	Sign            string `json:"sign,omitempty"`
+	AWSAccessKeyID  string `json:"aws_access_key_id,omitempty"`
+	AWSSessionToken string `json:"aws_session_token,omitempty"`
+	GoogleProject   string `json:"google_project,omitempty"` // the command's default project (else the key's)
+	// "jwt": Secret is a private key (PEM), or HS256's shared secret; the
+	// header or placeholder gets a token minted from it (jwt.go).
+	JWT *jwtSpec `json:"jwt,omitempty"`
 	// RequireApproval: a Rex session asks you each time it wants this one
 	// (15 minutes, an hour, the session). Off, the default: lent without
 	// asking while your tab is unlocked (web/app.js pairOpen).
@@ -75,7 +91,8 @@ type credential struct {
 	id          int64
 	name        string
 	placeholder string
-	from        string // "" for your own vault, else e.g. team “infra” (preferOwn)
+	from        string     // "" for your own vault, else e.g. team “infra” (preferOwn)
+	google      *googleKey // sign "google", parsed from Secret
 }
 
 // preferOwn drops a team's (or a share's) credential that one of your own
@@ -145,7 +162,7 @@ func parseCredential(id int64, meta SealMeta, content []byte) (*credential, erro
 		return nil, fmt.Errorf("#%d: unknown credential version %d", id, c.V)
 	case c.Secret == "":
 		return nil, fmt.Errorf("#%d: credential has no secret", id)
-	case strings.ContainsAny(c.Secret, "\r\n\x00"):
+	case strings.ContainsAny(c.Secret, "\r\n\x00") && c.Sign != signJWT: // a PEM key has them; it never goes in a header
 		return nil, fmt.Errorf("#%d: credential secret contains a line break", id)
 	case len(c.Hosts) == 0:
 		return nil, fmt.Errorf("#%d: credential has no hosts, so it could never be used", id)
@@ -155,6 +172,25 @@ func parseCredential(id int64, meta SealMeta, content []byte) (*credential, erro
 		return nil, fmt.Errorf("#%d: %q isn't a variable name", id, c.BaseURLEnv)
 	case (c.BaseURL == "") != (c.BaseURLEnv == ""):
 		return nil, fmt.Errorf("#%d: base_url and base_url_env go together", id)
+	case c.Sign != "" && c.Sign != signAWS && c.Sign != signGoogle && c.Sign != signJWT:
+		return nil, fmt.Errorf("#%d: unknown sign %q (this prfect knows %q, %q and %q)", id, c.Sign, signAWS, signGoogle, signJWT)
+	case (c.JWT != nil) != (c.Sign == signJWT):
+		return nil, fmt.Errorf("#%d: \"jwt\" and \"sign\": %q go together", id, signJWT)
+	case (c.Sign == signAWS || c.Sign == signGoogle) && (c.Header != "" || c.BaseURL != ""):
+		return nil, fmt.Errorf("#%d: a %s credential is signed, so it takes no header or base_url", id, c.Sign)
+	case c.Sign == "" && (c.AWSAccessKeyID != "" || c.AWSSessionToken != ""):
+		return nil, fmt.Errorf("#%d: aws_access_key_id goes with \"sign\": %q", id, signAWS)
+	}
+	if c.Sign == signAWS {
+		switch {
+		case c.Secret != "catalog" && !awsKeyID.MatchString(c.AWSAccessKeyID):
+			return nil, fmt.Errorf("#%d: an AWS credential needs aws_access_key_id (AKIA…)", id)
+		case strings.ContainsAny(c.AWSSessionToken, "\r\n\x00"):
+			return nil, fmt.Errorf("#%d: aws_session_token contains a line break", id)
+		}
+		if c.Env == "" {
+			c.Env = "AWS_SECRET_ACCESS_KEY"
+		}
 	}
 	for i, h := range c.Hosts {
 		h = strings.ToLower(strings.TrimSpace(h))
@@ -178,10 +214,25 @@ func parseCredential(id int64, meta SealMeta, content []byte) (*credential, erro
 			return nil, fmt.Errorf("#%d: base_url must be an https:// URL on one of the credential's hosts", id)
 		}
 	}
-	if c.Env == "" && c.Header == "" {
+	if c.Sign == signGoogle && c.Secret != "catalog" { // "catalog": the broker's shape, with no secret
+		g, err := parseGoogleKey(c.Secret, &c)
+		if err != nil {
+			return nil, fmt.Errorf("#%d: %v", id, err)
+		}
+		c.google = g
+	}
+	if c.Sign == signJWT {
+		if err := parseJWTSpec(&c); err != nil {
+			return nil, fmt.Errorf("#%d: %v", id, err)
+		}
+	}
+	if c.Env == "" && c.Header == "" && (c.Sign == "" || c.Sign == signJWT) {
 		return nil, fmt.Errorf("#%d: credential needs an env variable or a header, or it can't be used", id)
 	}
 	c.placeholder = newPlaceholder(c.Secret)
+	if c.Sign == signAWS {
+		c.placeholder = awsPlaceholder()
+	}
 	return &c, nil
 }
 
@@ -205,6 +256,61 @@ func randHex(n int) string {
 	b := make([]byte, n)
 	rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+// intercepted says whether the proxy answers TLS for the credential's hosts
+// with its CA (HTTPS_PROXY). A credential with a base URL isn't, unless it
+// says so: tools reach it at $base_url_env, plain HTTP to 127.0.0.1, and
+// nothing has to trust a certificate. A tool that goes through HTTPS_PROXY
+// anyway is tunneled to the real host with its placeholder (bypassed).
+func (c *credential) intercepted() bool {
+	if c.Intercept != nil {
+		return *c.Intercept
+	}
+	return c.BaseURL == "" && (c.Sign == "" || c.Sign == signJWT) // AWS: $AWS_ENDPOINT_URL (sigv4.go); Google: GCE_METADATA_HOST (gce.go)
+}
+
+// fingerprint identifies the credential's secret and how it's used, for
+// caches of what's made from it (Google tokens, JWTs).
+func (c *credential) fingerprint() string {
+	spec, _ := json.Marshal(c.JWT)
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d\x00%s\x00%s\x00%s", c.id, c.Sign, c.Secret, spec)))
+	return hex.EncodeToString(sum[:12])
+}
+
+func anyIntercepted(creds []*credential) bool {
+	return slices.ContainsFunc(creds, (*credential).intercepted)
+}
+
+// bypassed notes, once per host, a tool that reached a credential's host
+// through HTTPS_PROXY when the credential is lent by base URL: it didn't
+// read the variable, so it got no secret (tunneled), or it got one only
+// because the credential also says "intercept" (not tunneled).
+func (p *credProxy) bypassed(hostport string, creds []*credential, tunneled bool) {
+	creds = slices.DeleteFunc(slices.Clone(creds), func(c *credential) bool { return c.Sign == signGoogle }) // lent as tokens, never on the wire
+	if len(creds) == 0 {
+		return
+	}
+	var vars []string
+	for _, c := range creds {
+		if c.BaseURLEnv != "" {
+			vars = append(vars, "$"+c.BaseURLEnv)
+		}
+		if c.Sign == signAWS {
+			vars = append(vars, "$AWS_ENDPOINT_URL")
+		}
+	}
+	if len(vars) == 0 {
+		if tunneled {
+			p.note("bypass:"+hostport, "%s went through HTTPS_PROXY, passed on without a credential: its credential is lent only by base URL ($PRFECT_RUN_BASE/%s/…)", hostport, hostport)
+		}
+		return
+	}
+	if tunneled {
+		p.note("bypass:"+hostport, "a tool reached %s through HTTPS_PROXY, not %s, so it was passed on without a secret. Point the tool at %s, or set \"intercept\": true on the credential", hostport, strings.Join(vars, " or "), strings.Join(vars, " or "))
+	} else {
+		p.note("bypass:"+hostport, "a tool reached %s through HTTPS_PROXY and the run's CA, not %s", hostport, strings.Join(vars, " or "))
+	}
 }
 
 // matches reports whether hostport (host or host:port) is one of the
@@ -246,9 +352,11 @@ type credProxy struct {
 	expires  time.Time // zero: until the command exits
 	verbose  bool
 
-	mu   sync.Mutex
-	used map[string]int // "name → host" -> requests the secret went into
-	warn map[string]bool
+	mu    sync.Mutex
+	used  map[string]int // "name → host" -> requests the secret went into
+	warn  map[string]bool
+	gtoks map[string]googleTok // Google tokens made for the command (gce.go)
+	jwts  map[string]jwtTok    // tokens minted for "jwt" credentials, by fingerprint (jwt.go)
 
 	// more: prfectd's CAs after the first, made when a catalog refresh
 	// brought hosts the first doesn't cover. A host's leaf comes from the
@@ -383,10 +491,18 @@ func (p *credProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "prfect run: proxy password required", http.StatusProxyAuthRequired)
 			return
 		}
-		if creds := p.credsFor(r.Host); len(creds) > 0 {
-			p.intercept(w, r.Host, creds)
-		} else {
+		creds := p.credsFor(r.Host)
+		switch {
+		case len(creds) == 0:
 			p.tunnel(w, r.Host)
+		case !anyIntercepted(creds):
+			p.bypassed(r.Host, creds, true)
+			p.tunnel(w, r.Host)
+		default:
+			p.bypassed(r.Host, creds, false)
+			// Only the ones lent through HTTPS_PROXY: one lent at its base
+			// URL alone (intercept: false) isn't added here.
+			p.intercept(w, r.Host, slices.DeleteFunc(slices.Clone(creds), func(c *credential) bool { return !c.intercepted() }))
 		}
 	case r.URL.IsAbs(): // plain http:// through the proxy: passed on, never given a secret
 		if !p.authorized(r) {
@@ -398,23 +514,66 @@ func (p *credProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.note("plain:"+r.URL.Host, "not adding credentials to plain http://%s (use https)", r.URL.Host)
 		}
 		p.reverse(r.URL.Scheme, r.URL.Host, nil).ServeHTTP(w, r)
-	default: // base URL mode: /<nonce>/<host>/<path>
-		rest, ok := strings.CutPrefix(r.URL.Path, "/"+p.nonce+"/")
+	default: // base URL mode: /<nonce>/<host>/<path>, or the GCE metadata server
+		if pass, _, ok := gceHost(r.Host); ok {
+			if !samePass(pass, p.nonce) {
+				http.NotFound(w, r)
+				return
+			}
+			p.serveRunGCE(w, r, r.URL.Path)
+			return
+		}
+		rest, ok := strings.CutPrefix(r.URL.EscapedPath(), "/"+p.nonce+"/")
 		if !ok {
 			http.NotFound(w, r)
 			return
 		}
-		host, path, _ := strings.Cut(rest, "/")
+		if after, ok := strings.CutPrefix(rest, "gce"); ok && (after == "" || after[0] == '/') {
+			p.serveRunGCE(w, r, after)
+			return
+		}
+		host, r2, err := baseTarget(r, rest)
+		if err != nil {
+			http.Error(w, "prfect run: "+err.Error(), http.StatusBadRequest)
+			return
+		}
 		creds := p.credsFor(host)
 		if len(creds) == 0 {
 			http.Error(w, "prfect run: "+host+" isn't one of this run's credential hosts", http.StatusForbidden)
 			return
 		}
-		r2 := r.Clone(r.Context())
-		r2.URL.Path = "/" + path
-		r2.URL.RawPath = ""
 		p.reverse("https", host, creds).ServeHTTP(w, r2)
 	}
+}
+
+// serveRunGCE: the metadata server, for a run's own Google credential.
+func (p *credProxy) serveRunGCE(w http.ResponseWriter, r *http.Request, path string) {
+	c := gceCred(p.creds)
+	if c == nil {
+		http.Error(w, "prfect run: this run has no Google credential", http.StatusNotFound)
+		return
+	}
+	p.serveGCE(w, r, path, c.project(), func() (*credential, error) { return c, nil })
+}
+
+// baseTarget splits a base-URL path after the password, "<host>/<path>"
+// (still percent-encoded), into the real host and the request to send it.
+// The host may be "aws" or "aws=<prefix>" (sigv4.go).
+func baseTarget(r *http.Request, rest string) (string, *http.Request, error) {
+	host, path, _ := strings.Cut(rest, "/")
+	if h, ok, err := awsBaseHost(host, r); err != nil {
+		return "", nil, err
+	} else if ok {
+		host = h
+	}
+	r2 := r.Clone(r.Context())
+	r2.URL.RawPath = "/" + path
+	p, err := url.PathUnescape(r2.URL.RawPath)
+	if err != nil {
+		return "", nil, err
+	}
+	r2.URL.Path = p
+	return host, r2, nil
 }
 
 // reverse forwards to scheme://host, adding creds (nil: add nothing).
@@ -426,7 +585,7 @@ func (p *credProxy) reverse(scheme, host string, creds []*credential) *httputil.
 				p.inject(pr.Out, creds)
 			}
 		},
-		Transport:     p.upstream,
+		Transport:     failTransport{p.upstream},
 		FlushInterval: -1, // stream (server-sent events, long polls)
 		ModifyResponse: func(resp *http.Response) error {
 			for _, c := range creds { // an API that echoes the key back doesn't hand it to the command
@@ -459,38 +618,77 @@ func (p *credProxy) inject(r *http.Request, creds []*credential) {
 		return
 	}
 	for _, c := range creds {
+		if c.Sign == signAWS {
+			// Signed with its placeholder: in the Authorization header, or
+			// a presigned URL's X-Amz-Credential (refused by resignAWS).
+			if !strings.Contains(r.Header.Get("Authorization"), c.placeholder) && !strings.Contains(r.URL.Query().Get("X-Amz-Credential"), c.placeholder) {
+				continue
+			}
+			if err := resignAWS(r, c); err != nil {
+				*r = *r.WithContext(context.WithValue(r.Context(), failKey{}, err))
+				return
+			}
+			p.count(c, r)
+			continue
+		}
+		secret := c.Secret
+		if c.Sign == signJWT {
+			tok, err := p.mintJWT(c)
+			if err != nil {
+				*r = *r.WithContext(context.WithValue(r.Context(), failKey{}, fmt.Errorf("%s: minting its token: %v", c.name, err)))
+				return
+			}
+			secret = tok
+		}
 		used := false
 		for k, vs := range r.Header {
 			for i, v := range vs {
 				if strings.Contains(v, c.placeholder) {
-					r.Header[k][i], used = strings.ReplaceAll(v, c.placeholder, c.Secret), true
+					r.Header[k][i], used = strings.ReplaceAll(v, c.placeholder, secret), true
 				} else if k == "Authorization" {
 					if u, pw, ok := parseBasic(v); ok && strings.Contains(u+":"+pw, c.placeholder) {
-						up := strings.ReplaceAll(u+":"+pw, c.placeholder, c.Secret)
+						up := strings.ReplaceAll(u+":"+pw, c.placeholder, secret)
 						r.Header[k][i], used = "Basic "+base64.StdEncoding.EncodeToString([]byte(up)), true
 					}
 				}
 			}
 		}
 		if strings.Contains(r.URL.RawQuery, c.placeholder) {
-			r.URL.RawQuery, used = strings.ReplaceAll(r.URL.RawQuery, c.placeholder, url.QueryEscape(c.Secret)), true
+			r.URL.RawQuery, used = strings.ReplaceAll(r.URL.RawQuery, c.placeholder, url.QueryEscape(secret)), true
 		}
 		if c.Header != "" {
 			name, tmpl, _ := strings.Cut(c.Header, ":")
 			if v := r.Header.Get(name); v == "" || holdsStandIn(v) {
-				r.Header.Set(name, strings.TrimSpace(strings.ReplaceAll(tmpl, "{secret}", c.Secret)))
+				r.Header.Set(name, strings.TrimSpace(strings.ReplaceAll(tmpl, "{secret}", secret)))
 				used = true
 			}
 		}
 		if used {
-			p.mu.Lock()
-			p.used[c.name+" → "+r.URL.Host]++
-			p.mu.Unlock()
-			if p.verbose {
-				log.Printf("%s %s %s://%s%s", dimStyle.Render("prfect run:"), c.name, r.Method, r.URL.Host, r.URL.Path)
-			}
+			p.count(c, r)
 		}
 	}
+}
+
+func (p *credProxy) count(c *credential, r *http.Request) {
+	p.mu.Lock()
+	p.used[c.name+" → "+r.URL.Host]++
+	p.mu.Unlock()
+	if p.verbose {
+		log.Printf("%s %s %s://%s%s", dimStyle.Render("prfect run:"), c.name, r.Method, r.URL.Host, r.URL.Path)
+	}
+}
+
+// failKey marks a request inject couldn't prepare (a signature it couldn't
+// make): failTransport refuses it with this error, never sending it.
+type failKey struct{}
+
+type failTransport struct{ http.RoundTripper }
+
+func (t failTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if err, ok := r.Context().Value(failKey{}).(error); ok {
+		return nil, err
+	}
+	return t.RoundTripper.RoundTrip(r)
 }
 
 type expiredKey struct{}
@@ -627,7 +825,7 @@ func (c *closeNotifyConn) Close() error {
 // ---- a CA for this run only ----
 
 // localCA lives in memory and dies with the process. It's name-constrained
-// to the credentials' hosts, so even if a command trusted it beyond this run
+// to the hosts of the credentials it intercepts, so even if a command trusted it beyond this run
 // it couldn't vouch for any other site. Its keys are P-384, past the 256-bit
 // curves the NSA advisory flags (POST-QUANTUM.md).
 type localCA struct {
@@ -645,6 +843,9 @@ func newLocalCA(creds []*credential, expires time.Time) (*localCA, error) {
 	}
 	var domains []string
 	for _, c := range creds {
+		if !c.intercepted() {
+			continue // lent by base URL: the CA never vouches for its hosts
+		}
 		for _, h := range c.Hosts {
 			h, _ := splitHostPort(h)
 			domains = append(domains, strings.TrimPrefix(h, "*."))
@@ -652,6 +853,11 @@ func newLocalCA(creds []*credential, expires time.Time) (*localCA, error) {
 	}
 	sort.Strings(domains)
 	domains = slices.Compact(domains)
+	if len(domains) == 0 {
+		// No constraint at all would mean every name: ".invalid" is reserved
+		// (RFC 6761), so this CA can vouch for nothing real.
+		domains = []string{"invalid"}
+	}
 	notAfter := time.Now().Add(30 * 24 * time.Hour) // no limit: until the command exits (the key dies with the process)
 	if !expires.IsZero() {
 		notAfter = expires.Add(time.Hour)
@@ -745,7 +951,9 @@ func systemRoots() []byte {
 type runSession struct {
 	proxy  *credProxy
 	lns    []net.Listener
-	dir    string // CA files and the Docker env file; removed at the end
+	gh     net.Listener // gh's socket (ghsock.go), nil without a GitHub credential
+	ghCfg  string       // its GH_CONFIG_DIR
+	dir    string       // CA files and the Docker env file; removed at the end
 	env    []string
 	docker *dockerSetup
 	track  *runTracker  // the record `prfect runs` reads
@@ -754,12 +962,15 @@ type runSession struct {
 
 // dockerSetup is what `docker run` needs to use the proxy from a container.
 type dockerSetup struct {
-	envFile, bundle string
+	envFile, bundle string // bundle: "" when no credential is intercepted, so nothing is mounted
 }
 
 const containerBundle = "/etc/ssl/certs/ca-certificates.crt" // Debian, Ubuntu and Alpine's bundle; SSL_CERT_FILE covers the rest
 
 func (d *dockerSetup) args() []string {
+	if d.bundle == "" {
+		return []string{"--env-file", d.envFile}
+	}
 	return []string{"--env-file", d.envFile, "-v", d.bundle + ":" + containerBundle + ":ro"}
 }
 
@@ -809,26 +1020,51 @@ func startRunSession(creds []*credential, expires time.Time, verbose, docker boo
 		s.close()
 		return nil, err
 	}
+	// Only credentials lent through HTTPS_PROXY need the run's CA. With
+	// every one lent by base URL, nothing has to trust a certificate: no
+	// CA files, no SSL_CERT_FILE and friends, no bundle in containers.
+	needCA := anyIntercepted(creds)
 	caFile, bundle := filepath.Join(s.dir, "ca.pem"), filepath.Join(s.dir, "bundle.pem")
-	roots := systemRoots()
-	if roots == nil {
-		warnf("prfect run: no system CA bundle found, so tools that read SSL_CERT_FILE may reject other hosts")
+	if needCA {
+		roots := systemRoots()
+		if roots == nil {
+			warnf("prfect run: no system CA bundle found, so tools that read SSL_CERT_FILE may reject other hosts")
+		}
+		os.WriteFile(caFile, p.ca.pem, 0o644)
+		os.WriteFile(bundle, append(append(roots, '\n'), p.ca.pem...), 0o644)
 	}
-	os.WriteFile(caFile, p.ca.pem, 0o644)
-	os.WriteFile(bundle, append(append(roots, '\n'), p.ca.pem...), 0o644)
 
 	// The variables for a command at addr that trusts the CA bundle at ca.
-	vars := func(addr, ca, extraNoProxy string) []string {
+	gcloudDir := ""
+	if gceCred(creds) != nil {
+		gcloudDir = filepath.Join(s.dir, "gcloud") // empty: your own gcloud login isn't found first
+		os.Mkdir(gcloudDir, 0o700)
+	}
+	vars := func(addr, ca, extraNoProxy string, local bool) []string {
 		proxyURL := fmt.Sprintf("http://prfect:%s@%s", p.nonce, addr)
 		base := fmt.Sprintf("http://%s/%s", addr, p.nonce)
-		noProxy := "localhost,127.0.0.1,::1" + extraNoProxy
+		// Yours too: whatever you keep off proxies (local services, a
+		// corporate network) stays off prfect's.
+		noProxy := mergeNoProxy("localhost,.localhost,127.0.0.1,::1"+extraNoProxy, yourNoProxy())
 		env := []string{
 			"HTTPS_PROXY=" + proxyURL, "https_proxy=" + proxyURL, "HTTP_PROXY=" + proxyURL, "http_proxy=" + proxyURL,
 			"NO_PROXY=" + noProxy, "no_proxy=" + noProxy,
-			"SSL_CERT_FILE=" + ca, "CURL_CA_BUNDLE=" + ca, "REQUESTS_CA_BUNDLE=" + ca, "GIT_SSL_CAINFO=" + ca,
 			"NODE_USE_ENV_PROXY=1", "PRFECT_RUN_BASE=" + base,
 		}
+		if needCA {
+			env = append(env, "SSL_CERT_FILE="+ca, "CURL_CA_BUNDLE="+ca, "REQUESTS_CA_BUNDLE="+ca, "GIT_SSL_CAINFO="+ca, "AWS_CA_BUNDLE="+ca)
+		}
 		for _, c := range creds {
+			if c.Sign == signAWS {
+				env = append(env, awsEnv(c, base)...)
+				continue
+			}
+			if c.Sign == signGoogle {
+				if c == gceCred(creds) { // one metadata server: the first Google credential
+					env = append(env, gceEnv(c.project(), addr, p.nonce, "", local, map[bool]string{true: gcloudDir}[local])...)
+				}
+				continue
+			}
 			if c.Env != "" {
 				env = append(env, c.Env+"="+c.placeholder)
 			}
@@ -839,7 +1075,19 @@ func startRunSession(creds []*credential, expires time.Time, verbose, docker boo
 		}
 		return env
 	}
-	s.env = append(vars(ln.Addr().String(), bundle, ""), "NODE_EXTRA_CA_CERTS="+caFile, "PRFECT_RUN_CA="+caFile)
+	s.env = vars(ln.Addr().String(), bundle, "", true)
+	// gh goes over its own socket, without the CA. Not in containers: a
+	// Unix socket doesn't reach one through Docker Desktop's VM.
+	if len(p.credsFor(ghAPIHost)) > 0 {
+		if s.gh, s.ghCfg, err = listenGH("run\x00"+p.nonce, http.HandlerFunc(p.serveGH)); err != nil {
+			warnf("prfect run: gh goes through HTTPS_PROXY: no socket for it (%v)", err)
+		} else {
+			s.env = append(s.env, ghSockEnv(s.ghCfg)...)
+		}
+	}
+	if needCA {
+		s.env = append(s.env, "NODE_EXTRA_CA_CERTS="+caFile, "PRFECT_RUN_CA="+caFile)
+	}
 
 	if docker {
 		listen, host, err := dockerHost()
@@ -857,16 +1105,22 @@ func startRunSession(creds []*credential, expires time.Time, verbose, docker boo
 			addr = dl.Addr().String()
 		}
 		_, port, _ := net.SplitHostPort(addr)
-		cenv := append(vars(net.JoinHostPort(host, port), containerBundle, ","+host), "NODE_EXTRA_CA_CERTS="+containerBundle)
-		s.docker = &dockerSetup{envFile: filepath.Join(s.dir, "docker.env"), bundle: bundle}
+		cenv := vars(net.JoinHostPort(host, port), containerBundle, ","+host, false)
+		s.docker = &dockerSetup{envFile: filepath.Join(s.dir, "docker.env")}
+		if needCA {
+			cenv = append(cenv, "NODE_EXTRA_CA_CERTS="+containerBundle)
+			s.docker.bundle = bundle
+		}
 		// --env-file: KEY=VALUE per line, no quoting. It holds the run's proxy
 		// password and placeholders, never a secret.
 		if err := os.WriteFile(s.docker.envFile, []byte(strings.Join(cenv, "\n")+"\n"), 0o600); err != nil {
 			s.close()
 			return nil, err
 		}
-		s.env = append(s.env, "PRFECT_DOCKER_ENV="+s.docker.envFile, "PRFECT_DOCKER_CA_BUNDLE="+bundle,
-			"PRFECT_DOCKER_ARGS="+strings.Join(s.docker.args(), " "))
+		s.env = append(s.env, "PRFECT_DOCKER_ENV="+s.docker.envFile, "PRFECT_DOCKER_ARGS="+strings.Join(s.docker.args(), " "))
+		if needCA {
+			s.env = append(s.env, "PRFECT_DOCKER_CA_BUNDLE="+bundle)
+		}
 	}
 	return s, nil
 }
@@ -876,6 +1130,9 @@ func (s *runSession) close() {
 	s.track.close()
 	for _, ln := range s.lns {
 		ln.Close()
+	}
+	if s.gh != nil {
+		closeGH(s.gh, s.ghCfg)
 	}
 	if s.dir != "" {
 		os.RemoveAll(s.dir)

@@ -551,8 +551,9 @@ const CRED_PRESETS = {
   // header: for requests that carry no key (plain curl). gh and the SDKs send
   // their own, with the placeholder, so it's never added on top of theirs.
   GitHub: { hosts: "api.github.com, github.com, uploads.github.com", env: "GH_TOKEN", header: "Authorization: Bearer {secret}" },
-  OpenAI: { hosts: "api.openai.com", env: "OPENAI_API_KEY", header: "Authorization: Bearer {secret}" },
-  Anthropic: { hosts: "api.anthropic.com", env: "ANTHROPIC_API_KEY", header: "x-api-key: {secret}" },
+  // base_url: their SDKs take one, so prfect lends them that way, with no CA (run.go intercepted).
+  OpenAI: { hosts: "api.openai.com", env: "OPENAI_API_KEY", header: "Authorization: Bearer {secret}", base_url: "https://api.openai.com/v1", base_url_env: "OPENAI_BASE_URL" },
+  Anthropic: { hosts: "api.anthropic.com", env: "ANTHROPIC_API_KEY", header: "x-api-key: {secret}", base_url: "https://api.anthropic.com", base_url_env: "ANTHROPIC_BASE_URL" },
   Cloudflare: { hosts: "api.cloudflare.com", env: "CLOUDFLARE_API_TOKEN", header: "Authorization: Bearer {secret}" },
   "Hugging Face": { hosts: "huggingface.co", env: "HF_TOKEN", header: "Authorization: Bearer {secret}" },
   npm: { hosts: "registry.npmjs.org", env: "NPM_TOKEN", header: "Authorization: Bearer {secret}" },
@@ -569,6 +570,15 @@ function checkCredential(c) {
   if (c.env && !ENV_RE.test(c.env)) throw new Error(`“${c.env}” isn't a variable name`);
   if (c.header && !/^[A-Za-z0-9-]+:.*\{secret\}/.test(c.header)) throw new Error("A header looks like “Authorization: Bearer {secret}”");
   if (!c.env && !c.header) throw new Error("Give an env variable, a header, or both");
+  if (!c.base_url !== !c.base_url_env) throw new Error("A base URL needs the variable tools read it from, and the other way round");
+  if (c.base_url_env && !ENV_RE.test(c.base_url_env)) throw new Error(`“${c.base_url_env}” isn't a variable name`);
+  if (c.base_url) {
+    let u;
+    try { u = new URL(c.base_url); } catch {}
+    const host = u && (u.port ? `${u.hostname}:${u.port}` : u.hostname);
+    const covered = host && c.hosts.some((p) => p === host || (!u.port && p === `${host}:443`) || (p.startsWith("*.") && !host.includes(":") && host.endsWith(p.slice(1))));
+    if (!u || u.protocol !== "https:" || u.username || u.search || !covered) throw new Error("The base URL must be an https:// URL on one of the hosts");
+  }
   return c;
 }
 
@@ -579,10 +589,13 @@ async function newCredential(team = null) {
   const hosts = h("input", { placeholder: "api.example.com, *.example.com", spellcheck: "false" });
   const env = h("input", { placeholder: "e.g. GH_TOKEN", spellcheck: "false" });
   const header = h("input", { placeholder: "optional, e.g. Authorization: Bearer {secret}", spellcheck: "false" });
+  const baseURL = h("input", { placeholder: "optional, e.g. https://api.openai.com/v1", spellcheck: "false" });
+  const baseURLEnv = h("input", { placeholder: "e.g. OPENAI_BASE_URL", spellcheck: "false" });
   const ask = h("input", { type: "checkbox" });
   const presets = h("div", { class: "row wrap" }, h("span", { class: "muted" }, "Presets:"),
     ...Object.entries(CRED_PRESETS).map(([k, v]) => h("button", { type: "button", class: "small ghost", onclick: () => {
       hosts.value = v.hosts; env.value = v.env; header.value = v.header;
+      baseURL.value = v.base_url || ""; baseURLEnv.value = v.base_url_env || "";
       if (!name.value) name.value = k;
     } }, k)));
   const cred = await modal({
@@ -595,12 +608,16 @@ async function newCredential(team = null) {
       field("Hosts", hosts, "Where the secret may go. Nowhere else ever gets it."),
       field("Env variable", env, "The command reads its key from here; it gets the placeholder."),
       field("Header", header, "Optional. Added only when a request has no such header, so plain curl works too. Tools that read the env variable send their own."),
+      field("Base URL", baseURL, "Optional. For tools that take one: they get prfect's address in its place, and no certificate is involved."),
+      field("Base URL variable", baseURLEnv, "Where those tools read the base URL from."),
       h("label", { class: "row" }, ask, h("span", {}, "Require approval"), h("span", { class: "muted" }, REQUIRE_APPROVAL_HINT)),
     ],
     actions: [{ label: "Cancel", value: null }, { label: "Seal credential", kind: "", run: async () => {
       const c = { v: 1, secret: secret.value.trim(), hosts: hosts.value.toLowerCase().split(/[\s,]+/).filter(Boolean) };
       if (env.value.trim()) c.env = env.value.trim();
       if (header.value.trim()) c.header = header.value.trim();
+      if (baseURL.value.trim()) c.base_url = baseURL.value.trim();
+      if (baseURLEnv.value.trim()) c.base_url_env = baseURLEnv.value.trim();
       if (ask.checked) c.require_approval = true;
       return { title: name.value.trim() || c.hosts[0] || "Credential", cred: checkCredential(c) };
     } }],
@@ -2329,6 +2346,11 @@ async function pairCatalog(pair) {
     if (!cred) continue;
     list.push({ id: c.id, name: c.title, hosts: cred.hosts, env: cred.env || "", header: cred.header || "",
       base_url: cred.base_url || "", base_url_env: cred.base_url_env || "",
+      ...(typeof cred.intercept === "boolean" && { intercept: cred.intercept }),
+      ...(cred.sign && { sign: cred.sign }),
+      ...(cred.jwt && { jwt: cred.jwt }),
+      // A Google credential's default project (not secret): the session's panes get it before any token.
+      ...(cred.sign === "google" && { project: cred.google_project || (() => { try { const k = JSON.parse(cred.secret); return k.project_id || k.quota_project_id || ""; } catch { return ""; } })() }),
       ...(cred.require_approval && { require_approval: true }),
       prefix: KEY_PREFIXES.find((p) => cred.secret?.startsWith(p)) || "", from: c.from ? `team “${c.from}”` : "" });
   }

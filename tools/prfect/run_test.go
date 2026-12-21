@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -421,5 +422,76 @@ func TestPreferOwnReplacesTeamCredentials(t *testing.T) {
 	}
 	if kept, _ := preferOwn([]*credential{myGH, cred("GitHub 2 (mine)", "", "GH_TOKEN", "", "api.github.com")}); len(kept) != 2 {
 		t.Fatalf("mine vs mine: kept %d", len(kept))
+	}
+}
+
+// A credential with a base URL is lent there, not through HTTPS_PROXY: the
+// CA can't vouch for its host, and a tool that ignores the base URL is
+// tunneled to the real host with its placeholder, and noted.
+func TestRunBaseURLCredentialIsNotIntercepted(t *testing.T) {
+	r := newRig(t, func(c *credential) { c.BaseURL, c.BaseURLEnv = "https://"+c.Hosts[0]+"/v1", "EXAMPLE_BASE_URL" })
+	if r.p.ca.covers("api.example.test") || !slices.Equal(r.p.ca.cert.PermittedDNSDomains, []string{"invalid"}) {
+		t.Fatalf("the CA covers %v, want nothing real", r.p.ca.cert.PermittedDNSDomains)
+	}
+	c := r.client(r.p.nonce)
+	// The echo server's own name: only a tunnel gets past it, not a leaf
+	// from the run's CA.
+	c.Transport.(*http.Transport).TLSClientConfig.ServerName = "example.com"
+	_, got, _ := r.get(t, c, "https://api.example.test:"+r.port+"/", map[string]string{"Authorization": "token " + r.cred.placeholder})
+	if got["auth"] != "token "+r.cred.placeholder {
+		t.Fatalf("through HTTPS_PROXY, upstream got %q: want the placeholder, tunneled", got["auth"])
+	}
+	if !r.p.warn["bypass:api.example.test:"+r.port] {
+		t.Fatal("a tool that ignored $EXAMPLE_BASE_URL wasn't noted")
+	}
+	base := r.proxy.URL + "/" + r.p.nonce + "/"
+	_, got, _ = r.get(t, &http.Client{}, base+"api.example.test:"+r.port+"/v1/models", map[string]string{"Authorization": "token " + r.cred.placeholder})
+	if got["auth"] != "token "+testSecret {
+		t.Fatalf("by base URL, upstream got %q", got["auth"])
+	}
+}
+
+func TestRunInterceptKeepsHTTPSProxyForABaseURLCredential(t *testing.T) {
+	yes := true
+	r := newRig(t, func(c *credential) {
+		c.BaseURL, c.BaseURLEnv, c.Intercept = "https://"+c.Hosts[0]+"/v1", "EXAMPLE_BASE_URL", &yes
+	})
+	_, got, _ := r.get(t, r.client(r.p.nonce), "https://api.example.test:"+r.port+"/", map[string]string{"Authorization": "token " + r.cred.placeholder})
+	if got["auth"] != "token "+testSecret {
+		t.Fatalf("intercept: true, through HTTPS_PROXY upstream got %q", got["auth"])
+	}
+}
+
+// With every credential lent by base URL, a run sets up no certificate.
+func TestRunSessionWithoutInterceptionHasNoCA(t *testing.T) {
+	c, err := parseCredential(1, SealMeta{Name: "openai", Kind: credentialKind}, []byte(`{"v":1,"secret":"sk-x","hosts":["api.openai.com"],"env":"OPENAI_API_KEY","base_url":"https://api.openai.com/v1","base_url_env":"OPENAI_BASE_URL"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := startRunSession([]*credential{c}, time.Now().Add(time.Minute), false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	env := strings.Join(s.env, "\n")
+	for _, v := range []string{"SSL_CERT_FILE=", "NODE_EXTRA_CA_CERTS=", "REQUESTS_CA_BUNDLE=", "PRFECT_RUN_CA="} {
+		if strings.Contains(env, v) {
+			t.Errorf("env has %s with nothing intercepted", v)
+		}
+	}
+	if !strings.Contains(env, "OPENAI_BASE_URL=http://127.0.0.1:") || !strings.Contains(env, "/api.openai.com/v1") {
+		t.Fatalf("no base URL in env:\n%s", env)
+	}
+	if _, err := os.Stat(s.dir + "/ca.pem"); !os.IsNotExist(err) {
+		t.Fatal("wrote a CA file anyway")
+	}
+	if got := (&dockerSetup{envFile: "e"}).args(); slices.Contains(got, "-v") {
+		t.Fatalf("docker args mount a bundle: %q", got)
+	}
+
+	// "intercept": false on a credential with no base URL is allowed too:
+	// it's reached only at $PRFECT_RUN_BASE/<host>/….
+	if c, err := parseCredential(2, SealMeta{Name: "x", Kind: credentialKind}, []byte(`{"v":1,"secret":"s","hosts":["x.test"],"header":"X: {secret}","intercept":false}`)); err != nil || c.intercepted() {
+		t.Fatalf("intercept false: %v, %v", c, err)
 	}
 }

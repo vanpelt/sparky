@@ -362,6 +362,9 @@ func (d *daemon) startProxy(ks []*known) error {
 func (d *daemon) coverHosts(ks []*known) error {
 	var missing []*credential
 	for _, k := range ks {
+		if !k.shape.intercepted() {
+			continue // lent by base URL: no CA covers it
+		}
 		for _, h := range k.Hosts {
 			h, _ := splitHostPort(h)
 			if !d.proxy.caFor(strings.TrimPrefix(h, "*.")).covers(strings.TrimPrefix(h, "*.")) {
@@ -524,6 +527,7 @@ func (d *daemon) end(key, why string) bool {
 	if s.b.ssh != nil {
 		s.b.ssh.close()
 	}
+	s.b.closeGH()
 	close(s.b.done)
 	d.logf(false, "session %s ended (%s)", key, why)
 	return true
@@ -703,6 +707,14 @@ func (d *daemon) watchApprover() {
 // ---- the proxy: every session's, told apart by password ----
 
 func (d *daemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if pass, user, ok := gceHost(r.Host); ok && r.Method != http.MethodConnect && !r.URL.IsAbs() {
+		if s := d.byPass(pass); s != nil {
+			s.b.serveGCE(w, r, r.URL.Path, cmp.Or(user, "prfect"))
+		} else {
+			http.NotFound(w, r)
+		}
+		return
+	}
 	if r.Method == http.MethodConnect || r.URL.IsAbs() {
 		user, pass, ok := parseBasic(r.Header.Get("Proxy-Authorization"))
 		var s *dsession
@@ -717,7 +729,7 @@ func (d *daemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// base URL mode: /<session password>/<host>/<path>
-	pass, rest, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	pass, rest, _ := strings.Cut(strings.TrimPrefix(r.URL.EscapedPath(), "/"), "/")
 	s := d.byPass(pass)
 	if s == nil {
 		http.NotFound(w, r)

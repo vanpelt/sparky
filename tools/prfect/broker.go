@@ -42,6 +42,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -64,10 +65,14 @@ type catalogEntry struct {
 	Header     string   `json:"header,omitempty"`
 	BaseURL    string   `json:"base_url,omitempty"`
 	BaseURLEnv string   `json:"base_url_env,omitempty"`
-	Prefix     string   `json:"prefix,omitempty"` // the secret's well-known prefix (ghp_, sk-ant-…), for the placeholder
-	From       string   `json:"from,omitempty"`   // "" for your own vault, else e.g. team “infra”
-	Kind       string   `json:"kind,omitempty"`   // "" for a credential; "github-app": a lease mints a token for one repository (github.go)
-	AppID      int64    `json:"app_id,omitempty"` // github-app
+	Intercept  *bool    `json:"intercept,omitempty"` // credential.Intercept
+	Sign       string   `json:"sign,omitempty"`      // credential.Sign: "aws-sigv4", "google"
+	Project    string   `json:"project,omitempty"`   // google: the default project (not secret)
+	JWT        *jwtSpec `json:"jwt,omitempty"`       // jwt: how its tokens are made (no key)
+	Prefix     string   `json:"prefix,omitempty"`    // the secret's well-known prefix (ghp_, sk-ant-…), for the placeholder
+	From       string   `json:"from,omitempty"`      // "" for your own vault, else e.g. team “infra”
+	Kind       string   `json:"kind,omitempty"`      // "" for a credential; "github-app": a lease mints a token for one repository (github.go)
+	AppID      int64    `json:"app_id,omitempty"`    // github-app
 	// RequireApproval: a Rex session asks you before it gets this one. Off,
 	// your tab lends it for the session while it's unlocked, without a
 	// dialog (web/app.js pairOpen); this only says whether to show the pane
@@ -154,14 +159,14 @@ func validCatalog(entries []catalogEntry) ([]*known, error) {
 		case "":
 		case githubAppKind:
 			// Its token only ever goes to GitHub, whatever the entry says.
-			e.Hosts, e.Header, e.BaseURL, e.BaseURLEnv, e.Prefix = githubAppHosts, "", "", "", "ghs_"
+			e.Hosts, e.Header, e.BaseURL, e.BaseURLEnv, e.Intercept, e.Prefix = githubAppHosts, "", "", "", nil, "ghs_"
 			if e.Env == "" {
 				e.Env = "GH_TOKEN"
 			}
 		default:
 			continue // a kind this prfect doesn't know
 		}
-		body, _ := json.Marshal(map[string]any{"v": 1, "secret": "catalog", "hosts": e.Hosts, "env": e.Env, "header": e.Header, "base_url": e.BaseURL, "base_url_env": e.BaseURLEnv})
+		body, _ := json.Marshal(map[string]any{"v": 1, "secret": "catalog", "hosts": e.Hosts, "env": e.Env, "header": e.Header, "base_url": e.BaseURL, "base_url_env": e.BaseURLEnv, "intercept": e.Intercept, "sign": e.Sign, "google_project": e.Project, "jwt": e.JWT})
 		c, err := parseCredential(e.ID, SealMeta{Kind: credentialKind, Name: e.Name}, body)
 		if err != nil {
 			return nil, err
@@ -171,7 +176,10 @@ func validCatalog(entries []catalogEntry) ([]*known, error) {
 			prefix = e.Prefix
 		}
 		c.placeholder = prefix + "prfect_placeholder_" + randHex(16)
-		e.Hosts = c.Hosts
+		if c.Sign == signAWS {
+			c.placeholder = awsPlaceholder()
+		}
+		e.Hosts, e.Env = c.Hosts, c.Env // parseCredential's defaults (AWS: AWS_SECRET_ACCESS_KEY)
 		out = append(out, &known{catalogEntry: e, shape: c})
 	}
 	return out, nil
@@ -275,13 +283,15 @@ type broker struct {
 	caMu     sync.Mutex
 	caClosed bool
 
-	mu      sync.Mutex
-	leases  map[string]*lease // leaseKey
-	pending map[string]*pendingGrant
-	denied  map[string]time.Time
-	events  []brokerEvent
-	changed chan struct{}
-	now     func() time.Time
+	mu       sync.Mutex
+	ghSocks  map[string]ghSock // block -> gh's socket (ghsock.go)
+	ghClosed bool
+	leases   map[string]*lease // leaseKey
+	pending  map[string]*pendingGrant
+	denied   map[string]time.Time
+	events   []brokerEvent
+	changed  chan struct{}
+	now      func() time.Time
 
 	// strict: a credential's hosts get prfect's placeholder or nothing; a
 	// request carrying some other token (gh's keychain login, say) is
@@ -745,6 +755,14 @@ func (b *broker) authorized(r *http.Request) (string, bool) {
 }
 
 func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if pass, user, ok := gceHost(r.Host); ok && r.Method != http.MethodConnect && !r.URL.IsAbs() {
+		if !samePass(pass, b.pass) {
+			http.NotFound(w, r)
+			return
+		}
+		b.serveGCE(w, r, r.URL.Path, cmp.Or(user, "prfect"))
+		return
+	}
 	if r.Method == http.MethodConnect || r.URL.IsAbs() {
 		user, ok := b.authorized(r)
 		if !ok {
@@ -755,7 +773,7 @@ func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// base URL mode: /<password>/<host>/<path>
-	rest, ok := strings.CutPrefix(r.URL.Path, "/"+b.pass+"/")
+	rest, ok := strings.CutPrefix(r.URL.EscapedPath(), "/"+b.pass+"/")
 	if !ok {
 		http.NotFound(w, r)
 		return
@@ -774,35 +792,95 @@ func (b *broker) serveProxy(w http.ResponseWriter, r *http.Request, user string)
 		b.proxy.reverse(r.URL.Scheme, r.URL.Host, nil).ServeHTTP(w, r)
 		return
 	}
-	if len(b.knownFor(r.Host)) == 0 {
+	ks := b.knownFor(r.Host)
+	if len(ks) == 0 {
 		b.proxy.tunnel(w, r.Host)
 		return
 	}
+	shapes, ours := make([]*credential, len(ks)), false
+	for i, k := range ks {
+		shapes[i] = k.shape
+		ours = ours || !agentOwned(k.Env)
+	}
+	// The agent's own API (ANTHROPIC_*) goes through HTTPS_PROXY with its
+	// own key, as it should: no note for that.
+	if !anyIntercepted(shapes) {
+		if ours {
+			b.proxy.bypassed(r.Host, shapes, true)
+		}
+		b.proxy.tunnel(w, r.Host)
+		return
+	}
+	if ours {
+		b.proxy.bypassed(r.Host, shapes, false)
+	}
 	hostport := r.Host
-	b.proxy.interceptWith(w, hostport, func(target string) http.Handler { return b.gated(target, hostport, user) })
+	b.proxy.interceptWith(w, hostport, func(target string) http.Handler { return b.gated(target, hostport, user, true) })
 }
 
 // serveBase handles a base-URL request, rest being what follows the
-// password: <host>/<path>.
+// password: [@<pane user>/]<host>/<path>. A pane's base URLs name it (env),
+// the way its HTTPS_PROXY user does, so what it asks for says which pane.
 func (b *broker) serveBase(w http.ResponseWriter, r *http.Request, rest string) {
-	host, path, _ := strings.Cut(rest, "/")
+	requester := "prfect"
+	if u, after, ok := strings.Cut(rest, "/"); ok && strings.HasPrefix(u, "@") {
+		if !paneUser.MatchString(u[1:]) {
+			http.NotFound(w, r)
+			return
+		}
+		requester, rest = u[1:], after
+	}
+	if after, ok := strings.CutPrefix(rest, "gce"); ok && (after == "" || after[0] == '/') {
+		b.serveGCE(w, r, after, requester)
+		return
+	}
+	host, r2, err := baseTarget(r, rest)
+	if err != nil {
+		http.Error(w, "prfect: "+err.Error(), http.StatusBadRequest)
+		return
+	}
 	if len(b.knownFor(host)) == 0 {
 		http.Error(w, "prfect: "+host+" isn't a host of any credential in this session", http.StatusForbidden)
 		return
 	}
-	r2 := r.Clone(r.Context())
-	r2.URL.Path, r2.URL.RawPath = "/"+path, ""
-	b.gated(host, host, "prfect").ServeHTTP(w, r2)
+	b.gated(host, host, requester, false).ServeHTTP(w, r2)
+}
+
+var paneUser = regexp.MustCompile(`^rex-[A-Za-z0-9-]{1,80}$`)
+
+// serveGCE is the metadata server for the session's Google credential: a
+// token request leases it like any other request that needs a secret.
+func (b *broker) serveGCE(w http.ResponseWriter, r *http.Request, path, requester string) {
+	var k *known
+	for _, c := range b.catalog() {
+		if c.Sign == signGoogle {
+			k = c
+			break
+		}
+	}
+	if k == nil {
+		http.Error(w, "prfect: no Google credential in this session", http.StatusNotFound)
+		return
+	}
+	b.proxy.serveGCE(w, r, path, k.Project, func() (*credential, error) {
+		return b.acquire(r.Context(), k, grantRequest{Requester: requester, Pane: rexPane(blockFromUser(requester)), Command: "Google token (GCE metadata) for " + k.Name})
+	})
 }
 
 // gated serves the requests inside a credential host's TLS: each one that
-// needs a secret waits for its lease.
-func (b *broker) gated(target, hostport, requester string) http.Handler {
+// needs a secret waits for its lease. intercepted: this came through
+// HTTPS_PROXY, so a credential that's only lent at its base URL
+// (intercept: false) isn't added here, even when another credential for
+// the same host is.
+func (b *broker) gated(target, hostport, requester string, intercepted bool) http.Handler {
 	pane := (*paneInfo)(nil)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, _ := splitHostPort(hostport)
 		var creds []*credential
 		ks := b.knownFor(hostport)
+		if intercepted {
+			ks = slices.DeleteFunc(ks, func(k *known) bool { return !k.shape.intercepted() })
+		}
 		if b.strict {
 			// Not for the agent's own API (ANTHROPIC_*, CLAUDE_*): rex env
 			// leaves its key alone, so it calls with that key, as it should.
@@ -1052,11 +1130,14 @@ func (b *broker) control() http.Handler {
 func (b *broker) env(block string, all bool) []string {
 	proxyURL := fmt.Sprintf("http://%s:%s@%s", userForBlock(block), b.pass, b.addr)
 	base := fmt.Sprintf("http://%s/%s", b.addr, b.pass)
-	noProxy := "localhost,127.0.0.1,::1"
+	if u := userForBlock(block); u != "prfect" {
+		base += "/@" + u // serveBase: which pane asks
+	}
+	noProxy := "localhost,.localhost,127.0.0.1,::1"
 	env := []string{
 		"HTTPS_PROXY=" + proxyURL, "https_proxy=" + proxyURL, "HTTP_PROXY=" + proxyURL, "http_proxy=" + proxyURL,
 		"NO_PROXY=" + noProxy, "no_proxy=" + noProxy,
-		"SSL_CERT_FILE=" + b.bundle, "CURL_CA_BUNDLE=" + b.bundle, "REQUESTS_CA_BUNDLE=" + b.bundle, "GIT_SSL_CAINFO=" + b.bundle,
+		"SSL_CERT_FILE=" + b.bundle, "CURL_CA_BUNDLE=" + b.bundle, "REQUESTS_CA_BUNDLE=" + b.bundle, "GIT_SSL_CAINFO=" + b.bundle, "AWS_CA_BUNDLE=" + b.bundle,
 		"NODE_EXTRA_CA_CERTS=" + b.caFile, "NODE_USE_ENV_PROXY=1",
 		"PRFECT_RUN_BASE=" + base, "PRFECT_RUN_CA=" + b.caFile, "PRFECT_BROKER=" + b.sock,
 	}
@@ -1065,6 +1146,7 @@ func (b *broker) env(block string, all bool) []string {
 		env = append(env, "PRFECT_SESSION="+b.session.SessionID)
 	}
 	env = append(env, b.sshEnv(block)...)
+	env = append(env, b.ghEnv(block)...)
 	// Two credentials for one variable (a GitHub token and a GitHub App):
 	// the App wins, since its tokens are the narrower ones.
 	owner := map[string]*known{}
@@ -1073,7 +1155,23 @@ func (b *broker) env(block string, all bool) []string {
 			owner[k.Env] = k
 		}
 	}
+	gce := false
 	for _, k := range b.catalog() {
+		if k.Sign == signAWS {
+			if owner[k.Env] == k {
+				env = append(env, awsEnv(k.shape, base)...)
+			}
+			continue
+		}
+		if k.Sign == signGoogle {
+			if !gce { // one metadata server: the first Google credential
+				gce = true
+				dir := filepath.Join(filepath.Dir(b.caFile), "gcloud")
+				os.Mkdir(dir, 0o700) // empty: your own gcloud login isn't found first
+				env = append(env, gceEnv(k.Project, b.addr, b.pass, userForBlock(block), true, dir)...)
+			}
+			continue
+		}
 		if k.Env != "" && owner[k.Env] == k && (all || !agentOwned(k.Env)) {
 			env = append(env, k.Env+"="+k.placeholder())
 			if k.Env == "GH_TOKEN" {
@@ -1262,6 +1360,7 @@ func (b *broker) close() {
 	if g != nil {
 		g.close()
 	}
+	b.closeGH()
 }
 
 // tabAsker is the real thing: a pairing with your tab per question.
@@ -1670,7 +1769,31 @@ func printEnv(sock, block string, all, quiet bool) {
 		}
 		os.Exit(1)
 	}
-	io.Copy(os.Stdout, resp.Body)
+	body, _ := io.ReadAll(resp.Body)
+	os.Stdout.Write(withYourNoProxy(body, yourNoProxy()))
+}
+
+// withYourNoProxy adds yours (this shell's NO_PROXY) to the broker's
+// NO_PROXY and no_proxy lines. The shell hooks put back what the pane had
+// when the broker goes, and an entry already there isn't added twice, so
+// loading the variables again doesn't grow it.
+func withYourNoProxy(exports []byte, yours string) []byte {
+	if yours == "" {
+		return exports
+	}
+	lines := strings.Split(string(exports), "\n")
+	for i, line := range lines {
+		for _, name := range []string{"NO_PROXY", "no_proxy"} {
+			v, ok := strings.CutPrefix(line, "export "+name+"=")
+			if !ok {
+				continue
+			}
+			if q, ok := strings.CutPrefix(v, "'"); ok && strings.HasSuffix(q, "'") && !strings.Contains(q[:len(q)-1], "'") {
+				lines[i] = "export " + name + "=" + shellQuote(mergeNoProxy(q[:len(q)-1], yours))
+			}
+		}
+	}
+	return []byte(strings.Join(lines, "\n"))
 }
 
 // isDaemonSock says whether sock is prfectd's, which serves many sessions
