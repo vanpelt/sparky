@@ -504,6 +504,15 @@ func (m *tuiModel) detail(r *tuiRow, w int) string {
 		if p.req.TTL > 0 {
 			kv("asked for", shortDur(p.req.TTL))
 		}
+		// Why the classifiers want you asked (classify.go).
+		if v := p.req.Verdict; v != nil && v.Ask {
+			lines = append(lines, "", tuiWarn.Render("prfect asks because:"))
+			for _, c := range v.Signals {
+				if c.Level != lvInfo {
+					lines = append(lines, tuiWarn.Render("  • "+c.Text))
+				}
+			}
+		}
 		if p.touch != "" {
 			lines = append(lines, "", tuiWarn.Render(p.touch))
 		}

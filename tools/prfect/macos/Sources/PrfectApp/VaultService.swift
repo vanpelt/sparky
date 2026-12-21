@@ -169,6 +169,11 @@ final class VaultService {
     /// covers it (no prompt), else it waits for you in the menu and window.
     @discardableResult
     func offer(_ s: Session, _ r: Request) -> Bool {
+        // The classifier found something off about who's asking (an agent
+        // running commands without asking, a binary in /tmp, another
+        // repository): an unlock covers the session, not this program, so
+        // it waits for you to approve it with Touch ID like any other.
+        if r.verdict?.ask == true { return false }
         guard #available(macOS 26.0, *), r.vault == true, let v = vault, v.covering(r.id, session: s.key) != nil else { return false }
         Task { await self.send(s, r, ttl: nil) }
         return true

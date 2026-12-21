@@ -364,6 +364,17 @@ type credProxy struct {
 	// keep working for its hosts.
 	caMu sync.RWMutex
 	more []*localCA
+
+	// onResult hears whether a lent credential worked: nil, or what the
+	// service said when it refused it (prfectd's health, health.go).
+	onResult func(c *credential, err error)
+}
+
+// result tells onResult, if anyone listens.
+func (p *credProxy) result(c *credential, err error) {
+	if p.onResult != nil && c != nil {
+		p.onResult(c, err)
+	}
 }
 
 // caFor is the CA that issues host's leaf.
@@ -588,6 +599,14 @@ func (p *credProxy) reverse(scheme, host string, creds []*credential) *httputil.
 		Transport:     failTransport{p.upstream},
 		FlushInterval: -1, // stream (server-sent events, long polls)
 		ModifyResponse: func(resp *http.Response) error {
+			if len(creds) == 1 && p.onResult != nil {
+				switch {
+				case resp.StatusCode == http.StatusUnauthorized:
+					p.result(creds[0], fmt.Errorf("%s answered 401 %s", host, strings.TrimSpace(resp.Header.Get("WWW-Authenticate"))))
+				case resp.StatusCode < 300:
+					p.result(creds[0], nil)
+				}
+			}
 			for _, c := range creds { // an API that echoes the key back doesn't hand it to the command
 				for k, vs := range resp.Header {
 					for i, v := range vs {

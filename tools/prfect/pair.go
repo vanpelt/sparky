@@ -398,6 +398,14 @@ type pairMsg struct {
 	// session; 0: deny), with Sig, the approver key's Touch ID signature.
 	Nonce string `json:"nonce,omitempty"`
 	Sig   string `json:"sig,omitempty"`
+
+	// "open" for a Rex session: prfect's classifiers (classify.go) want
+	// you asked, though the credential doesn't require it, and why; and
+	// who's asking, as they see it. A tab that doesn't know these lends
+	// as the credential says.
+	Ask     bool     `json:"ask,omitempty"`
+	Who     string   `json:"who,omitempty"`
+	Reasons []string `json:"reasons,omitempty"`
 }
 
 // tabLink is an approved, end-to-end encrypted channel to the open tab.
@@ -672,7 +680,6 @@ func (s *tabLink) openFrom(id int64, ttl time.Duration) (SealMeta, []byte, strin
 // extra: the approval nonce, then the one repository a GitHub token is lent
 // for (the tab shows it, and the pane's signature covers it).
 func (s *tabLink) openReply(id int64, ttl time.Duration, extra ...string) (SealMeta, []byte, pairMsg, error) {
-	fail := func(err error) (SealMeta, []byte, pairMsg, error) { return SealMeta{}, nil, pairMsg{}, err }
 	m := pairMsg{Type: "open", ID: id, TTL: int64(ttl / time.Second)}
 	if len(extra) > 0 {
 		m.Nonce = extra[0]
@@ -680,6 +687,13 @@ func (s *tabLink) openReply(id int64, ttl time.Duration, extra ...string) (SealM
 	if len(extra) > 1 && extra[1] != "" {
 		m.Repos = []string{extra[1]}
 	}
+	return s.openWith(m)
+}
+
+// openWith sends an "open" and reads the tab's answer.
+func (s *tabLink) openWith(m pairMsg) (SealMeta, []byte, pairMsg, error) {
+	fail := func(err error) (SealMeta, []byte, pairMsg, error) { return SealMeta{}, nil, pairMsg{}, err }
+	id := m.ID
 	if err := s.send(m); err != nil {
 		return fail(err)
 	}

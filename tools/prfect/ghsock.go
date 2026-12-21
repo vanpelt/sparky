@@ -63,7 +63,7 @@ func listenGH(key string, h http.Handler) (net.Listener, string, error) {
 		return nil, "", err
 	}
 	os.Chmod(sock, 0o600)
-	srv := &http.Server{Handler: h, ReadHeaderTimeout: time.Minute, ErrorLog: log.New(io.Discard, "", 0)}
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: time.Minute, ConnContext: withPeerConn, ErrorLog: log.New(io.Discard, "", 0)}
 	go srv.Serve(ln)
 	return ghListener{ln, srv}, cfg, nil
 }

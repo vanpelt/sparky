@@ -48,6 +48,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -106,6 +107,10 @@ type daemon struct {
 	lock          lockWatch // this Mac's screen lock (lock.go) // approvers to ask the tab about again, and when (refusedApprover)
 
 	vault *macVault // the Mac app's vault, while it's registered (vault.go)
+
+	// mem: what the classifiers remember between sessions (memory.go).
+	// nil: no classifier; every credential lends as it says.
+	mem *memory
 }
 
 type dsession struct {
@@ -317,6 +322,12 @@ func (d *daemon) setCatalog(entries []catalogEntry) error {
 	if changed || first {
 		d.bumpGen()
 	}
+	// A credential that's gone (replaced: prfect relogin) has no trouble.
+	for _, h := range d.mem.health() {
+		if !slices.ContainsFunc(fresh, func(k *known) bool { return k.ID == h.ID }) {
+			d.mem.well(h.ID)
+		}
+	}
 	d.logf(true, "your tab shared %d credential%s", len(fresh), pluralS(len(fresh)))
 	return nil
 }
@@ -348,6 +359,7 @@ func (d *daemon) startProxy(ks []*known) error {
 		ln.Close()
 		return err
 	}
+	p.onResult = d.credResult
 	d.mu.Lock()
 	d.proxy, d.ln, d.addr, d.dir = p, ln, ln.Addr().String(), dir
 	d.caFile, d.bundle = filepath.Join(dir, "ca.pem"), filepath.Join(dir, "bundle.pem")
@@ -482,6 +494,7 @@ func (d *daemon) register(key string) (*dsession, error) {
 	}
 	b := newSessionBroker(info, d.ask, d.proxy, pass)
 	b.vault = d.vaultHas
+	b.mem = d.mem
 	b.daemon, b.strict = true, d.strict
 	b.addr, b.caFile, b.bundle, b.sock = d.addr, d.caFile, d.bundle, d.sock
 	b.now = d.now
@@ -766,6 +779,12 @@ type daemonSnapshot struct {
 	Catalog     []catalogEntry `json:"catalog"`
 	Sessions    []sessionSnap  `json:"sessions"`
 	Events      []eventSnap    `json:"events"`
+	// Health: credentials that stopped working, and how to fix each
+	// (prfect relogin).
+	Health []credHealth `json:"health,omitempty"`
+	// Classifying: requests are looked at before they're lent, and ask
+	// only when something's off (classify.go).
+	Classifying bool `json:"classifying,omitempty"`
 }
 
 // approvedBy says who answers requests: this Mac's vault for what it
@@ -791,6 +810,8 @@ type sessionSnap struct {
 	Leases   []leaseSnap `json:"leases"`
 	Events   []eventSnap `json:"events"`
 	Seen     time.Time   `json:"seen"`
+	Source   string      `json:"source,omitempty"`  // the repository it started in
+	Suggest  []clue      `json:"suggest,omitempty"` // what it'll likely want (classify.go)
 }
 
 type waitSnap struct {
@@ -811,6 +832,10 @@ type waitSnap struct {
 	Expires  time.Time         `json:"expires"`
 	Touch    string            `json:"touch,omitempty"`
 	Vault    bool              `json:"vault,omitempty"` // the Mac app's vault answers it, with the secret (vault.go)
+	// Verdict: what the classifiers made of who's asking (classify.go).
+	// Ask: it waits for you because of them; the app doesn't answer it
+	// under an unlock.
+	Verdict *verdict `json:"verdict,omitempty"`
 }
 
 type leaseSnap struct {
@@ -828,6 +853,7 @@ type leaseSnap struct {
 	Requests int               `json:"requests"`
 	Unpinned int               `json:"unpinned,omitempty"`
 	TokenExp *time.Time        `json:"token_exp,omitempty"`
+	Who      string            `json:"who,omitempty"` // the program it was lent to, as the classifiers saw it
 }
 
 type eventSnap struct {
@@ -859,7 +885,7 @@ func (b *broker) snap(key string, events int) sessionSnap {
 	for k, p := range b.pending {
 		w := waitSnap{Key: k, ID: p.k.ID, Name: p.k.Name, Label: p.k.label(p.req.Repo), Kind: p.k.Kind, Hosts: p.k.Hosts,
 			Repo: p.req.Repo, Perms: p.req.Perms, Command: p.req.Command, Why: p.req.Why, Who: describeRequester(p.req),
-			AskedFor: int64(p.req.TTL / time.Second), Since: p.since, Expires: p.since.Add(askTimeout), Touch: p.touch, Vault: p.vault}
+			AskedFor: int64(p.req.TTL / time.Second), Since: p.since, Expires: p.since.Add(askTimeout), Touch: p.touch, Vault: p.vault, Verdict: p.req.Verdict}
 		if p.req.Pane != nil {
 			pane := *p.req.Pane
 			pane.TTY = ""
@@ -880,6 +906,9 @@ func (b *broker) snap(key string, events int) sessionSnap {
 		}
 		ls := leaseSnap{Key: k, ID: l.known.ID, Name: l.known.Name, Label: l.known.label(l.repo), Kind: l.known.Kind, Hosts: l.known.Hosts,
 			Repo: l.repo, Perms: l.perms, For: l.for_, Granted: l.grantedAt, Unpinned: l.unpinned}
+		if l.verdict != nil {
+			ls.Who = l.verdict.Summary
+		}
 		if !l.until.IsZero() {
 			u := l.until
 			ls.Until = &u
@@ -895,6 +924,7 @@ func (b *broker) snap(key string, events int) sessionSnap {
 	}
 	sort.Slice(s.Leases, func(i, j int) bool { return s.Leases[i].Granted.Before(s.Leases[j].Granted) })
 	s.Events = eventSnaps(b.events, events)
+	s.Source, s.Suggest = b.source, append([]clue(nil), b.suggest...)
 	return s
 }
 
@@ -929,7 +959,10 @@ func (d *daemon) snapshot(only string, events int) daemonSnapshot {
 	}
 	sessions := d.sessionList()
 	st.Events = eventSnaps(d.events, 50)
+	st.Classifying = d.mem != nil
+	mem := d.mem
 	d.mu.Unlock()
+	st.Health = mem.health()
 	for _, s := range sessions {
 		if only != "" && s.key != only {
 			continue
@@ -963,6 +996,8 @@ func (d *daemon) control() http.Handler {
 		http.Error(w, err.Error(), code)
 	}
 	d.vaultRoutes(mux)
+	agentRoute(mux)
+	d.memoryRoutes(mux)
 	// The session API, as a session broker serves it (broker.go).
 	mux.HandleFunc("GET /v1/env", func(w http.ResponseWriter, r *http.Request) {
 		s, err := d.register(sessionOf(r))
@@ -1367,6 +1402,7 @@ Restarting it ends every lease, as closing a prfect pane does.`,
 		d := newDaemon(srv, nil, daemonSock())
 		d.ask = tabAsker{srv: srv, browser: true, onHello: d.heardTab}
 		d.strict, d.idle = *strict, *idle
+		d.mem = loadMemory(memoryPath())
 		if daemonUp() {
 			// Another one (the app's, or prfect daemon install's) has it: a
 			// clean exit, so launchd doesn't start this one again.

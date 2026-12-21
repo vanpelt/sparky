@@ -47,6 +47,14 @@ struct StatusMenu: View {
                     Menu("\(r.label) — \(r.who)" + (d.host.map { " on \($0)" } ?? "")) {
                         Text(r.why.map { "“\($0)”" } ?? r.command)
                         Text("in \(session.title)" + (d.host.map { " on \($0)" } ?? ""))
+                        if let v = r.verdict {
+                            if let s = v.summary { Text(s) }
+                            if v.ask {
+                                Section("Why prfect asks") {
+                                    ForEach(v.reasons, id: \.self) { c in Text((c.level == "ask" ? "✗ " : "! ") + c.text) }
+                                }
+                            }
+                        }
                         Divider()
                         if r.vault == true && d.host != nil {
                             Text("Waiting for the prfect app on \(d.host ?? "")")

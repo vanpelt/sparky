@@ -402,3 +402,10 @@ body > main { flex: 1 0 auto; width: 100%; }
 label.optin { display: flex; gap: 8px; align-items: baseline; margin: 12px 0 4px; font-size: 13.5px; line-height: 1.45; cursor: pointer; }
 label.optin input { flex: none; }
 kbd { font: 600 12px ui-monospace, SFMono-Regular, Menlo, monospace; padding: 1px 6px; border: 1px solid color-mix(in srgb, currentColor 35%, transparent); border-bottom-width: 2px; border-radius: 5px; }
+
+/* Why prfect's classifier asks (classify.go), in the Rex approval dialog. */
+.classified { margin: 0 0 14px; padding: 10px 14px; border-left: 3px solid var(--warn); background: var(--code); border-radius: 0 8px 8px 0; font-size: 14px; }
+.classified ul { margin: 6px 0 0; padding-left: 18px; }
+.classified li.bad { color: var(--bad); }
+.classified li.warn { color: var(--warn); }
+ul.clues { margin: 4px 0 0; padding-left: 18px; font-size: 13px; color: var(--muted, #667085); }
