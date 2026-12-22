@@ -120,6 +120,9 @@ func OpenStore(path string) (*Store, error) {
 	if err := migrateTeams(db); err != nil { // teams.go
 		return nil, err
 	}
+	if err := migrateCacheShares(db); err != nil { // cacheshare.go
+		return nil, err
+	}
 	usernameIndex(db)
 	return &Store{db}, nil
 }

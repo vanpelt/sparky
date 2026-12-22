@@ -251,21 +251,40 @@ try { await C.openAccount(amk, wrapped, 3, otherPub); } catch { swapThrows = tru
 // A fresh suite-3 key from the browser, for Go to unwrap.
 const k3 = await C.newAccountKey(amk, 3);
 
-// Device cache: no X-Wing seed is stored as plain bytes, and it comes back.
-const rec = await C.cacheCodec.toCache({ priv: p256.privateKey, pub: p256.pub, ring, macKey: null });
+// Device cache (docs/DEVICE-CACHE.md): sealed under K from half ‖ share, with
+// no key bytes and no CryptoKey in the record, and it comes back.
+const user = "alice";
+const rawRing = await C.openKeyring(amk, keys, p256.pub, { raw: true });
+const seedBytes = rawRing.find((k) => k.suite === 3).raw.slice();
+const pkcs8 = rawRing.find((k) => k.suite === 2).raw.slice();
+const at = pkcs8.findIndex((b, i) => b === 0x04 && pkcs8[i + 1] === 0x20 && pkcs8[i - 1] === 0x01); // ECPrivateKey: version 1, then OCTET STRING (32): the scalar
+const scalar = pkcs8.slice(at + 2, at + 34);
+const macBits = await C.deviceMacBits(amk);
+const macCopy = macBits.slice();
+const half = C.newCacheHalf(), share = crypto.getRandomValues(new Uint8Array(32));
+const K = await C.cacheWrapKey(half, share, user);
+const rec = { v: C.CACHE_VERSION, half, pub: p256.pub, keys: [], mac: await C.sealCacheMac(K, user, macBits) };
+for (const k of rawRing) rec.keys.push(await C.sealCacheEntry(K, user, k));
+C.dropRaw(rawRing);
 const cloned = structuredClone(rec);
-const seedBytes = new Uint8Array(await C.SUITES[3].cs.kem.serializePrivateKey(C.activeKey(ring, 3).priv));
-const hasSeed = (o) => Object.values(o).some((x) => x instanceof Uint8Array && x.length >= 32 &&
-  [...Array(x.length - 31).keys()].some((i) => seedBytes.every((b, j) => x[i + j] === b)));
-const leaks = cloned.ring.some(hasSeed) || cloned.ring.some((k) => k.priv && !(k.priv instanceof CryptoKey));
-const back = await C.cacheCodec.fromCache(cloned);
+const bytesIn = (o, needle) => JSON.stringify(o, (_, v) => v instanceof Uint8Array ? [...v].join(",") : v).includes([...needle].join(","));
+const leaks = [seedBytes, scalar, macCopy].some((n) => bytesIn(cloned, n)) || JSON.stringify(cloned).includes("CryptoKey");
+const dropped = rawRing.every((k) => !("raw" in k));
+const back = await C.openCache(K, user, cloned);
 const reopened = await C.openAny(back.ring, goBox);
+const macWorks = await C.verifyDevice(back.macKey, { id: "d", label: "l", storage: "file", pub: new Uint8Array(65),
+  mac: await C.deviceMac(await C.deviceMacKey(amk), { id: "d", label: "l", storage: "file", pub: new Uint8Array(65) }) });
+// The wrong share, or another user's name, opens nothing.
+let wrongShare = false, wrongUser = false;
+try { await C.openCache(await C.cacheWrapKey(half, crypto.getRandomValues(new Uint8Array(32)), user), user, cloned); } catch { wrongShare = true; }
+try { await C.openCache(await C.cacheWrapKey(half, share, "mallory"), "mallory", cloned); } catch { wrongUser = true; }
+const seedKeyExtractable = K.extractable;
 
 console.log(JSON.stringify({
   fromGo: new TextDecoder().decode(fromGo.content), kid: fromGo.key.kid, jsBox: e(jsBox), label: label.title,
   suite, secret: e(secret), swappedSuites: swapped.map((k) => k.suite), warned: warns.length === 1, swapThrows,
   k3pub: e(k3.pub), k3wrapped: e(k3.wrappedPriv), k3suite: k3.suite, wrappedLen: k3.wrappedPriv.length,
-  leaks, reopened: reopened.key.kid, seedKeyExtractable: rec.seedKey.extractable,
+  leaks, dropped, reopened: reopened.key.kid, seedKeyExtractable, macWorks, wrongShare, wrongUser,
   active: C.activeKey(ring, 3)?.kid, boxSuite: C.boxSuite(jsBox),
 }));
 `
@@ -296,6 +315,7 @@ func TestInteropXWing(t *testing.T) {
 		Suite, K3suite, BoxSuite                       byte
 		SwappedSuites                                  []int
 		Warned, SwapThrows, Leaks, SeedKeyExtractable  bool
+		Dropped, MacWorks, WrongShare, WrongUser       bool
 		WrappedLen                                     int
 	}
 	if err := json.Unmarshal(out, &r); err != nil {
@@ -330,8 +350,11 @@ func TestInteropXWing(t *testing.T) {
 	if b64u(k3.PublicKey().Bytes()) != r.K3pub {
 		t.Fatal("the browser's X-Wing seed expands to a different public key in Go")
 	}
-	if r.Leaks || r.SeedKeyExtractable || r.Reopened != 2 {
-		t.Fatalf("device cache: leaks=%v extractable=%v reopened=%d", r.Leaks, r.SeedKeyExtractable, r.Reopened)
+	if r.Leaks || r.SeedKeyExtractable || r.Reopened != 2 || !r.Dropped || !r.MacWorks {
+		t.Fatalf("device cache: leaks=%v extractable=%v reopened=%d raw dropped=%v device-check key=%v", r.Leaks, r.SeedKeyExtractable, r.Reopened, r.Dropped, r.MacWorks)
+	}
+	if !r.WrongShare || !r.WrongUser {
+		t.Fatalf("device cache opened with the wrong share (%v) or for another user (%v)", !r.WrongShare, !r.WrongUser)
 	}
 }
 

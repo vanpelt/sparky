@@ -114,7 +114,8 @@ export async function newAccountKey(amk, suiteId = DEFAULT_SUITE) {
   const pkcs8 = await subtle.exportKey("pkcs8", kp.privateKey);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const wrappedPriv = concat(iv, await subtle.encrypt({ name: "AES-GCM", iv, additionalData: PRIV_AAD }, amk, pkcs8));
-  return { suite: suiteId, pub, wrappedPriv, privateKey: await importPriv(pkcs8) };
+  // raw: the private key's bytes, only for sealing into the device cache (sealCacheEntry); wipe them after.
+  return { suite: suiteId, pub, wrappedPriv, privateKey: await importPriv(pkcs8), raw: new Uint8Array(pkcs8) };
 }
 
 /**
@@ -122,11 +123,18 @@ export async function newAccountKey(amk, suiteId = DEFAULT_SUITE) {
  * Suite 2 stores pkcs8. A new suite brings its own private-key encoding (and AAD).
  */
 export async function openAccount(amk, wrappedPriv, suiteId = DEFAULT_SUITE, pub) {
+  const { priv, raw } = await openAccountRaw(amk, wrappedPriv, suiteId, pub);
+  wipe(raw);
+  return priv;
+}
+
+/** openAccount, also returning the private key's bytes (pkcs8, or the X-Wing seed) for the device cache. */
+async function openAccountRaw(amk, wrappedPriv, suiteId, pub) {
   if (suiteId === 3) return openXWing(amk, wrappedPriv, pub);
   if (suiteId !== 2) throw new Error(`no private-key format for suite ${suiteId} yet`);
-  const pkcs8 = await subtle.decrypt({ name: "AES-GCM", iv: wrappedPriv.slice(0, 12), additionalData: PRIV_AAD },
-    amk, wrappedPriv.slice(12));
-  return importPriv(pkcs8);
+  const raw = new Uint8Array(await subtle.decrypt({ name: "AES-GCM", iv: wrappedPriv.slice(0, 12), additionalData: PRIV_AAD },
+    amk, wrappedPriv.slice(12)));
+  return { priv: await importPriv(raw), raw };
 }
 const importPriv = (pkcs8) =>
   subtle.importKey("pkcs8", pkcs8, { name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
@@ -206,12 +214,15 @@ export const keyOrder = (ring) => [...ring].sort((a, b) => (!!a.retired - !!b.re
  * this build doesn't know, is skipped with a warning: it only matters for old
  * boxes. Unless it is the default write key (defaultPub): then this throws.
  */
-export async function openKeyring(amk, keys, defaultPub) {
+export async function openKeyring(amk, keys, defaultPub, { raw = false } = {}) {
   const ring = [];
   for (const k of keys) {
     const pub = b64u.decode(k.pub);
     try {
-      ring.push({ kid: k.kid, suite: k.suite, pub, retired: k.retired ?? null, priv: await openAccount(amk, b64u.decode(k.wrappedPriv), k.suite, pub) });
+      const o = await openAccountRaw(amk, b64u.decode(k.wrappedPriv), k.suite, pub);
+      const entry = { kid: k.kid, suite: k.suite, pub, retired: k.retired ?? null, priv: o.priv };
+      if (raw) entry.raw = o.raw; else wipe(o.raw); // raw: for the device cache only; the caller wipes it (dropRaw)
+      ring.push(entry);
     } catch (e) {
       if (defaultPub && sameBytes(pub, defaultPub)) throw e;
       console.warn(`prfect: skipping account key ${k.kid} (suite ${k.suite}): ${e.message}`);
@@ -302,8 +313,8 @@ async function openV1(privateKey, recipientPub, box) {
 // expanded from it), stored as iv || AES-GCM(AMK, seed, AAD
 // "prfect/v3/account-priv"). WebCrypto has no ML-KEM, so unlike the P-256
 // key this one can't be a non-extractable CryptoKey: hpke-js holds the seed
-// as bytes in page memory while the vault is unlocked. The device cache wraps
-// it under a non-extractable AES-GCM key instead (cache below).
+// as bytes in page memory while the vault is unlocked. The device cache seals
+// it like every other key (cache below).
 
 const XWING_AAD = enc.encode("prfect/v3/account-priv");
 const xwing = () => SUITES[3].cs.kem;
@@ -314,7 +325,7 @@ async function newXWingKey(amk) {
   const pub = new Uint8Array(await xwing().serializePublicKey(kp.publicKey));
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const wrappedPriv = concat(iv, await subtle.encrypt({ name: "AES-GCM", iv, additionalData: XWING_AAD }, amk, seed));
-  return { suite: 3, pub, wrappedPriv, privateKey: kp.privateKey };
+  return { suite: 3, pub, wrappedPriv, privateKey: kp.privateKey, raw: seed.slice() }; // a copy: kp holds seed itself
 }
 
 /**
@@ -326,8 +337,13 @@ async function newXWingKey(amk) {
 async function openXWing(amk, wrappedPriv, pub) {
   const seed = new Uint8Array(await subtle.decrypt({ name: "AES-GCM", iv: wrappedPriv.slice(0, 12), additionalData: XWING_AAD },
     amk, wrappedPriv.slice(12)));
+  return { priv: await xwingFromSeed(seed, pub), raw: seed };
+}
+
+/** The X-Wing private key a seed expands to, checked against pub when given. */
+async function xwingFromSeed(seed, pub) {
   if (seed.length !== 32) throw new Error("suite 3 private key must be a 32-byte X-Wing seed");
-  const kp = await xwing().generateKeyPairDerand(seed);
+  const kp = await xwing().generateKeyPairDerand(seed.slice()); // its own copy: hpke-js keeps the array, and callers wipe theirs
   if (pub && !sameBytes(new Uint8Array(await xwing().serializePublicKey(kp.publicKey)), pub)) {
     throw new Error("suite 3 public key doesn't match its private key");
   }
@@ -340,55 +356,22 @@ export const boxSuite = (box) => { const b = new Uint8Array(box)[0]; return b ==
 /** The active ring key of a suite, or undefined. */
 export const activeKey = (ring, suiteId) => ring?.find((k) => k.suite === suiteId && !k.retired);
 
-// The device cache can't hold an X-Wing key as a CryptoKey (it's a plain
-// object around the seed bytes, which structured clone would copy as-is).
-// So each seed is AES-GCM-wrapped under a non-extractable key generated for
-// the cache record, bound to its public key, and unwrapped on restore. That
-// keeps the seed's bytes out of IndexedDB, but script on this page can
-// still unwrap it, which it can't do with the P-256 key.
-const isXWingKey = (k) => k?.algorithm?.name === "X-Wing";
-const cacheAAD = (pub) => concat(enc.encode("prfect/v3/cache-seed\0"), pub);
-
-async function toCache(v) {
-  if (!v?.ring?.some((k) => isXWingKey(k.priv))) return v;
-  const seedKey = await subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
-  const ring = [];
-  for (const k of v.ring) {
-    if (!isXWingKey(k.priv)) { ring.push(k); continue; }
-    const seed = new Uint8Array(await xwing().serializePrivateKey(k.priv));
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const sealedSeed = concat(iv, await subtle.encrypt({ name: "AES-GCM", iv, additionalData: cacheAAD(k.pub) }, seedKey, seed));
-    ring.push({ ...k, priv: null, sealedSeed });
-  }
-  return { ...v, priv: isXWingKey(v.priv) ? null : v.priv, ring, seedKey };
-}
-
-async function fromCache(v) {
-  if (!v?.seedKey) return v;
-  const ring = [];
-  for (const k of v.ring) {
-    if (!k.sealedSeed) { ring.push(k); continue; }
-    const { sealedSeed, ...rest } = k;
-    const seed = await subtle.decrypt({ name: "AES-GCM", iv: sealedSeed.slice(0, 12), additionalData: cacheAAD(k.pub) }, v.seedKey, sealedSeed.slice(12));
-    ring.push({ ...rest, priv: await xwing().deserializePrivateKey(seed) });
-  }
-  const { seedKey, ...out } = v;
-  return { ...out, ring, priv: out.priv ?? ringKey(ring, out.pub)?.priv };
-}
-
 // ---- trusted devices (devices.go) ----
 // The tab MACs each device record with a key derived from the master key. The
 // server stores the MAC but can't make one, so it can't slip in a device of
 // its own: every tab checks the MAC before letting a device pair.
 
 export async function deviceMacKey(amk) {
-  const raw = new Uint8Array(await subtle.exportKey("raw", amk)); // the master key's bytes, briefly
-  let bits;
-  try {
-    bits = await hkdfBits(raw, new Uint8Array(), "prfect/v1/device-mac", 256);
-    return await subtle.importKey("raw", bits, { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
-  } finally { wipe(raw, bits); }
+  const bits = await deviceMacBits(amk);
+  try { return await importMacKey(bits); } finally { wipe(bits); }
 }
+
+/** The device-check key's bytes, for sealing into the device cache. Wipe them after. */
+export async function deviceMacBits(amk) {
+  const raw = new Uint8Array(await subtle.exportKey("raw", amk)); // the master key's bytes, briefly
+  try { return await hkdfBits(raw, new Uint8Array(), "prfect/v1/device-mac", 256); } finally { wipe(raw); }
+}
+export const importMacKey = (bits) => subtle.importKey("raw", bits, { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
 
 /**
  * Zero secret bytes once they've been used (the master key's raw export, the
@@ -410,9 +393,84 @@ const deviceMacInput = (d) => concat(enc.encode(`prfect/v1/device\0${d.id}\0${d.
 export const deviceMac = async (key, d) => new Uint8Array(await subtle.sign("HMAC", key, deviceMacInput(d)));
 export const verifyDevice = (key, d) => subtle.verify("HMAC", key, d.mac, deviceMacInput(d));
 
-// ---- device cache: the non-extractable private key, in IndexedDB ----
-// Structured clone keeps CryptoKey objects intact, and extractable:false holds:
-// script on this origin can *use* the key but can never read its bytes.
+// ---- device cache: the keyring, sealed, in IndexedDB (docs/DEVICE-CACHE.md) ----
+// A reload restores the keys without Touch ID. Chrome writes a
+// "non-extractable" CryptoKey to the profile on disk as its plain key bytes
+// (extractable: false only keeps them from script on the page), so the
+// cache holds no CryptoKeys: each private key's bytes (pkcs8, or the X-Wing
+// seed) and the device-check key's are AES-GCM-sealed under
+// K = HKDF(half ‖ share). half is random and stays in the record; share is
+// the server's (cacheshare.go), handed only to this browser's session cookie.
+// A copy of the profile can't open the cache without a live session, and the
+// server can't without the profile. On reload the keys are imported
+// non-extractable again, in memory only.
+//
+// Record (v 2): { v, half, pub, keys: [{ kid, suite, pub, retired, sealed }], mac }
+// sealed: iv ‖ AES-GCM(K, raw, AAD "prfect/v1/cache\0" user "\0" kind "\0" pub).
+
+export const CACHE_VERSION = 2;
+const cacheEntryAAD = (user, kind, pub) => concat(enc.encode(`prfect/v1/cache\0${user}\0${kind}\0`), pub);
+
+export const newCacheHalf = () => crypto.getRandomValues(new Uint8Array(32));
+
+/** K for user's cache: HKDF over this browser's half and the server's share. Non-extractable. */
+export async function cacheWrapKey(half, share, user) {
+  if (half?.length !== 32 || share?.length !== 32) throw new Error("cache key halves must be 32 bytes each");
+  const ikm = concat(half, share);
+  try { return await hkdfKey(ikm, `prfect/v1/cache-wrap\0${user}`, { name: "AES-GCM", length: 256 }, ["encrypt", "decrypt"]); }
+  finally { wipe(ikm); }
+}
+
+async function sealRaw(K, aad, raw) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  return concat(iv, await subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, K, raw));
+}
+async function openRaw(K, aad, sealed) {
+  return new Uint8Array(await subtle.decrypt({ name: "AES-GCM", iv: sealed.slice(0, 12), additionalData: aad }, K, sealed.slice(12)));
+}
+
+/** A ring entry with its raw private key ({ kid, suite, pub, retired, raw }), sealed for the record. */
+export async function sealCacheEntry(K, user, k) {
+  if (!(k.raw instanceof Uint8Array)) throw new Error(`no key bytes to cache for kid ${k.kid}`);
+  return { kid: k.kid, suite: k.suite, pub: k.pub, retired: k.retired ?? null, sealed: await sealRaw(K, cacheEntryAAD(user, `key${k.suite}`, k.pub), k.raw) };
+}
+
+/** The device-check key's bytes, sealed for the record. */
+export const sealCacheMac = (K, user, bits) => sealRaw(K, cacheEntryAAD(user, "mac", new Uint8Array()), bits);
+
+/**
+ * Open a v2 record with K: { ring, pub, macKey }, every key imported
+ * non-extractable (the X-Wing key as hpke-js holds it). Throws if any entry
+ * doesn't open: then K is wrong (the share was replaced) and the cache is stale.
+ */
+export async function openCache(K, user, rec) {
+  if (rec?.v !== CACHE_VERSION) throw new Error("not a sealed device cache");
+  const ring = [];
+  for (const k of rec.keys) {
+    const raw = await openRaw(K, cacheEntryAAD(user, `key${k.suite}`, k.pub), k.sealed);
+    try {
+      const priv = k.suite === 3 ? await xwingFromSeed(raw, k.pub) : k.suite === 2 ? await importPriv(raw) : null;
+      if (!priv) throw new Error(`no private-key format for suite ${k.suite}`);
+      ring.push({ kid: k.kid, suite: k.suite, pub: k.pub, retired: k.retired ?? null, priv });
+    } finally { wipe(raw); }
+  }
+  let macKey = null;
+  if (rec.mac) {
+    const bits = await openRaw(K, cacheEntryAAD(user, "mac", new Uint8Array()), rec.mac);
+    try { macKey = await importMacKey(bits); } finally { wipe(bits); }
+  }
+  return { ring: keyOrder(ring), pub: rec.pub, macKey };
+}
+
+/** Wipe and drop the raw key bytes openKeyring({ raw: true }) / newAccountKey left on ring entries. */
+export function dropRaw(ring) {
+  for (const k of ring || []) { wipe(k.raw); delete k.raw; }
+  return ring;
+}
+
+/** Whether v holds anything that isn't plain data: a CryptoKey or any object hpke-js made. */
+const plainData = (v) => v == null || typeof v !== "object" || v instanceof Uint8Array ||
+  (Array.isArray(v) ? v.every(plainData) : Object.getPrototypeOf(v) === Object.prototype && Object.values(v).every(plainData));
 
 function idb() {
   return new Promise((res, rej) => {
@@ -432,11 +490,14 @@ async function tx(mode, fn) {
   });
 }
 export const cache = {
-  put: async (user, v) => { const c = await toCache(v); return tx("readwrite", (s) => s.put(c, user)); }, // X-Wing seeds: see toCache
-  get: async (user) => fromCache(await tx("readonly", (s) => s.get(user))),
+  // Only sealed records, never a key object: those would land on disk as plain key bytes.
+  put: (user, rec) => {
+    if (rec?.v !== CACHE_VERSION || !plainData(rec)) return Promise.reject(new Error("refusing to cache keys that aren't sealed"));
+    return tx("readwrite", (s) => s.put(rec, user));
+  },
+  get: (user) => tx("readonly", (s) => s.get(user)), // a record from before v2 held CryptoKeys: the caller deletes it
   del: (user) => tx("readwrite", (s) => s.delete(user)),
 };
-export const cacheCodec = { toCache, fromCache }; // for pq_test.go, which has no IndexedDB
 
 // ---- rotation (docs/ROTATION.md, rotation.go, follow.go) ----
 // When the default account key changes, devices and upload tokens that pinned

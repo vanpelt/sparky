@@ -66,6 +66,8 @@ const state = {
   openId: null, openUrls: [], // what the preview is showing, so Close/Lock can drop it
   dbEdit: null, // the open database: { b, db, title, name, version, saved (mark), table }
   macKey: null,      // HMAC key from the master key: vouches for trusted devices
+  cacheKey: null,    // K that seals this browser's device cache, and the half it came from (C.cacheWrapKey)
+  cacheHalf: null,
   pairs: new Map(),  // live CLI connections, by pairing id
   runs: [],          // `prfect run`s reported by trusted devices (runreg.go), decrypted
   enroll: null,      // a pending `prfect login` approval from the URL
@@ -246,30 +248,117 @@ async function recoverWithCode(username, code) {
   toast("Recovered. Add a new passkey, then rotate your recovery code.");
 }
 
-/** A brand-new account's keyring: kid 1, which /api/setup also writes. */
-const newRing = (acct) => ({ ring: [{ kid: 1, suite: acct.suite, pub: acct.pub, priv: acct.privateKey, retired: null }], pub: acct.pub });
+/** A brand-new account's keyring: kid 1, which /api/setup also writes. raw: for the device cache (adopt wipes it). */
+const newRing = (acct) => ({ ring: [{ kid: 1, suite: acct.suite, pub: acct.pub, priv: acct.privateKey, retired: null, raw: acct.raw }], pub: acct.pub });
 
 /** Open every keyring private key with the AMK. account.keys is absent from servers older than the keyring. */
 async function openRing(amk, account) {
   const pub = b64u.decode(account.publicKey);
   const keys = account.keys?.length ? account.keys
     : [{ kid: 1, suite: account.suite, pub: account.publicKey, wrappedPriv: account.wrappedPriv, retired: null }];
-  const ring = await C.openKeyring(amk, keys, pub);
+  const ring = await C.openKeyring(amk, keys, pub, { raw: true }); // raw: adopt seals it into the device cache, then wipes it
   if (ring.length > 1) trace(`Opened ${ring.length} account keys (${ring.filter((k) => k.retired).length} retired, kept for older items)`, "key");
   return { ring, pub };
 }
 
-/** Hold the AMK in memory; cache the non-extractable private keys for this device. */
+/** Hold the AMK in memory; seal the keys into this browser's device cache. */
 async function adopt(user, amk, { ring, pub }) {
   const def = C.ringKey(ring, pub);
   state.amk = amk; state.ring = ring; state.priv = def.priv; state.pub = def.pub;
-  state.macKey = await C.deviceMacKey(amk);
-  // priv/pub: the default key, as caches before the keyring held it. ring: every key.
-  await C.cache.put(user, { priv: def.priv, pub: def.pub, ring, macKey: state.macKey });
+  const macBits = await C.deviceMacBits(amk);
+  try {
+    state.macKey = await C.importMacKey(macBits);
+    await cacheKeys(user, ring, pub, macBits);
+  } finally { C.wipe(macBits); C.dropRaw(ring); }
   localStorage.setItem("prfect.lastUser", user);
-  trace(`Private key${ring.length > 1 ? "s" : ""} (and the device-check key) cached in IndexedDB as non-extractable CryptoKeys`);
   await refresh();
   await ensurePQ().catch((e) => trace(`Couldn't make the post-quantum key (${e.message}): new items can't be sealed until it's made (Post-quantum boxes, or the next unlock)`, "bad"));
+}
+
+// ---- the device cache (docs/DEVICE-CACHE.md, crypto.js, cacheshare.go) ----
+
+/**
+ * Seal the keys just opened with the master key into this browser's cache,
+ * under K = HKDF(half ‖ the server's share for this session). ring entries
+ * carry raw (their private key's bytes), which only exist right after an
+ * unlock. If the server can't give a share, nothing is cached: a reload asks
+ * for the passkey again, rather than keys landing on disk as plain bytes.
+ */
+async function cacheKeys(user, ring, pub, macBits) {
+  state.cacheKey = state.cacheHalf = null;
+  try {
+    const { share } = await send("POST", "/api/cache-share");
+    // Keep this browser's half if it has one: every tab of it then derives the same K.
+    const old = await C.cache.get(user).catch(() => null);
+    const half = old?.v === C.CACHE_VERSION && old.half?.length === 32 ? old.half : C.newCacheHalf();
+    const K = await C.cacheWrapKey(half, b64u.decode(share), user);
+    const keys = [];
+    for (const k of ring) keys.push(await C.sealCacheEntry(K, user, k));
+    await C.cache.put(user, { v: C.CACHE_VERSION, half, pub, keys, mac: await C.sealCacheMac(K, user, macBits) });
+    state.cacheKey = K; state.cacheHalf = half;
+    trace(`Private key${ring.length > 1 ? "s" : ""} (and the device-check key) sealed into this browser's cache, under a key split with the server: a copy of the browser profile can't open it without your session`, "key");
+  } catch (e) {
+    await C.cache.del(user).catch(() => {});
+    trace(`Didn't cache your keys in this browser (${e.message}): a reload will ask for your passkey`, "bad");
+  }
+}
+
+/**
+ * Bring the cache in line with a changed ring (a new or rotated key, a
+ * deleted one). fresh: entries with raw, for keys the cache doesn't hold yet.
+ * Keys already sealed stay as they are; nothing here needs the master key.
+ */
+async function recache(ring, pub, fresh = []) {
+  const user = state.me?.user;
+  try {
+    if (!user || !state.cacheKey) return;
+    const rec = await C.cache.get(user);
+    if (rec?.v !== C.CACHE_VERSION || !sameBytes(rec.half, state.cacheHalf)) return; // locked, or replaced, in another tab
+    const have = new Map(rec.keys.map((k) => [k.kid, k]));
+    for (const k of fresh) have.set(k.kid, await C.sealCacheEntry(state.cacheKey, user, k));
+    const keys = ring.filter((k) => have.has(k.kid)).map((k) => ({ ...have.get(k.kid), retired: k.retired ?? null }));
+    await C.cache.put(user, { ...rec, pub, keys });
+  } catch (e) {
+    trace(`Couldn't update this browser's key cache (${e.message}): a reload may ask for your passkey`, "bad");
+  } finally { for (const k of fresh) C.wipe(k.raw); }
+}
+const sameBytes = (a, b) => a instanceof Uint8Array && b instanceof Uint8Array && a.length === b.length && a.every((x, i) => x === b[i]);
+
+/**
+ * Open this browser's cache with the server's share: { ring, pub, macKey },
+ * or null when there's nothing to open. A cache from before v2 held the keys
+ * as CryptoKeys, which Chrome keeps on disk as plain bytes: it's deleted.
+ */
+async function openDeviceCache(user) {
+  const rec = await C.cache.get(user).catch(() => null);
+  if (!rec) return null;
+  if (rec.v !== C.CACHE_VERSION) {
+    await C.cache.del(user);
+    trace("Deleted this browser's old key cache: it kept your private keys in the browser profile as plain bytes. Unlock with your passkey once to cache them sealed.", "bad");
+    return null;
+  }
+  let share;
+  try { share = (await get("/api/cache-share"))?.share; }
+  catch (e) { trace(`This browser's cached keys can't be opened (${e.message})`, "bad"); }
+  if (!share) { await C.cache.del(user); return null; }
+  try {
+    const K = await C.cacheWrapKey(rec.half, b64u.decode(share), user);
+    const opened = await C.openCache(K, user, rec);
+    state.cacheKey = K; state.cacheHalf = rec.half;
+    return opened;
+  } catch {
+    await C.cache.del(user);
+    trace("This browser's cached keys don't open with the server's share any more: unlock with your passkey", "bad");
+    return null;
+  }
+}
+
+/** Forget the cache in every browser: each asks for the passkey at its next reload. This one keeps its keys until then. */
+async function forgetCachesEverywhere() {
+  const { forgotten } = await send("DELETE", "/api/cache-shares");
+  state.cacheKey = state.cacheHalf = null;
+  trace(`Forgot the cached keys of ${forgotten} browser${forgotten === 1 ? "" : "s"}, this one included: each asks for your passkey at its next reload`, "key");
+  await refresh();
 }
 
 /**
@@ -324,12 +413,15 @@ async function rotateRecovery() {
 
 async function lock() {
   if (!(await leaveDatabase("lock"))) return;
-  if (state.me) await C.cache.del(state.me.user);
-  state.amk = state.priv = state.pub = state.ring = state.macKey = null;
+  if (state.me) {
+    await send("DELETE", "/api/cache-share").catch(() => {}); // the server's half: even a copy of the record taken earlier stays sealed
+    await C.cache.del(state.me.user);
+  }
+  state.amk = state.priv = state.pub = state.ring = state.macKey = state.cacheKey = state.cacheHalf = null;
   state.teams = []; state.items.clear(); teamKeyCache.clear(); shareCache.clear(); labels.clear(); ghKeys.clear(); ghLeases.clear();
   closePreview();
   for (const pair of [...state.pairs.values()]) await endPairing(pair, "tab locked");
-  trace("Locked: dropped master key from memory and the private key from IndexedDB");
+  trace("Locked: dropped the keys from memory, the sealed cache from IndexedDB, and the server's half of its key");
   await refresh();
 }
 
@@ -1099,7 +1191,7 @@ async function ensurePQ({ unlock = false } = {}) {
   const { kid, fingerprint } = await send("POST", "/api/account/keys",
     { suite: PQ, pub: b64u.encode(k.pub), wrappedPriv: b64u.encode(k.wrappedPriv), makeDefault: false });
   state.ring = C.keyOrder([...state.ring, { kid, suite: PQ, pub: k.pub, priv: k.privateKey, retired: null }]);
-  await C.cache.put(state.me.user, { priv: state.priv, pub: state.pub, ring: state.ring, macKey: state.macKey });
+  await recache(state.ring, state.pub, [{ kid, suite: PQ, pub: k.pub, retired: null, raw: k.raw }]);
   trace(`Made this account's post-quantum key ${fingerprint}: X-Wing (ML-KEM-768 + X25519), wrapped under your master key. New items are sealed with it.`, "key");
   await refresh();
   await resealSettings().catch((e) => trace(`Re-sealing your settings failed: ${e.message}`, "bad")); // synced settings move to it too
@@ -2812,7 +2904,7 @@ async function rotateAccountKey() {
         ring = C.keyOrder([{ kid: r.kid, suite: old.suite, pub: r.pub, priv: r.priv, retired: null },
           ...ring.map((x) => (x.kid === old.kid ? { ...x, retired: r.at } : x))]);
         done.push({ ...r, old, isDefault: old === def });
-        await adoptRing(ring, done.find((d) => d.isDefault)?.pub ?? state.pub);
+        await adoptRing(ring, done.find((d) => d.isDefault)?.pub ?? state.pub, [{ kid: r.kid, suite: old.suite, pub: r.pub, retired: null, raw: r.raw }]);
       }
     } finally {
       // Even if a later key failed, the ones already rotated are live: show them, and move the settings along.
@@ -2845,14 +2937,14 @@ async function rotateOne(old, makeDefault) {
     suite: k.suite, pub: b64u.encode(k.pub), wrappedPriv: b64u.encode(k.wrappedPriv), makeDefault,
     rotation: { oldPub: b64u.encode(old.pub), at, macs },
   });
-  return { kid: r.kid, fingerprint: r.fingerprint, pub: k.pub, priv: k.privateKey, at, followers: Object.keys(macs).length };
+  return { kid: r.kid, fingerprint: r.fingerprint, pub: k.pub, priv: k.privateKey, raw: k.raw, at, followers: Object.keys(macs).length };
 }
 
-/** Swap in a changed ring (rotation, a deleted key) and re-cache it. */
-async function adoptRing(ring, pub) {
+/** Swap in a changed ring (rotation, a deleted key) and re-cache it. fresh: new keys with their raw bytes (recache). */
+async function adoptRing(ring, pub, fresh = []) {
   const def = C.ringKey(ring, pub);
   state.ring = ring; state.priv = def.priv; state.pub = def.pub;
-  await C.cache.put(state.me.user, { priv: def.priv, pub: def.pub, ring, macKey: state.macKey });
+  await recache(ring, def.pub, fresh);
 }
 
 async function confirmRotate() {
@@ -3171,13 +3263,14 @@ async function refresh() {
   const me = state.me;
 
   if (!state.priv) {
-    const c = await C.cache.get(me.user);
+    const c = await openDeviceCache(me.user);
     const ring = c && restoreRing(c, me.account);
     if (ring) {
       const def = me.account ? C.ringKey(ring, b64u.decode(me.account.publicKey)) : ring[0];
       state.ring = ring; state.priv = def.priv; state.pub = def.pub; state.macKey = c.macKey || null;
-      trace(`Restored non-extractable private key${ring.length > 1 ? "s" : ""} from IndexedDB`);
+      trace(`Restored private key${ring.length > 1 ? "s" : ""} from this browser's sealed cache, with the server's half of its key`);
     } else if (c) {
+      state.cacheKey = state.cacheHalf = null;
       trace("This device's cached keys are out of date (the account key changed elsewhere): unlock again", "bad");
       await C.cache.del(me.user);
     }
@@ -3201,6 +3294,9 @@ async function refresh() {
       refresh();
     }) }))));
   $("#recovery-state").textContent = me.hasRecovery ? "Recovery code is set." : "No recovery code!";
+  const nc = me.cachedBrowsers ?? 0; // cacheshare.go
+  $("#cache-state").textContent = nc ? `${nc} browser${nc === 1 ? " keeps" : "s keep"} your keys sealed, to reopen without Touch ID until 7 days unused.` : "No browser keeps your keys between visits.";
+  $("#btn-forget-caches").hidden = !nc;
   renderRecoveryCheck(me);
 
   $("#tokens").replaceChildren(...me.tokens.map((t) => item(tokenDot(t), t.label, tokenMeta(t),
@@ -3383,6 +3479,7 @@ $("#btn-signout").addEventListener("click", (e) => guard(e.target, async () => {
 }));
 $("#form-addkey").addEventListener("submit", (e) => { e.preventDefault(); guard(e.submitter, () => addPasskey($("#addkey-label").value || "another passkey")); });
 $("#btn-rotate").addEventListener("click", (e) => guard(e.target, rotateRecovery));
+$("#btn-forget-caches").addEventListener("click", (e) => guard(e.target, forgetCachesEverywhere));
 $("#form-token").addEventListener("submit", (e) => { e.preventDefault(); guard(e.submitter, async () => {
   const { token, id } = await send("POST", "/api/tokens", { label: $("#token-label").value || "ingest", days: Number($("#token-days").value) });
   const full = await tokenWithHandoff(token, id); // rotation, below

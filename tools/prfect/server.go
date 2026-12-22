@@ -110,6 +110,10 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/setup", s.authed(s.setup))
 	mux.HandleFunc("POST /api/account/keys", s.authed(s.addAccountKey))
 	mux.HandleFunc("POST /api/slots", s.authed(s.addSlot))
+	mux.HandleFunc("POST /api/cache-share", s.authed(s.ensureCacheShare)) // cacheshare.go
+	mux.HandleFunc("GET /api/cache-share", s.authed(s.getCacheShare))
+	mux.HandleFunc("DELETE /api/cache-share", s.authed(s.deleteCacheShare))
+	mux.HandleFunc("DELETE /api/cache-shares", s.authed(s.deleteCacheShares))
 	mux.HandleFunc("POST /api/recovery", s.authed(s.rotateRecovery))
 	mux.HandleFunc("DELETE /api/credentials/{id}", s.authed(s.deleteCredential))
 	mux.HandleFunc("GET /api/blobs", s.authed(s.listBlobs))
@@ -173,7 +177,13 @@ func (s *Server) sessionUser(r *http.Request) (int64, bool) {
 	return s.store.SessionUser(c.Value)
 }
 
-func (s *Server) startSession(w http.ResponseWriter, uid int64) {
+func (s *Server) startSession(w http.ResponseWriter, r *http.Request, uid int64) {
+	// The new cookie replaces this browser's old one, so end the old session
+	// too: else it (and its device-cache share, cacheshare.go) would live on
+	// for anyone holding a copy of the old cookie.
+	if old := sessionID(r); old != "" {
+		s.store.DeleteSession(old)
+	}
 	sid := randID()
 	if err := s.store.AddSession(sid, uid); err != nil {
 		log.Printf("session: %v", err)
@@ -340,7 +350,7 @@ func (s *Server) registerFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if c.isNew {
-		s.startSession(w, c.user.ID)
+		s.startSession(w, r, c.user.ID)
 	}
 	writeJSON(w, 200, map[string]any{"credentialId": b64(cred.ID), "isNew": c.isNew})
 }
@@ -420,7 +430,7 @@ func (s *Server) loginFinish(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err.Error())
 		return
 	}
-	s.startSession(w, u.ID)
+	s.startSession(w, r, u.ID)
 	var slot b64
 	if row.Slot != nil {
 		slot = row.Slot
@@ -457,7 +467,7 @@ func (s *Server) recover(w http.ResponseWriter, r *http.Request) {
 		fail(w, 403, "wrong username or recovery code")
 		return
 	}
-	s.startSession(w, u.ID)
+	s.startSession(w, r, u.ID)
 	writeJSON(w, 200, map[string]any{"user": u.Name, "slot": b64(u.RecoverySlot), "account": account(u)})
 }
 
@@ -493,7 +503,8 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request, u *User) {
 		resp["sealKey"] = map[string]any{"suite": suite, "publicKey": b64(pub), "fingerprint": fingerprint(pub)}
 	}
 	resp["prfSaltVersion"] = prfSaltVersion
-	resp["rotations"], _ = s.store.Rotations(u.ID, "") // rotation.go
+	resp["cachedBrowsers"] = s.store.CacheShareCount(u.ID) // cacheshare.go
+	resp["rotations"], _ = s.store.Rotations(u.ID, "")     // rotation.go
 	writeJSON(w, 200, resp)
 }
 
