@@ -22,7 +22,7 @@ package main
 //
 // Then the proxy refreshes. A server that rotates refresh tokens (OAuth 2.1
 // asks that of public clients) gets each new one used at once and sealed in
-// the old one's place ("rotated"): your tab deletes the one it replaces.
+// the old one's place ("rotated"): your tab hides the one it replaces.
 // See docs/OAUTH.md.
 
 import (
@@ -44,6 +44,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -182,12 +183,23 @@ func (p *credProxy) oauthToken(ctx context.Context, c *credential) (string, erro
 	rt := cmp.Or(p.oauth.latest[login], c.Secret)
 	p.mu.Unlock()
 
+	// A second command may hold the same grant, independently of this
+	// proxy's in-memory singleflight. Never replay a spent refresh token.
+	claim, err := claimRefresh(p.oauthClaims, rt)
+	if err != nil {
+		return "", err
+	}
 	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {rt}}
 	if c.OAuth.Resource != "" {
 		form.Set("resource", c.OAuth.Resource)
 	}
 	hc := &http.Client{Transport: p.upstream, Timeout: 30 * time.Second}
 	out, err := oauthPost(ctx, hc, c.OAuth, form)
+	if claim != "" && (err != nil || out.RefreshToken == "" || out.RefreshToken == rt) {
+		if removeErr := os.Remove(claim); removeErr != nil {
+			log.Printf("prfect: failed to release OAuth refresh claim: %v", removeErr)
+		}
+	}
 	if err != nil {
 		err = fmt.Errorf("%s: refreshing its token: %w", c.name, err)
 		var oe *oauthError
@@ -201,7 +213,7 @@ func (p *credProxy) oauthToken(ctx context.Context, c *credential) (string, erro
 		ttl = 10 * time.Minute // it didn't say: assume short, refresh again soon
 	}
 	p.mu.Lock()
-	p.oauth.toks[key] = oauthTok{out.AccessToken, time.Now().Add(ttl)}
+	until := time.Now().Add(ttl)
 	rotated := out.RefreshToken != "" && out.RefreshToken != rt
 	if rotated {
 		p.oauth.login[rtHash(out.RefreshToken)] = login
@@ -211,11 +223,15 @@ func (p *credProxy) oauthToken(ctx context.Context, c *credential) (string, erro
 	p.mu.Unlock()
 	if rotated {
 		if onRotate != nil {
-			go onRotate(c, out.RefreshToken)
+			onRotate(c, out.RefreshToken)
 		} else {
 			log.Printf("prfect: %s's server replaced its refresh token: the new one lasts as long as this process (nothing here seals it)", c.name)
 		}
 	}
+	// Publish only after persistence finishes, even to concurrent callers.
+	p.mu.Lock()
+	p.oauth.toks[key] = oauthTok{out.AccessToken, until}
+	p.mu.Unlock()
 	return out.AccessToken, nil
 }
 
@@ -240,46 +256,102 @@ func (p *credProxy) refusedOAuth(c *credential, r *http.Request) {
 	delete(p.oauth.toks, key)
 }
 
+// All production proxies use the same private directory. Keep secrets in
+// memory and in the vault. Only the digest of a consumed token survives.
+// An interrupted exchange leaves a claim: recovering by signing in again
+// is safer than replaying a possibly consumed token and revoking the grant.
+func (p *credProxy) enableOAuthReseal(server string, logf func(string, ...any)) {
+	p.oauthClaims = filepath.Join(configDir(), "oauth-claims")
+	p.onRotate = oauthResealer(server, logf)
+}
+
+func claimRefresh(dir, rt string) (string, error) {
+	if dir == "" {
+		return "", nil
+	}
+	if !filepath.IsAbs(dir) {
+		return "", errors.New("missing OAuth state directory")
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, rtHash(rt))
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if errors.Is(err, os.ErrExist) {
+		return "", errors.New("another process is refreshing this login or already rotated it: retry with the newest vault item, or sign in again if interrupted")
+	}
+	if err != nil {
+		return "", err
+	}
+	return path, f.Close()
+}
+
 // oauthResealer seals a rotated refresh token in the old one's place, with
 // prfect oauth-reseal (a process of its own: sealing signs in as this
 // machine's device, and gives up by exiting).
 func oauthResealer(server string, logf func(string, ...any)) func(c *credential, rt string) {
-	var mu sync.Mutex // one at a time, in order
+	return chainOAuthRotations(func(c *credential, rt string) int64 {
+		return sealOAuthRotation(server, logf, c, rt)
+	})
+}
+
+// A lease can outlive several refresh tokens. Point each new item at the
+// last successful upload, even if the tab is still lending the original.
+func chainOAuthRotations(seal func(*credential, string) int64) func(*credential, string) {
+	var mu sync.Mutex
+	next := map[int64]int64{}
 	return func(c *credential, rt string) {
 		mu.Lock()
 		defer mu.Unlock()
-		cred := map[string]any{"v": 1, "sign": signOAuth, "secret": rt, "hosts": c.Hosts, "header": c.Header, "oauth": c.OAuth, "rotated": true}
-		if c.id > 0 {
-			cred["replaces"] = c.id
+		current := *c
+		for next[current.id] > current.id {
+			current.id = next[current.id]
 		}
-		if c.Env != "" {
-			cred["env"] = c.Env
+		if id := seal(&current, rt); current.id > 0 && id > current.id {
+			next[current.id] = id
+			next[c.id] = id
 		}
-		if c.BaseURL != "" {
-			cred["base_url"], cred["base_url_env"] = c.BaseURL, c.BaseURLEnv
-		}
-		if c.Intercept != nil {
-			cred["intercept"] = *c.Intercept
-		}
-		if c.RequireApproval {
-			cred["require_approval"] = true
-		}
-		body, _ := json.Marshal(cred)
-		defer clear(body)
-		self, err := os.Executable()
-		if err != nil {
-			logf("%s: couldn't seal its new refresh token: %v", c.name, err)
-			return
-		}
-		cmd := exec.Command(self, "oauth-reseal", "--server", server, "--name", c.name)
-		cmd.Stdin = bytes.NewReader(body)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			logf("%s: couldn't seal its new refresh token (it works until prfect restarts): %v %s", c.name, err, strings.TrimSpace(string(out)))
-			return
-		}
-		logf("%s: its server replaced the refresh token; the new one is sealed (%s)", c.name, strings.TrimSpace(string(out)))
 	}
+}
+
+func sealOAuthRotation(server string, logf func(string, ...any), c *credential, rt string) int64 {
+	cred := map[string]any{"v": 1, "sign": signOAuth, "secret": rt, "hosts": c.Hosts, "header": c.Header, "oauth": c.OAuth, "rotated": true}
+	if c.id > 0 {
+		cred["replaces"] = c.id
+	}
+	if c.Env != "" {
+		cred["env"] = c.Env
+	}
+	if c.BaseURL != "" {
+		cred["base_url"], cred["base_url_env"] = c.BaseURL, c.BaseURLEnv
+	}
+	if c.Intercept != nil {
+		cred["intercept"] = *c.Intercept
+	}
+	if c.RequireApproval {
+		cred["require_approval"] = true
+	}
+	body, _ := json.Marshal(cred)
+	defer clear(body)
+	self, err := os.Executable()
+	if err != nil {
+		logf("%s: couldn't seal its new refresh token: %v", c.name, err)
+		return 0
+	}
+	cmd := exec.Command(self, "oauth-reseal", "--server", server, "--name", c.name)
+	cmd.Stdin = bytes.NewReader(body)
+	out, err := cmd.Output()
+	if err != nil {
+		logf("%s: couldn't seal its new refresh token (it works until prfect restarts): %v", c.name, err)
+		return 0
+	}
+	id, err := strconv.ParseInt(strings.TrimPrefix(strings.TrimSpace(string(out)), "#"), 10, 64)
+	if err != nil || id <= 0 {
+		logf("%s: sealed refresh token but could not read its new item number", c.name)
+		return 0
+	}
+	logf("%s: its server replaced the refresh token; the new one is sealed (#%d)", c.name, id)
+	return id
 }
 
 // oauthResealCommand: prfect oauth-reseal (hidden), for oauthResealer.
@@ -457,10 +529,18 @@ func discoverOAuth(ctx context.Context, hc *http.Client, raw string) (*oauthDisc
 	var prm *resourceMeta
 	for _, c := range uniq(candidates) {
 		var m resourceMeta
-		if getJSON(ctx, hc, c, &m) == nil && len(m.AuthorizationServers) > 0 {
-			prm = &m
-			break
+		err := getJSON(ctx, hc, c, &m)
+		if errors.Is(err, errNoOAuthMetadata) {
+			continue
 		}
+		if err != nil {
+			return nil, fmt.Errorf("protected resource metadata: %w", err)
+		}
+		if len(m.AuthorizationServers) == 0 {
+			return nil, errors.New("protected resource metadata lacks authorization servers")
+		}
+		prm = &m
+		break
 	}
 	issuer := origin
 	if prm != nil {
@@ -481,7 +561,7 @@ func discoverOAuth(ctx context.Context, hc *http.Client, raw string) (*oauthDisc
 	switch {
 	case err == nil:
 		d.AS = *as
-	case prm == nil:
+	case prm == nil && errors.Is(err, errNoOAuthMetadata):
 		// No metadata at all: the endpoints MCP's first authorization spec
 		// assumed, at the server's own origin.
 		d.Legacy = true
@@ -525,20 +605,24 @@ func fetchASMeta(ctx context.Context, hc *http.Client, issuer string) (*asMeta, 
 	if p != "" {
 		urls = append(urls, origin+p+"/.well-known/openid-configuration")
 	}
-	var last error = errors.New("no metadata")
+
 	for _, m := range urls {
 		var as asMeta
 		if err := getJSON(ctx, hc, m, &as); err != nil {
-			last = err
-			continue
+			if errors.Is(err, errNoOAuthMetadata) {
+				continue
+			}
+			return nil, err
 		}
 		if strings.TrimSuffix(as.Issuer, "/") != strings.TrimSuffix(issuer, "/") {
 			return nil, fmt.Errorf("its metadata names issuer %q, not %q", as.Issuer, issuer)
 		}
 		return &as, nil
 	}
-	return nil, last
+	return nil, errNoOAuthMetadata
 }
+
+var errNoOAuthMetadata = errors.New("no OAuth metadata")
 
 func getJSON(ctx context.Context, hc *http.Client, u string, v any) error {
 	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
@@ -551,10 +635,20 @@ func getJSON(ctx context.Context, hc *http.Client, u string, v any) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return errNoOAuthMetadata
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("%s: %s", u, resp.Status)
 	}
-	return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(v)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+	if err != nil {
+		return err
+	}
+	if len(b) > 1<<20 {
+		return errors.New("metadata too large")
+	}
+	return json.Unmarshal(b, v)
 }
 
 // bearerParams reads the auth-params of WWW-Authenticate's Bearer challenge.
@@ -687,7 +781,10 @@ func registerOAuth(ctx context.Context, hc *http.Client, d *oauthDiscovery, serv
 		"grant_types": []string{"authorization_code", "refresh_token"}, "response_types": []string{"code"},
 		"token_endpoint_auth_method": "none", "software_id": "sh.cvp.prfect", "software_version": version,
 	})
-	req, _ := http.NewRequestWithContext(ctx, "POST", d.AS.RegistrationEndpoint, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, "POST", d.AS.RegistrationEndpoint, bytes.NewReader(body))
+	if err != nil || req.URL.Scheme != "https" || req.URL.Host == "" || req.URL.User != nil || req.URL.Fragment != "" {
+		return oauthClient{}, errors.New("invalid HTTPS registration endpoint")
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	resp, err := hc.Do(req)
@@ -921,9 +1018,25 @@ func reloginOAuth(self string, e catalogEntry) {
 		target = "https://" + e.Hosts[0]
 	}
 	notef("Signing in again to %s for %s: prfect opens your browser.", target, boldStyle.Render(e.Name))
-	add := exec.Command(self, "add", "oauth", target, "--name", e.Name, "--replaces", strconv.FormatInt(e.ID, 10))
+	add := exec.Command(self, oauthReloginArgs(e, target)...)
 	add.Stdin, add.Stdout, add.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if err := add.Run(); err != nil {
 		log.Fatalf("the new login wasn't sealed: %v", err)
 	}
+}
+
+func oauthReloginArgs(e catalogEntry, target string) []string {
+	args := []string{"add", "oauth", target, "--name", e.Name, "--replaces", strconv.FormatInt(e.ID, 10)}
+	if o := e.OAuth; o != nil {
+		if o.Scope != "" {
+			args = append(args, "--scope", o.Scope)
+		}
+		if o.Registration == "manual" {
+			args = append(args, "--client-id", o.ClientID)
+			if o.AuthMethod == "client_secret_basic" || o.AuthMethod == "client_secret_post" {
+				args = append(args, "--client-secret")
+			}
+		}
+	}
+	return args
 }

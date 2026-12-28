@@ -2329,6 +2329,25 @@ function rexWho(rex) {
   return [rex.app && `${rex.app}${rex.pane ? ` in “${rex.pane}”` : ""}`, rex.session && `session “${rex.session}”`, rex.host && `on ${rex.host.split(".")[0]}`].filter(Boolean).join(" · ");
 }
 
+// Follow explicit replacement links only. Older brokers could seal several
+// rotations with the same parent. Keep the newest sibling in the catalog,
+// even if the original is gone. Never delete a box based on its name.
+function replacedCredentialIDs(list) {
+  const own = new Map(list.filter(c => !c.from).map(c => [c.id, c]));
+  const replaced = new Set(), newest = new Map();
+  for (const c of own.values()) {
+    if (!c.replaces || c.replaces >= c.id) continue;
+    const parent = own.get(c.replaces);
+    if (parent && parent.name === c.name) replaced.add(parent.id);
+    if (!c.rotated || !c.oauth) continue;
+    const key = JSON.stringify([c.replaces, c.name, c.oauth.issuer, c.oauth.client_id, c.oauth.resource]);
+    const previous = newest.get(key);
+    if (previous) replaced.add(Math.min(previous, c.id));
+    newest.set(key, Math.max(previous || 0, c.id));
+  }
+  return replaced;
+}
+
 /**
  * A broker starting in a Rex session asks for the catalog: each credential's
  * name, hosts, env variable and header template, never its secret. Its panes
@@ -2356,7 +2375,7 @@ async function pairCatalog(pair) {
       ...(cred.sign && { sign: cred.sign }),
       ...(cred.jwt && { jwt: cred.jwt }),
       // OAuth: where it signs in, never its tokens or a client secret.
-      ...(cred.sign === "oauth" && cred.oauth && { oauth: { issuer: cred.oauth.issuer, token_endpoint: cred.oauth.token_endpoint, client_id: cred.oauth.client_id, resource: cred.oauth.resource || "", scope: cred.oauth.scope || "", registration: cred.oauth.registration || "" } }),
+      ...(cred.sign === "oauth" && cred.oauth && { oauth: { issuer: cred.oauth.issuer, token_endpoint: cred.oauth.token_endpoint, client_id: cred.oauth.client_id, resource: cred.oauth.resource || "", scope: cred.oauth.scope || "", registration: cred.oauth.registration || "", auth_method: cred.oauth.auth_method || "none" } }),
       ...(cred.rotated && { rotated: true }),
       // A Google credential's default project (not secret): the session's panes get it before any token.
       ...(cred.sign === "google" && { project: cred.google_project || (() => { try { const k = JSON.parse(cred.secret); return k.project_id || k.quota_project_id || ""; } catch { return ""; } })() }),
@@ -2364,26 +2383,9 @@ async function pairCatalog(pair) {
       ...(Number.isInteger(cred.replaces) && !c.from && { replaces: cred.replaces }),
       prefix: KEY_PREFIXES.find((p) => cred.secret?.startsWith(p)) || "", from: c.from ? `team “${c.from}”` : "" });
   }
-  // prfect relogin seals a new login that "replaces" the old one's #id:
-  // the old one is left out, if the two have the same name (so a credential
-  // can't hide an unrelated one).
-  const replaced = new Set(list.filter((c) => c.replaces).map((c) => list.find((o) => o.id === c.replaces && o.name === c.name)?.id).filter(Boolean));
-  // An OAuth server that rotates refresh tokens: prfect sealed each new one
-  // ("rotated"). The newest of a login (same name, server and client) is
-  // the one that works; the ones before it were used up, so they go.
-  const login = (c) => c.oauth && `${c.name}\0${c.oauth.issuer}\0${c.oauth.client_id}\0${c.oauth.resource}`;
-  const newest = new Map();
-  for (const c of list) if (login(c) && !c.from && c.id > (newest.get(login(c))?.id ?? -1)) newest.set(login(c), c);
-  const usedUp = list.filter((c) => login(c) && !c.from && newest.get(login(c)).rotated && newest.get(login(c)).id !== c.id).map((c) => c.id);
-  for (const id of usedUp) {
-    replaced.add(id);
-    send("DELETE", `/api/blobs/${id}`).then(() => trace(`Deleted #${id}: its OAuth server replaced that refresh token`)).catch(() => {});
-  }
-  for (const id of replaced) {
-    const i = list.findIndex((c) => c.id === id);
-    if (i < 0) continue;
-    if (!usedUp.includes(id)) trace(`Left #${id} (${list[i].name}) out of the list: a newer login replaces it (you can delete it)`);
-    list.splice(i, 1);
+  const replaced = replacedCredentialIDs(list);
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (replaced.has(list[i].id)) list.splice(i, 1);
   }
   for (const c of list) { delete c.replaces; delete c.rotated; }
   if (!list.length) return deny("there are no credentials in the vault yet");
