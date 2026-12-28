@@ -5,7 +5,8 @@
 #   ./build.sh                     ad-hoc signed, for this Mac: build/prfect.app
 #   PRFECT_SIGN_ID="Developer ID Application: …" ./build.sh
 #                                  signed for distribution (hardened runtime)
-#   PRFECT_NOTARY_PROFILE=prfect ./build.sh
+#   ./build.sh --notarize --check  verify signing and notary credentials only
+#   ./build.sh --notarize
 #                                  …and notarized (xcrun notarytool store-credentials prfect)
 #
 # CI (.github/workflows/prfect-release.yml) signs from a temporary keychain
@@ -15,17 +16,28 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 VERSION="${VERSION:-$(git describe --tags --match 'prfect-v*' --always --dirty 2>/dev/null | sed 's/^prfect-v//' || echo dev)}"
-# With no PRFECT_SIGN_ID, an "Apple Development" certificate in your keychain
-# signs it if there is one (else ad hoc). A certificate keeps the signature's
-# identity the same across rebuilds, so the login item, and macOS's OK to
-# script your browser, survive a rebuild; an ad-hoc one changes every time.
-# By hash: two certificates can share a name (a second Mac, a renewal).
-DEV_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development:/ {print $2; exit}')"
-SIGN_ID="${PRFECT_SIGN_ID:-${DEV_ID:--}}"
-# What kind of identity it is: ad hoc, Apple Development, or Developer ID.
-KIND=release
-[ "$SIGN_ID" = - ] && KIND=adhoc
-[[ -n "$DEV_ID" && "$SIGN_ID" = "$DEV_ID" || "$SIGN_ID" == "Apple Development"* ]] && KIND=dev
+check=no
+for arg in "$@"; do
+  case "$arg" in
+    --check) check=yes ;;
+    --notarize) export PRFECT_NOTARY_PROFILE="${PRFECT_NOTARY_PROFILE:-prfect}" ;;
+    *) echo "usage: build.sh [--check] [--notarize]" >&2; exit 2 ;;
+  esac
+done
+notarize=no
+if [ -n "${PRFECT_NOTARY_PROFILE:-}${NOTARY_KEY:-}" ]; then notarize=yes; fi
+selection=$(swift signing.swift "$notarize")
+IFS=$'\t' read -r KIND SIGN_ID PROFILE <<< "$selection"
+echo "· signing ($KIND, $SIGN_ID, ${PROFILE:-without vault})"
+if [ "$notarize" = yes ]; then
+  if [ -n "${NOTARY_KEY:-}" ]; then
+    xcrun notarytool history --key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" >/dev/null
+  else
+    xcrun notarytool history --keychain-profile "$PRFECT_NOTARY_PROFILE" >/dev/null
+  fi
+  echo "· notary credentials verified"
+fi
+if [ "$check" = yes ]; then exit 0; fi
 APP=build/prfect.app
 C="$APP/Contents"
 
@@ -56,18 +68,6 @@ sed "s/VERSION/$VERSION/g" Resources/Info.plist > "$C/Info.plist"
 cp Resources/sh.cvp.prfect.app.daemon.plist "$C/Library/LaunchAgents/"
 plutil -lint "$C/Info.plist" "$C/Library/LaunchAgents/"*.plist >/dev/null
 
-# The provisioning profile, which grants the vault's entitlements (keychain
-# group, associated domain): Developer ID builds embed the one in Resources;
-# Apple Development builds the gitignored prfect-dev.provisionprofile, if
-# it's here. PRFECT_PROFILE names another. Without one the app still works,
-# without the vault.
-PROFILE="${PRFECT_PROFILE:-}"
-if [ -z "$PROFILE" ]; then
-  case "$KIND" in
-    dev) [ -f prfect-dev.provisionprofile ] && PROFILE=prfect-dev.provisionprofile ;;
-    release) PROFILE=Resources/prfect-release.provisionprofile ;;
-  esac
-fi
 ENT=build/entitlements.plist
 cp Resources/prfect.entitlements "$ENT"
 if [ -n "$PROFILE" ]; then
@@ -76,7 +76,6 @@ if [ -n "$PROFILE" ]; then
   /usr/libexec/PlistBuddy -c "Merge Resources/prfect-vault.entitlements" "$ENT" >/dev/null
 fi
 
-echo "· signing ($KIND${PROFILE:+, with $PROFILE})"
 opts=(--force --sign "$SIGN_ID")
 # The hardened runtime for any real identity, dev builds too: a build that
 # can hold vault keys should be as hard to read as a release. A timestamp
@@ -91,8 +90,9 @@ codesign "${opts[@]}" --identifier sh.cvp.prfect "$C/Resources/prfect"
 codesign "${opts[@]}" --entitlements "$ENT" "$APP"
 codesign --verify --strict "$APP"
 
-if [ -n "${PRFECT_NOTARY_PROFILE:-}" ] || [ -n "${NOTARY_KEY:-}" ]; then
+if [ "$notarize" = yes ]; then
   echo "· notarizing"
+  rm -f build/prfect.zip build/prfect-notarized.zip
   ditto -c -k --keepParent "$APP" build/prfect.zip
   if [ -n "${NOTARY_KEY:-}" ]; then
     ../release/notarize.sh build/prfect.zip
@@ -101,6 +101,9 @@ if [ -n "${PRFECT_NOTARY_PROFILE:-}" ] || [ -n "${NOTARY_KEY:-}" ]; then
   fi
   # Unlike the bare CLI, an app takes a stapled ticket: it opens offline.
   xcrun stapler staple "$APP"
+  xcrun stapler validate "$APP"
+  spctl --assess --type execute --verbose "$APP"
   rm build/prfect.zip
+  ditto -c -k --keepParent "$APP" build/prfect-notarized.zip
 fi
 echo "✓ $APP ($VERSION)"

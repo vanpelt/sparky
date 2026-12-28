@@ -18,15 +18,24 @@ The release environment currently accepts only `prfect-v*` tags. GitHub rejects 
 
 For a local build, run `tools/prfect/macos/build.sh` from the repository root. The app is in `tools/prfect/macos/build/prfect.app`. Vault support in development builds requires an Apple Development identity and a matching profile at `tools/prfect/macos/prfect-dev.provisionprofile`. Keep the profile out of git.
 
-With distribution credentials already configured, run the following from the repository root. Replace the signing identity and profile name with your own.
+### Local Developer ID builds
+
+1. On each Mac, run `security find-identity -v -p codesigning` and identify the **Developer ID Application** certificate for team `QCUUU7QVF7`. Keep the private key on its Mac.
+2. In [Apple Developer Profiles](https://developer.apple.com/account/resources/profiles/list), create a Developer ID profile for `sh.cvp.prfect.app` authorizing that certificate. Save the downloaded profile as `tools/prfect/macos/prfect-local.provisionprofile` on the matching Mac. This file is gitignored. Leave CI's profile in Resources unchanged. For another location set `PRFECT_PROFILE` to an absolute path.
+3. At [Apple Account](https://account.apple.com/), create an app-specific password under Sign-In and Security. Use the following command with your own email. Enter the password at the prompt. Add `--sync` only when you want to share this credential via iCloud Keychain. Otherwise set up a separate password on each Mac.
 
 ```sh
-PRFECT_SIGN_ID='Developer ID Application: …' PRFECT_NOTARY_PROFILE=prfect tools/prfect/macos/build.sh
-app=tools/prfect/macos/build/prfect.app
-xcrun stapler validate "$app"
-spctl --assess --type execute --verbose "$app"
-ditto -c -k --keepParent "$app" tools/prfect/macos/build/prfect-notarized.zip
+xcrun notarytool store-credentials prfect --apple-id 'you@example.com' --team-id QCUUU7QVF7
 ```
+
+From the repository root, check the identity, provisioning profile and Apple credentials before building. The check makes a read-only request to Apple. If multiple identities match, set `PRFECT_SIGN_ID` to the desired fingerprint.
+
+```sh
+tools/prfect/macos/build.sh --notarize --check
+tools/prfect/macos/build.sh --notarize
+```
+
+The second command submits the signed app, staples the ticket, checks Gatekeeper and produces `tools/prfect/macos/build/prfect-notarized.zip`. No release is published. Use `build.sh --check` alone for a development signing check.
 
 ## One-time setup
 
