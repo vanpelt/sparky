@@ -66,8 +66,10 @@ const state = {
   openId: null, openUrls: [], // what the preview is showing, so Close/Lock can drop it
   dbEdit: null, // the open database: { b, db, title, name, version, saved (mark), table }
   macKey: null,      // HMAC key from the master key: vouches for trusted devices
-  cacheKey: null,    // K that seals this browser's device cache, and the half it came from (C.cacheWrapKey)
-  cacheHalf: null,
+  cacheKey: null,    // K that seals this browser's device cache, and the sealed MAC key identifying this generation (C.cacheWrapKey)
+  cacheMac: null,
+  lockedHere: false, // never restore a cache after explicit Lock in this tab
+  retryLock: false,
   pairs: new Map(),  // live CLI connections, by pairing id
   runs: [],          // `prfect run`s reported by trusted devices (runreg.go), decrypted
   enroll: null,      // a pending `prfect login` approval from the URL
@@ -107,8 +109,8 @@ async function get(path) {
   if (!r.ok) throw new Error(j.error);
   return j;
 }
-async function send(method, path, body) {
-  const r = await fetch(path, { method, headers: { "Content-Type": "application/json" }, body: body && JSON.stringify(body) });
+async function send(method, path, body, signal) {
+  const r = await fetch(path, { method, signal, headers: { "Content-Type": "application/json" }, body: body && JSON.stringify(body) });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || r.status);
   return j;
@@ -264,6 +266,7 @@ async function openRing(amk, account) {
 /** Hold the AMK in memory; seal the keys into this browser's device cache. */
 async function adopt(user, amk, { ring, pub }) {
   const def = C.ringKey(ring, pub);
+  state.lockedHere = state.retryLock = false;
   state.amk = amk; state.ring = ring; state.priv = def.priv; state.pub = def.pub;
   const macBits = await C.deviceMacBits(amk);
   try {
@@ -285,7 +288,7 @@ async function adopt(user, amk, { ring, pub }) {
  * for the passkey again, rather than keys landing on disk as plain bytes.
  */
 async function cacheKeys(user, ring, pub, macBits) {
-  state.cacheKey = state.cacheHalf = null;
+  state.cacheKey = state.cacheMac = null;
   try {
     const { share } = await send("POST", "/api/cache-share");
     // Keep this browser's half if it has one: every tab of it then derives the same K.
@@ -294,8 +297,11 @@ async function cacheKeys(user, ring, pub, macBits) {
     const K = await C.cacheWrapKey(half, b64u.decode(share), user);
     const keys = [];
     for (const k of ring) keys.push(await C.sealCacheEntry(K, user, k));
-    await C.cache.put(user, { v: C.CACHE_VERSION, half, pub, keys, mac: await C.sealCacheMac(K, user, macBits) });
-    state.cacheKey = K; state.cacheHalf = half;
+    const mac = await C.sealCacheMac(K, user, macBits);
+    if (state.lockedHere) return;
+    await C.cache.put(user, { v: C.CACHE_VERSION, half, pub, keys, mac });
+    if (state.lockedHere) return;
+    state.cacheKey = K; state.cacheMac = mac;
     trace(`Private key${ring.length > 1 ? "s" : ""} (and the device-check key) sealed into this browser's cache, under a key split with the server: a copy of the browser profile can't open it without your session`, "key");
   } catch (e) {
     await C.cache.del(user).catch(() => {});
@@ -311,18 +317,18 @@ async function cacheKeys(user, ring, pub, macBits) {
 async function recache(ring, pub, fresh = []) {
   const user = state.me?.user;
   try {
-    if (!user || !state.cacheKey) return;
+    const K = state.cacheKey, mac = state.cacheMac;
+    if (!user || !K) return;
     const rec = await C.cache.get(user);
-    if (rec?.v !== C.CACHE_VERSION || !sameBytes(rec.half, state.cacheHalf)) return; // locked, or replaced, in another tab
+    if (!C.sameCache(rec, mac)) return; // locked, or replaced, in another tab
     const have = new Map(rec.keys.map((k) => [k.kid, k]));
-    for (const k of fresh) have.set(k.kid, await C.sealCacheEntry(state.cacheKey, user, k));
+    for (const k of fresh) have.set(k.kid, await C.sealCacheEntry(K, user, k));
     const keys = ring.filter((k) => have.has(k.kid)).map((k) => ({ ...have.get(k.kid), retired: k.retired ?? null }));
-    await C.cache.put(user, { ...rec, pub, keys });
+    if (state.cacheKey === K) await C.cache.put(user, { ...rec, pub, keys }, rec);
   } catch (e) {
     trace(`Couldn't update this browser's key cache (${e.message}): a reload may ask for your passkey`, "bad");
   } finally { for (const k of fresh) C.wipe(k.raw); }
 }
-const sameBytes = (a, b) => a instanceof Uint8Array && b instanceof Uint8Array && a.length === b.length && a.every((x, i) => x === b[i]);
 
 /**
  * Open this browser's cache with the server's share: { ring, pub, macKey },
@@ -344,7 +350,8 @@ async function openDeviceCache(user) {
   try {
     const K = await C.cacheWrapKey(rec.half, b64u.decode(share), user);
     const opened = await C.openCache(K, user, rec);
-    state.cacheKey = K; state.cacheHalf = rec.half;
+    if (state.lockedHere) return null;
+    state.cacheKey = K; state.cacheMac = rec.mac;
     return opened;
   } catch {
     await C.cache.del(user);
@@ -356,7 +363,7 @@ async function openDeviceCache(user) {
 /** Forget the cache in every browser: each asks for the passkey at its next reload. This one keeps its keys until then. */
 async function forgetCachesEverywhere() {
   const { forgotten } = await send("DELETE", "/api/cache-shares");
-  state.cacheKey = state.cacheHalf = null;
+  state.cacheKey = state.cacheMac = null;
   trace(`Forgot the cached keys of ${forgotten} browser${forgotten === 1 ? "" : "s"}, this one included: each asks for your passkey at its next reload`, "key");
   await refresh();
 }
@@ -411,18 +418,47 @@ async function rotateRecovery() {
   await showRecoveryCode(code, "Your new recovery code");
 }
 
+function renderLockState() {
+  const pill = $("#lock-pill");
+  pill.textContent = state.priv ? "unlocked" : "locked";
+  pill.dataset.via = state.priv ? (state.amk ? "passkey" : "cache") : "";
+  pill.title = !state.priv ? "Titles and contents stay sealed" : state.amk ? "Unlocked with your passkey" : "Unlocked from this device's cached key, without Touch ID";
+  pill.className = "pill " + (state.priv ? "ok" : "warn");
+  $("#btn-lock").hidden = !state.priv && !state.retryLock;
+  $("#btn-lock").title = state.retryLock ? "Retry Lock" : "Lock";
+  $("#btn-unlock").hidden = !!state.priv;
+}
+
 async function lock() {
-  if (!(await leaveDatabase("lock"))) return;
-  if (state.me) {
-    await send("DELETE", "/api/cache-share").catch(() => {}); // the server's half: even a copy of the record taken earlier stays sealed
-    await C.cache.del(state.me.user);
-  }
-  state.amk = state.priv = state.pub = state.ring = state.macKey = state.cacheKey = state.cacheHalf = null;
+  if (!(await leaveDatabase("lock"))) return false;
+  const user = state.me?.user;
+  state.lockedHere = true;
+  state.amk = state.priv = state.pub = state.ring = state.macKey = state.cacheKey = state.cacheMac = null;
   state.teams = []; state.items.clear(); teamKeyCache.clear(); shareCache.clear(); labels.clear(); ghKeys.clear(); ghLeases.clear();
   closePreview();
-  for (const pair of [...state.pairs.values()]) await endPairing(pair, "tab locked");
+  $("#blobs").replaceChildren();
+  renderLockState();
+  $("#btn-unlock").disabled = true;
+  const disconnect = [...state.pairs.values()].map(pair => endPairing(pair, "tab locked"));
+  const [local, remote] = await Promise.allSettled([
+    user && C.cache.del(user), user && send("DELETE", "/api/cache-share", undefined, AbortSignal.timeout(15000)), ...disconnect,
+  ]);
+  $("#btn-unlock").disabled = false;
+  const failed = [];
+  if (local.status === "rejected") failed.push("browser cache");
+  if (remote.status === "rejected" || (user && !remote.value?.ok)) failed.push("server share");
+  state.retryLock = failed.length > 0;
+  renderLockState();
+  if (state.retryLock) {
+    const message = "Locked this tab. Could not confirm deletion of the " + failed.join(" and ") +
+      ". Cached copies may still open. Reconnect and click Lock again.";
+    trace(message, "bad");
+    toast(message, true);
+    return true;
+  }
   trace("Locked: dropped the keys from memory, the sealed cache from IndexedDB, and the server's half of its key");
   await refresh();
+  return true;
 }
 
 // ---- vault ----
@@ -2424,21 +2460,28 @@ function rexWho(rex) {
   return [rex.app && `${rex.app}${rex.pane ? ` in “${rex.pane}”` : ""}`, rex.session && `session “${rex.session}”`, rex.host && `on ${rex.host.split(".")[0]}`].filter(Boolean).join(" · ");
 }
 
-// Follow explicit replacement links only. Older brokers could seal several
-// rotations with the same parent. Keep the newest sibling in the catalog,
-// even if the original is gone. Never delete a box based on its name.
+// Older brokers could keep pointing at the original item after the tab
+// started lending its replacement. Follow both branches to their common
+// predecessor. Never group by login metadata alone, or delete vault items.
 function replacedCredentialIDs(list) {
-  const own = new Map(list.filter(c => !c.from).map(c => [c.id, c]));
-  const replaced = new Set(), newest = new Map();
-  for (const c of own.values()) {
-    if (!c.replaces || c.replaces >= c.id) continue;
-    const parent = own.get(c.replaces);
-    if (parent && parent.name === c.name) replaced.add(parent.id);
-    if (!c.rotated || !c.oauth) continue;
-    const key = JSON.stringify([c.replaces, c.name, c.oauth.issuer, c.oauth.client_id, c.oauth.resource]);
-    const previous = newest.get(key);
-    if (previous) replaced.add(Math.min(previous, c.id));
-    newest.set(key, Math.max(previous || 0, c.id));
+  const byID = new Map(list.map(c => [c.id, c]));
+  const replaced = new Set(), roots = new Map(), newest = new Map();
+  const scope = c => JSON.stringify([c.name, c.oauth?.issuer, c.oauth?.client_id, c.oauth?.resource]);
+  for (const c of [...list].sort((a, b) => a.id - b.id)) {
+    if (c.from || !Number.isInteger(c.replaces) || c.replaces <= 0 || c.replaces >= c.id) continue;
+    const parent = byID.get(c.replaces);
+    if (parent && (parent.from || parent.name !== c.name)) continue;
+    if (!c.rotated || !c.oauth) {
+      if (parent) replaced.add(parent.id); // explicit relogin starts a fresh chain
+      continue;
+    }
+    if (parent && scope(parent) !== scope(c)) continue;
+    if (parent) replaced.add(parent.id);
+    // A deleted parent still connects its children within the same scope.
+    const root = roots.get(c.replaces) ?? JSON.stringify([c.replaces, scope(c)]);
+    roots.set(c.id, root);
+    if (newest.has(root)) replaced.add(newest.get(root));
+    newest.set(root, c.id);
   }
   return replaced;
 }
@@ -3267,28 +3310,23 @@ async function refresh() {
   if (!signedIn) return renderSignedOut();
   const me = state.me;
 
-  if (!state.priv) {
+  if (!state.priv && !state.lockedHere) {
     const c = await openDeviceCache(me.user);
+    if (state.lockedHere) return;
     const ring = c && restoreRing(c, me.account);
     if (ring) {
       const def = me.account ? C.ringKey(ring, b64u.decode(me.account.publicKey)) : ring[0];
       state.ring = ring; state.priv = def.priv; state.pub = def.pub; state.macKey = c.macKey || null;
       trace(`Restored private key${ring.length > 1 ? "s" : ""} from this browser's sealed cache, with the server's half of its key`);
     } else if (c) {
-      state.cacheKey = state.cacheHalf = null;
+      state.cacheKey = state.cacheMac = null;
       trace("This device's cached keys are out of date (the account key changed elsewhere): unlock again", "bad");
       await C.cache.del(me.user);
     }
   }
   $("#who-name").textContent = me.user;
   $("#who-name").dataset.fp = me.fingerprint || "";
-  const pill = $("#lock-pill");
-  pill.textContent = state.priv ? "unlocked" : "locked";
-  pill.dataset.via = state.priv ? (state.amk ? "passkey" : "cache") : "";
-  pill.title = !state.priv ? "Titles and contents stay sealed" : state.amk ? "Unlocked with your passkey" : "Unlocked from this device's cached key, without Touch ID";
-  pill.className = "pill " + (state.priv ? "ok" : "warn");
-  $("#btn-lock").hidden = !state.priv;
-  $("#btn-unlock").hidden = !!state.priv;
+  renderLockState();
 
   $("#creds").replaceChildren(...me.credentials.map((c) => item(c.hasSlot ? "ok" : "warn", c.label,
     `${provider(c).name} · ${c.synced ? "synced" : "device-bound"} · ${c.hasSlot ? "holds a key slot" : "no key slot"} · ${ago(c.createdAt)}`,
@@ -3478,7 +3516,7 @@ $("#form-recover").addEventListener("submit", (e) => { e.preventDefault(); guard
 $("#btn-unlock").addEventListener("click", (e) => guard(e.target, () => unlockWithPasskey({ username: state.me?.user })));
 $("#btn-lock").addEventListener("click", (e) => guard(e.target, lock));
 $("#btn-signout").addEventListener("click", (e) => guard(e.target, async () => {
-  await lock();
+  if (!(await lock())) return;
   await send("POST", "/api/logout");
   refresh();
 }));
@@ -3545,4 +3583,8 @@ window.addEventListener("focus", refreshVault);
 document.addEventListener("visibilitychange", refreshVault);
 setInterval(refreshVault, 20_000);
 setInterval(() => { if (state.me && !document.hidden) refreshRuns().catch(() => {}); }, 5_000); // runs come and go
-refresh().catch((e) => toast(e.message, true));
+// Purge every account before asking who is signed in, including offline.
+C.cache.purgeLegacy().then((count) => {
+  if (count) trace("Deleted this browser's old key cache. Deletion cannot scrub bytes already written to disk. Unlock with your passkey to cache keys sealed.", "bad");
+}).catch(() => trace("Could not clean up old cached keys. Check browser storage and reload.", "bad"))
+  .then(refresh).catch((e) => toast(e.message, true));

@@ -48,43 +48,37 @@ var errNoCacheShare = errors.New("no cache share")
 // EnsureCacheShare returns the session's share, making one if it has none.
 // An existing share is kept: every tab of the browser shares one cache.
 func (s *Store) EnsureCacheShare(sid string, userID int64) ([]byte, error) {
-	if share, err := s.CacheShare(sid, userID); err == nil {
-		return share, nil
-	} else if !errors.Is(err, errNoCacheShare) {
-		return nil, err
-	}
-	share := make([]byte, 32)
-	rand.Read(share)
-	now := time.Now().Unix()
-	_, err := s.db.Exec(`INSERT INTO cache_shares (session_hash, user_id, share, created_at, used_at) VALUES (?, ?, ?, ?, ?)
-		ON CONFLICT (session_hash) DO UPDATE SET user_id = excluded.user_id, share = excluded.share, created_at = excluded.created_at, used_at = excluded.used_at`,
-		tokenHash(sid), userID, share, now, now)
-	if err != nil {
-		return nil, err
-	}
-	return share, nil
+	candidate := make([]byte, 32)
+	rand.Read(candidate)
+	now := time.Now()
+	var stored []byte
+	// One SQLite statement chooses the winner even when several tabs
+	// unlock together. Replace an expired share, never a live one.
+	err := s.db.QueryRow(`INSERT INTO cache_shares (session_hash,user_id,share,created_at,used_at) VALUES (?,?,?,?,?)
+ ON CONFLICT(session_hash) DO UPDATE SET
+ share=CASE WHEN used_at < ? THEN excluded.share ELSE share END,
+ created_at=CASE WHEN used_at < ? THEN excluded.created_at ELSE created_at END,
+ used_at=max(used_at,excluded.used_at)
+ WHERE user_id=excluded.user_id RETURNING share`,
+		tokenHash(sid), userID, candidate, now.Unix(), now.Unix(), now.Add(-cacheShareIdle).Unix(), now.Add(-cacheShareIdle).Unix()).Scan(&stored)
+	return stored, err
 }
 
-// CacheShare returns the session's share and marks it used, or
-// errNoCacheShare if it has none or it sat idle too long (then it's deleted).
+// CacheShare returns and touches a live share atomically. Conditional
+// cleanup cannot delete a replacement created by a simultaneous unlock.
 func (s *Store) CacheShare(sid string, userID int64) ([]byte, error) {
 	h := tokenHash(sid)
-	var share []byte
-	var used int64
-	err := s.db.QueryRow(`SELECT share, used_at FROM cache_shares WHERE session_hash = ? AND user_id = ?`, h, userID).Scan(&share, &used)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, errNoCacheShare
-	}
-	if err != nil {
-		return nil, err
-	}
 	now := time.Now()
-	if now.Sub(time.Unix(used, 0)) > cacheShareIdle {
-		s.db.Exec(`DELETE FROM cache_shares WHERE session_hash = ?`, h)
+	cutoff := now.Add(-cacheShareIdle).Unix()
+	var share []byte
+	err := s.db.QueryRow(`UPDATE cache_shares SET used_at=max(used_at,?) WHERE session_hash=? AND user_id=? AND used_at>=? RETURNING share`, now.Unix(), h, userID, cutoff).Scan(&share)
+	if errors.Is(err, sql.ErrNoRows) {
+		if _, err = s.db.Exec(`DELETE FROM cache_shares WHERE session_hash=? AND user_id=? AND used_at<?`, h, userID, cutoff); err != nil {
+			return nil, err
+		}
 		return nil, errNoCacheShare
 	}
-	s.db.Exec(`UPDATE cache_shares SET used_at = ? WHERE session_hash = ?`, now.Unix(), h)
-	return share, nil
+	return share, err
 }
 
 // DeleteCacheShare forgets the session's share (Lock).
