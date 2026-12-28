@@ -2457,21 +2457,28 @@ function rexWho(rex) {
   return [rex.app && `${rex.app}${rex.pane ? ` in “${rex.pane}”` : ""}`, rex.session && `session “${rex.session}”`, rex.host && `on ${rex.host.split(".")[0]}`].filter(Boolean).join(" · ");
 }
 
-// Follow explicit replacement links only. Older brokers could seal several
-// rotations with the same parent. Keep the newest sibling in the catalog,
-// even if the original is gone. Never delete a box based on its name.
+// Older brokers could keep pointing at the original item after the tab
+// started lending its replacement. Follow both branches to their common
+// predecessor. Never group by login metadata alone, or delete vault items.
 function replacedCredentialIDs(list) {
-  const own = new Map(list.filter(c => !c.from).map(c => [c.id, c]));
-  const replaced = new Set(), newest = new Map();
-  for (const c of own.values()) {
-    if (!c.replaces || c.replaces >= c.id) continue;
-    const parent = own.get(c.replaces);
-    if (parent && parent.name === c.name) replaced.add(parent.id);
-    if (!c.rotated || !c.oauth) continue;
-    const key = JSON.stringify([c.replaces, c.name, c.oauth.issuer, c.oauth.client_id, c.oauth.resource]);
-    const previous = newest.get(key);
-    if (previous) replaced.add(Math.min(previous, c.id));
-    newest.set(key, Math.max(previous || 0, c.id));
+  const byID = new Map(list.map(c => [c.id, c]));
+  const replaced = new Set(), roots = new Map(), newest = new Map();
+  const scope = c => JSON.stringify([c.name, c.oauth?.issuer, c.oauth?.client_id, c.oauth?.resource]);
+  for (const c of [...list].sort((a, b) => a.id - b.id)) {
+    if (c.from || !Number.isInteger(c.replaces) || c.replaces <= 0 || c.replaces >= c.id) continue;
+    const parent = byID.get(c.replaces);
+    if (parent && (parent.from || parent.name !== c.name)) continue;
+    if (!c.rotated || !c.oauth) {
+      if (parent) replaced.add(parent.id); // explicit relogin starts a fresh chain
+      continue;
+    }
+    if (parent && scope(parent) !== scope(c)) continue;
+    if (parent) replaced.add(parent.id);
+    // A deleted parent still connects its children within the same scope.
+    const root = roots.get(c.replaces) ?? JSON.stringify([c.replaces, scope(c)]);
+    roots.set(c.id, root);
+    if (newest.has(root)) replaced.add(newest.get(root));
+    newest.set(root, c.id);
   }
   return replaced;
 }

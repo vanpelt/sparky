@@ -603,6 +603,9 @@ func TestOAuthRotationChain(t *testing.T) {
 }
 
 func TestOAuthCatalogReplacements(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
 	js, err := os.ReadFile("web/app.js")
 	if err != nil {
 		t.Fatal(err)
@@ -620,6 +623,12 @@ func TestOAuthCatalogReplacements(t *testing.T) {
  for (const list of [entries,entries.slice().reverse()]) {
    const hidden=replacedCredentialIDs(list);
    if([...hidden].sort().join()!=="4,5,6")throw Error([...hidden]);
+ }
+ const fork=[{...login,id:4},{...rotation,id:5},{...rotation,id:6,replaces:5},
+   {...rotation,id:7},{...login,id:8},{...rotation,id:9,replaces:7,from:"team"},
+   {...rotation,id:10,replaces:8,oauth:{issuer:"different"}}];
+ for(const list of [fork,fork.slice().reverse()]){
+   if([...replacedCredentialIDs(list)].sort().join()!=="4,5,6")throw Error("branched history");
  }
  if([...replacedCredentialIDs(entries.slice(1,3))].join()!=="5")throw Error("missing parent");
  `
