@@ -122,7 +122,9 @@ func (k *known) perRepo() bool { return k.isApp() || k.isGitHubToken() || k.isSS
 // needs says whether a request would carry this credential's secret: it
 // holds the placeholder, or the credential adds a header it doesn't have.
 func (k *known) needs(r *http.Request) bool {
-	ph := k.placeholder()
+	return needsCredential(r, k.placeholder(), k.Header)
+}
+func needsCredential(r *http.Request, ph, header string) bool {
 	for name, vs := range r.Header {
 		for _, v := range vs {
 			if strings.Contains(v, ph) {
@@ -138,8 +140,8 @@ func (k *known) needs(r *http.Request) bool {
 	if strings.Contains(r.URL.RawQuery, ph) {
 		return true
 	}
-	if k.Header != "" {
-		name, _, _ := strings.Cut(k.Header, ":")
+	if header != "" {
+		name, _, _ := strings.Cut(header, ":")
 		v := r.Header.Get(name)
 		return v == "" || holdsStandIn(v)
 	}
@@ -1934,7 +1936,7 @@ func rexServeCommand() *cobra.Command {
 		if err != nil {
 			serveFailed(err)
 		}
-		b.proxy.onRotate = oauthResealer(ask.srv, func(f string, a ...any) { b.logf(false, f, a...) })
+		b.proxy.enableOAuthReseal(ask.srv, func(f string, a ...any) { b.logf(false, f, a...) })
 		if err := b.start(sock); err != nil {
 			serveFailed(err)
 		}

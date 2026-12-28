@@ -2467,7 +2467,7 @@ async function pairCatalog(pair) {
       ...(cred.sign && { sign: cred.sign }),
       ...(cred.jwt && { jwt: cred.jwt }),
       // OAuth: where it signs in, never its tokens or a client secret.
-      ...(cred.sign === "oauth" && cred.oauth && { oauth: { issuer: cred.oauth.issuer, token_endpoint: cred.oauth.token_endpoint, client_id: cred.oauth.client_id, resource: cred.oauth.resource || "", scope: cred.oauth.scope || "", registration: cred.oauth.registration || "" } }),
+      ...(cred.sign === "oauth" && cred.oauth && { oauth: { issuer: cred.oauth.issuer, token_endpoint: cred.oauth.token_endpoint, client_id: cred.oauth.client_id, resource: cred.oauth.resource || "", scope: cred.oauth.scope || "", registration: cred.oauth.registration || "", auth_method: cred.oauth.auth_method || "none" } }),
       ...(cred.rotated && { rotated: true }),
       // A Google credential's default project (not secret): the session's panes get it before any token.
       ...(cred.sign === "google" && { project: cred.google_project || (() => { try { const k = JSON.parse(cred.secret); return k.project_id || k.quota_project_id || ""; } catch { return ""; } })() }),
