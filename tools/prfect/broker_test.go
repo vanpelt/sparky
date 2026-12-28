@@ -463,6 +463,8 @@ func TestBrokerPinsGitHubTokenToRepo(t *testing.T) {
 }
 
 func TestInstallClaudeHookStartUpdatesInPlace(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	installClaudeHook := func(self, server string) error { _, err := manageHook("claude", self, server, "install"); return err }
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	settings := filepath.Join(home, ".claude", "settings.json")

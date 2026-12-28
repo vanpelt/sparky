@@ -36,7 +36,7 @@ struct MainWindow: View {
                     ForEach([SidebarItem.requests, .sessions, .credentials]) { row($0) }
                 }
                 Section("Setup") {
-                    ForEach([SidebarItem.audit, .remotes]) { row($0) }
+                    ForEach([SidebarItem.hooks, .audit, .remotes]) { row($0) }
                 }
                 Section("History") {
                     row(.activity)
@@ -44,11 +44,21 @@ struct MainWindow: View {
             }
             .listStyle(.sidebar)
             .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 260)
-            .safeAreaInset(edge: .bottom) { DaemonStatus().padding(10) }
+            .safeAreaInset(edge: .bottom) {
+                VStack(alignment: .leading, spacing: 12) {
+                    if router.hooks.needsSetup {
+                        Button { router.section = .hooks } label: {
+                            Label("Connect a shell or agent", systemImage: "exclamationmark.circle.fill")
+                                .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                        }.buttonStyle(.plain)
+                    }
+                    DaemonStatus()
+                }.padding(10)
+            }
         } detail: {
             Group {
                 let remoteView = !remotes.following.isEmpty && [.requests, .sessions, .credentials].contains(router.section)
-                let needsLocal = !remoteView && ![.remotes, .audit].contains(router.section)
+                let needsLocal = !remoteView && ![.remotes, .audit, .hooks].contains(router.section)
                 if needsLocal && !daemon.connected {
                     NotRunningView()
                 } else if needsLocal, let s = daemon.snapshot, !s.ready {
@@ -58,6 +68,7 @@ struct MainWindow: View {
                     case .requests: RequestsView()
                     case .sessions: SessionsView()
                     case .credentials: CredentialsView()
+                    case .hooks: AgentSettings()
                     case .audit: AuditView()
                     case .remotes: RemoteHostsView()
                     case .activity: ActivityView()
@@ -72,6 +83,9 @@ struct MainWindow: View {
         }
         .sheet(isPresented: $router.adding) { AddCredentialSheet() }
         .onAppear { NSApp.setActivationPolicy(.regular) }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await router.hooks.refresh() }
+        }
         .onDisappear { NSApp.setActivationPolicy(.accessory) }
     }
 

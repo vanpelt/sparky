@@ -37,13 +37,21 @@
 
 ## Use it
 
-**Once, ever:** let panes and agents find a session's broker by themselves.
+**Choose a hook on each machine.** In the Mac app, open **Shells & Agents** from the sidebar or **Settings → Agents**. The menu bar offers setup until you configure a hook. You can also use the CLI.
 
 ```sh
-echo 'eval "$(prfect rex hook zsh)"' >> ~/.zshrc   # or bash; one file test per prompt
-prfect rex hook claude --install                  # a Claude Code SessionStart hook
-prfect rex skill --install ~/.claude/skills       # teaches agents the rules (below)
+prfect rex hook zsh --install     # or bash
+prfect rex hook claude --install
+prfect rex hook codex --install
+prfect rex hook status            # user configuration, in JSON
+prfect rex hook zsh --uninstall   # replace zsh with any of the above
 ```
+
+- **Shell only** works in a new Rex pane when the broker is ready. Commands and agents launched from the connected prompt inherit its environment unless they filter it. Existing processes keep their old environment. Zsh uses .zshrc and Bash uses .bashrc and the active login file.
+- **Claude Code** refreshes access before Bash commands and reports its permission mode. The optional Claude skill gives instructions only.
+- **Codex** needs approval. Restart it, open `/hooks`, review and trust the prfect SessionStart command, then start a new session. It supplies instructions for using the inherited broker or loading it for individual commands through `prfect rex env`. It cannot change the parent environment or grant sandbox access. Configured means the command is registered on disk. Codex controls trust.
+
+Use **Uninstall** or `--uninstall` and restart the shell or agent to stop loading the integration. This leaves the daemon and credentials in place. If you use custom configuration directories, run the CLI with the same ZDOTDIR, CLAUDE_CONFIG_DIR or CODEX_HOME as your tool.
 
 **Each session where agents need credentials:**
 
@@ -64,7 +72,7 @@ That's all. Every pane in the session, including ones already open, picks up the
 | Command | What it does |
 |---|---|
 | `prfect rex up` | Splits a **prfect** pane off this one, running the session's broker. |
-| `prfect rex hook zsh\|bash\|claude` | The hooks above. The shell hooks load the broker's variables when it appears and unset them when it goes. The Claude hook writes one line to Claude Code's env file, which runs before each Bash command, so Claude's commands track the broker too (one quick local call per command while it's up). |
+| `prfect rex hook zsh\|bash\|claude\|codex` | The hooks above. The shell hooks load the broker's variables when it appears and unset them when it goes. The Claude hook writes one line to Claude Code's env file, which runs before each Bash command, so Claude's commands track the broker too (one quick local call per command while it's up). |
 | `prfect rex env` | Prints the variables for this pane. |
 | `prfect want <name> --why "…"` | An agent asks ahead, in its own words, and waits for your answer. Exits 0 once approved, 1 if not. |
 | `prfect rex status` | What's live, what's waiting for you, and what the session can ask for. |
