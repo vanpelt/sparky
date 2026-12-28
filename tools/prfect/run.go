@@ -617,6 +617,9 @@ func (p *credProxy) reverse(scheme, host string, creds []*credential) *httputil.
 		ModifyResponse: func(resp *http.Response) error {
 			if len(creds) == 1 && (creds[0].Sign != signOAuth || resp.Request.Context().Value(oauthUsedKey{}) != nil) {
 				switch {
+				case resp.StatusCode == http.StatusUnauthorized && isWranglerTokenProbe(creds[0], resp.Request):
+					// Wrangler probes API-token type even when the bearer
+					// is OAuth. Forward the response without dropping a valid login.
 				case resp.StatusCode == http.StatusUnauthorized:
 					if creds[0].Sign == signOAuth {
 						p.refusedOAuth(creds[0], resp.Request) // revoked early, perhaps: the next request refreshes
@@ -1118,7 +1121,7 @@ func startRunSession(creds []*credential, expires time.Time, verbose, docker boo
 				continue
 			}
 			if c.Env != "" {
-				env = append(env, c.Env+"="+c.placeholder)
+				env = append(env, tokenEnv(c.Env, c.placeholder)...)
 			}
 			if c.BaseURLEnv != "" {
 				u, _ := url.Parse(c.BaseURL)

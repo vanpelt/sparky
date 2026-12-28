@@ -22,7 +22,7 @@ package main
 //
 // Then the proxy refreshes. A server that rotates refresh tokens (OAuth 2.1
 // asks that of public clients) gets each new one used at once and sealed in
-// the old one's place ("rotated"): your tab hides the one it replaces.
+// the old one's place ("rotated"): the catalog hides the one it replaces.
 // See docs/OAUTH.md.
 
 import (
@@ -203,7 +203,7 @@ func (p *credProxy) oauthToken(ctx context.Context, c *credential) (string, erro
 	if err != nil {
 		err = fmt.Errorf("%s: refreshing its token: %w", c.name, err)
 		var oe *oauthError
-		if errors.As(err, &oe) && (oe.Code == "invalid_grant" || oe.Code == "invalid_client" || oe.Status == http.StatusUnauthorized) {
+		if errors.As(err, &oe) && (oe.Code == "invalid_grant" || oe.Code == "bad_refresh_token" || oe.Code == "invalid_client" || oe.Status == http.StatusUnauthorized) {
 			p.result(c, err)
 		}
 		return "", err
@@ -223,6 +223,7 @@ func (p *credProxy) oauthToken(ctx context.Context, c *credential) (string, erro
 	p.mu.Unlock()
 	if rotated {
 		if onRotate != nil {
+			// Finish sealing before a short-lived command can exit.
 			onRotate(c, out.RefreshToken)
 		} else {
 			log.Printf("prfect: %s's server replaced its refresh token: the new one lasts as long as this process (nothing here seals it)", c.name)
@@ -429,12 +430,13 @@ func oauthPost(ctx context.Context, hc *http.Client, spec *oauthSpec, form url.V
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusOK {
-		var e struct {
-			Error       string `json:"error"`
-			Description string `json:"error_description"`
-		}
-		json.Unmarshal(b, &e)
+	// GitHub returns OAuth refusals as JSON even with HTTP 200.
+	var e struct {
+		Error       string `json:"error"`
+		Description string `json:"error_description"`
+	}
+	json.Unmarshal(b, &e)
+	if resp.StatusCode != http.StatusOK || e.Error != "" {
 		return nil, &oauthError{Status: resp.StatusCode, Code: e.Error, Description: e.Description}
 	}
 	var out oauthTokens
@@ -1010,6 +1012,9 @@ func oauthCredential(ctx context.Context, server, raw, name, clientID string, as
 
 // reloginOAuth signs in again for an OAuth credential.
 func reloginOAuth(self string, e catalogEntry) {
+	if e.OAuth != nil && e.OAuth.ClientID == wranglerClient {
+		log.Fatalf("run wrangler login outside prfect, then %s", wranglerReloginCommand(e))
+	}
 	target := ""
 	if e.OAuth != nil {
 		target = e.OAuth.Resource

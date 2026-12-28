@@ -12,6 +12,7 @@ let package = Package(
     targets: [
         .executableTarget(name: "PrfectApp", dependencies: ["PrfectVault"], path: "Sources/PrfectApp"),
         .target(name: "PrfectVault", path: "Sources/PrfectVault"),
+        .testTarget(name: "PrfectAppTests", dependencies: ["PrfectApp"]),
         .testTarget(name: "PrfectVaultTests", dependencies: ["PrfectVault"], path: "Tests/PrfectVaultTests"),
     ]
 )

@@ -6,41 +6,38 @@ struct SessionsView: View {
     @Environment(Remotes.self) private var remotes
     @Environment(Router.self) private var router
 
-    /// This Mac's prfectd, then each remote host's (remote.go). Session keys
-    /// are Rex session ids, so they don't collide across hosts.
     private var daemons: [Daemon] { [daemon] + remotes.following }
 
     var body: some View {
         @Bindable var router = router
-        let all = daemons.flatMap { d in (d.snapshot?.sessions ?? []).map { (d, $0) } }
-        let sessions = all.map(\.1)
+        let all = daemons.flatMap { d in (d.connected ? d.snapshot?.sessions ?? [] : []).map { (d, $0) } }
+        let refs = all.map { SessionRef(host: $0.0.host, key: $0.1.key) }
         HSplitView {
             List(selection: $router.session) {
                 ForEach(daemons, id: \.place) { d in
-                    let ss = d.snapshot?.sessions ?? []
-                    if !ss.isEmpty || d.host != nil {
+                    let ss = d.connected ? d.snapshot?.sessions ?? [] : []
+                    if !ss.isEmpty || !remotes.following.isEmpty {
                         Section(d.place) {
-                            if d.host != nil && !d.connected {
+                            if !d.connected {
                                 Text("Not reachable").foregroundStyle(.secondary)
+                            } else if ss.isEmpty {
+                                Text("No active sessions").foregroundStyle(.secondary)
                             }
                             ForEach(ss) { s in
-                                SessionListRow(session: s).tag(s.key)
+                                SessionListRow(session: s).tag(SessionRef(host: d.host, key: s.key))
                             }
                         }
                     }
                 }
             }
             .frame(minWidth: 220, idealWidth: 240, maxWidth: 320)
-            .overlay {
-                if sessions.isEmpty {
-                    ContentUnavailableView("No Sessions", systemImage: "terminal",
-                                           description: Text("A session starts when a shell or agent in it first asks prfectd."))
-                }
-            }
             Group {
-                if let key = router.session, let (d, s) = all.first(where: { $0.1.key == key }) {
-                    SessionDetail(session: s).environment(d)
-                } else if !sessions.isEmpty {
+                if let ref = router.session, let (d, s) = all.first(where: { $0.0.host == ref.host && $0.1.key == ref.key }) {
+                    SessionDetail(session: s).environment(d).id(ref)
+                } else if refs.isEmpty {
+                    ContentUnavailableView("No Sessions", systemImage: "terminal",
+                                           description: Text("A session appears when a shell or agent asks prfect for credentials."))
+                } else {
                     ContentUnavailableView("Select a Session", systemImage: "sidebar.left")
                 }
             }
@@ -49,13 +46,13 @@ struct SessionsView: View {
         .navigationTitle("Sessions")
         .toolbar {
             ToolbarItem {
-                Button("Revoke Everything", systemImage: "xmark.octagon") { Task { await daemon.revokeAll() } }
+                Button("Revoke All on This Mac", systemImage: "xmark.octagon") { Task { await daemon.revokeAll() } }
                     .disabled((daemon.snapshot?.leaseCount ?? 0) == 0)
-                    .help("End every lease in every session")
+                    .help("End every lease on this Mac")
             }
         }
-        .onAppear {
-            if router.session == nil { router.session = sessions.first?.key }
+        .onChange(of: refs, initial: true) { _, updated in
+            if router.session.map(updated.contains) != true { router.session = updated.first }
         }
     }
 }
@@ -104,7 +101,7 @@ struct SessionDetail: View {
                     LabeledContent("Started in") { Text(src).font(.body.monospaced()).textSelection(.enabled) }
                 }
             }
-            if let sug = session.suggest, !sug.isEmpty {
+            if daemon.host == nil, let sug = session.suggest, !sug.isEmpty {
                 Section("Likely to Want") {
                     ForEach(sug, id: \.self) { SuggestionRow(clue: $0) }
                 }

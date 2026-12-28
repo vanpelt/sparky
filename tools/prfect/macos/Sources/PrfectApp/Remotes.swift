@@ -101,11 +101,16 @@ final class Remotes {
         let h = out.fileHandleForReading
         Task.detached { [weak self] in
             for await line in lines(of: h) {
-                let l = line.trimmingCharacters(in: .whitespaces)
+                let l = Self.statusText(line)
                 guard !l.isEmpty else { continue }
                 await self?.note(name, l)
             }
         }
+    }
+
+    nonisolated static func statusText(_ line: String) -> String {
+        line.replacingOccurrences(of: #"\x1b\[[0-9;]*m"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func note(_ name: String, _ line: String) { state[name] = line }

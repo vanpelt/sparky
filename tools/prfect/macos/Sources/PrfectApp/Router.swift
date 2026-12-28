@@ -6,7 +6,7 @@ import Observation
 final class Router {
     var section: SidebarItem = .requests
     var request: RequestRef?
-    var session: String?
+    var session: SessionRef?
     var adding = false      // the New Credential sheet
     var wantsWindow = false // something asked for the window (a notification)
 
@@ -15,6 +15,11 @@ final class Router {
         self.request = RequestRef(session: session, request: request)
         wantsWindow = true
     }
+}
+
+struct SessionRef: Hashable {
+    var host: String?
+    var key: String
 }
 
 struct RequestRef: Hashable {

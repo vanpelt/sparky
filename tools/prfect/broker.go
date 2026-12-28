@@ -185,7 +185,7 @@ func validCatalog(entries []catalogEntry) ([]*known, error) {
 		e.Hosts, e.Env = c.Hosts, c.Env // parseCredential's defaults (AWS: AWS_SECRET_ACCESS_KEY)
 		out = append(out, &known{catalogEntry: e, shape: c})
 	}
-	return out, nil
+	return legacyWranglerCatalog(out), nil
 }
 
 // grantRequest is one ask for a credential.
@@ -1219,7 +1219,7 @@ func (b *broker) env(block string, all bool) []string {
 			continue
 		}
 		if k.Env != "" && owner[k.Env] == k && (all || !agentOwned(k.Env)) {
-			env = append(env, k.Env+"="+k.placeholder())
+			env = append(env, tokenEnv(k.Env, k.placeholder())...)
 			if k.Env == "GH_TOKEN" {
 				// gh checks its own releases (cli/cli) in the background,
 				// with the placeholder: that would ask you for a cli/cli

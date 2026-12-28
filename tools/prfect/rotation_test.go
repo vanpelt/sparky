@@ -53,7 +53,7 @@ func TestRotationMACMatchesBrowser(t *testing.T) {
 	rand.Read(raw)
 	_, oldPub := p256()
 	_, newPub := p256()
-	out, err := exec.Command("node", "--input-type=module", "-e", rotationJS, b64u(raw), b64u(oldPub), b64u(newPub)).CombinedOutput()
+	out, err := exec.Command("node", "--input-type=module", "-e", rotationJS, "--", b64u(raw), b64u(oldPub), b64u(newPub)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("node: %v\n%s", err, out)
 	}

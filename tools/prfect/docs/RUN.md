@@ -113,7 +113,7 @@ The tool calls the proxy directly, over plain HTTP, instead of being intercepted
 http://127.0.0.1:PORT/<run password>/<host>/<path>   →   https://<host>/<path>, with the secret
 ```
 
-- **A credential sets `base_url` and `base_url_env`,** for example `https://api.openai.com/v1` and `OPENAI_BASE_URL`, and the variable is filled in for you. The OpenAI and Anthropic presets (`prfect add`, and **+ New credential** in the tab) set them. `prfect add custom` takes `--base-url` and `--base-url-env`.
+- **A credential sets `base_url` and `base_url_env`,** for example `https://api.openai.com/v1` and `OPENAI_BASE_URL`, and the variable is filled in for you. The OpenAI, Anthropic and Cloudflare (`CLOUDFLARE_API_BASE_URL` for Wrangler) presets (`prfect add`, and **+ New credential** in the tab) set them. New Cloudflare API-token imports also enable HTTPS interception for clients like curl. Wrangler OAuth uses the local base URL alone. `prfect add custom` takes `--base-url` and `--base-url-env`.
 - **`PRFECT_RUN_BASE`** holds the address prefix, for anything else: `$PRFECT_RUN_BASE/<host>/<path>`.
 - **No certificate is involved.** Plain HTTP on 127.0.0.1 is safe here: only root can watch loopback traffic, and root could read the secret anyway. Containers reach the proxy at `host.docker.internal` (or `docker0`), and need no CA either.
 - **Only hosts the credential names are forwarded.**
