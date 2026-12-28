@@ -1013,7 +1013,7 @@ func oauthCredential(ctx context.Context, server, raw, name, clientID string, as
 // reloginOAuth signs in again for an OAuth credential.
 func reloginOAuth(self string, e catalogEntry) {
 	if e.OAuth != nil && e.OAuth.ClientID == wranglerClient {
-		log.Fatalf("run wrangler login outside prfect, then prfect add cloudflare --from-wrangler --name %s --replaces %d", shellWord(e.Name), e.ID)
+		log.Fatalf("run wrangler login outside prfect, then %s", wranglerReloginCommand(e))
 	}
 	target := ""
 	if e.OAuth != nil {

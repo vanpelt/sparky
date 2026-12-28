@@ -164,7 +164,7 @@ func TestGHRotatingRelogin(t *testing.T) {
 	}
 	reloginGitHub(filepath.Join(dir, "prfect"), catalogEntry{ID: 3, Name: "Personal", RequireApproval: true}, true)
 	b, err := os.ReadFile(os.Getenv("TRACE"))
-	if err != nil || string(b) != "auth login --web --hostname github.com --git-protocol https --expiring\nadd github --from-gh --name Personal --replaces 3 --preserve-gh-approval --expiring\n" {
+	if err != nil || string(b) != "auth login --web --hostname github.com --git-protocol https --expiring\nadd github --from-gh --name Personal --replaces 3 --require-approval --expiring\n" {
 		t.Fatal("expected fresh login and approval-preserving replacement")
 	}
 }

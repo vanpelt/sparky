@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -132,4 +133,12 @@ func legacyWranglerCatalog(entries []*known) []*known {
 		candidate.ID = latest.ID
 		return reflect.DeepEqual(candidate, latest.catalogEntry)
 	})
+}
+
+func wranglerReloginCommand(e catalogEntry) string {
+	cmd := fmt.Sprintf("prfect add cloudflare --from-wrangler --name %s --replaces %d", shellWord(e.Name), e.ID)
+	if e.RequireApproval {
+		cmd += " --require-approval"
+	}
+	return cmd
 }

@@ -34,6 +34,8 @@ In the Mac app, choose **New Credential → Cloudflare → Wrangler OAuth**. The
 - **Use** Wrangler in a prfect session. It sees a placeholder in `CLOUDFLARE_API_TOKEN` and a local `CLOUDFLARE_API_BASE_URL`. prfect clears the inherited `CLOUDFLARE_API_KEY` and `CF_API_KEY` variables in that session because Wrangler prefers global keys. On first approved use, prfect exchanges the refresh token at `https://dash.cloudflare.com/oauth2/token` using Wrangler’s public client ID. The proxy sends the access token to `https://api.cloudflare.com/client/v4`. No interception certificate is needed.
 - **Rotation** uses the same cache and resealing as other OAuth credentials. Prefer one prfectd for concurrent sessions. Separate brokers and machines do not coordinate refresh. If saving a rotated token fails, the new token survives only in the running proxy. For an expired or revoked login, `prfect relogin Cloudflare` prints the commands to sign in separately and replace the vault item.
 
+For a login that requires approval, keep `--require-approval` in the replacement command printed by `prfect relogin`. The flag is available for both `--from-wrangler` and `--from-gh`.
+
 If you also have a Cloudflare API token in Keychain, test the OAuth login before removing any unused token. The Cloudflare CLI can keep an encryption key in Keychain too. Leave that key in place.
 
 ## Signing in: from the URL alone

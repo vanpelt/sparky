@@ -225,7 +225,7 @@ func reloginGitHub(self string, e catalogEntry, expiring bool) {
 	}
 	add := exec.Command(self, "add", "github", "--from-gh", "--name", e.Name, "--replaces", strconv.FormatInt(e.ID, 10))
 	if e.RequireApproval {
-		add.Args = append(add.Args, "--preserve-gh-approval")
+		add.Args = append(add.Args, "--require-approval")
 	}
 	if expiring {
 		add.Args = append(add.Args, "--expiring")

@@ -156,7 +156,10 @@ func TestWranglerTokenProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &credential{Sign: signOAuth, OAuth: wranglerSpec()}
+	c := &credential{Sign: signOAuth, OAuth: wranglerSpec(), Header: "Authorization: Bearer {secret}", placeholder: "test-placeholder"}
+	p.upstream = wranglerTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"access_token":"test-access","expires_in":3600}`)), Request: r}, nil
+	})
 	var failures int
 	p.onResult = func(_ *credential, err error) {
 		if err != nil {
@@ -166,6 +169,10 @@ func TestWranglerTokenProbe(t *testing.T) {
 	proxy := p.reverse("https", "api.cloudflare.com", []*credential{c})
 	for _, path := range []string{"user/tokens/verify", "user"} {
 		r, _ := http.NewRequest("GET", "https://api.cloudflare.com/client/v4/"+path, nil)
+		p.inject(r, []*credential{c})
+		if r.Header.Get("Authorization") != "Bearer test-access" {
+			t.Fatal("expected proxy to inject the Wrangler access token")
+		}
 		resp := &http.Response{Request: r, StatusCode: 401}
 		if err := proxy.ModifyResponse(resp); err != nil || resp.StatusCode != 401 {
 			t.Fatal("must forward original 401")
@@ -176,5 +183,23 @@ func TestWranglerTokenProbe(t *testing.T) {
 	}
 	if failures != 1 {
 		t.Fatal("real 401 ignored")
+	}
+}
+
+func TestCloudflareImportModes(t *testing.T) {
+	p := credPresets["cloudflare"]
+	for _, wrangler := range []bool{true, false} {
+		m := map[string]any{"v": 1, "secret": "test-only", "hosts": p.Hosts, "env": p.Env, "header": p.Header, "base_url": p.BaseURL, "base_url_env": p.BaseURLEnv}
+		setCloudflareMode(m, wrangler)
+		c := sealable(t, m, p.Name)
+		if c.intercepted() == wrangler || c.BaseURLEnv != "CLOUDFLARE_API_BASE_URL" {
+			t.Fatal("wrong routing mode")
+		}
+	}
+	for _, ask := range []bool{true, false} {
+		cmd := wranglerReloginCommand(catalogEntry{ID: 4, Name: "Cloudflare work", RequireApproval: ask})
+		if !strings.Contains(cmd, "--replaces 4") || strings.Contains(cmd, "--require-approval") != ask {
+			t.Fatal(cmd)
+		}
 	}
 }

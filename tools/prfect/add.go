@@ -144,8 +144,7 @@ through prfect too, in a session with a broker.`,
 	fromKeychain := c.Flags().String("from-keychain", "", "copy a macOS generic password by service name")
 	account := c.Flags().String("keychain-account", "", "exact account for --from-keychain")
 	c.MarkFlagsRequiredTogether("from-keychain", "keychain-account")
-	preserveApproval := c.Flags().Bool("preserve-gh-approval", false, "retain the approval requirement on GitHub relogin")
-	c.Flags().MarkHidden("preserve-gh-approval")
+	requireApproval := c.Flags().Bool("require-approval", false, "require approval for each session borrowing a gh or Wrangler login")
 	requireExpiring := c.Flags().Bool("expiring", false, "github --from-gh: require a rotating login, never import a static token")
 	fromGH := c.Flags().Bool("from-gh", false, "github: your gh login's token (gh auth token)")
 	logoutGH := c.Flags().Bool("logout-gh", false, "")
@@ -176,6 +175,9 @@ through prfect too, in a session with a broker.`,
 	c.Run = func(_ *cobra.Command, args []string) {
 		kind := strings.ToLower(args[0])
 		p, ok := credPresets[kind]
+		if *requireApproval && !*fromGH && !*fromWrangler {
+			log.Fatal("--require-approval requires --from-gh or --from-wrangler")
+		}
 		if *requireExpiring && (kind != "github" || !*fromGH || *keep) {
 			log.Fatal("--expiring requires github --from-gh without --keep")
 		}
@@ -281,14 +283,14 @@ through prfect too, in a session with a broker.`,
 		if p.BaseURL != "" {
 			cred["base_url"], cred["base_url_env"] = p.BaseURL, p.BaseURLEnv
 		}
-		if *fromGH && *preserveApproval {
+		if *requireApproval {
 			cred["require_approval"] = true
 		}
 		if gh != nil {
 			cred["sign"], cred["oauth"] = signOAuth, ghOAuthSpec()
 		}
-		if wrangler != nil {
-			cred["sign"], cred["oauth"] = signOAuth, wranglerSpec()
+		if kind == "cloudflare" {
+			setCloudflareMode(cred, wrangler != nil)
 		}
 		// Where it was: replaced by a placeholder once it's sealed.
 		var moves []movedSecret
@@ -660,4 +662,14 @@ func readKeyFile(path string) ([]byte, error) {
 		return b, err
 	}
 	return os.ReadFile(path)
+}
+
+// Wrangler honors the base URL. Plain tokens also support clients such
+// as curl that only use HTTPS_PROXY.
+func setCloudflareMode(cred map[string]any, wrangler bool) {
+	if wrangler {
+		cred["sign"], cred["oauth"] = signOAuth, wranglerSpec()
+	} else {
+		cred["intercept"] = true
+	}
 }

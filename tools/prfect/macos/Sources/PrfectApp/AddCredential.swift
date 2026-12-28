@@ -1326,7 +1326,8 @@ private struct LendingSummary: View {
                 r.append(Row(label: "Lent", symbol: "folder", value: "one repository at a time"))
                 r.append(Row(label: "Certificate", symbol: "checkmark.shield", value: "None for gh; git over HTTPS uses prfect's", good: false))
             } else {
-                r.append(certificate(baseURL: p?.base_url != nil))
+                let usesCA = draft.kind == .cloudflare && draft.source != .wrangler
+                r.append(certificate(baseURL: p?.base_url != nil && !usesCA))
             }
         }
         r.append(Row(label: "Approval", symbol: "hand.raised", value: "You approve the first use in each session"))

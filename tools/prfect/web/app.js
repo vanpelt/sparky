@@ -700,7 +700,7 @@ async function newCredential(team = null) {
       field("Hosts", hosts, "Where the secret may go. Nowhere else ever gets it."),
       field("Env variable", env, "The command reads its key from here; it gets the placeholder."),
       field("Header", header, "Optional. Added only when a request has no such header, so plain curl works too. Tools that read the env variable send their own."),
-      field("Base URL", baseURL, "Optional. For tools that take one: they get prfect's address in its place, and no certificate is involved."),
+      field("Base URL", baseURL, "Tools that support this use prfect's local address. Cloudflare API tokens also enable HTTPS proxying for other clients."),
       field("Base URL variable", baseURLEnv, "Where those tools read the base URL from."),
       h("label", { class: "row" }, ask, h("span", {}, "Require approval"), h("span", { class: "muted" }, REQUIRE_APPROVAL_HINT)),
     ],
@@ -710,6 +710,9 @@ async function newCredential(team = null) {
       if (header.value.trim()) c.header = header.value.trim();
       if (baseURL.value.trim()) c.base_url = baseURL.value.trim();
       if (baseURLEnv.value.trim()) c.base_url_env = baseURLEnv.value.trim();
+      // Plain Cloudflare tokens also serve curl and other clients that ignore the Wrangler URL.
+      if (c.base_url === CRED_PRESETS.Cloudflare.base_url && c.base_url_env === CRED_PRESETS.Cloudflare.base_url_env &&
+          c.hosts.includes("api.cloudflare.com")) c.intercept = true;
       if (ask.checked) c.require_approval = true;
       return { title: name.value.trim() || c.hosts[0] || "Credential", cred: checkCredential(c) };
     } }],
