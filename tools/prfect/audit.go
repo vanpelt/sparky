@@ -741,8 +741,12 @@ func auditMCP(home string) []auditFinding {
 	slices.SortFunc(found, func(a, b server) int { return strings.Compare(a.where+a.name, b.where+b.name) })
 	for _, s := range found {
 		u, err := url.Parse(s.url)
-		if err != nil || u.Scheme != "https" || isLoopbackHost(u.Hostname()) {
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || isLoopbackHost(u.Hostname()) {
 			continue // a local server: nothing to sign in to
+		}
+		if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			out = append(out, auditFinding{Area: "mcp", Where: s.where, What: fmt.Sprintf("the MCP server %q (%s)", s.name, u.Host), Note: "The configured URL may contain credentials. Use a clean server URL to set up OAuth."})
+			continue
 		}
 		f := auditFinding{Area: "mcp", Where: s.where, What: fmt.Sprintf("the MCP server %q (%s)", s.name, s.url),
 			Move: "prfect add oauth " + shellWord(s.url), Lends: true,

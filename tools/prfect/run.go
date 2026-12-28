@@ -382,7 +382,8 @@ type credProxy struct {
 	onResult func(c *credential, err error)
 	// onRotate keeps a refresh token the server replaced: prfectd and prfect
 	// run seal it in the old one's place (oauth.go: oauthResealer).
-	onRotate func(c *credential, refreshToken string)
+	onRotate    func(c *credential, refreshToken string)
+	oauthClaims string // shared by processes using this account on this machine
 }
 
 // result tells onResult, if anyone listens.
@@ -614,7 +615,7 @@ func (p *credProxy) reverse(scheme, host string, creds []*credential) *httputil.
 		Transport:     failTransport{p.upstream},
 		FlushInterval: -1, // stream (server-sent events, long polls)
 		ModifyResponse: func(resp *http.Response) error {
-			if len(creds) == 1 && p.onResult != nil {
+			if len(creds) == 1 && (creds[0].Sign != signOAuth || resp.Request.Context().Value(oauthUsedKey{}) != nil) {
 				switch {
 				case resp.StatusCode == http.StatusUnauthorized:
 					if creds[0].Sign == signOAuth {
@@ -645,6 +646,8 @@ func (p *credProxy) reverse(scheme, host string, creds []*credential) *httputil.
 }
 
 var errExpired = errors.New("this run's access to the credential has expired")
+
+type oauthUsedKey struct{}
 
 // inject swaps each credential's placeholder for its secret in the request's
 // headers (Basic auth included) and query, and adds its header if missing.
@@ -678,6 +681,10 @@ func (p *credProxy) inject(r *http.Request, creds []*credential) {
 			secret = tok
 		}
 		if c.Sign == signOAuth {
+			if !needsCredential(r, c.placeholder, c.Header) {
+				continue
+			}
+			*r = *r.WithContext(context.WithValue(r.Context(), oauthUsedKey{}, true))
 			tok, err := p.oauthToken(r.Context(), c)
 			if err != nil {
 				*r = *r.WithContext(context.WithValue(r.Context(), failKey{}, err))
@@ -1444,7 +1451,7 @@ eval "$(prfect run --cred 12 --for 6h)"              # no command: print exports
 		}
 		s, err := startRunSession(creds, expires, *verbose, *docker)
 		if err == nil {
-			s.proxy.onRotate = oauthResealer(strings.TrimRight(*server, "/"), func(f string, a ...any) { log.Printf("prfect run: "+f, a...) })
+			s.proxy.enableOAuthReseal(strings.TrimRight(*server, "/"), func(f string, a ...any) { log.Printf("prfect run: "+f, a...) })
 		}
 		if err != nil {
 			log.Fatal(err)
