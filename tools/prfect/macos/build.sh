@@ -31,6 +31,7 @@ C="$APP/Contents"
 
 rm -rf "$APP"
 mkdir -p "$C/MacOS" "$C/Resources" "$C/Library/LaunchAgents"
+cp -R Resources/Logos "$C/Resources/"
 
 T=build/tmp && rm -rf "$T" && mkdir -p "$T"
 echo "· prfect (Go, universal)"

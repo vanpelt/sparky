@@ -29,6 +29,7 @@ struct AddSources: Decodable {
     struct Google: Decodable { var adc: ADC?; var account: String?; var project: String? }
     struct Key: Decodable { var algs: [String]?; var type: String?; var error: String? }
 
+    var wrangler: Bool?
     var presets: [Preset]
     var github: GitHub
     var aws: AWS
@@ -78,7 +79,7 @@ enum CredKind: String, CaseIterable, Identifiable {
         case .huggingface: ServiceStyle(name: "Hugging Face", symbol: "face.smiling", tint: .yellow, blurb: "Hub token", keyURL: "https://huggingface.co/settings/tokens")
         case .aws: ServiceStyle(name: "AWS", symbol: "server.rack", tint: .orange, blurb: "Signed per request, no certificate", keyURL: "https://console.aws.amazon.com/iam/home#/security_credentials")
         case .google: ServiceStyle(name: "Google Cloud", symbol: "cloud", tint: .blue, blurb: "Access tokens, never the key", keyURL: "https://console.cloud.google.com/iam-admin/serviceaccounts")
-        case .cloudflare: ServiceStyle(name: "Cloudflare", symbol: "bolt.horizontal.circle", tint: .orange, blurb: "API token", keyURL: "https://dash.cloudflare.com/profile/api-tokens")
+        case .cloudflare: ServiceStyle(name: "Cloudflare", symbol: "bolt.horizontal.circle", tint: .orange, blurb: "Wrangler OAuth or API token", keyURL: "https://dash.cloudflare.com/profile/api-tokens")
         case .oauth: ServiceStyle(name: "MCP Server (OAuth)", symbol: "person.badge.key", tint: .green, blurb: "Sign in once, short-lived tokens", keyURL: nil)
         case .jwt: ServiceStyle(name: "Signed Tokens (JWT)", symbol: "signature", tint: .purple, blurb: "Minted per request from your key", keyURL: nil)
         case .custom: ServiceStyle(name: "Other API", symbol: "puzzlepiece.extension", tint: .gray, blurb: "Any key in a header or variable", keyURL: nil)
@@ -105,7 +106,7 @@ struct ServiceStyle {
         case "aws-sigv4": return CredKind.aws.style
         case "google": return CredKind.google.style
         case "jwt": return CredKind.jwt.style
-        case "oauth": return CredKind.oauth.style
+        case "oauth": return e.hosts.contains("api.cloudflare.com") ? CredKind.cloudflare.style : CredKind.oauth.style
         default: break
         }
         let hosts = Set(e.hosts)
@@ -130,14 +131,29 @@ struct ServiceIcon: View {
     var style: ServiceStyle
     var size: CGFloat = 32
 
+    // Simple Icons 13.21.0, bundled so opening the vault makes no network requests.
+    private static let marks: [String: NSImage] = [
+        "Cloudflare": "cloudflare", "OpenAI": "openai", "Anthropic": "anthropic",
+        "GitHub": "github", "GitHub App": "github", "npm": "npm",
+        "Hugging Face": "huggingface", "AWS": "amazonwebservices", "Google Cloud": "googlecloud"
+    ].compactMapValues { slug in
+        Bundle.main.url(forResource: slug, withExtension: "svg", subdirectory: "Logos")
+            .flatMap { NSImage(contentsOf: $0) }
+    }
+
     var body: some View {
         RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
             .fill(style.tint.gradient)
             .frame(width: size, height: size)
             .overlay {
-                Image(systemName: style.symbol)
-                    .font(.system(size: size * 0.48, weight: .semibold))
-                    .foregroundStyle(.white)
+                if let mark = Self.marks[style.name] {
+                    Image(nsImage: mark).renderingMode(.template).resizable().scaledToFit()
+                        .frame(width: size * 0.73, height: size * 0.73).foregroundStyle(.white)
+                } else {
+                    Image(systemName: style.symbol)
+                        .font(.system(size: size * 0.48, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
             }
             .shadow(color: style.tint.opacity(0.25), radius: 2, y: 1)
     }
@@ -146,6 +162,7 @@ struct ServiceIcon: View {
 // MARK: - Where the secret comes from
 
 enum CredSource: Hashable {
+    case wrangler, keychain(String, String)
     case paste
     case ghLogin, gitLogin       // github: gh's login, git's stored one
     case env(String)             // a variable in your shell (its startup files)
@@ -158,7 +175,7 @@ enum CredSource: Hashable {
     /// Takes the secret from where it was, leaving a placeholder there.
     var moves: Bool {
         switch self {
-        case .ghLogin, .gitLogin, .env, .importFile: true
+        case .wrangler, .ghLogin, .gitLogin, .env, .importFile: true
         default: false
         }
     }
@@ -186,12 +203,23 @@ struct FoundItem: Identifiable {
         var out: [FoundItem] = []
         for f in findings where f.lends == true {
             guard let move = f.move, var item = parse(move, sources: sources) else { continue }
+            if item.source == .wrangler && sources?.wrangler == false { continue }
             if let i = out.firstIndex(where: { $0.id == item.id }) {
                 out[i].places.append(f.where)
             } else {
                 item.places = [f.where]
                 if item.source == .importFile { item.detail = f.what }
                 out.append(item)
+            }
+        }
+        if sources?.wrangler == true {
+            out.removeAll { item in
+                if case .keychain = item.source { return item.kind == .cloudflare }
+                return false
+            }
+            if !out.contains(where: { $0.source == .wrangler }) {
+                out.insert(FoundItem(kind: .cloudflare, source: .wrangler, title: "Cloudflare · Wrangler OAuth",
+                                     places: ["Default Wrangler login"]), at: 0)
             }
         }
         return out
@@ -211,7 +239,13 @@ struct FoundItem: Identifiable {
             let u = w[3]
             return FoundItem(kind: kind, source: .url(u), title: URL(string: u)?.host() ?? u, places: [])
         }
-        if let v = after("--from-env") {
+        if kind == .cloudflare, w.contains("--from-wrangler") {
+            source = .wrangler
+            title = "Cloudflare · Wrangler OAuth"
+        } else if let service = after("--from-keychain"), let account = after("--keychain-account") {
+            source = .keychain(service, account)
+            title += " · Keychain"
+        } else if let v = after("--from-env") {
             source = kind == .aws ? .env("AWS_ACCESS_KEY_ID") : .env(kind == .custom ? (after("--env") ?? v) : v)
             title = kind == .aws ? "AWS keys in your shell" : "$" + (kind == .custom ? (after("--env") ?? v) : v)
         } else if w.contains("--from-gh") {
@@ -230,8 +264,7 @@ struct FoundItem: Identifiable {
             source = .importFile
             title = kind == .netrc ? "Passwords in ~/.netrc" : "Passwords in ~/.git-credentials"
         } else {
-            source = .paste // in the keychain: you paste it
-            title = kind.style.name + " (in your keychain)"
+            return nil
         }
         return FoundItem(kind: kind, source: source, title: title, places: [])
     }
@@ -329,6 +362,8 @@ final class CredDraft {
             if let p = sources?.aws.profiles?.first { self.source = .awsProfile(p.name) }
         case (.google, .paste):
             self.source = sources?.google.adc?.lends == true ? .gcloud : .file
+        case (.cloudflare, .paste) where sources?.wrangler == true:
+            self.source = .wrangler
         case (.github, .paste):
             if let login = sources?.github.gh_login, sources?.github.moved != true, !login.isEmpty { self.source = .ghLogin }
         case (.jwt, _):
@@ -407,6 +442,8 @@ final class CredDraft {
         case .paste:
             if kind == .aws { a += ["--key-id", keyID.trimmingCharacters(in: .whitespacesAndNewlines)] }
             stdin = Data(secret.utf8)
+        case .wrangler: a.append("--from-wrangler")
+        case .keychain(let service, let account): a += ["--from-keychain", service, "--keychain-account", account]
         case .ghLogin: a.append("--from-gh")
         case .gitLogin: a.append("--from-git")
         case .env(let v): a += ["--from-env", kind == .aws ? "AWS_SECRET_ACCESS_KEY" : v]
@@ -421,7 +458,7 @@ final class CredDraft {
             if !kid.isEmpty { a += ["--kid", kid] }
             for c in claims where !c.name.isEmpty { a += ["--claim", "\(c.name)=\(c.value)"] }
         }
-        if keep && source.moves(for: kind) { a.append("--keep") }
+        if keep && source != .wrangler && source.moves(for: kind) { a.append("--keep") }
         return (a, stdin)
     }
 
@@ -520,8 +557,12 @@ struct AddCredentialSheet: View {
         .task {
             if let start { pick(start, .paste) }
             sources = await AddSources.load() // quick; the audit can take a while
+            if step == .form && draft.source == .paste && draft.secret.isEmpty && draft.name.isEmpty && draft.kind == .cloudflare && sources?.wrangler == true {
+                draft.source = .wrangler
+            } else if let start, step == .form, draft.kind == start, draft.secret.isEmpty {
+                draft.reset(start, sources: sources)
+            }
             await audit.refreshIfStale()
-            if let start, step == .form, draft.kind == start { draft.reset(start, sources: sources) }
             if let tour {
                 if let k = tour.kind {
                     draft.reset(k, source: tour.source, sources: sources)
@@ -631,7 +672,7 @@ struct AddCredentialSheet: View {
     /// moved leaves a placeholder, and only prfectd lends the real one).
     private var blocker: String? {
         if let p = draft.problem(sources) { return p }
-        if draft.source.moves(for: draft.kind) && !draft.keep && !daemon.connected { return "Moving it needs prfectd running on this Mac" }
+        if draft.source.moves(for: draft.kind) && (draft.source == .wrangler || !draft.keep) && !daemon.connected { return "Moving it needs prfectd running on this Mac" }
         return nil
     }
 
@@ -690,7 +731,7 @@ private struct Gallery: View {
 
                 let foundHere = found.filter { matches($0.kind) || $0.title.localizedCaseInsensitiveContains(search) }
                 if !foundHere.isEmpty {
-                    section("On This Mac", footnote: "Secrets prfect audit found here. Moving one leaves a placeholder of the same shape where it was, so your tools keep working through prfect.", wide: true) {
+                    section("On This Mac", footnote: "Choose a login to review how prfect will import it and what stays on this Mac.", wide: true) {
                         ForEach(foundHere) { item in
                             FoundCard(item: item) { pick(item.kind, item.source) }
                         }
@@ -810,7 +851,7 @@ private struct CredentialForm: View {
             case .netrc, .gitCredentials: ImportFields(draft: draft)
             default: TokenFields(draft: draft, sources: sources)
             }
-            if draft.source.moves(for: draft.kind) && draft.kind != .netrc && draft.kind != .gitCredentials {
+            if draft.source.moves(for: draft.kind) && draft.source != .wrangler && draft.kind != .netrc && draft.kind != .gitCredentials {
                 Section {
                     Toggle("Leave the original where it is", isOn: $draft.keep)
                 } footer: {
@@ -899,6 +940,20 @@ private struct TokenFields: View {
             }
             c.append((.gitLogin, "git's saved login"))
         }
+        if draft.kind == .cloudflare && (sources?.wrangler == true || draft.source == .wrangler) {
+            c.append((.wrangler, "Wrangler OAuth (recommended)"))
+        }
+        func addKeychain(_ source: CredSource) {
+            if case .keychain(let service, let account) = source, !c.contains(where: { $0.0 == source }) {
+                c.append((source, "Keychain · " + service + " · " + account))
+            }
+        }
+        addKeychain(draft.source)
+        for f in AuditStore.shared.findings ?? [] where f.area == "keychain" {
+            if let move = f.move, let item = FoundItem.parse(move, sources: sources), item.kind == draft.kind {
+                addKeychain(item.source)
+            }
+        }
         if case .env(let v) = draft.source { c.append((.env(v), "$\(v) in your shell")) }
         if c.isEmpty { return [] }
         return c + [(.paste, "A key I paste")]
@@ -906,6 +961,8 @@ private struct TokenFields: View {
 
     private var footer: String {
         switch draft.source {
+        case .wrangler: "prfect seals the refresh token, then clears the default Wrangler login so only prfect refreshes it. Use Wrangler through prfect afterward. To undo, sign in again with wrangler login. Remove any unused API token from Keychain only after testing."
+        case .keychain: "prfect reads this API token directly. macOS may ask for permission. The original stays in Keychain until you remove it."
         case .ghLogin: "The token gh uses (gh auth token). gh keeps a placeholder: in a session, prfect fills in the real one."
         case .gitLogin: "git's stored login for github.com, from its credential helper (the keychain)."
         case .env(let v): "Read from your login shell. The line that sets $\(v) keeps a placeholder of the same shape."
@@ -1059,7 +1116,7 @@ private struct OAuthFields: View {
             TextField("Server URL", text: $draft.url, prompt: Text("https://mcp.example.com/mcp"))
             TextField("Name", text: $draft.name, prompt: Text("Its own name"))
         } footer: {
-            Text("prfect finds where the server signs in, registers itself, and opens your browser. The refresh token is sealed in your vault; sessions' MCP clients and tools get short-lived access tokens and need no login of their own.")
+            Text("prfect registers with the server and opens your browser for sign-in. It seals the refresh token in your vault and adds a short-lived access token to outgoing requests. Your tools need no login of their own.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -1230,7 +1287,7 @@ private struct LendingSummary: View {
             let host = URL(string: draft.url)?.host() ?? "the server"
             r.append(Row(label: "They see", symbol: "eye", value: "nothing: no login of their own"))
             r.append(Row(label: "Sent only to", symbol: "network", value: host, mono: true))
-            r.append(Row(label: "Each request", symbol: "clock", value: "a short-lived access token prfect refreshes; the refresh token stays sealed"))
+            r.append(Row(label: "prfect sends", symbol: "clock", value: "A short-lived OAuth access token"))
             r.append(certificate(baseURL: false))
         case .netrc, .gitCredentials:
             r.append(Row(label: "They see", symbol: "eye", value: "the file, with placeholders"))
@@ -1249,6 +1306,9 @@ private struct LendingSummary: View {
                 }
             }
             if let b = p?.base_url_env { r.append(Row(label: "Base URL", symbol: "link", value: "$\(b) → prfect", mono: true)) }
+            if draft.source == .wrangler {
+                r.append(Row(label: "prfect sends", symbol: "clock", value: "A short-lived OAuth access token"))
+            }
             r.append(Row(label: "Sent only to", symbol: "network", value: hostsText(p?.hosts ?? []), mono: true))
             if draft.kind == .github {
                 r.append(Row(label: "Lent", symbol: "folder", value: "one repository at a time"))

@@ -4,18 +4,50 @@ import SwiftUI
 /// never a secret), and who holds each now.
 struct CredentialsView: View {
     @Environment(Daemon.self) private var daemon
+    @Environment(Remotes.self) private var remotes
+    @State private var selectedPlace: String?
+
+    static func source(local: Daemon, following: [Daemon], selected: String?) -> Daemon {
+        let hosts = [local] + following
+        if let selected, let match = hosts.first(where: { $0.place == selected }) { return match }
+        return hosts.first { $0.connected && $0.snapshot?.catalog.isEmpty == false } ?? following.first ?? local
+    }
+
+    var body: some View {
+        let hosts = [daemon] + remotes.following
+        let source = Self.source(local: daemon, following: remotes.following, selected: selectedPlace)
+        VStack(spacing: 0) {
+            if hosts.count > 1 {
+                HStack {
+                    Picker("Host", selection: Binding(get: { source.place }, set: { selectedPlace = $0 })) {
+                        ForEach(hosts, id: \.place) { d in
+                            Text("\(d.place) · \(d.connected ? String(d.snapshot?.catalog.count ?? 0) : "Offline")").tag(d.place)
+                        }
+                    }.fixedSize()
+                    Spacer()
+                    if source.host != nil { Text("Remote credentials").foregroundStyle(.secondary) }
+                }.padding(12)
+                Divider()
+            }
+            CredentialTable().environment(source).id(source.place)
+        }
+    }
+}
+
+private struct CredentialTable: View {
+    @Environment(Daemon.self) private var daemon
     @Environment(Router.self) private var router
     @State private var selection: CatalogEntry.ID?
     @State private var search = ""
 
     var body: some View {
-        let s = daemon.snapshot
+        let s = daemon.connected ? daemon.snapshot : nil
         let all = s?.catalog ?? []
         let rows = search.isEmpty ? all : all.filter {
             $0.name.localizedCaseInsensitiveContains(search) || $0.hosts.joined().localizedCaseInsensitiveContains(search)
         }
         VStack(spacing: 0) {
-        if let h = s?.health, !h.isEmpty { HealthBanner(health: h) }
+        if daemon.host == nil, let h = s?.health, !h.isEmpty { HealthBanner(health: h) }
         Table(rows, selection: $selection) {
             TableColumn("Name") { c in
                 HStack(spacing: 8) {
@@ -39,7 +71,12 @@ struct CredentialsView: View {
                 .width(min: 70, ideal: 100)
         }
         .overlay {
-            if all.isEmpty {
+            if !daemon.connected {
+                ContentUnavailableView("Host Unavailable", systemImage: "network.slash", description: Text(daemon.place))
+            } else if daemon.host != nil && all.isEmpty {
+                ContentUnavailableView("No Remote Credentials", systemImage: "key",
+                                       description: Text(s?.waiting ?? "No credentials shared by this host yet."))
+            } else if all.isEmpty {
                 ContentUnavailableView {
                     Label("No Credentials", systemImage: "key")
                 } description: {
@@ -54,21 +91,23 @@ struct CredentialsView: View {
         }
         .searchable(text: $search, placement: .toolbar, prompt: "Name or host")
         .navigationTitle("Credentials")
-        .navigationSubtitle(all.isEmpty ? "" : "\(all.count) in your vault")
+        .navigationSubtitle(daemon.host ?? (all.isEmpty ? "" : "\(all.count) in your vault"))
         .toolbar {
             ToolbarItem {
                 Button("Fetch Again", systemImage: "arrow.clockwise") { Task { await daemon.connect() } }
                     .help("Ask your prfect tab for the credential list again")
                     .keyboardShortcut("r")
             }
-            ToolbarItem(placement: .primaryAction) {
-                Button("New Credential", systemImage: "plus") { router.adding = true }
-                    .help("Add a credential to your vault")
+            if daemon.host == nil {
+                ToolbarItem(placement: .primaryAction) {
+                    Button("New Credential", systemImage: "plus") { router.adding = true }
+                        .help("Add a credential to your vault")
+                }
             }
         }
         .inspector(isPresented: Binding(get: { selection != nil }, set: { if !$0 { selection = nil } })) {
             if let c = all.first(where: { $0.id == selection }) {
-                CredentialInspector(entry: c, holders: holders(c.id, s), health: s?.health?.first { $0.id == c.id }, classifying: s?.classifying == true)
+                CredentialInspector(entry: c, holders: holders(c.id, s), health: s?.health?.first { $0.id == c.id }, classifying: s?.classifying == true, remote: daemon.host != nil)
                     .inspectorColumnWidth(min: 240, ideal: 280)
             }
         }
@@ -84,6 +123,7 @@ struct CredentialInspector: View {
     let holders: [(Session, Lease)]
     var health: CredHealth?
     var classifying = false
+    var remote = false
 
     var body: some View {
         Form {
@@ -91,7 +131,7 @@ struct CredentialInspector: View {
                 Section {
                     Label((h.hint ?? h.problem).capitalizedFirst, systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
-                    if h.canRelogin { ReloginButton(id: h.id) }
+                    if !remote && h.canRelogin { ReloginButton(id: h.id) }
                 }
             }
             Section {
@@ -102,7 +142,19 @@ struct CredentialInspector: View {
                         Text("#\(entry.id) · " + ServiceStyle.of(entry).name).font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                LabeledContent("Lent as", value: entry.lentAs)
+                if entry.sign == "oauth" {
+                    LabeledContent("Tool receives", value: entry.lentAs)
+                    LabeledContent("prfect sends", value: "A short-lived OAuth access token")
+                        .multilineTextAlignment(.trailing)
+                } else {
+                    LabeledContent("Lent as", value: entry.lentAs)
+                }
+                if entry.env == "GH_TOKEN" && entry.hosts.contains("api.github.com") {
+                    LabeledContent("gh routing", value: "Unix socket when available")
+                    if entry.sign != "oauth" && entry.kind != "github-app" {
+                        LabeledContent("Token refresh", value: "Manual")
+                    }
+                }
                 if let env = entry.variable { LabeledContent("Variable") { Text("$" + env).font(.body.monospaced()) } }
                 if let b = entry.base_url_env { LabeledContent("Base URL") { Text("$" + b).font(.body.monospaced()) } }
                 if let p = entry.project { LabeledContent("Project", value: p) }
@@ -156,7 +208,12 @@ extension CatalogEntry {
         case "aws-sigv4": return "Each request signed again"
         case "google": return "Access tokens (metadata server)"
         case "jwt": return "A fresh token per request"
-        case "oauth": return "Short-lived access tokens"
+        case "oauth":
+            let placeholder = !(env ?? "").isEmpty
+            if !(base_url_env ?? "").isEmpty {
+                return placeholder ? "A placeholder and a local base URL" : "A local base URL"
+            }
+            return placeholder ? "A placeholder" : "No credentials"
         default: return base_url_env != nil ? "Base URL, and a placeholder" : "A placeholder"
         }
     }

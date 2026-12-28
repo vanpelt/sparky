@@ -26,11 +26,12 @@ import (
 )
 
 type addSources struct {
-	Presets []presetInfo `json:"presets"`
-	GitHub  githubSource `json:"github"`
-	AWS     awsSource    `json:"aws"`
-	Google  googleSource `json:"google"`
-	Key     *keyInfo     `json:"key,omitempty"`
+	Wrangler bool         `json:"wrangler"`
+	Presets  []presetInfo `json:"presets"`
+	GitHub   githubSource `json:"github"`
+	AWS      awsSource    `json:"aws"`
+	Google   googleSource `json:"google"`
+	Key      *keyInfo     `json:"key,omitempty"`
 }
 
 type presetInfo struct {
@@ -118,6 +119,9 @@ func findAddSources() addSources {
 		}
 		s.Presets = append(s.Presets, info)
 	}
+	home, _ := os.UserHomeDir()
+	_, err := readWrangler(home)
+	s.Wrangler = err == nil
 	s.GitHub = findGitHubSource()
 	s.AWS = findAWSSource()
 	s.Google = findGoogleSource()
@@ -135,7 +139,11 @@ func findGitHubSource() githubSource {
 	out, _ := cmd.Output()
 	g.GHLogin = strings.TrimSpace(string(out))
 	if g.GHLogin != "" {
-		if tok, err := ghToken(); err == nil {
+		modern, err := ghSupportsNoRefresh()
+		if err != nil {
+			return g
+		}
+		if tok, err := ghToken(modern); err == nil {
 			g.Moved = isStandIn(tok)
 			tok = ""
 		}

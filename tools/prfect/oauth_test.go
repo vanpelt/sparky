@@ -12,7 +12,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -582,5 +584,46 @@ func TestOAuthCatalogEntry(t *testing.T) {
 		if err != nil || len(ks) != 1 || !ks[0].shape.intercepted() {
 			t.Errorf("%s: %v %+v", name, err, ks)
 		}
+	}
+}
+
+func TestOAuthRotationChain(t *testing.T) {
+	var parents []int64
+	ids := []int64{5, 0, 6, 7, 8}
+	rotate := chainOAuthRotations(func(c *credential, _ string) int64 {
+		parents = append(parents, c.id)
+		return ids[len(parents)-1]
+	})
+	for _, id := range []int64{4, 4, 4, 5, 4} {
+		rotate(&credential{id: id}, "new")
+	}
+	if !slices.Equal(parents, []int64{4, 5, 5, 6, 7}) {
+		t.Fatal(parents)
+	}
+}
+
+func TestOAuthCatalogReplacements(t *testing.T) {
+	js, err := os.ReadFile("web/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, body, ok := strings.Cut(string(js), "function replacedCredentialIDs(list) {")
+	if !ok {
+		t.Fatal("missing catalog filter")
+	}
+	body, _, _ = strings.Cut(body, "\n}")
+	script := "function replacedCredentialIDs(list) {" + body + "\n}\n" + `
+ const login={name:"Cloudflare",oauth:{issuer:"cf",client_id:"wrangler"}};
+ const rotation={...login,rotated:true,replaces:4};
+ const entries=[{...login,id:4},{...rotation,id:6},{...rotation,id:5},
+  {...login,id:7},{...rotation,id:8,from:"team"},{...rotation,id:9,replaces:6}];
+ for (const list of [entries,entries.slice().reverse()]) {
+   const hidden=replacedCredentialIDs(list);
+   if([...hidden].sort().join()!=="4,5,6")throw Error([...hidden]);
+ }
+ if([...replacedCredentialIDs(entries.slice(1,3))].join()!=="5")throw Error("missing parent");
+ `
+	if out, err := exec.Command("node", "-e", script).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
 	}
 }

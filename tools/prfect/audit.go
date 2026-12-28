@@ -171,6 +171,9 @@ func auditFiles(home string) []auditFinding {
 	}
 	add := func(f auditFinding) { out = append(out, f) }
 
+	if w, err := readWrangler(home); err == nil {
+		add(auditFinding{Area: "file", Where: "~" + strings.TrimPrefix(w.path, home), What: "Cloudflare · Wrangler OAuth", Move: "prfect add cloudflare --from-wrangler", Lends: true, Note: "Recommended. Transfers refresh to prfect and clears Wrangler’s local login after sealing. Use Wrangler through prfect afterward."})
+	}
 	if b, where := read(".netrc"); b != nil {
 		var hosts []string
 		for _, e := range parseNetrc(b) {
@@ -197,7 +200,9 @@ func auditFiles(home string) []auditFinding {
 				Note: "each becomes HTTP Basic auth to its host (GitHub's a GitHub token); the file keeps a placeholder so git still works"})
 		}
 	}
-	if b, where := read(".config/gh/hosts.yml"); b != nil && ghHostsHasToken(b) {
+	if b, where := read(".config/gh/hosts.yml"); bytes.Contains(b, []byte("refreshable_oauth_token:")) {
+		add(auditFinding{Area: "file", Where: where, What: "gh stores expiring credentials in plain text", Note: "gh manages refresh. Use its secure credential store or a GitHub App for repository tokens."})
+	} else if ghHostsHasToken(b) {
 		add(auditFinding{Area: "file", Where: where, What: "gh's token in plain text (gh was told not to use the keychain)", Move: "prfect add github --from-gh", Lends: true,
 			Note: "gh keeps a placeholder of the same shape: in a session prfect fills in the real one"})
 	}
@@ -508,7 +513,9 @@ func auditKeychain() ([]auditFinding, error) {
 		}
 		f := auditFinding{Area: "keychain", Where: where, What: "readable without a prompt by " + strings.Join(slices.Compact(it.Silent), ", ")}
 		switch {
-		case strings.HasPrefix(it.Service, "gh:"):
+		case strings.HasPrefix(it.Service, "gh:_refreshable:"):
+			f.Note = "gh manages this rotating login. Copying the current access token loses automatic refresh."
+		case it.Service == ghKeychainService:
 			// Only when security reads it without asking (gh writes it that
 			// way): an audit never brings up a keychain prompt.
 			if slices.Contains(it.Silent, "/usr/bin/security") || slices.Contains(it.Silent, "any app") {
@@ -530,10 +537,17 @@ func auditKeychain() ([]auditFinding, error) {
 			f.Move, f.Lends, f.Note = "prfect add github --from-git", true, "git's keychain helper stores it: any process can ask git for it (git credential fill). It keeps a placeholder of the same shape"
 		default:
 			f.Note = "move it with prfect add if prfect knows its API; otherwise sign that tool out where agents run"
-			for key := range credPresets {
-				if strings.Contains(strings.ToLower(it.Service), key) {
-					f.Move, f.Lends = "prfect add "+key, true
-					f.Note = "paste the tool's token (or make a narrower one), then sign that tool out here"
+			if it.Class == "genp" {
+				for key := range credPresets {
+					if keychainMatches(key, it.Service, it.Account) {
+						f.Move = "prfect add " + key + " --from-keychain " + shellWord(it.Service) + " --keychain-account " + shellWord(it.Account)
+						f.Lends = true
+						f.Note = "Copy a plain API token from Keychain. Verify it works before removing the original."
+						if key == "cloudflare" {
+							f.Note = "Prefer Wrangler OAuth if available. Consider removing this item only if you confirm it is an unused API token."
+						}
+						break
+					}
 				}
 			}
 		}
@@ -755,4 +769,30 @@ func auditMCP(home string) []auditFinding {
 		out = append(out, f)
 	}
 	return out
+}
+
+// Match a preset by service, never by a substring in an unrelated login.
+// Cloudflare's CLI can store a JSON encryption key under "cloudflare".
+func keychainMatches(kind, service, account string) bool {
+	s := strings.ToLower(service)
+	if account == "" || strings.ContainsAny(service+account, "\r\n") || strings.Contains(s, "global api key") {
+		return false
+	}
+	if s == kind {
+		return kind != "cloudflare" || account != "default"
+	}
+	return strings.HasPrefix(s, kind) && len(s) > len(kind) && strings.ContainsRune(" .:_/-", rune(s[len(kind)]))
+}
+
+func keychainPassword(service, account string) (string, error) {
+	b, err := exec.Command("/usr/bin/security", "find-generic-password", "-s", service, "-a", account, "-w").Output()
+	defer clear(b)
+	if err != nil {
+		return "", fmt.Errorf("could not read the selected Keychain item: %w", err)
+	}
+	token := strings.TrimSpace(string(b))
+	if len(token) < 8 || strings.ContainsAny(token, " \t\n\r{}[]\"") || isStandIn(token) || strings.HasPrefix(token, "0x") {
+		return "", fmt.Errorf("expected a plain API token in Keychain")
+	}
+	return token, nil
 }

@@ -47,14 +47,11 @@ struct MainWindow: View {
             .safeAreaInset(edge: .bottom) { DaemonStatus().padding(10) }
         } detail: {
             Group {
-                // Requests and sessions include the remote hosts', so with
-                // one followed they work without this Mac's prfectd. The
-                // audit only reads this Mac; it says itself what needs
-                // prfectd (moving a secret).
-                if !daemon.connected && !([.remotes, .audit].contains(router.section)
-                    || (!remotes.following.isEmpty && [.requests, .sessions].contains(router.section))) {
+                let remoteView = !remotes.following.isEmpty && [.requests, .sessions, .credentials].contains(router.section)
+                let needsLocal = !remoteView && ![.remotes, .audit].contains(router.section)
+                if needsLocal && !daemon.connected {
                     NotRunningView()
-                } else if let s = daemon.snapshot, !s.ready, router.section != .audit, router.section != .remotes {
+                } else if needsLocal, let s = daemon.snapshot, !s.ready {
                     NoCatalogView(snapshot: s)
                 } else {
                     switch router.section {

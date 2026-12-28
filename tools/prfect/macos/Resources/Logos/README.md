@@ -1,0 +1,1 @@
+These eight SVGs come from [Simple Icons 13.21.0](https://github.com/simple-icons/simple-icons/tree/13.21.0/icons) (CC0-1.0), with explicit 24 × 24 dimensions for AppKit. The marks belong to their respective owners. See [Simple Icons’ disclaimer](https://github.com/simple-icons/simple-icons/blob/13.21.0/DISCLAIMER.md).

@@ -22,7 +22,7 @@ package main
 //
 // Then the proxy refreshes. A server that rotates refresh tokens (OAuth 2.1
 // asks that of public clients) gets each new one used at once and sealed in
-// the old one's place ("rotated"): your tab deletes the one it replaces.
+// the old one's place ("rotated"): the catalog hides the one it replaces.
 // See docs/OAUTH.md.
 
 import (
@@ -211,7 +211,8 @@ func (p *credProxy) oauthToken(ctx context.Context, c *credential) (string, erro
 	p.mu.Unlock()
 	if rotated {
 		if onRotate != nil {
-			go onRotate(c, out.RefreshToken)
+			// Finish sealing before a short-lived command can exit.
+			onRotate(c, out.RefreshToken)
 		} else {
 			log.Printf("prfect: %s's server replaced its refresh token: the new one lasts as long as this process (nothing here seals it)", c.name)
 		}
@@ -244,42 +245,68 @@ func (p *credProxy) refusedOAuth(c *credential, r *http.Request) {
 // prfect oauth-reseal (a process of its own: sealing signs in as this
 // machine's device, and gives up by exiting).
 func oauthResealer(server string, logf func(string, ...any)) func(c *credential, rt string) {
-	var mu sync.Mutex // one at a time, in order
+	return chainOAuthRotations(func(c *credential, rt string) int64 {
+		return sealOAuthRotation(server, logf, c, rt)
+	})
+}
+
+// A lease can outlive several refresh tokens. Point each new item at the
+// last successful upload, even if the tab is still lending the original.
+func chainOAuthRotations(seal func(*credential, string) int64) func(*credential, string) {
+	var mu sync.Mutex
+	next := map[int64]int64{}
 	return func(c *credential, rt string) {
 		mu.Lock()
 		defer mu.Unlock()
-		cred := map[string]any{"v": 1, "sign": signOAuth, "secret": rt, "hosts": c.Hosts, "header": c.Header, "oauth": c.OAuth, "rotated": true}
-		if c.id > 0 {
-			cred["replaces"] = c.id
+		current := *c
+		for next[current.id] > current.id {
+			current.id = next[current.id]
 		}
-		if c.Env != "" {
-			cred["env"] = c.Env
+		if id := seal(&current, rt); current.id > 0 && id > current.id {
+			next[current.id] = id
+			next[c.id] = id
 		}
-		if c.BaseURL != "" {
-			cred["base_url"], cred["base_url_env"] = c.BaseURL, c.BaseURLEnv
-		}
-		if c.Intercept != nil {
-			cred["intercept"] = *c.Intercept
-		}
-		if c.RequireApproval {
-			cred["require_approval"] = true
-		}
-		body, _ := json.Marshal(cred)
-		defer clear(body)
-		self, err := os.Executable()
-		if err != nil {
-			logf("%s: couldn't seal its new refresh token: %v", c.name, err)
-			return
-		}
-		cmd := exec.Command(self, "oauth-reseal", "--server", server, "--name", c.name)
-		cmd.Stdin = bytes.NewReader(body)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			logf("%s: couldn't seal its new refresh token (it works until prfect restarts): %v %s", c.name, err, strings.TrimSpace(string(out)))
-			return
-		}
-		logf("%s: its server replaced the refresh token; the new one is sealed (%s)", c.name, strings.TrimSpace(string(out)))
 	}
+}
+
+func sealOAuthRotation(server string, logf func(string, ...any), c *credential, rt string) int64 {
+	cred := map[string]any{"v": 1, "sign": signOAuth, "secret": rt, "hosts": c.Hosts, "header": c.Header, "oauth": c.OAuth, "rotated": true}
+	if c.id > 0 {
+		cred["replaces"] = c.id
+	}
+	if c.Env != "" {
+		cred["env"] = c.Env
+	}
+	if c.BaseURL != "" {
+		cred["base_url"], cred["base_url_env"] = c.BaseURL, c.BaseURLEnv
+	}
+	if c.Intercept != nil {
+		cred["intercept"] = *c.Intercept
+	}
+	if c.RequireApproval {
+		cred["require_approval"] = true
+	}
+	body, _ := json.Marshal(cred)
+	defer clear(body)
+	self, err := os.Executable()
+	if err != nil {
+		logf("%s: couldn't seal its new refresh token: %v", c.name, err)
+		return 0
+	}
+	cmd := exec.Command(self, "oauth-reseal", "--server", server, "--name", c.name)
+	cmd.Stdin = bytes.NewReader(body)
+	out, err := cmd.Output()
+	if err != nil {
+		logf("%s: couldn't seal its new refresh token (it works until prfect restarts): %v", c.name, err)
+		return 0
+	}
+	id, err := strconv.ParseInt(strings.TrimPrefix(strings.TrimSpace(string(out)), "#"), 10, 64)
+	if err != nil || id <= 0 {
+		logf("%s: sealed refresh token but could not read its new item number", c.name)
+		return 0
+	}
+	logf("%s: its server replaced the refresh token; the new one is sealed (#%d)", c.name, id)
+	return id
 }
 
 // oauthResealCommand: prfect oauth-reseal (hidden), for oauthResealer.
@@ -913,6 +940,9 @@ func oauthCredential(ctx context.Context, server, raw, name, clientID string, as
 
 // reloginOAuth signs in again for an OAuth credential.
 func reloginOAuth(self string, e catalogEntry) {
+	if e.OAuth != nil && e.OAuth.ClientID == wranglerClient {
+		log.Fatalf("run wrangler login outside prfect, then prfect add cloudflare --from-wrangler --name %s --replaces %d", shellWord(e.Name), e.ID)
+	}
 	target := ""
 	if e.OAuth != nil {
 		target = e.OAuth.Resource

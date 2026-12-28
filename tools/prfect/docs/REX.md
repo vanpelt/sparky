@@ -83,7 +83,13 @@ That's all. Every pane in the session, including ones already open, picks up the
 
 ## GitHub: your own login, a repository at a time
 
-The simplest setup moves your `gh` login into the vault, so agents never hold it:
+A prfect session gives [gh its own Unix socket](RUN.md#gh-no-ca) through `GH_CONFIG_DIR`. Check with `gh config get http_unix_socket` inside that session. Shells outside the session retain their usual GitHub configuration.
+
+**Expiring logins.** Run `gh auth status --hostname github.com --no-refresh` outside prfect to check the current login. On supported versions, `gh auth login --hostname github.com --web --expiring` requests a new login that gh rotates. This changes your own login and leaves a refresh credential available to gh on that Mac. It does not upgrade an existing prfect item. A separate login in gh can also give other programs running as you direct access outside the broker.
+
+For broker-managed short-lived repository tokens, use `prfect github-app create`. Actions use the app identity. For personal accounts, `--from-gh` imports a static token only. On gh versions with `--no-refresh`, prfect checks the active account before import and declines an expiring login because copying only the access token would break at expiry.
+
+To move a non-expiring personal login into the vault:
 
 ```sh
 prfect add github --from-gh
@@ -95,7 +101,7 @@ prfect add github --from-gh
 - **The pinning is prfect's, not GitHub's.** GraphQL can reach any repository your token can, and `gh pr create` uses GraphQL. So this keeps the broad token out of the agent's environment and holds REST and git to one repository. It doesn't stop a determined agent from using GraphQL to reach another repository during a live lease. Strict mode still refuses any token prfect didn't lend.
 - **Your own `gh` changes too.** With a placeholder in its keychain, gh in your own terminal works where a broker runs (the shell hook), and outside one GitHub refuses it. Run `gh auth login` again if you'd rather keep a local copy, and accept that agents running as you can read it.
 
-`prfect add` takes other services too: `openai`, `anthropic`, `cloudflare`, `huggingface`, `npm`, or `custom --hosts … --env … --header …`. The secret comes from `--from-env VAR` or a hidden prompt. These are the same presets as the tab's "new credential" form. With `--from-env`, each shell startup file that has the secret written in it keeps a placeholder of the same shape in its place.
+`prfect add` takes other services too: `openai`, `anthropic`, `cloudflare`, `huggingface`, `npm`, or `custom --hosts … --env … --header …`. For Cloudflare, [transfer a Wrangler OAuth login](OAUTH.md#cloudflare-through-wrangler) with `prfect add cloudflare --from-wrangler`. For plain tokens use `--from-env VAR`, a hidden prompt or, on macOS, the exact `--from-keychain SERVICE --keychain-account ACCOUNT` suggested by `prfect audit`. Keychain import copies a generic password after you select it. macOS may ask for permission. Confirm the new credential works before removing the original. These are the same presets as the tab's "new credential" form. With `--from-env`, each shell startup file that has the secret written in it keeps a placeholder of the same shape in its place.
 
 `prfect add netrc` moves the passwords in `~/.netrc` (curl `-n`, git over https, pip and others read it) into the vault. Each becomes HTTP Basic auth to its host; GitHub's becomes a GitHub token. The file keeps each entry, with a placeholder of the same shape in place of the password (`ghp_prfect_placeholderxx…`), so tools still find it and send Basic auth. In a session the proxy replaces that header with the real one. Such a stand-in belongs to no session: any request to the credential's host that carries one gets the credential's header. `--host` moves one entry; `--keep` seals without touching the file. `prfect add git-credentials` does the same for git's store helper file, `~/.git-credentials`.
 

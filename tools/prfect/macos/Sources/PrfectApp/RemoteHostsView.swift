@@ -213,6 +213,7 @@ private func hostSummary(_ d: Daemon) -> String {
     let waiting = s.requests.count
     let lent = s.leaseCount
     var parts = ["prfectd \(s.version)", "\(s.sessions.count) session\(s.sessions.count == 1 ? "" : "s")"]
+    if s.ready { parts.append("\(s.catalog.count) credential\(s.catalog.count == 1 ? "" : "s")") }
     if lent > 0 { parts.append("\(lent) lent") }
     if waiting > 0 { parts.append("\(waiting) waiting") }
     return parts.joined(separator: " · ")

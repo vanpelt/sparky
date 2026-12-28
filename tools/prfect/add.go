@@ -44,7 +44,7 @@ var credPresets = map[string]credPreset{
 	"github":      {"GitHub", []string{"api.github.com", "github.com", "uploads.github.com"}, "GH_TOKEN", "Authorization: Bearer {secret}", "--from-gh moves your gh login; or a token from github.com/settings/tokens", "", ""},
 	"openai":      {"OpenAI", []string{"api.openai.com"}, "OPENAI_API_KEY", "Authorization: Bearer {secret}", "platform.openai.com/api-keys", "https://api.openai.com/v1", "OPENAI_BASE_URL"},
 	"anthropic":   {"Anthropic", []string{"api.anthropic.com"}, "ANTHROPIC_API_KEY", "x-api-key: {secret}", "console.anthropic.com/settings/keys", "https://api.anthropic.com", "ANTHROPIC_BASE_URL"},
-	"cloudflare":  {"Cloudflare", []string{"api.cloudflare.com"}, "CLOUDFLARE_API_TOKEN", "Authorization: Bearer {secret}", "dash.cloudflare.com/profile/api-tokens", "", ""},
+	"cloudflare":  {"Cloudflare", []string{"api.cloudflare.com"}, "CLOUDFLARE_API_TOKEN", "Authorization: Bearer {secret}", "dash.cloudflare.com/profile/api-tokens", "https://api.cloudflare.com/client/v4", "CLOUDFLARE_API_BASE_URL"},
 	"huggingface": {"Hugging Face", []string{"huggingface.co"}, "HF_TOKEN", "Authorization: Bearer {secret}", "huggingface.co/settings/tokens", "", ""},
 	"npm":         {"npm", []string{"registry.npmjs.org"}, "NPM_TOKEN", "Authorization: Bearer {secret}", "npmjs.com → Access Tokens", "", ""},
 }
@@ -63,10 +63,16 @@ secret may be sent to, and the variable tools read it from. Agents in a Rex
 session get only a placeholder; prfect adds the secret to their requests
 once you approve (prfect rex up).
 
-The secret comes from --from-gh, --from-env, or a hidden prompt (or stdin).
-It's sealed on this machine and never printed.
+Use a saved login, --from-env, a hidden prompt or stdin. On macOS,
+--from-keychain SERVICE --keychain-account ACCOUNT copies a plain token
+and leaves the original in Keychain. Run prfect audit to see matches.
 
-Moving a secret leaves a placeholder of the same shape where it was
+cloudflare --from-wrangler transfers the default production OAuth login.
+After sealing, prfect clears the login in default.toml and owns refresh.
+Use Wrangler through prfect afterward. To sign in separately, run wrangler
+login outside prfect.
+
+Moving a shell or gh secret leaves a placeholder of the same shape where it was
 (ghp_prfect_placeholderxx…), never a hole, so tools still find one: in a
 session prfect swaps in the real one. --from-env does this in your shell
 startup files, --from-gh in gh's keychain item or hosts.yml. Each move is
@@ -108,6 +114,7 @@ token can still do there what you can. gh keeps a placeholder, so an
 agent here can't take the token from your keychain: your own gh then goes
 through prfect too, in a session with a broker.`,
 		Example: `  prfect add github --from-gh
+  prfect add cloudflare --from-wrangler
   prfect add openai --from-env OPENAI_API_KEY
   prfect add aws --profile work
   prfect add google --file ~/keys/deployer.json
@@ -131,6 +138,10 @@ through prfect too, in a session with a broker.`,
 	}
 	server := serverFlag(c)
 	name := c.Flags().String("name", "", "the name in your vault (default: the service's)")
+	fromWrangler := c.Flags().Bool("from-wrangler", false, "cloudflare: transfer the default Wrangler OAuth login, clearing its local tokens after sealing")
+	fromKeychain := c.Flags().String("from-keychain", "", "copy a macOS generic password by service name")
+	account := c.Flags().String("keychain-account", "", "exact account for --from-keychain")
+	c.MarkFlagsRequiredTogether("from-keychain", "keychain-account")
 	fromGH := c.Flags().Bool("from-gh", false, "github: your gh login's token (gh auth token)")
 	logoutGH := c.Flags().Bool("logout-gh", false, "")
 	c.Flags().MarkHidden("logout-gh") // what --from-gh does now: gh keeps a placeholder
@@ -154,11 +165,18 @@ through prfect too, in a session with a broker.`,
 	clientSecret := c.Flags().Bool("client-secret", false, "oauth: prompt for that client's secret (a confidential client)")
 	scope := c.Flags().String("scope", "", "oauth: the scopes to ask for (default: what the server says it supports)")
 	noBrowser := c.Flags().Bool("no-browser", false, "oauth: print the sign-in link instead of opening your browser")
+	c.MarkFlagsMutuallyExclusive("from-wrangler", "from-keychain", "from-gh", "from-git", "from-env", "from-gcloud")
 	onlyHosts, keep := addNetrcFlags(c)
 	c.Flags().Int64Var(&addReplaces, "replaces", 0, "the #id of a credential this one takes the place of (prfect relogin): sessions get the new one, and the old one stays in your vault, hidden")
 	c.Run = func(_ *cobra.Command, args []string) {
 		kind := strings.ToLower(args[0])
 		p, ok := credPresets[kind]
+		if *fromWrangler && (kind != "cloudflare" || *keep) {
+			log.Fatal("--from-wrangler requires cloudflare and exclusive ownership of refresh (no --keep)")
+		}
+		if c.Flags().Changed("from-keychain") && (!ok || !keychainMatches(kind, *fromKeychain, *account)) {
+			log.Fatal("expected a matching Keychain service and account for this preset")
+		}
 		switch {
 		case kind == "aws":
 			if *fromEnv != "" && !strings.HasPrefix(*fromEnv, "AWS_") {
@@ -207,11 +225,20 @@ through prfect too, in a session with a broker.`,
 			log.Fatal("--logout-gh goes with --from-gh")
 		}
 
+		var wrangler *wranglerLogin
 		var secret, login string
 		var err error
 		switch {
+		case *fromWrangler:
+			home, _ := os.UserHomeDir()
+			wrangler, err = readWrangler(home)
+			if err == nil {
+				secret = wrangler.refresh
+			}
+		case *fromKeychain != "":
+			secret, err = keychainPassword(*fromKeychain, *account)
 		case *fromGH:
-			secret, err = ghToken()
+			secret, err = ghImportToken()
 			if err == nil {
 				login, err = githubLogin(secret)
 			}
@@ -243,6 +270,9 @@ through prfect too, in a session with a broker.`,
 		if p.BaseURL != "" {
 			cred["base_url"], cred["base_url_env"] = p.BaseURL, p.BaseURLEnv
 		}
+		if wrangler != nil {
+			cred["sign"], cred["oauth"] = signOAuth, wranglerSpec()
+		}
 		// Where it was: replaced by a placeholder once it's sealed.
 		var moves []movedSecret
 		if !*keep {
@@ -263,6 +293,14 @@ through prfect too, in a session with a broker.`,
 		id, err := sealCredential(*server, title, cred)
 		if err != nil {
 			log.Fatal(err)
+		}
+		if wrangler != nil {
+			if err := wrangler.detach(); err != nil {
+				warnf("sealed, but could not clear Wrangler's login (%v). Avoid simultaneous refresh and check default.toml.", err)
+			}
+			notef("  Use Wrangler through prfect. After testing, consider removing any unused Cloudflare API token from Keychain.")
+		} else if *fromKeychain != "" {
+			notef("  Copied from Keychain. After testing, remove the original if no other tool needs it.")
 		}
 		who := ""
 		if login != "" {
@@ -344,10 +382,65 @@ func ghEnv() []string {
 	return env
 }
 
-func ghToken() (string, error) {
+// gh auth token returns just the access token, even for rotating logins.
+// Never turn one of those into a static credential or modify its store.
+func checkGHImport(status []byte) error {
+	var report struct {
+		Hosts map[string][]struct {
+			Active                bool
+			Refreshable           bool
+			TokenExpiresAt        string
+			RefreshTokenExpiresAt string
+		}
+	}
+	if json.Unmarshal(status, &report) == nil {
+		for _, account := range report.Hosts["github.com"] {
+			if !account.Active {
+				continue
+			}
+			if account.Refreshable || account.TokenExpiresAt != "" || account.RefreshTokenExpiresAt != "" {
+				return errors.New("gh manages this expiring login. Importing its access token would lose rotation. Leave it in gh or use prfect github-app create for repository tokens")
+			}
+			return nil
+		}
+	}
+	return errors.New("could not verify the active github.com login with gh auth status")
+}
+
+func ghSupportsNoRefresh() (bool, error) {
+	cmd := exec.Command("gh", "auth", "token", "--help")
+	cmd.Env = ghEnv()
+	b, err := cmd.Output()
+	return bytes.Contains(b, []byte("--no-refresh")), err
+}
+
+func ghImportToken() (string, error) {
+	modern, err := ghSupportsNoRefresh()
+	if err != nil {
+		return "", errors.New("could not check gh auth token support")
+	}
+	if modern {
+		cmd := exec.Command("gh", "auth", "status", "--hostname", "github.com", "--no-refresh", "--json", "hosts")
+		cmd.Env = ghEnv()
+		status, err := cmd.Output()
+		if err != nil {
+			return "", errors.New("could not check gh login expiry")
+		}
+		if err := checkGHImport(status); err != nil {
+			return "", err
+		}
+	}
+	return ghToken(modern)
+}
+
+func ghToken(noRefresh bool) (string, error) {
 	cmd := exec.Command("gh", "auth", "token", "--hostname", "github.com")
+	if noRefresh {
+		cmd.Args = append(cmd.Args, "--no-refresh")
+	}
 	cmd.Env = ghEnv()
 	out, err := cmd.Output()
+	defer clear(out)
 	tok := strings.TrimSpace(string(out))
 	if err != nil || tok == "" {
 		return "", errors.New("gh isn't logged in to github.com here (gh auth status)")

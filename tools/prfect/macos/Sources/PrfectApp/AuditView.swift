@@ -16,6 +16,7 @@ final class AuditStore {
         var move: String?
         var note: String?
         var lends: Bool?
+        var copies: Bool { move?.contains(" --from-keychain ") == true }
         var id: String { area + "|" + `where` }
     }
 
@@ -52,6 +53,7 @@ final class AuditStore {
     var results: [String: CLI.Result] = [:]
 
     private struct Saved: Codable {
+        var version = 2
         var checked: Date
         var findings: [Finding]
     }
@@ -68,7 +70,7 @@ final class AuditStore {
     }()
 
     private init() {
-        if let d = try? Data(contentsOf: Self.file), let s = try? Self.decoder.decode(Saved.self, from: d) {
+        if let d = try? Data(contentsOf: Self.file), let s = try? Self.decoder.decode(Saved.self, from: d), s.version == 2 {
             (findings, checked) = (s.findings, s.checked)
         }
     }
@@ -230,10 +232,10 @@ struct AuditView: View {
             let places = store.moved.filter { $0.credential == id }.map(\.place).joined(separator: "\n")
             Text("The real secret goes back in:\n\n\(places)\n\nAnything running as you can read it there again. The vault keeps its copy.")
         }
-        .confirmationDialog("Move this secret into prfect?", isPresented: Binding(get: { confirm != nil }, set: { if !$0 { confirm = nil } }), presenting: confirm) { f in
-            Button("Move") { Task { await store.move(f) } }
+        .confirmationDialog(confirm?.copies == true ? "Copy this token into prfect?" : "Move this secret into prfect?", isPresented: Binding(get: { confirm != nil }, set: { if !$0 { confirm = nil } }), presenting: confirm) { f in
+            Button(f.copies ? "Copy" : "Move") { Task { await store.move(f) } }
         } message: { f in
-            Text("prfect runs this in your login shell:\n\n\(f.move ?? "")")
+            Text("\(f.note ?? "")\n\nprfect runs this in your login shell:\n\n\(f.move ?? "")")
         }
     }
 
@@ -303,7 +305,7 @@ struct AuditView: View {
                 Text(f.what)
                 Text(f.where).font(.callout.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
                 if let r = store.results[f.id] {
-                    Label(r.ok ? "Moved into prfect" : r.message, systemImage: r.ok ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                    Label(r.ok ? (f.copies ? "Copied into prfect" : "Moved into prfect") : r.message, systemImage: r.ok ? "checkmark.circle.fill" : "xmark.octagon.fill")
                         .font(.caption).foregroundStyle(r.ok ? .green : .red)
                 } else if let n = f.note {
                     Text(n).font(.caption).foregroundStyle(.secondary)
@@ -311,9 +313,9 @@ struct AuditView: View {
             }
             Spacer()
             if f.move != nil, store.results[f.id]?.ok != true {
-                Button("Move…") { confirm = f }
-                    .disabled(!daemon.connected)
-                    .help(daemon.connected ? "" : "Moving needs prfectd running on this Mac")
+                Button(f.copies ? "Copy…" : "Move…") { confirm = f }
+                    .disabled(!f.copies && !daemon.connected)
+                    .help(f.copies || daemon.connected ? "" : "Moving needs prfectd running on this Mac")
             }
         }
         .padding(.vertical, 3)

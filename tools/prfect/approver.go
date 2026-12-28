@@ -413,15 +413,15 @@ func serveApprover(conn net.Conn, k approverKey, id approverIdentity, mu *sync.M
 		}
 		reason, what := approvalReason(a, in.What)
 		mu.Lock()
-		fmt.Printf("%s Touch ID for: %s\n", dimStyle.Render(time.Now().Format("15:04")), what)
+		fmt.Fprintf(stdout, "%s Touch ID for: %s\n", dimStyle.Render(time.Now().Format("15:04")), what)
 		sig, err := k.SignFor(msg, reason)
 		mu.Unlock()
 		if err != nil {
-			fmt.Printf("  %s %v\n", errStyle.Render("✗"), err)
+			fmt.Fprintf(stdout, "  %s %v\n", errStyle.Render("✗"), err)
 			reply(approverWire{Err: "Touch ID: " + err.Error()})
 			return
 		}
-		fmt.Printf("  %s signed\n", okStyle.Render("✓"))
+		fmt.Fprintf(stdout, "  %s signed\n", okStyle.Render("✓"))
 		reply(approverWire{Sig: b64u(sig)})
 	}
 }

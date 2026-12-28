@@ -16,6 +16,17 @@ The prfect app has the same thing under **New Credential → MCP Server (OAuth)*
 
 `oauth.go` has all of it.
 
+## Cloudflare through Wrangler
+
+In the Mac app, choose **New Credential → Cloudflare → Wrangler OAuth**. The command line equivalent is `prfect add cloudflare --from-wrangler`. Both use the default production login. A new API token is still an option.
+
+- **Discovery** checks `~/.wrangler/config/default.toml` if the legacy directory exists. Otherwise it uses `$XDG_CONFIG_HOME/.wrangler/config/default.toml`, normally `~/Library/Preferences/.wrangler/config/default.toml` on macOS or `~/.config/.wrangler/config/default.toml` on Linux. Named profiles and encrypted stores are unsupported.
+- **Transfer** seals the refresh token, discards the old access token and clears the local login after the vault accepts the upload. Stop other Wrangler commands first. If the file changed during upload, prfect warns and leaves it alone. There is no `--keep` or `prfect restore` for this login. Two clients using the same rotating refresh token can invalidate each other. To use Wrangler independently again, run `wrangler login` outside prfect.
+- **Use** Wrangler in a prfect session. It sees a placeholder in `CLOUDFLARE_API_TOKEN` and a local `CLOUDFLARE_API_BASE_URL`. prfect clears the inherited `CLOUDFLARE_API_KEY` and `CF_API_KEY` variables in that session because Wrangler prefers global keys. On first approved use, prfect exchanges the refresh token at `https://dash.cloudflare.com/oauth2/token` using Wrangler’s public client ID. The proxy sends the access token to `https://api.cloudflare.com/client/v4`. No interception certificate is needed.
+- **Rotation** uses the same cache and resealing as other OAuth credentials. Prefer one prfectd for concurrent sessions. Separate brokers and machines do not coordinate refresh. If saving a rotated token fails, the new token survives only in the running proxy. For an expired or revoked login, `prfect relogin Cloudflare` prints the commands to sign in separately and replace the vault item.
+
+If you also have a Cloudflare API token in Keychain, test the OAuth login before removing any unused token. The Cloudflare CLI can keep an encryption key in Keychain too. Leave that key in place.
+
 ## Signing in: from the URL alone
 
 | Step | What prfect does | Standard |
@@ -40,8 +51,8 @@ Checked against real servers (discovery only): Linear, Notion and Sentry offer b
 The credential is intercepted (`HTTPS_PROXY`, prfect's per-session CA), like any header credential. For each request to its host that has no `Authorization` of its own, the proxy adds `Bearer <access token>`:
 
 - **Refreshing.** An access token is used until a minute before it expires (ten minutes when the server didn't say). Requests that need one at the same moment wait for one refresh, never several: a rotating server accepts each refresh token once, and some revoke the whole login when one is used twice. Both hold for the login, not the vault item: after a rotation, sessions lent the old item and the new one share the same access token.
-- **Rotation.** A server that returns a new refresh token gets it used at once, in memory, and sealed in the old one's place by `prfect oauth-reseal` (a process of its own, signed in as this machine's device). The new item says `"rotated": true`. Your tab then keeps only the newest of a login (same name, server and client) and deletes the ones before it, which were used up. Until the tab hears of the new one, prfectd keeps following the chain from whichever item the tab lends.
-- **Refused.** A 401 from the server drops the access token it refused, so the next request refreshes. `invalid_grant` (or `invalid_client`) when refreshing means the login expired or was revoked: prfectd's health says so, the app offers **Sign In Again**, and `prfect relogin <name>` runs the sign-in again and seals the result with `replaces`.
+- **Rotation.** When a server rotates its refresh token, prfect immediately uses the replacement in memory. It waits for `prfect oauth-reseal` to seal the new version before forwarding the request. Each successful save points to the previous saved item with `replaces`, even when the session still holds the original lease. The tab hides earlier versions from the catalog. If two rotations share a predecessor, the newest sibling wins.
+- **Refused.** A 401 from the server drops the access token it refused, so the next request refreshes. Wrangler’s API-token type check at `GET /client/v4/user/tokens/verify` is an exception. prfect passes its response through without invalidating the OAuth login. `invalid_grant` (or `invalid_client`) when refreshing means the login expired or was revoked: prfectd's health says so, the app offers **Sign In Again**, and `prfect relogin <name>` runs the sign-in again and seals the result with `replaces`.
 - **A client's own login wins.** A request that already carries an `Authorization` header (an MCP client that signed in by itself) is left alone. To let prfect lend, remove the client's own login for that server (in Claude Code, from `/mcp`).
 
 What your tab shares with prfectd for the catalog is where the credential signs in (issuer, token endpoint, client ID, resource, scope), never a token or a client secret.
@@ -50,7 +61,7 @@ What your tab shares with prfectd for the catalog is where the credential signs 
 
 - **Your MCP client has to go through prfect.** Sessions get `HTTPS_PROXY`, `NODE_USE_ENV_PROXY=1` and `NODE_EXTRA_CA_CERTS`, which Node's `fetch` honors. That Claude Code's and Codex's MCP clients do too is expected but not yet verified.
 - **Bearer tokens.** The access token is still a bearer token while it lasts. Binding it to a key the agent can't reach (DPoP, RFC 9449) is the next step where servers support it.
-- **Rotation adds items.** Each rotation seals a new item; the tab deletes the used-up one only when it builds the catalog, so between tab visits the vault holds a few extra hidden items. Only your own items are deleted, never a team's.
+- **Rotation adds items.** Each rotation creates a new vault item with a new number. Earlier items stay in the vault but may contain unusable tokens. Older tabs omit OAuth metadata. For those tabs the broker shows the highest numbered personal Wrangler OAuth entry when all catalog fields except the ID match. Give different Cloudflare accounts distinct names so older tabs can distinguish them.
 - **One server per credential.** The credential is for the server you signed in to, and its tokens name it (`resource`). A second MCP server, even on the same authorization server, is another `prfect add oauth`.
 - **CIMD needs the deployed vault.** prfect's client ID metadata document is served by `prfect serve`; until the vault you use serves it, prfect registers dynamically.
 
