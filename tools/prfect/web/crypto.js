@@ -486,14 +486,41 @@ async function tx(mode, fn) {
     const t = db.transaction("keys", mode);
     const req = fn(t.objectStore("keys"));
     t.oncomplete = () => res(req?.result);
+    t.onabort = () => rej(t.error);
     t.onerror = () => rej(t.error);
   });
 }
+// Each full unlock seals the device MAC key with a fresh nonce. Its sealed
+// bytes identify that cache generation even when two records share a half.
+export const sameCache = (rec, mac) => rec?.v === CACHE_VERSION && mac instanceof Uint8Array &&
+  rec.mac instanceof Uint8Array && mac.length === rec.mac.length && mac.every((x, i) => x === rec.mac[i]);
+
 export const cache = {
+  async purgeLegacy() {
+    let removed = 0;
+    await tx("readwrite", (store) => {
+      const cursor = store.openCursor();
+      cursor.onsuccess = () => {
+        const c = cursor.result;
+        if (!c) return;
+        if ((c.value?.v ?? 1) < CACHE_VERSION) { c.delete(); removed++; }
+        c.continue();
+      };
+    });
+    return removed;
+  },
   // Only sealed records, never a key object: those would land on disk as plain key bytes.
-  put: (user, rec) => {
+  put: (user, rec, expected) => {
     if (rec?.v !== CACHE_VERSION || !plainData(rec)) return Promise.reject(new Error("refusing to cache keys that aren't sealed"));
-    return tx("readwrite", (s) => s.put(rec, user));
+    if (!expected) return tx("readwrite", (s) => s.put(rec, user));
+    // Compare and write in the same transaction. Another tab can lock
+    // or replace a record while this one is sealing a new entry.
+    return tx("readwrite", (s) => {
+      const current = s.get(user);
+      current.onsuccess = () => {
+        if (sameCache(current.result, expected.mac)) s.put(rec, user);
+      };
+    });
   },
   get: (user) => tx("readonly", (s) => s.get(user)), // a record from before v2 held CryptoKeys: the caller deletes it
   del: (user) => tx("readwrite", (s) => s.delete(user)),

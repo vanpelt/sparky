@@ -40,7 +40,7 @@ The record (`v: 2`):
 AAD = "prfect/v1/cache\0" ‖ user ‖ "\0" ‖ ("key2" | "key3" | "mac") ‖ "\0" ‖ pub
 ```
 
-**At unlock** (`adopt` → `cacheKeys`) the raw key bytes exist only at that moment: the AMK has just decrypted them (`openKeyring({ raw: true })`, `newAccountKey`, `deviceMacBits`). They're sealed and then zeroed (`dropRaw`, `wipe`). The tab keeps `K` in memory, non-extractable, so a key made later (post-quantum, rotation) is added to the cache without the master key (`recache`). Every tab of a browser shares one session, so they get the same share. A tab keeps the existing `half`, so they all derive the same `K`.
+**At unlock** (`adopt` → `cacheKeys`) the raw key bytes exist only at that moment: the AMK has just decrypted them (`openKeyring({ raw: true })`, `newAccountKey`, `deviceMacBits`). They're sealed and then zeroed (`dropRaw`, `wipe`). The tab keeps `K` in memory, non-extractable, so a key made later (post-quantum, rotation) is added to the cache without the master key (`recache`). Concurrent unlocks of the same session get one share through an atomic SQLite upsert. A new sign-in can change the share while keeping the existing `half`. The freshly sealed device-check key identifies each full cache write. A tab checks it before sealing changes and again in the IndexedDB write transaction so a stale tab cannot overwrite another login or restore a deleted record.
 
 **On reload** (`openDeviceCache`) the tab fetches the share, derives `K`, opens each entry, and imports the keys non-extractable, **in memory only**. If the share is gone (404) or any entry fails to open, the record is deleted and the tab asks for the passkey.
 
@@ -50,7 +50,7 @@ AAD = "prfect/v1/cache\0" ‖ user ‖ "\0" ‖ ("key2" | "key3" | "mac") ‖ "\
 
 | Event | Effect |
 |---|---|
-| **Lock** | `DELETE /api/cache-share`, then the record is deleted |
+| **Lock** | The tab drops its keys immediately and starts both local deletion and `DELETE /api/cache-share`. If either fails, reconnect and click Lock again. Copies may still open until the server confirms revocation. |
 | **Sign out** | the session is deleted, and its share with it (`ON DELETE CASCADE`) |
 | **Signing in again in the same browser** | the server ends the session the new cookie replaces (`startSession`), along with its share. Without this, every passkey unlock left a session, and a share, alive for 30 days behind the old cookie |
 | **7 days without a reload** (`cacheShareIdle`) | the share is deleted on its next fetch; each fetch extends it |
@@ -60,7 +60,7 @@ The account page shows how many browsers hold a live share (`cachedBrowsers` in 
 
 ### Migration
 
-A record from before v2 holds `CryptoKey`s. The tab deletes it on sight, without using it, and says so in the trace. The next passkey unlock writes a sealed one. That costs everyone one Touch ID.
+A record from before v2 holds `CryptoKey`s. At startup the tab deletes pre-v2 records for every account before checking the current session, even when signed out. The trace reports this cleanup. The next passkey unlock writes a sealed one. That costs everyone one Touch ID.
 
 Deleting the record doesn't scrub the disk. leveldb rewrites its files as it compacts, so the old bytes go away over time, not at once. Treat a profile copied before the upgrade as holding the keys.
 

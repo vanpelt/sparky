@@ -185,3 +185,42 @@ func TestSignInEndsReplacedSession(t *testing.T) {
 		t.Fatal("no new session")
 	}
 }
+
+func TestConcurrentCacheUnlock(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "cache.db"))
+	must(t, err)
+	defer store.db.Close()
+	user := &User{Handle: []byte("a"), Name: "alice"}
+	must(t, store.CreateUser(user))
+	must(t, store.AddSession("shared", user.ID))
+	var previous []byte
+	for range 2 {
+		start := make(chan struct{})
+		shares := make(chan []byte, 24)
+		for range cap(shares) {
+			go func() {
+				<-start
+				share, err := store.EnsureCacheShare("shared", user.ID)
+				if err != nil {
+					t.Error(err)
+				}
+				shares <- share
+			}()
+		}
+		close(start)
+		winner := <-shares
+		for i := 1; i < cap(shares); i++ {
+			if !bytes.Equal(winner, <-shares) {
+				t.Error("different shares for simultaneous unlocks")
+			}
+		}
+		stored, err := store.CacheShare("shared", user.ID)
+		must(t, err)
+		if !bytes.Equal(stored, winner) || bytes.Equal(previous, winner) {
+			t.Fatal("incorrect or stale share")
+		}
+		previous = stored
+		_, err = store.db.Exec("UPDATE cache_shares SET used_at=0")
+		must(t, err)
+	}
+}
