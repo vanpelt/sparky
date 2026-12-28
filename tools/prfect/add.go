@@ -107,7 +107,9 @@ HTTP Basic auth to its host (GitHub's as a GitHub token), and leaves a
 placeholder of the same shape in its place. git-credentials does the same
 for git's store helper file, ~/.git-credentials.
 
-github --from-gh moves your gh login into the vault. A GitHub token is lent
+github --from-gh transfers a rotating github.com device login or a static token.
+Use --expiring to require rotation. The refresh token moves exclusively to prfect
+and gh keeps a placeholder. For rotating logins, sign in again instead of restore. A GitHub token is lent
 one repository at a time: prfect holds REST and git requests to that
 repository. GraphQL (gh uses it for pull requests) isn't pinned, so the
 token can still do there what you can. gh keeps a placeholder, so an
@@ -142,6 +144,7 @@ through prfect too, in a session with a broker.`,
 	fromKeychain := c.Flags().String("from-keychain", "", "copy a macOS generic password by service name")
 	account := c.Flags().String("keychain-account", "", "exact account for --from-keychain")
 	c.MarkFlagsRequiredTogether("from-keychain", "keychain-account")
+	requireExpiring := c.Flags().Bool("expiring", false, "github --from-gh: require a rotating login, never import a static token")
 	fromGH := c.Flags().Bool("from-gh", false, "github: your gh login's token (gh auth token)")
 	logoutGH := c.Flags().Bool("logout-gh", false, "")
 	c.Flags().MarkHidden("logout-gh") // what --from-gh does now: gh keeps a placeholder
@@ -171,6 +174,9 @@ through prfect too, in a session with a broker.`,
 	c.Run = func(_ *cobra.Command, args []string) {
 		kind := strings.ToLower(args[0])
 		p, ok := credPresets[kind]
+		if *requireExpiring && (kind != "github" || !*fromGH || *keep) {
+			log.Fatal("--expiring requires github --from-gh without --keep")
+		}
 		if *fromWrangler && (kind != "cloudflare" || *keep) {
 			log.Fatal("--from-wrangler requires cloudflare and exclusive ownership of refresh (no --keep)")
 		}
@@ -226,6 +232,7 @@ through prfect too, in a session with a broker.`,
 		}
 
 		var wrangler *wranglerLogin
+		var gh *ghTransfer
 		var secret, login string
 		var err error
 		switch {
@@ -238,8 +245,10 @@ through prfect too, in a session with a broker.`,
 		case *fromKeychain != "":
 			secret, err = keychainPassword(*fromKeychain, *account)
 		case *fromGH:
-			secret, err = ghImportToken()
-			if err == nil {
+			secret, gh, err = ghImportToken(*keep, *requireExpiring)
+			if gh != nil {
+				login = gh.login
+			} else if err == nil {
 				login, err = githubLogin(secret)
 			}
 		case *fromGit:
@@ -270,12 +279,15 @@ through prfect too, in a session with a broker.`,
 		if p.BaseURL != "" {
 			cred["base_url"], cred["base_url_env"] = p.BaseURL, p.BaseURLEnv
 		}
+		if gh != nil {
+			cred["sign"], cred["oauth"] = signOAuth, ghOAuthSpec()
+		}
 		if wrangler != nil {
 			cred["sign"], cred["oauth"] = signOAuth, wranglerSpec()
 		}
 		// Where it was: replaced by a placeholder once it's sealed.
 		var moves []movedSecret
-		if !*keep {
+		if !*keep && gh == nil {
 			switch {
 			case *fromGH:
 				// gh's token is often git's too (gh auth setup-git): both.
@@ -312,6 +324,11 @@ through prfect too, in a session with a broker.`,
 		}
 		applyMoves(id, title, secret, moves)
 		switch {
+		case gh != nil:
+			if err := gh.detach(); err != nil {
+				log.Fatalf("sealed as #%d, but could not finish the transfer: %v. Stop using both copies and check gh auth status --no-refresh before proceeding", id, err)
+			}
+			notef("  prfect now refreshes this login. Use gh in a prfect session. To sign in independently again, run gh auth login outside prfect.")
 		case *keep:
 			if *fromGH || *fromGit || *fromEnv != "" {
 				warnf("the original is still where it was (--keep): anything running as you can read it.")
@@ -374,37 +391,14 @@ func ghEnv() []string {
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
 		switch strings.ToUpper(k) {
+		case "GH_CONFIG_DIR":
+			continue
 		case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "SSL_CERT_FILE":
 			continue
 		}
 		env = append(env, kv)
 	}
-	return env
-}
-
-// gh auth token returns just the access token, even for rotating logins.
-// Never turn one of those into a static credential or modify its store.
-func checkGHImport(status []byte) error {
-	var report struct {
-		Hosts map[string][]struct {
-			Active                bool
-			Refreshable           bool
-			TokenExpiresAt        string
-			RefreshTokenExpiresAt string
-		}
-	}
-	if json.Unmarshal(status, &report) == nil {
-		for _, account := range report.Hosts["github.com"] {
-			if !account.Active {
-				continue
-			}
-			if account.Refreshable || account.TokenExpiresAt != "" || account.RefreshTokenExpiresAt != "" {
-				return errors.New("gh manages this expiring login. Importing its access token would lose rotation. Leave it in gh or use prfect github-app create for repository tokens")
-			}
-			return nil
-		}
-	}
-	return errors.New("could not verify the active github.com login with gh auth status")
+	return append(env, "GH_CONFIG_DIR="+userGHConfigDir())
 }
 
 func ghSupportsNoRefresh() (bool, error) {
@@ -412,25 +406,6 @@ func ghSupportsNoRefresh() (bool, error) {
 	cmd.Env = ghEnv()
 	b, err := cmd.Output()
 	return bytes.Contains(b, []byte("--no-refresh")), err
-}
-
-func ghImportToken() (string, error) {
-	modern, err := ghSupportsNoRefresh()
-	if err != nil {
-		return "", errors.New("could not check gh auth token support")
-	}
-	if modern {
-		cmd := exec.Command("gh", "auth", "status", "--hostname", "github.com", "--no-refresh", "--json", "hosts")
-		cmd.Env = ghEnv()
-		status, err := cmd.Output()
-		if err != nil {
-			return "", errors.New("could not check gh login expiry")
-		}
-		if err := checkGHImport(status); err != nil {
-			return "", err
-		}
-	}
-	return ghToken(modern)
 }
 
 func ghToken(noRefresh bool) (string, error) {

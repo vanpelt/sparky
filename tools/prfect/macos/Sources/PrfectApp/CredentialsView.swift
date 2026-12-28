@@ -151,8 +151,12 @@ struct CredentialInspector: View {
                 }
                 if entry.env == "GH_TOKEN" && entry.hosts.contains("api.github.com") {
                     LabeledContent("gh routing", value: "Unix socket when available")
-                    if entry.sign != "oauth" && entry.kind != "github-app" {
-                        LabeledContent("Token refresh", value: "Manual")
+                    if entry.kind != "github-app" {
+                        LabeledContent("Token refresh", value: entry.sign == "oauth" ? "Automatic through prfect" : "Manual")
+                        if !remote && entry.sign != "oauth" {
+                            Text("To switch to rotating tokens, run prfect relogin '#\(entry.id)' --expiring in Terminal.")
+                                .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                        }
                     }
                 }
                 if let env = entry.variable { LabeledContent("Variable") { Text("$" + env).font(.body.monospaced()) } }

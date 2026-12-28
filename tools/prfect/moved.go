@@ -168,14 +168,6 @@ const ghKeychainService = "gh:github.com"
 
 const goKeyringPrefix = "go-keyring-base64:"
 
-func ghConfigDir() string {
-	if dir := os.Getenv("GH_CONFIG_DIR"); dir != "" {
-		return dir
-	}
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".config", "gh")
-}
-
 // ghKeychainToken reads gh's keychain item for login: the token, and how
 // gh encoded it.
 func ghKeychainToken(login string) (tok string, encoded bool, err error) {
@@ -200,7 +192,7 @@ func ghKeychainToken(login string) (tok string, encoded bool, err error) {
 // its keychain item, or both.
 func findGH(token, login string) []movedSecret {
 	var out []movedSecret
-	hosts := filepath.Join(ghConfigDir(), "hosts.yml")
+	hosts := filepath.Join(userGHConfigDir(), "hosts.yml")
 	if b, err := os.ReadFile(hosts); err == nil {
 		if n := bytes.Count(b, []byte(token)); n > 0 {
 			m := newMove("gh-hosts", hosts, login)

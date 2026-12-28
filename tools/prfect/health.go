@@ -64,7 +64,7 @@ func diagnose(c *credential, err error) credHealth {
 		h.Fix, h.Hint = "relogin", "its gcloud login expired: sign in again"
 	case c.Sign == signGoogle && c.google != nil && c.google.Type == "service_account":
 		h.Hint = "Google refused the service account's key: it was disabled, deleted or replaced. Add a new key"
-	case c.Sign == signOAuth && (strings.Contains(msg, "invalid_grant") || strings.Contains(msg, "invalid_client")):
+	case c.Sign == signOAuth && (strings.Contains(msg, "invalid_grant") || strings.Contains(msg, "bad_refresh_token") || strings.Contains(msg, "invalid_client")):
 		h.Fix, h.Hint = "relogin", "its login expired or was revoked: sign in again"
 	case strings.HasPrefix(c.Secret, "gho_"):
 		h.Fix, h.Hint = "relogin", "GitHub no longer accepts your gh login: sign in again"
@@ -76,7 +76,7 @@ func diagnose(c *credential, err error) credHealth {
 
 // relogin signs in again for a credential, and replaces it in the vault.
 func reloginCommand() *cobra.Command {
-	var keepFile bool
+	var keepFile, expiring bool
 	c := &cobra.Command{
 		Use:     "relogin <credential>",
 		GroupID: "vault",
@@ -96,6 +96,7 @@ with the result.
 prfectd says which credentials need it (prfect daemon status, the prfect app).
 The old item stays in your vault, hidden from sessions: your tab can delete it.`,
 		Example: `  prfect relogin google
+  prfect relogin github --expiring
   prfect relogin '#12'`,
 		Args: cobra.ExactArgs(1),
 		Run: func(_ *cobra.Command, args []string) {
@@ -112,11 +113,15 @@ The old item stays in your vault, hidden from sessions: your tab can delete it.`
 				log.Fatal(err)
 			}
 			self, _ := os.Executable()
-			switch k := (&known{catalogEntry: e}); {
+			k := &known{catalogEntry: e}
+			if expiring && !k.isGitHubToken() {
+				log.Fatal("--expiring applies to personal GitHub credentials")
+			}
+			switch {
 			case e.Sign == signGoogle:
 				reloginGoogle(self, e, keepFile)
 			case k.isGitHubToken():
-				reloginGitHub(self, e)
+				reloginGitHub(self, e, expiring || e.Sign == signOAuth)
 			case e.Sign == signOAuth:
 				reloginOAuth(self, e)
 			default:
@@ -124,6 +129,7 @@ The old item stays in your vault, hidden from sessions: your tab can delete it.`
 			}
 		},
 	}
+	c.Flags().BoolVar(&expiring, "expiring", false, "github: request a rotating gh login and require refresh support")
 	c.Flags().BoolVar(&keepFile, "keep-file", false, "google: keep the file gcloud writes (by default it's removed once sealed)")
 	return c
 }
@@ -201,20 +207,26 @@ func adcPath() string {
 	return filepath.Join(dir, "application_default_credentials.json")
 }
 
-func reloginGitHub(self string, e catalogEntry) {
+func reloginGitHub(self string, e catalogEntry, expiring bool) {
 	gh, err := exec.LookPath("gh")
 	if err != nil {
 		log.Fatal("gh isn't installed: https://cli.github.com")
 	}
 	notef("Signing in to GitHub for %s: gh opens your browser.", boldStyle.Render(e.Name))
 	login := exec.Command(gh, "auth", "login", "--web", "--hostname", "github.com", "--git-protocol", "https")
+	if expiring {
+		login.Args = append(login.Args, "--expiring")
+	}
 	login.Stdin, login.Stdout, login.Stderr = os.Stdin, os.Stderr, os.Stderr
 	// gh holds a placeholder: its own login, not prfect's proxy.
-	login.Env = withoutEnv(os.Environ(), "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "HTTPS_PROXY", "https_proxy")
+	login.Env = ghEnv()
 	if err := login.Run(); err != nil {
 		log.Fatalf("gh didn't sign in: %v", err)
 	}
 	add := exec.Command(self, "add", "github", "--from-gh", "--name", e.Name, "--replaces", strconv.FormatInt(e.ID, 10))
+	if expiring {
+		add.Args = append(add.Args, "--expiring")
+	}
 	add.Stdout, add.Stderr = os.Stdout, os.Stderr
 	if err := add.Run(); err != nil {
 		log.Fatalf("the new token wasn't sealed: %v", err)

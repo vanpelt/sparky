@@ -45,20 +45,3 @@ func TestGhEnvDropsTokensAndProxy(t *testing.T) {
 		}
 	}
 }
-
-func TestGHImportExpiry(t *testing.T) {
-	for _, tc := range []struct {
-		accounts string
-		allowed  bool
-	}{
-		{`[{"active":true},{"refreshable":true}]`, true},
-		{`[{"active":true,"refreshable":true}]`, false},
-		{`[{"active":true,"tokenExpiresAt":"2030-01-01T00:00:00Z"}]`, false},
-		{`[{"active":true,"refreshTokenExpiresAt":"2030-01-01T00:00:00Z"}]`, false},
-		{`[]`, false},
-	} {
-		if err := checkGHImport([]byte(`{"hosts":{"github.com":` + tc.accounts + `}}`)); (err == nil) != tc.allowed {
-			t.Errorf("%s: %v", tc.accounts, err)
-		}
-	}
-}

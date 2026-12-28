@@ -191,7 +191,7 @@ func (p *credProxy) oauthToken(ctx context.Context, c *credential) (string, erro
 	if err != nil {
 		err = fmt.Errorf("%s: refreshing its token: %w", c.name, err)
 		var oe *oauthError
-		if errors.As(err, &oe) && (oe.Code == "invalid_grant" || oe.Code == "invalid_client" || oe.Status == http.StatusUnauthorized) {
+		if errors.As(err, &oe) && (oe.Code == "invalid_grant" || oe.Code == "bad_refresh_token" || oe.Code == "invalid_client" || oe.Status == http.StatusUnauthorized) {
 			p.result(c, err)
 		}
 		return "", err
@@ -384,12 +384,13 @@ func oauthPost(ctx context.Context, hc *http.Client, spec *oauthSpec, form url.V
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusOK {
-		var e struct {
-			Error       string `json:"error"`
-			Description string `json:"error_description"`
-		}
-		json.Unmarshal(b, &e)
+	// GitHub returns OAuth refusals as JSON even with HTTP 200.
+	var e struct {
+		Error       string `json:"error"`
+		Description string `json:"error_description"`
+	}
+	json.Unmarshal(b, &e)
+	if resp.StatusCode != http.StatusOK || e.Error != "" {
 		return nil, &oauthError{Status: resp.StatusCode, Code: e.Error, Description: e.Description}
 	}
 	var out oauthTokens

@@ -201,7 +201,11 @@ func auditFiles(home string) []auditFinding {
 		}
 	}
 	if b, where := read(".config/gh/hosts.yml"); bytes.Contains(b, []byte("refreshable_oauth_token:")) {
-		add(auditFinding{Area: "file", Where: where, What: "gh stores expiring credentials in plain text", Note: "gh manages refresh. Use its secure credential store or a GitHub App for repository tokens."})
+		f := auditFinding{Area: "file", Where: where, What: "gh stores expiring credentials in plain text", Note: "Only the active github.com login can be transferred."}
+		if _, active := ghFileLogin(b); active {
+			f.Move, f.Lends = "prfect add github --from-gh --expiring", true
+		}
+		add(f)
 	} else if ghHostsHasToken(b) {
 		add(auditFinding{Area: "file", Where: where, What: "gh's token in plain text (gh was told not to use the keychain)", Move: "prfect add github --from-gh", Lends: true,
 			Note: "gh keeps a placeholder of the same shape: in a session prfect fills in the real one"})
@@ -513,8 +517,13 @@ func auditKeychain() ([]auditFinding, error) {
 		}
 		f := auditFinding{Area: "keychain", Where: where, What: "readable without a prompt by " + strings.Join(slices.Compact(it.Silent), ", ")}
 		switch {
-		case strings.HasPrefix(it.Service, "gh:_refreshable:"):
-			f.Note = "gh manages this rotating login. Copying the current access token loses automatic refresh."
+		case it.Service == ghRefreshService:
+			b, _ := os.ReadFile(filepath.Join(userGHConfigDir(), "hosts.yml"))
+			if active, _ := ghFileLogin(b); active == "" || it.Account != active {
+				f.Note = "Only the active github.com login can be transferred."
+				break
+			}
+			f.Move, f.Lends, f.Note = "prfect add github --from-gh --expiring", true, "Transfer the active rotating github.com login to prfect. gh keeps a placeholder."
 		case it.Service == ghKeychainService:
 			// Only when security reads it without asking (gh writes it that
 			// way): an audit never brings up a keychain prompt.

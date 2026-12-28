@@ -85,9 +85,9 @@ That's all. Every pane in the session, including ones already open, picks up the
 
 A prfect session gives [gh its own Unix socket](RUN.md#gh-no-ca) through `GH_CONFIG_DIR`. Check with `gh config get http_unix_socket` inside that session. Shells outside the session retain their usual GitHub configuration.
 
-**Expiring logins.** Run `gh auth status --hostname github.com --no-refresh` outside prfect to check the current login. On supported versions, `gh auth login --hostname github.com --web --expiring` requests a new login that gh rotates. This changes your own login and leaves a refresh credential available to gh on that Mac. It does not upgrade an existing prfect item. A separate login in gh can also give other programs running as you direct access outside the broker.
+**Rotating personal logins.** To upgrade your existing GitHub credential, run `prfect relogin github --expiring` in a terminal on the Mac with the broker. Use the credential's name or quoted number if needed. Complete gh's browser sign-in. If gh already has a rotating github.com login, use `prfect add github --from-gh --expiring` for a new item. Stop other gh commands first. See [GitHub rotation](OAUTH.md#github-through-gh) for storage, recovery and limits.
 
-For broker-managed short-lived repository tokens, use `prfect github-app create`. Actions use the app identity. For personal accounts, `--from-gh` imports a static token only. On gh versions with `--no-refresh`, prfect checks the active account before import and declines an expiring login because copying only the access token would break at expiry.
+For short-lived tokens issued directly for one repository under an app identity, use `prfect github-app create`.
 
 To move a non-expiring personal login into the vault:
 

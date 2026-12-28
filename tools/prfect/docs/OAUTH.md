@@ -14,7 +14,16 @@ Sign in at:
 
 The prfect app has the same thing under **New Credential → MCP Server (OAuth)**, and `prfect audit` (and the app's "On This Mac") suggests it for each remote MCP server in Claude Code's `~/.claude.json` or Codex's `~/.codex/config.toml`.
 
-`oauth.go` has all of it.
+## GitHub through gh
+
+Use a version of gh that supports `gh auth login --expiring` and `gh auth status --no-refresh`. In a terminal outside a broker session, run one of these commands.
+
+- To upgrade an existing vault item, run `prfect relogin github --expiring` (or `prfect relogin '#3' --expiring` for item 3). Complete gh's browser login. This uses HTTPS for Git. The new item replaces the old one in sessions. It does not revoke the old grant at GitHub.
+- For a new item, run `gh auth login --hostname github.com --web --expiring` if needed. Then use **New Credential → GitHub → Rotating gh login** or `prfect add github --from-gh --expiring`. Without the flag, import accepts either static or rotating logins. With it, a static login stops the import.
+
+Stop other gh commands first. prfect checks the active github.com account and takes the refresh credential from its keyring or hosts.yml. After the vault accepts it, prfect replaces the local login with a placeholder. There is no `--keep` or restore for a rotating login. If cleanup fails, stop using that login and check the reported store before continuing. A fresh sign-in is required for independent gh use.
+
+In a [broker session](REX.md), gh receives a placeholder and uses the local Unix socket where available. The broker refreshes on demand using GitHub CLI's device client, caches the short-lived access token and seals each replacement refresh token. Use one broker per login. Separate brokers on different machines cannot coordinate a single-use refresh token. If the grant expires or is revoked, repeat the relogin command.
 
 ## Cloudflare through Wrangler
 

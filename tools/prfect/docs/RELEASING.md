@@ -12,6 +12,12 @@ The macOS binaries are universal (Apple silicon and Intel), Developer ID signed,
 
 The release also carries `prfect-<version>-macos-app.zip`: the menu bar app (`macos/`), built by `macos/build.sh` in the same job. The same certificate and notary key sign and notarize it, and its ticket is stapled, so it opens offline. It includes its own `prfect`.
 
+## Testing a branch on a second Mac
+
+Run `gh workflow run prfect-release.yml --ref <branch>` with a branch name. This builds downloadable artifacts without creating a tag or publishing a release. Verify that the Gatekeeper check ran and passed before sharing the macOS app archive. The workflow can fall back to ad hoc signing when signing secrets are missing.
+
+For a local build, run `tools/prfect/macos/build.sh` from the repository root. The app is in `tools/prfect/macos/build/prfect.app`. Vault support in development builds requires an Apple Development identity and a matching profile at `tools/prfect/macos/prfect-dev.provisionprofile`. Keep the profile out of git.
+
 ## One-time setup
 
 You need an Apple Developer Program membership, and the **Account Holder** role to create a Developer ID certificate.

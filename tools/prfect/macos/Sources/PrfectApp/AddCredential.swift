@@ -22,7 +22,7 @@ struct AddSources: Decodable {
         var hint: String?
         var prefixes: [String]?
     }
-    struct GitHub: Decodable { var gh_login: String?; var moved: Bool? }
+    struct GitHub: Decodable { var gh_login: String?; var rotating: Bool?; var moved: Bool? }
     struct AWSProfile: Decodable, Hashable { var name: String; var key_id: String; var session: Bool? }
     struct AWS: Decodable { var file: String?; var profiles: [AWSProfile]?; var sso: [String]? }
     struct ADC: Decodable { var file: String; var type: String; var email: String?; var project: String?; var lends: Bool }
@@ -106,7 +106,9 @@ struct ServiceStyle {
         case "aws-sigv4": return CredKind.aws.style
         case "google": return CredKind.google.style
         case "jwt": return CredKind.jwt.style
-        case "oauth": return e.hosts.contains("api.cloudflare.com") ? CredKind.cloudflare.style : CredKind.oauth.style
+        case "oauth":
+            if e.hosts.contains("api.github.com") { return CredKind.github.style }
+            return e.hosts.contains("api.cloudflare.com") ? CredKind.cloudflare.style : CredKind.oauth.style
         default: break
         }
         let hosts = Set(e.hosts)
@@ -164,7 +166,7 @@ struct ServiceIcon: View {
 enum CredSource: Hashable {
     case wrangler, keychain(String, String)
     case paste
-    case ghLogin, gitLogin       // github: gh's login, git's stored one
+    case ghLogin, ghRotating, gitLogin       // github: gh's login, git's stored one
     case env(String)             // a variable in your shell (its startup files)
     case awsProfile(String)      // ~/.aws/credentials
     case gcloud                  // application default credentials
@@ -173,9 +175,11 @@ enum CredSource: Hashable {
     case url(String)             // oauth: the server to sign in to (an MCP server in Claude Code's config)
 
     /// Takes the secret from where it was, leaving a placeholder there.
+    var exclusive: Bool { self == .wrangler || self == .ghRotating }
+
     var moves: Bool {
         switch self {
-        case .wrangler, .ghLogin, .gitLogin, .env, .importFile: true
+        case .wrangler, .ghLogin, .ghRotating, .gitLogin, .env, .importFile: true
         default: false
         }
     }
@@ -249,8 +253,8 @@ struct FoundItem: Identifiable {
             source = kind == .aws ? .env("AWS_ACCESS_KEY_ID") : .env(kind == .custom ? (after("--env") ?? v) : v)
             title = kind == .aws ? "AWS keys in your shell" : "$" + (kind == .custom ? (after("--env") ?? v) : v)
         } else if w.contains("--from-gh") {
-            source = .ghLogin
-            title = sources?.github.gh_login.map { "gh login · \($0)" } ?? "Your gh login"
+            source = w.contains("--expiring") || sources?.github.rotating == true ? .ghRotating : .ghLogin
+            title = (source == .ghRotating ? "Rotating gh login" : "gh login") + (sources?.github.gh_login.map { " · \($0)" } ?? "")
         } else if w.contains("--from-git") {
             source = .gitLogin
             title = "git's GitHub login"
@@ -365,7 +369,7 @@ final class CredDraft {
         case (.cloudflare, .paste) where sources?.wrangler == true:
             self.source = .wrangler
         case (.github, .paste):
-            if let login = sources?.github.gh_login, sources?.github.moved != true, !login.isEmpty { self.source = .ghLogin }
+            if let login = sources?.github.gh_login, sources?.github.moved != true, !login.isEmpty { self.source = sources?.github.rotating == true ? .ghRotating : .ghLogin }
         case (.jwt, _):
             self.source = .file
         default: break
@@ -445,6 +449,7 @@ final class CredDraft {
         case .wrangler: a.append("--from-wrangler")
         case .keychain(let service, let account): a += ["--from-keychain", service, "--keychain-account", account]
         case .ghLogin: a.append("--from-gh")
+        case .ghRotating: a += ["--from-gh", "--expiring"]
         case .gitLogin: a.append("--from-git")
         case .env(let v): a += ["--from-env", kind == .aws ? "AWS_SECRET_ACCESS_KEY" : v]
         case .awsProfile(let p): a += ["--profile", p]
@@ -458,7 +463,7 @@ final class CredDraft {
             if !kid.isEmpty { a += ["--kid", kid] }
             for c in claims where !c.name.isEmpty { a += ["--claim", "\(c.name)=\(c.value)"] }
         }
-        if keep && source != .wrangler && source.moves(for: kind) { a.append("--keep") }
+        if keep && !source.exclusive && source.moves(for: kind) { a.append("--keep") }
         return (a, stdin)
     }
 
@@ -672,7 +677,7 @@ struct AddCredentialSheet: View {
     /// moved leaves a placeholder, and only prfectd lends the real one).
     private var blocker: String? {
         if let p = draft.problem(sources) { return p }
-        if draft.source.moves(for: draft.kind) && (draft.source == .wrangler || !draft.keep) && !daemon.connected { return "Moving it needs prfectd running on this Mac" }
+        if draft.source.moves(for: draft.kind) && (draft.source.exclusive || !draft.keep) && !daemon.connected { return "Moving it needs prfectd running on this Mac" }
         return nil
     }
 
@@ -851,7 +856,7 @@ private struct CredentialForm: View {
             case .netrc, .gitCredentials: ImportFields(draft: draft)
             default: TokenFields(draft: draft, sources: sources)
             }
-            if draft.source.moves(for: draft.kind) && draft.source != .wrangler && draft.kind != .netrc && draft.kind != .gitCredentials {
+            if draft.source.moves(for: draft.kind) && !draft.source.exclusive && draft.kind != .netrc && draft.kind != .gitCredentials {
                 Section {
                     Toggle("Leave the original where it is", isOn: $draft.keep)
                 } footer: {
@@ -936,7 +941,13 @@ private struct TokenFields: View {
         var c: [(CredSource, String)] = []
         if draft.kind == .github {
             if let login = sources?.github.gh_login, !login.isEmpty, sources?.github.moved != true {
-                c.append((.ghLogin, "gh login (\(login))"))
+                if sources?.github.rotating == true || draft.source == .ghRotating {
+                    c.append((.ghRotating, "Rotating gh login (\(login))"))
+                } else {
+                    c.append((.ghLogin, "gh login (\(login))"))
+                }
+            } else if draft.source == .ghRotating {
+                c.append((.ghRotating, "Rotating gh login"))
             }
             c.append((.gitLogin, "git's saved login"))
         }
@@ -963,6 +974,7 @@ private struct TokenFields: View {
         switch draft.source {
         case .wrangler: "prfect seals the refresh token, then clears the default Wrangler login so only prfect refreshes it. Use Wrangler through prfect afterward. To undo, sign in again with wrangler login. Remove any unused API token from Keychain only after testing."
         case .keychain: "prfect reads this API token directly. macOS may ask for permission. The original stays in Keychain until you remove it."
+        case .ghRotating: "Stop other gh commands before moving this login. prfect takes over token refresh and leaves gh a placeholder. Use gh through prfect afterward. To use gh independently again, sign in again outside prfect."
         case .ghLogin: "The token gh uses (gh auth token). gh keeps a placeholder: in a session, prfect fills in the real one."
         case .gitLogin: "git's stored login for github.com, from its credential helper (the keychain)."
         case .env(let v): "Read from your login shell. The line that sets $\(v) keeps a placeholder of the same shape."
@@ -1306,7 +1318,7 @@ private struct LendingSummary: View {
                 }
             }
             if let b = p?.base_url_env { r.append(Row(label: "Base URL", symbol: "link", value: "$\(b) → prfect", mono: true)) }
-            if draft.source == .wrangler {
+            if draft.source.exclusive {
                 r.append(Row(label: "prfect sends", symbol: "clock", value: "A short-lived OAuth access token"))
             }
             r.append(Row(label: "Sent only to", symbol: "network", value: hostsText(p?.hosts ?? []), mono: true))

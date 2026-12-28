@@ -47,8 +47,9 @@ type presetInfo struct {
 }
 
 type githubSource struct {
-	GHLogin string `json:"gh_login,omitempty"` // whose login gh has for github.com
-	Moved   bool   `json:"moved,omitempty"`    // gh's token is already prfect's placeholder
+	GHLogin  string `json:"gh_login,omitempty"` // whose login gh has for github.com
+	Rotating bool   `json:"rotating,omitempty"`
+	Moved    bool   `json:"moved,omitempty"` // gh's token is already prfect's placeholder
 }
 
 type awsSource struct {
@@ -139,6 +140,11 @@ func findGitHubSource() githubSource {
 	out, _ := cmd.Output()
 	g.GHLogin = strings.TrimSpace(string(out))
 	if g.GHLogin != "" {
+		b, _ := os.ReadFile(filepath.Join(userGHConfigDir(), "hosts.yml"))
+		_, g.Rotating = ghFileLogin(b)
+		if !g.Rotating {
+			g.Rotating = exec.Command("/usr/bin/security", "find-generic-password", "-s", ghRefreshService, "-a", g.GHLogin).Run() == nil
+		}
 		modern, err := ghSupportsNoRefresh()
 		if err != nil {
 			return g
