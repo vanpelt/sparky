@@ -2329,6 +2329,32 @@ function rexWho(rex) {
   return [rex.app && `${rex.app}${rex.pane ? ` in “${rex.pane}”` : ""}`, rex.session && `session “${rex.session}”`, rex.host && `on ${rex.host.split(".")[0]}`].filter(Boolean).join(" · ");
 }
 
+// Older brokers could keep pointing at the original item after the tab
+// started lending its replacement. Follow both branches to their common
+// predecessor. Never group by login metadata alone, or delete vault items.
+function replacedCredentialIDs(list) {
+  const byID = new Map(list.map(c => [c.id, c]));
+  const replaced = new Set(), roots = new Map(), newest = new Map();
+  const scope = c => JSON.stringify([c.name, c.oauth?.issuer, c.oauth?.client_id, c.oauth?.resource]);
+  for (const c of [...list].sort((a, b) => a.id - b.id)) {
+    if (c.from || !Number.isInteger(c.replaces) || c.replaces <= 0 || c.replaces >= c.id) continue;
+    const parent = byID.get(c.replaces);
+    if (parent && (parent.from || parent.name !== c.name)) continue;
+    if (!c.rotated || !c.oauth) {
+      if (parent) replaced.add(parent.id); // explicit relogin starts a fresh chain
+      continue;
+    }
+    if (parent && scope(parent) !== scope(c)) continue;
+    if (parent) replaced.add(parent.id);
+    // A deleted parent still connects its children within the same scope.
+    const root = roots.get(c.replaces) ?? JSON.stringify([c.replaces, scope(c)]);
+    roots.set(c.id, root);
+    if (newest.has(root)) replaced.add(newest.get(root));
+    newest.set(root, c.id);
+  }
+  return replaced;
+}
+
 /**
  * A broker starting in a Rex session asks for the catalog: each credential's
  * name, hosts, env variable and header template, never its secret. Its panes
@@ -2355,22 +2381,20 @@ async function pairCatalog(pair) {
       ...(typeof cred.intercept === "boolean" && { intercept: cred.intercept }),
       ...(cred.sign && { sign: cred.sign }),
       ...(cred.jwt && { jwt: cred.jwt }),
+      // OAuth: where it signs in, never its tokens or a client secret.
+      ...(cred.sign === "oauth" && cred.oauth && { oauth: { issuer: cred.oauth.issuer, token_endpoint: cred.oauth.token_endpoint, client_id: cred.oauth.client_id, resource: cred.oauth.resource || "", scope: cred.oauth.scope || "", registration: cred.oauth.registration || "", auth_method: cred.oauth.auth_method || "none" } }),
+      ...(cred.rotated && { rotated: true }),
       // A Google credential's default project (not secret): the session's panes get it before any token.
       ...(cred.sign === "google" && { project: cred.google_project || (() => { try { const k = JSON.parse(cred.secret); return k.project_id || k.quota_project_id || ""; } catch { return ""; } })() }),
       ...(cred.require_approval && { require_approval: true }),
       ...(Number.isInteger(cred.replaces) && !c.from && { replaces: cred.replaces }),
       prefix: KEY_PREFIXES.find((p) => cred.secret?.startsWith(p)) || "", from: c.from ? `team “${c.from}”` : "" });
   }
-  // prfect relogin seals a new login that "replaces" the old one's #id:
-  // the old one is left out, if the two have the same name (so a credential
-  // can't hide an unrelated one).
-  const replaced = new Set(list.filter((c) => c.replaces).map((c) => list.find((o) => o.id === c.replaces && o.name === c.name)?.id).filter(Boolean));
-  for (const id of replaced) {
-    const i = list.findIndex((c) => c.id === id);
-    trace(`Left #${id} (${list[i].name}) out of the list: a newer login replaces it (you can delete it)`);
-    list.splice(i, 1);
+  const replaced = replacedCredentialIDs(list);
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (replaced.has(list[i].id)) list.splice(i, 1);
   }
-  for (const c of list) delete c.replaces;
+  for (const c of list) { delete c.replaces; delete c.rotated; }
   if (!list.length) return deny("there are no credentials in the vault yet");
   const rex = pair.info?.rex || {};
   // The pane can approve with Touch ID if you allow its key (approve.go): on by default the first time, then as you left it.

@@ -100,6 +100,7 @@ Design notes and runbooks live in [`docs/`](docs/):
 - [RELEASING.md](docs/RELEASING.md): signed, notarized CLI releases
 - [RUN.md](docs/RUN.md): `prfect run`, the credential proxy
 - [REX.md](docs/REX.md): `prfect rex`, lending credentials to a Rex session, one approval at a time
+- [OAUTH.md](docs/OAUTH.md): `prfect add oauth`, signing in once to an MCP server (or any OAuth 2.1 service) and lending short-lived tokens
 - [DATABASES.md](docs/DATABASES.md): the in-browser SQLite editor, and the sync design
 - [POST-QUANTUM.md](docs/POST-QUANTUM.md): the NSA's December 2026 advisory, post-quantum by default (X-Wing), what's still on P-256, and what's planned
 - [SHARING.md](docs/SHARING.md): sharing one item with another account, team vaults, how team keys rotate, and pinning other people's keys
