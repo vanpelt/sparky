@@ -14,9 +14,19 @@ The release also carries `prfect-<version>-macos-app.zip`: the menu bar app (`ma
 
 ## Testing a branch on a second Mac
 
-Run `gh workflow run prfect-release.yml --ref <branch>` with a branch name. This builds downloadable artifacts without creating a tag or publishing a release. Verify that the Gatekeeper check ran and passed before sharing the macOS app archive. The workflow can fall back to ad hoc signing when signing secrets are missing.
+The release environment currently accepts only `prfect-v*` tags. GitHub rejects branch builds before the signing job starts. Pushing a matching tag publishes a release. For a private build, build on the target Mac or notarize locally with an authorized Developer ID identity and a configured notarytool profile.
 
 For a local build, run `tools/prfect/macos/build.sh` from the repository root. The app is in `tools/prfect/macos/build/prfect.app`. Vault support in development builds requires an Apple Development identity and a matching profile at `tools/prfect/macos/prfect-dev.provisionprofile`. Keep the profile out of git.
+
+With distribution credentials already configured, run the following from the repository root. Replace the signing identity and profile name with your own.
+
+```sh
+PRFECT_SIGN_ID='Developer ID Application: …' PRFECT_NOTARY_PROFILE=prfect tools/prfect/macos/build.sh
+app=tools/prfect/macos/build/prfect.app
+xcrun stapler validate "$app"
+spctl --assess --type execute --verbose "$app"
+ditto -c -k --keepParent "$app" tools/prfect/macos/build/prfect-notarized.zip
+```
 
 ## One-time setup
 
@@ -60,7 +70,7 @@ Then delete the local `.p12` and `.p8` copies, or keep them in your password man
 git tag prfect-v0.1.0 && git push origin prfect-v0.1.0
 ```
 
-To build without publishing, use **Actions → prfect release → Run workflow**. The archives are attached to the run as an artifact. Before the secrets exist, the workflow still runs, with an ad-hoc signature and no notarization.
+Manual workflow runs on a branch produce artifacts only if the release environment permits the branch. A run on a matching release tag also publishes. Verify that the Gatekeeper check ran and passed before sharing the app archive.
 
 Locally, `release/build.sh 0.1.0` builds the same archives into `dist/`. It signs ad-hoc unless `SIGN_IDENTITY` is set. `release/notarize.sh` submits the zip if `NOTARY_KEY`, `NOTARY_KEY_ID` and `NOTARY_ISSUER` are set.
 

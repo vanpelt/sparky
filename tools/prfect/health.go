@@ -224,12 +224,15 @@ func reloginGitHub(self string, e catalogEntry, expiring bool) {
 		log.Fatalf("gh didn't sign in: %v", err)
 	}
 	add := exec.Command(self, "add", "github", "--from-gh", "--name", e.Name, "--replaces", strconv.FormatInt(e.ID, 10))
+	if e.RequireApproval {
+		add.Args = append(add.Args, "--preserve-gh-approval")
+	}
 	if expiring {
 		add.Args = append(add.Args, "--expiring")
 	}
 	add.Stdout, add.Stderr = os.Stdout, os.Stderr
 	if err := add.Run(); err != nil {
-		log.Fatalf("the new token wasn't sealed: %v", err)
+		log.Fatalf("GitHub credential transfer did not finish: %v", err)
 	}
 }
 

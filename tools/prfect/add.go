@@ -144,6 +144,8 @@ through prfect too, in a session with a broker.`,
 	fromKeychain := c.Flags().String("from-keychain", "", "copy a macOS generic password by service name")
 	account := c.Flags().String("keychain-account", "", "exact account for --from-keychain")
 	c.MarkFlagsRequiredTogether("from-keychain", "keychain-account")
+	preserveApproval := c.Flags().Bool("preserve-gh-approval", false, "retain the approval requirement on GitHub relogin")
+	c.Flags().MarkHidden("preserve-gh-approval")
 	requireExpiring := c.Flags().Bool("expiring", false, "github --from-gh: require a rotating login, never import a static token")
 	fromGH := c.Flags().Bool("from-gh", false, "github: your gh login's token (gh auth token)")
 	logoutGH := c.Flags().Bool("logout-gh", false, "")
@@ -278,6 +280,9 @@ through prfect too, in a session with a broker.`,
 		}
 		if p.BaseURL != "" {
 			cred["base_url"], cred["base_url_env"] = p.BaseURL, p.BaseURLEnv
+		}
+		if *fromGH && *preserveApproval {
+			cred["require_approval"] = true
 		}
 		if gh != nil {
 			cred["sign"], cred["oauth"] = signOAuth, ghOAuthSpec()

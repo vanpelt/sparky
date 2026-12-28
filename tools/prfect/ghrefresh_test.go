@@ -147,3 +147,24 @@ func TestGHRefreshProxy(t *testing.T) {
 		t.Fatal("missed revoked login", err)
 	}
 }
+
+func TestGHRotatingRelogin(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("GH_TOKEN", "test-only")
+	t.Setenv("GH_CONFIG_DIR", dir)
+	t.Setenv("TRACE", filepath.Join(dir, "trace"))
+	for name, script := range map[string]string{
+		"gh":     `[ -z "$GH_TOKEN" ] && echo "$*" > "$TRACE"`,
+		"prfect": `echo "$*" >> "$TRACE"`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reloginGitHub(filepath.Join(dir, "prfect"), catalogEntry{ID: 3, Name: "Personal", RequireApproval: true}, true)
+	b, err := os.ReadFile(os.Getenv("TRACE"))
+	if err != nil || string(b) != "auth login --web --hostname github.com --git-protocol https --expiring\nadd github --from-gh --name Personal --replaces 3 --preserve-gh-approval --expiring\n" {
+		t.Fatal("expected fresh login and approval-preserving replacement")
+	}
+}
