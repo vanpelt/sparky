@@ -300,9 +300,9 @@
     <text class="lbl s" x="645" y="318" text-anchor="middle">⑥ session + wrapped slot + wrapped private key</text>
     <rect class="bx k" x="330" y="346" width="300" height="60" rx="10"/>
     <text class="t" x="480" y="371" text-anchor="middle">⑦ unwrap AMK → decrypt private key</text>
-    <text class="sub" x="480" y="391" text-anchor="middle">cache it as a non-extractable CryptoKey</text>
+    <text class="sub" x="480" y="391" text-anchor="middle">cache it sealed, half the key on the server</text>
   </svg>
-  <figcaption>After step ⑦ the private key sits in IndexedDB as a <em>non-extractable</em> WebCrypto key. A reload stays unlocked, and script on the page can use the key but can't read its bytes. The master key is held in memory only, so a reload drops it.</figcaption>
+  <figcaption>After step ⑦ the private key's bytes sit in IndexedDB <em>sealed</em>, under a key made from a random half kept in the browser and a share the server gives only to this browser's session. A browser writes a merely "non-extractable" key to disk as plain bytes, so a copy of the profile would have held it; now that copy is useless without your session. On reload the key comes back as a <em>non-extractable</em> WebCrypto key, in memory only: script on the page can use it but can't read its bytes. The master key is held in memory only, so a reload drops it.</figcaption>
 </figure>
 
 <h2 id="devices"><span class="n">5</span>The command line: trusted devices that borrow your tab</h2>
@@ -515,7 +515,7 @@
   <li><strong>Malicious code from the server: the biggest one.</strong> The server, and the Cloudflare edge in front of it, deliver the JavaScript that does all of this. A compromised server could ship code that reads the master key. The Content Security Policy stops injected script, not a malicious server.</li>
   <li><strong>Browser extensions</strong> allowed on this site can run script in the page.</li>
   <li><strong>Malware on your computer.</strong> It can read the browser's memory while you're unlocked, or find memory written to disk in swap, hibernation files or crash dumps.</li>
-  <li><strong>The device cache (IndexedDB)</strong> holds your account private keys and the device-check key, but <strong>not</strong> the master key.</li>
+  <li><strong>The device cache (IndexedDB)</strong> holds your account private keys and the device-check key, sealed under a key that needs both this browser's half and the server's share for your session, but <strong>not</strong> the master key. Lock, signing out, a week without a visit, or <em>Forget cached keys everywhere</em> deletes the server's share.</li>
 </ol>
 <p><strong>If you think it leaked:</strong> make a new account, move your items over (open each one and upload it there), enrol your devices again and make new tokens, then empty the old account. Rotating keys or the recovery code in place doesn't help, because the old master key unwraps whatever you make next.</p>
 
@@ -606,7 +606,7 @@
 <p><strong>How the CLI knows the post-quantum key is yours.</strong> A P-256 ECDH key can't sign, so the identity key can't vouch for the new key in a statement checked offline. Instead, when you approve a trusted device, your tab MACs both keys with a secret from the enrollment link that the server never sees. A device enrolled before its account had the key enrolls again (<code>prfect login --force</code>), since pairing now needs it. The CLI pins the key and refuses if the server ever names another one. An upload token has no channel to the tab, so its first upload needs <code>--pq-pin</code> with the fingerprint the vault shows (a new token's command line includes it).</p>
 <p><strong>What it costs:</strong></p>
 <ul>
-  <li><strong>No ML-KEM in WebCrypto yet,</strong> so the browser runs hpke-js's JavaScript ML-KEM, and the X-Wing key is 32 bytes in page memory while the vault is unlocked, not a non-extractable <code>CryptoKey</code>. On this device the cache keeps it wrapped under a non-extractable AES key in IndexedDB, so its bytes aren't stored in the clear, but script on the page could still unwrap it. The P-256 key keeps its stronger protection.</li>
+  <li><strong>No ML-KEM in WebCrypto yet,</strong> so the browser runs hpke-js's JavaScript ML-KEM, and the X-Wing key is 32 bytes in page memory while the vault is unlocked, not a non-extractable <code>CryptoKey</code>. The device cache keeps it sealed like the other keys, so its bytes aren't stored in the clear, but script on the page could still read it from memory. The P-256 key keeps its stronger protection.</li>
   <li><strong>Bigger items:</strong> each box and its title grow by about 1.05 KB (a 1120-byte encapsulation instead of 65), and the key is 1216 bytes instead of 65. That doesn't matter for files.</li>
   <li><strong>The curve is X25519, not P-256.</strong> X-Wing is the only hybrid both Go and hpke-js support today, so this key won't match the Secure Enclave's curve.</li>
   <li><strong>Hybrid HPKE is still an IETF draft</strong> (draft-ietf-hpke-pq; X-Wing is draft-connolly-cfrg-xwing-kem). Both sides are pinned to the same draft vector, and if the final RFC changes anything, that becomes suite 4 while suite 3 stays readable.</li>

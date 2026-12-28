@@ -128,7 +128,47 @@ ok(!sv.includes("secret browser note") && !sv.includes("note.txt"), "server view
 console.log("3. decrypt both");
 await js(`location.reload()`);
 await waitFor(`document.querySelectorAll('#blobs li button.linkish').length===2`, "2 blobs");
-ok(await js(`document.querySelector('#lock-pill').textContent === "unlocked" && document.querySelector('#lock-pill').dataset.via === "cache"`), "after reload: unlocked from non-extractable IndexedDB key");
+ok(await js(`document.querySelector('#lock-pill').textContent === "unlocked" && document.querySelector('#lock-pill').dataset.via === "cache"`), "after reload: unlocked from the sealed device cache");
+{ // The device cache (docs/DEVICE-CACHE.md): sealed bytes only, never a CryptoKey, which Chrome would write to disk as plain key bytes.
+  const idbRecord = `new Promise((res) => { const r = indexedDB.open("prfect", 1); r.onsuccess = () => { const q = r.result.transaction("keys").objectStore("keys").get("alice"); q.onsuccess = () => res(q.result); }; })`;
+  const shape = await js(`(async () => { const rec = await ${idbRecord};
+    const keyObjs = (o) => o instanceof CryptoKey || (o && typeof o === "object" && !(o instanceof Uint8Array) && Object.values(o).some(keyObjs));
+    return rec && rec.v === 2 && rec.half instanceof Uint8Array && rec.keys.length >= 2 && rec.keys.every((k) => k.sealed instanceof Uint8Array) && rec.mac instanceof Uint8Array && !keyObjs(rec); })()`);
+  ok(shape, "the IndexedDB record holds sealed bytes (v2: half, keys, mac) and no CryptoKey");
+  const idbDir = join(tmp, "chrome", "Default", "IndexedDB");
+  const pkcs8P256 = Buffer.from("308187020100301306072a8648ce3d020106082a8648ce3d030107", "hex"); // how Chrome stores an ECDH P-256 private key
+  const files = readdirSync(idbDir, { recursive: true }).map((f) => join(idbDir, String(f))).filter((f) => { try { return readFileSync(f).length >= 0; } catch { return false; } });
+  ok(files.length > 0 && !files.some((f) => readFileSync(f).includes(pkcs8P256)), "no P-256 private key (pkcs8) anywhere in the browser profile's IndexedDB files");
+  ok(await js(`(async () => {
+    const C = await import('/crypto.js'), rec = await C.cache.get('alice');
+    const replacement = { ...rec, mac: C.newCacheHalf() };
+    await C.cache.put('test-generation', replacement);
+    await C.cache.put('test-generation', rec, rec);
+    const saved = await C.cache.get('test-generation');
+    await C.cache.del('test-generation');
+    return C.sameCache(saved, replacement.mac) && !C.sameCache(saved, rec.mac);
+  })()`), "a stale tab cannot overwrite a new generation with the same half");
+  // Forget everywhere: the server's half is gone, so this browser's cache no longer opens.
+  await js(`fetch("/api/cache-shares", { method: "DELETE" }).then((r) => r.json())`);
+  await js(`location.reload()`);
+  await waitFor(`[...document.querySelectorAll('#trace li')].some((l) => l.textContent.includes("cached keys can't be opened")) && document.querySelector('#lock-pill').textContent === "locked"`, "locked once the share is forgotten");
+  ok((await js(`${idbRecord}.then((r) => r === undefined)`)), "with its share forgotten, a reload comes up locked and deletes the unopenable cache");
+  await js(`document.querySelector('#btn-unlock').click()`);
+  await waitFor(`document.querySelector('#lock-pill').dataset.via === "passkey"`, "unlock again");
+  // A cache from before v2 (CryptoKeys in IndexedDB) is deleted on sight, not used.
+  await js(`(async () => { const k = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+    const db = await new Promise((res) => { const r = indexedDB.open("prfect", 1); r.onsuccess = () => res(r.result); });
+    await new Promise((res) => { const t = db.transaction("keys", "readwrite"); for (const user of ["alice", "unused"]) t.objectStore("keys").put({ priv: k.privateKey, pub: new Uint8Array(65) }, user); t.oncomplete = res; }); })()`);
+  await js(`location.reload()`);
+  await waitFor(`[...document.querySelectorAll('#trace li')].some((l) => l.textContent.includes("Deleted this browser's old key cache")) && document.querySelector('#lock-pill').textContent === "locked"`, "locked with an old cache");
+  ok(await js(`import('/crypto.js').then(async C => (await C.cache.get('unused')) === undefined)`), "startup also purges legacy records of other accounts");
+  ok((await trace()).includes("Deleted this browser's old key cache") && (await js(`${idbRecord}.then((r) => r === undefined)`)), "an old, unsealed cache is deleted, not used");
+  await js(`document.querySelector('#btn-unlock').click()`);
+  await waitFor(`document.querySelector('#lock-pill').dataset.via === "passkey"`, "unlock again");
+  await js(`location.reload()`);
+  await waitFor(`document.querySelector('#lock-pill').dataset.via === "cache" && document.querySelectorAll('#blobs li button.linkish').length===2`, "cache again after unlocking");
+  { const cs = await js(`document.querySelector("#cache-state").textContent`); ok(cs.includes("1 browser keeps"), `the account page counts the browsers that keep a sealed cache: ${cs}`); }
+}
 ok((await js(`document.querySelector('#blobs').textContent`)).includes("note.txt") && (await js(`document.querySelector('#blobs').textContent`)).includes("e2e.mjs"), "vault lists decrypted titles, not just ids");
 await openItem("note.txt");
 await waitFor(`document.querySelector('#preview pre')?.textContent.includes('secret browser note')`, "decrypt browser note");
@@ -925,10 +965,19 @@ console.log("3e. post-quantum boxes (suite 3, X-Wing): the default");
 }
 
 console.log("4. add a second passkey (new authenticator = e.g. a YubiKey)");
-// lock + unlock with passkey #1 so the master key is in memory, then make #2 the only one answering
+// Failed revocation still locks the tab and offers a retry.
+await js(`window.originalFetch = window.fetch;
+  window.fetch = (path, opts) => path === "/api/cache-share" && opts?.method === "DELETE"
+    ? Promise.resolve(new Response("{}", { status: 503 })) : originalFetch(path, opts);
+  document.querySelector('#btn-lock').click()`);
+await waitFor(`document.querySelector('#lock-pill').textContent==='locked' && document.querySelector('#toast').textContent.includes('server share') && !document.querySelector('#btn-lock').disabled`, "lock warns and offers retry");
+ok(await js(`import('/crypto.js').then(async C => (await C.cache.get('alice')) === undefined)`), "failed revocation still clears local cache");
+await js(`window.fetch = window.originalFetch; delete window.originalFetch`);
+// Retry Lock, then unlock with passkey #1 to put the master key in memory.
 await js(`document.querySelector('#btn-lock').click()`);
-await waitFor(`document.querySelector('#lock-pill').textContent==='locked'`, "locked");
+await waitFor(`document.querySelector('#lock-pill').textContent==='locked' && !document.querySelector('#btn-lock').disabled`, "locked");
 ok(await js(`document.querySelector('#preview').hidden && !document.querySelector('#preview').textContent`), "Lock removes decrypted plaintext from the page");
+ok((await js(`fetch("/api/cache-share").then((r) => r.status)`)) === 404, "Lock also deletes the server's half of the cache key");
 await js(`document.querySelector('#btn-unlock').click()`);
 await waitFor(`document.querySelector('#lock-pill').textContent==='unlocked'`, "unlocked w/ AMK in memory");
 { // a provider without PRF (like Chrome's "Your Chrome profile") must be refused and not left behind
@@ -1032,7 +1081,7 @@ console.log("9. rotation: PRF salt, account key, re-sealing, and devices and tok
   ok((await trace()).includes("re-wrapped under salt v2"), "the virtual authenticator returns PRF first and second; the v1 slot was re-wrapped in the same ceremony");
   ok((await me()).credentials.find((c) => c.label === "salt-v1").saltVersion === 2, "the server now records salt v2 for it");
   await js(`document.querySelector('#btn-lock').click()`);
-  await waitFor(`document.querySelector('#lock-pill').textContent==='locked'`, "locked");
+  await waitFor(`document.querySelector('#lock-pill').textContent==='locked' && !document.querySelector('#btn-unlock').disabled`, "locked");
   await js(`document.querySelector('#btn-unlock').click()`);
   await waitFor(`document.querySelector('#lock-pill').textContent==='unlocked'`, "unlocked on v2 alone");
   ok(!(await trace()).split("\n").slice(-3).join(" ").includes("re-wrapped"), "the next unlock needs only the v2 salt");
@@ -1146,7 +1195,7 @@ console.log("9. rotation: PRF salt, account key, re-sealing, and devices and tok
   execFileSync("sqlite3", [join(tmp, "e2e.db"), "UPDATE account_keys SET created_at = created_at - 400*86400 WHERE retired_at IS NULL AND suite = 2"]);
   const relock = async () => {
     await js(`document.querySelector('#btn-lock').click()`);
-    await waitFor(`document.querySelector('#lock-pill').textContent==='locked'`, "locked");
+    await waitFor(`document.querySelector('#lock-pill').textContent==='locked' && !document.querySelector('#btn-unlock').disabled`, "locked");
     await js(`document.querySelector('#btn-unlock').click()`);
     await waitFor(`document.querySelector('#lock-pill').textContent==='unlocked'`, "unlocked");
   };

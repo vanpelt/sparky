@@ -35,7 +35,7 @@ A rotation limits what a secret that leaks **later** can open. It does nothing a
 
 **The risk first: low, and specific.** The account private key is only ever held wrapped under the master key on the server, and unwrapped in the tab. For it to leak on its own, *without* the master key, one of these has to happen:
 
-- **The X-Wing seed is copied out of the page.** Browsers have no ML-KEM yet, so the suite-3 private key is a 32-byte seed in JavaScript memory while the vault is unlocked. The device cache in IndexedDB holds it AES-GCM-wrapped under a non-extractable key stored right beside it. Script running on the page (XSS, a hostile extension) can read the seed, or decrypt it from the cache, and send it away.
+- **The X-Wing seed is copied out of the page.** Browsers have no ML-KEM yet, so the suite-3 private key is a 32-byte seed in JavaScript memory while the vault is unlocked. The device cache in IndexedDB holds it sealed under a key split between the browser and the server ([DEVICE-CACHE.md](DEVICE-CACHE.md)). Script running on the page (XSS, a hostile extension) can still read the seed from memory and send it away.
 - **An old device cache is lifted off a disk.** "Non-extractable" stops *script* from reading a key's bytes. It doesn't encrypt them at rest: the browser writes them into its profile on disk. An old laptop, a disk image or a profile backup can hold a working account private key long after you stopped using that browser.
 - **A future quantum computer** recovers a P-256 or X25519 private key from its public half (see POST-QUANTUM.md).
 - **A bug** in prfect or a library that exposes key bytes.
@@ -87,12 +87,9 @@ Each of these was checked against the code (`web/crypto.js`, `web/app.js`, `web/
    - **Best effort.** JavaScript can't guarantee no other copy exists: the browser's own buffers and the garbage collector are out of reach. It only keeps these arrays from holding the secret for the life of the page. The e2e checks the arrays are zero after an unlock.
    - **Consequence.** Any script running in the page while it's unlocked can still call `exportKey` and read the AMK.
 2. **The device cache (IndexedDB, `prfect`/`keys`).**
-   - **What's in it:**
-     - the account private keys: P-256 as non-extractable `CryptoKey`s, X-Wing seeds AES-GCM-wrapped under a non-extractable key stored next to them
-     - the public keys
-     - the device-MAC key: a non-extractable HMAC key derived from the AMK
-   - **The AMK isn't there.** Script can use these keys but can't export the P-256 ones. It can decrypt the X-Wing seeds. With the device-MAC key it can sign device records and compute rotation hand-off keys, so a page compromise plus a malicious server could forge a device or a rotation. Neither gives the AMK.
-   - **On disk:** see "What yearly rotation protects against": the browser profile holds the keys' bytes.
+   - **What's in it:** the account private keys' bytes (P-256 pkcs8, X-Wing seeds) and the device-MAC key's, each AES-GCM-sealed under `HKDF(half ‖ share)`; the public keys. `share` is the server's, for this browser session only ([DEVICE-CACHE.md](DEVICE-CACHE.md)).
+   - **The AMK isn't there.** Once the tab has opened the cache, script can use these keys but can't export the P-256 ones. It can read the X-Wing seeds. With the device-MAC key it can sign device records and compute rotation hand-off keys, so a page compromise plus a malicious server could forge a device or a rotation. Neither gives the AMK.
+   - **On disk:** only sealed bytes. Until December 2026 the cache held non-extractable `CryptoKey`s, which Chrome writes to the profile as plain key bytes. A profile copied before then holds the keys: rotate if that worries you.
 3. **The recovery code, plus the recovery slot.**
    - The code and the server's recovery slot together give the AMK.
    - The slot is on the server and in its database backups (`backup.go`, in the blob store).
