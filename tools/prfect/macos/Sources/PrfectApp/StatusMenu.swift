@@ -126,9 +126,15 @@ struct StatusMenu: View {
             Button("Update to prfect \(v) and Relaunch") { Task { await updater.install() } }
         }
         if let p = updater.problem, updater.available { Text("Update failed: \(p)").foregroundStyle(.secondary) }
+        if router.hooks.needsSetup {
+            Button("Connect a Shell or Agent…") {
+                router.section = .hooks
+                openMain()
+            }
+        }
         Button("Open prfect") { openMain() }
             .keyboardShortcut("o")
-            .onAppear { notifier.check() } // the menu opened: still allowed?
+            .onAppear { notifier.check(); Task { await router.hooks.refresh() } } // the menu opened: still allowed?
         Button("New Credential…") {
             router.section = .credentials
             router.adding = true

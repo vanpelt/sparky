@@ -7,11 +7,14 @@ Status (Dec 2026): phases 1–4 are built; phase 5 isn't. It follows the prototy
 ```
 prfect daemon install          # prfectd at login (launchd, or a systemd user unit)
 prfect daemon connect          # your tab shares the credential list (once a trusted device: silently)
-eval "$(prfect rex hook zsh)"  # in ~/.zshrc: Rex panes pick prfectd up at their next prompt
+prfect rex hook zsh --install  # or bash, then open a new Rex pane
 prfect rex hook claude --install
+prfect rex hook codex --install # review in /hooks on next launch
 prfect daemon status           # every session, what it holds, what waits
 prfect rex up --pane           # optional: this session's prfect pane, as prfectd's client
 ```
+
+In the Mac app, use **Shells & Agents** to install or remove individual hooks. [Choose a hook](REX.md#use-it) for your workflow.
 
 Or build the app, which runs prfectd itself (it registers its LaunchAgent the first time it opens):
 

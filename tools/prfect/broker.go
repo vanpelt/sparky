@@ -2136,7 +2136,10 @@ _prfect_rex_prompt() {
     _prfect_rex_restore
   fi
 }
-PROMPT_COMMAND="_prfect_rex_prompt${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+case "${PROMPT_COMMAND:-}" in
+  _prfect_rex_prompt*) ;;
+  *) PROMPT_COMMAND="_prfect_rex_prompt${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
+esac
 `
 
 // daemonReady makes sure prfectd has the credential list, asking your tab
@@ -2227,61 +2230,77 @@ func sessionHasPrfectPane(session string) bool {
 
 func rexHookCommand() *cobra.Command {
 	c := &cobra.Command{
-		Use:   "hook zsh|bash|claude",
-		Short: "Let shells and Claude Code pick up the session's broker by themselves",
-		Long: `Print a hook that makes every Rex pane use the session's broker while it runs.
-
-zsh or bash: add to your shell's startup file. At each prompt it checks for
-the session's broker (a file test), loads its variables when it appears and
-drops them when it goes, so panes opened before prfect rex up work too:
-
-  eval "$(prfect rex hook zsh)"        # in ~/.zshrc
-
-claude: a Claude Code SessionStart hook. Claude Code runs its env file before
-every Bash command, so an agent started before the broker uses it as soon as
-it's up, and stops when it closes. Print the line, or add it to
-~/.claude/settings.json with --install:
-
-  prfect rex hook claude --install`,
-		Args:      cobra.ExactArgs(1),
-		ValidArgs: []string{"zsh", "bash", "claude"},
+		Use:       "hook zsh|bash|claude|codex|skill|status",
+		Short:     "Connect Rex shells and local agents to prfect",
+		Long:      "Print a shell or agent hook, install or remove it, or show configuration as JSON with status.\n\n  prfect rex hook zsh --install\n  prfect rex hook codex --install\n  prfect rex hook claude --uninstall",
+		Args:      cobra.MatchAll(cobra.ExactArgs(1), cobra.OnlyValidArgs),
+		ValidArgs: []string{"zsh", "bash", "claude", "codex", "skill", "status"},
 	}
-	install := c.Flags().Bool("install", false, "claude: add the SessionStart hook to ~/.claude/settings.json")
+	install := c.Flags().Bool("install", false, "add to your user configuration")
+	remove := c.Flags().Bool("uninstall", false, "remove prfect's entries from your user configuration")
 	start := c.Flags().Bool("start", false, "claude: the hook also opens the session's prfect pane, in a background window, if none is running")
 	server := serverFlag(c)
 	sessionStart := c.Flags().Bool("session-start", false, "claude: run as the hook itself (writes to $CLAUDE_ENV_FILE)")
 	c.Flags().MarkHidden("session-start")
 	report := c.Flags().Bool("report", false, "claude: run as the PreToolUse hook (tells prfectd Claude Code's permission mode)")
 	c.Flags().MarkHidden("report")
+	c.MarkFlagsMutuallyExclusive("install", "uninstall", "session-start", "report")
 	c.Run = func(_ *cobra.Command, args []string) {
 		self, err := os.Executable()
 		if err != nil {
 			log.Fatal(err)
 		}
-		switch args[0] {
-		case "zsh":
-			fmt.Printf(zshHook, shellQuote(self), sshAgentOpt)
-		case "bash":
-			fmt.Printf(bashHook, shellQuote(self), sshAgentOpt)
-		case "claude":
-			srv := ""
-			if *start {
-				srv = strings.TrimRight(*server, "/")
+		kind := args[0]
+		if (*start || *report) && kind != "claude" || *sessionStart && kind != "claude" && kind != "codex" || *remove && *start {
+			log.Fatal("invalid flags for this hook")
+		}
+		srv := ""
+		if *start {
+			srv = strings.TrimRight(*server, "/")
+		}
+		switch {
+		case kind == "status":
+			if *install || *remove {
+				log.Fatal("status is read-only")
 			}
-			switch {
-			case *report:
-				claudeReport()
-			case *sessionStart:
-				claudeSessionStart(self, srv)
-			case *install:
-				if err := installClaudeHook(self, srv); err != nil {
-					log.Fatal(err)
+			result := map[string]hookStatus{}
+			for _, k := range c.ValidArgs {
+				if k != "status" {
+					result[k] = inspectHook(k)
 				}
-			default:
-				fmt.Printf("Add to ~/.claude/settings.json (or run with --install):\n\n%s\n", claudeHookJSON(self, srv))
 			}
+			json.NewEncoder(os.Stdout).Encode(result)
+		case *install || *remove:
+			action := "install"
+			if *remove {
+				action = "remove"
+			}
+			if *install && (filepath.Base(self) != "prfect" || strings.ContainsAny(self+srv, "\r\n")) {
+				log.Fatal("install using a binary named prfect and a single-line path and server")
+			}
+			s, err := manageHook(kind, self, srv, action)
+			if err != nil {
+				log.Fatal(err)
+			}
+			okf("Updated %s", s.Path)
+			if kind == "codex" && *install {
+				notef("Restart Codex and review and trust prfect in /hooks.")
+			}
+		case kind == "zsh":
+			fmt.Printf(zshHook, shellQuote(self), sshAgentOpt)
+		case kind == "bash":
+			fmt.Printf(bashHook, shellQuote(self), sshAgentOpt)
+		case kind == "skill":
+			fmt.Print(agentSkill)
+		case *report:
+			claudeReport()
+		case *sessionStart && kind == "codex":
+			codexSessionStart(self, os.Stdin, os.Stdout)
+		case *sessionStart:
+			claudeSessionStart(self, srv)
 		default:
-			log.Fatalf("unknown shell %q: zsh, bash or claude", args[0])
+			b, _ := json.MarshalIndent(map[string]any{"hooks": agentSpec(kind, self, srv)}, "", "  ")
+			fmt.Println(string(b))
 		}
 	}
 	return c
@@ -2350,109 +2369,8 @@ func claudeHookCommand(self, startServer string) string {
 	return cmd
 }
 
-func claudeHookJSON(self, startServer string) string {
-	b, _ := json.MarshalIndent(map[string]any{"hooks": map[string]any{
-		"SessionStart": []any{map[string]any{
-			"hooks": []any{map[string]any{"type": "command", "command": claudeHookCommand(self, startServer)}},
-		}},
-		"PreToolUse": []any{map[string]any{"matcher": "Bash",
-			"hooks": []any{map[string]any{"type": "command", "command": claudeReportCommand(self), "timeout": 2}},
-		}},
-	}}, "", "  ")
-	return string(b)
-}
-
 // claudeReportCommand is the PreToolUse hook (agent_report.go).
 func claudeReportCommand(self string) string { return shellQuote(self) + " rex hook claude --report" }
-
-// addClaudeReportHook adds or updates the PreToolUse hook in hooks; it says
-// whether anything changed.
-func addClaudeReportHook(hooks map[string]any, self string) bool {
-	cmd := claudeReportCommand(self)
-	pre, _ := hooks["PreToolUse"].([]any)
-	for _, s := range pre {
-		m, _ := s.(map[string]any)
-		hs, _ := m["hooks"].([]any)
-		for _, h := range hs {
-			if hm, _ := h.(map[string]any); hm != nil && strings.Contains(fmt.Sprint(hm["command"]), "rex hook claude --report") {
-				if hm["command"] == cmd {
-					return false
-				}
-				hm["command"] = cmd
-				return true
-			}
-		}
-	}
-	hooks["PreToolUse"] = append(pre, map[string]any{"matcher": "Bash",
-		"hooks": []any{map[string]any{"type": "command", "command": cmd, "timeout": 2}}})
-	return true
-}
-
-// installClaudeHook adds the SessionStart hook to ~/.claude/settings.json,
-// keeping everything else in it.
-//
-// An existing prfect hook is updated in place: to start the pane, or not.
-func installClaudeHook(self, startServer string) error {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return err
-	}
-	path := filepath.Join(home, ".claude", "settings.json")
-	settings := map[string]any{}
-	if b, err := os.ReadFile(path); err == nil {
-		if err := json.Unmarshal(b, &settings); err != nil {
-			return fmt.Errorf("%s isn't valid JSON (%v): add the hook by hand", path, err)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	hooks, _ := settings["hooks"].(map[string]any)
-	if hooks == nil {
-		hooks = map[string]any{}
-	}
-	before, _ := json.Marshal(hooks)
-	starts, _ := hooks["SessionStart"].([]any)
-	cmd := claudeHookCommand(self, startServer)
-	found := false
-	for _, s := range starts {
-		m, _ := s.(map[string]any)
-		hs, _ := m["hooks"].([]any)
-		for _, h := range hs {
-			if hm, _ := h.(map[string]any); hm != nil && strings.Contains(fmt.Sprint(hm["command"]), "rex hook claude --session-start") {
-				if hm["command"] == cmd {
-					found = true
-					continue
-				}
-				hm["command"], found = cmd, true
-			}
-		}
-	}
-	if !found {
-		hooks["SessionStart"] = append(starts, map[string]any{"hooks": []any{map[string]any{"type": "command", "command": cmd}}})
-	}
-	addClaudeReportHook(hooks, self)
-	if after, _ := json.Marshal(hooks); found && string(after) == string(before) {
-		okf("Claude Code already has prfect's hooks (%s)", path)
-		return nil
-	}
-	settings["hooks"] = hooks
-	b, err := json.MarshalIndent(settings, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	if err := os.WriteFile(path, append(b, '\n'), 0o600); err != nil {
-		return err
-	}
-	if startServer != "" {
-		okf("prfect's SessionStart hook in %s now opens the prfect pane by itself: new Claude Code sessions in Rex get a broker, in a background window", path)
-	} else {
-		okf("added prfect's SessionStart hook to %s: new Claude Code sessions in Rex use the session's broker", path)
-	}
-	return nil
-}
 
 func rexEnvCommand() *cobra.Command {
 	c := &cobra.Command{
@@ -2720,20 +2638,4 @@ func pluralS(n int) string {
 	return "s"
 }
 
-// claudeHookInstalled says whether ~/.claude/settings.json has prfect's
-// SessionStart hook (installClaudeHook).
-func claudeHookInstalled() bool {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return false
-	}
-	b, err := os.ReadFile(filepath.Join(home, ".claude", "settings.json"))
-	return err == nil && strings.Contains(string(b), "rex hook claude --session-start")
-}
-
-// claudeHookStarts says whether the Claude hook also opens the prfect pane.
-func claudeHookStarts() bool {
-	home, _ := os.UserHomeDir()
-	b, err := os.ReadFile(filepath.Join(home, ".claude", "settings.json"))
-	return err == nil && strings.Contains(string(b), "rex hook claude --session-start --start")
-}
+func claudeHookInstalled() bool { return inspectHook("claude").Installed }

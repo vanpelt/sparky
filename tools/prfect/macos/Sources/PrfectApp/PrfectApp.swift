@@ -56,6 +56,7 @@ struct PrfectApp: App {
 
         Settings {
             SettingsView()
+                .environment(delegate.router)
                 .environment(delegate.updater)
                 .environment(delegate.daemon)
         }
@@ -123,6 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     lazy var notifier = Notifier(daemon: daemon)
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        Task { await router.hooks.refresh() }
         // Renders the New Credential sheet's steps to PNGs, then quits: a
         // look at the UI without clicking through it.
         if let i = CommandLine.arguments.firstIndex(of: "--tour-add-credential"), i + 1 < CommandLine.arguments.count {

@@ -46,15 +46,10 @@ type guideFacts struct {
 }
 
 func readGuideFacts(session string) guideFacts {
-	f := guideFacts{at: time.Now(), claude: claudeHookInstalled(), starts: claudeHookStarts(), shellName: filepath.Base(os.Getenv("SHELL"))}
-	home, _ := os.UserHomeDir()
-	for _, rc := range []string{".zshrc", ".bashrc", ".bash_profile", ".zprofile"} {
-		if b, err := os.ReadFile(filepath.Join(home, rc)); err == nil && strings.Contains(string(b), "prfect rex hook") {
-			f.shell = true
-		}
-	}
-	_, err := os.Stat(filepath.Join(home, ".claude", "skills", "prfect", "SKILL.md"))
-	f.skill = err == nil
+	claude := inspectHook("claude")
+	f := guideFacts{at: time.Now(), claude: claude.Installed, starts: claude.starts, shellName: filepath.Base(os.Getenv("SHELL"))}
+	f.shell = inspectHook("zsh").Installed || inspectHook("bash").Installed
+	f.skill = inspectHook("skill").Installed
 	f.clients = attachedClients(session)
 	return f
 }
@@ -172,9 +167,7 @@ func (b *broker) guide(f guideFacts) []guideItem {
 		if sh != "bash" {
 			sh = "zsh"
 		}
-		rc := "~/." + sh + "rc"
-		items = append(items, guideItem{text: "shells need eval \"$(prfect rex env)\" by hand",
-			do: "echo 'eval \"$(prfect rex hook " + sh + ")\"' >> " + rc, note: "panes then pick it up at their next prompt"})
+		items = append(items, guideItem{text: "connect shells in Rex", do: "prfect rex hook " + sh + " --install", note: "then open a new pane"})
 	} else {
 		items = append(items, guideItem{done: true, tag: "shell hook", text: "shells pick this up at their next prompt (shell hook)"})
 	}
