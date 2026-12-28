@@ -114,10 +114,17 @@ type oauthTok struct {
 }
 
 // oauthState is what the proxy keeps for OAuth credentials, in memory.
+//
+// A login outlives its refresh tokens: a server that rotates them makes each
+// one a new vault item, so leases of the same login can hold different items
+// and different refresh tokens. A login is known here by the hash of the
+// first of its refresh tokens this process saw, so they all share one access
+// token and one refresh at a time.
 type oauthState struct {
-	toks    map[string]oauthTok    // access tokens, by credential fingerprint
-	rotated map[string]string      // hash of a refresh token the server replaced -> its replacement
-	flight  map[string]*sync.Mutex // one refresh at a time per credential: a rotated token works once
+	toks   map[string]oauthTok    // access tokens, by login and spec (tokKey)
+	login  map[string]string      // hash of a rotated-in refresh token -> its login
+	latest map[string]string      // login -> its newest refresh token, once rotated
+	flight map[string]*sync.Mutex // one refresh at a time per login: a rotated token works once
 }
 
 func rtHash(rt string) string {
@@ -125,18 +132,20 @@ func rtHash(rt string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// latestRT follows rotations: the sealed token may have been replaced
-// since the tab last lent it (sealing the new one, or the tab hearing of
-// it, can lag).
-func (s *oauthState) latestRT(rt string) string {
-	for range 100 {
-		next, ok := s.rotated[rtHash(rt)]
-		if !ok {
-			return rt
-		}
-		rt = next
+// loginOf is the login a refresh token belongs to. Hold p.mu.
+func (s *oauthState) loginOf(rt string) string {
+	h := rtHash(rt)
+	if l, ok := s.login[h]; ok {
+		return l
 	}
-	return rt
+	return h
+}
+
+// tokKey is where c's access token is kept: by its login, and by its spec,
+// so a token made for one resource or client never serves another. Hold p.mu.
+func (s *oauthState) tokKey(c *credential) string {
+	spec, _ := json.Marshal(c.OAuth)
+	return s.loginOf(c.Secret) + "\x00" + string(spec)
 }
 
 // oauthToken is an access token for c, refreshed when the last has under a
@@ -145,19 +154,19 @@ func (p *credProxy) oauthToken(ctx context.Context, c *credential) (string, erro
 	if !p.expires.IsZero() && time.Now().After(p.expires) {
 		return "", errExpired
 	}
-	key := c.fingerprint()
 	p.mu.Lock()
 	if p.oauth.toks == nil {
-		p.oauth = oauthState{toks: map[string]oauthTok{}, rotated: map[string]string{}, flight: map[string]*sync.Mutex{}}
+		p.oauth = oauthState{toks: map[string]oauthTok{}, login: map[string]string{}, latest: map[string]string{}, flight: map[string]*sync.Mutex{}}
 	}
+	login, key := p.oauth.loginOf(c.Secret), p.oauth.tokKey(c)
 	if t, ok := p.oauth.toks[key]; ok && time.Until(t.until) > time.Minute {
 		p.mu.Unlock()
 		return t.value, nil
 	}
-	f := p.oauth.flight[key]
+	f := p.oauth.flight[login]
 	if f == nil {
 		f = &sync.Mutex{}
-		p.oauth.flight[key] = f
+		p.oauth.flight[login] = f
 	}
 	p.mu.Unlock()
 
@@ -168,7 +177,9 @@ func (p *credProxy) oauthToken(ctx context.Context, c *credential) (string, erro
 		p.mu.Unlock()
 		return t.value, nil
 	}
-	rt := p.oauth.latestRT(c.Secret)
+	// The sealed token may have been replaced since the tab last lent it
+	// (sealing the new one, or the tab hearing of it, can lag).
+	rt := cmp.Or(p.oauth.latest[login], c.Secret)
 	p.mu.Unlock()
 
 	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {rt}}
@@ -193,10 +204,8 @@ func (p *credProxy) oauthToken(ctx context.Context, c *credential) (string, erro
 	p.oauth.toks[key] = oauthTok{out.AccessToken, time.Now().Add(ttl)}
 	rotated := out.RefreshToken != "" && out.RefreshToken != rt
 	if rotated {
-		p.oauth.rotated[rtHash(rt)] = out.RefreshToken
-		if rt != c.Secret {
-			p.oauth.rotated[rtHash(c.Secret)] = out.RefreshToken
-		}
+		p.oauth.login[rtHash(out.RefreshToken)] = login
+		p.oauth.latest[login] = out.RefreshToken
 	}
 	onRotate := p.onRotate
 	p.mu.Unlock()
@@ -214,8 +223,21 @@ func (p *credProxy) oauthToken(ctx context.Context, c *credential) (string, erro
 // next request refreshes.
 func (p *credProxy) forgetOAuth(c *credential) {
 	p.mu.Lock()
-	delete(p.oauth.toks, c.fingerprint())
+	delete(p.oauth.toks, p.oauth.tokKey(c))
 	p.mu.Unlock()
+}
+
+// refusedOAuth is forgetOAuth for a request the server answered 401: unless
+// it carried an older access token than the one kept now, which a late
+// answer says nothing about.
+func (p *credProxy) refusedOAuth(c *credential, r *http.Request) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key := p.oauth.tokKey(c)
+	if sent, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && sent != p.oauth.toks[key].value {
+		return
+	}
+	delete(p.oauth.toks, key)
 }
 
 // oauthResealer seals a rotated refresh token in the old one's place, with

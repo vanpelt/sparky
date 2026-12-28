@@ -348,6 +348,103 @@ func TestOAuthRefreshRotates(t *testing.T) {
 	<-done
 }
 
+// Rotation makes a new vault item with a new refresh token. A lease of it
+// uses the access token the login already has, and never refreshes at the
+// same time as a lease of the old one.
+func TestOAuthRotatedLeasesShareToken(t *testing.T) {
+	f := newFakeOAuth(t)
+	f.rotate = true
+	p, c := oauthCredFor(t, f)
+	var mu sync.Mutex
+	p.onRotate = func(_ *credential, rt string) {}
+	get := func(c *credential) string {
+		t.Helper()
+		tok, err := p.oauthToken(context.Background(), c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	// The item oauth-reseal would seal now, as the tab lends it.
+	resealed := func(id int64) *credential {
+		f.mu.Lock()
+		newest := f.refresh
+		f.mu.Unlock()
+		b, _ := json.Marshal(c.OAuth)
+		n := *c
+		n.id, n.Secret, n.OAuth = id, newest, new(oauthSpec)
+		if err := json.Unmarshal(b, n.OAuth); err != nil {
+			t.Fatal(err)
+		}
+		return &n
+	}
+
+	first := get(c)
+	second := resealed(c.id + 1)
+	if tok := get(second); tok != first || f.refreshes.Load() != 1 {
+		t.Fatalf("a lease of the resealed item got %q after %d refreshes, want %q after 1", tok, f.refreshes.Load(), first)
+	}
+
+	// Once the token is gone, leases of both items refresh once between them.
+	p.forgetOAuth(second)
+	got := map[string]int{}
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tok, err := p.oauthToken(context.Background(), []*credential{c, second}[i%2])
+			if err != nil {
+				t.Error(err)
+			}
+			mu.Lock()
+			got[tok]++
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	if len(got) != 1 || f.refreshes.Load() != 2 {
+		t.Fatalf("both leases at once: tokens %v, %d refreshes, want one token, 2", got, f.refreshes.Load())
+	}
+
+	// The same through a third item; and the first still follows along.
+	third := resealed(c.id + 2)
+	if a, b := get(third), get(c); a != b || f.refreshes.Load() != 2 {
+		t.Fatalf("third item %q, first %q, %d refreshes", a, b, f.refreshes.Load())
+	}
+
+	// Another resource's token is its own.
+	other := resealed(c.id + 3)
+	other.OAuth.Resource = "https://other.example.test/mcp"
+	if tok, err := p.oauthToken(context.Background(), other); err == nil {
+		t.Fatalf("lent %q, made for another resource", tok)
+	}
+}
+
+// A 401 drops the access token it refused, not one newer than it.
+func TestOAuthLate401(t *testing.T) {
+	f := newFakeOAuth(t)
+	p, c := oauthCredFor(t, f)
+	sent := func(tok string) *http.Request {
+		r := httptest.NewRequest("GET", "https://mcp.example.test/mcp", nil)
+		r.Header.Set("Authorization", "Bearer "+tok)
+		return r
+	}
+	old, err := p.oauthToken(context.Background(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.refusedOAuth(c, sent(old))
+	now, err := p.oauthToken(context.Background(), c)
+	if err != nil || now == old {
+		t.Fatalf("after a 401: %q %v", now, err)
+	}
+	p.refusedOAuth(c, sent(old))
+	if tok, err := p.oauthToken(context.Background(), c); err != nil || tok != now {
+		t.Fatalf("a late 401 for %q dropped %q: %q %v", old, now, tok, err)
+	}
+}
+
 // A refresh token the server stopped taking is a login to sign in again.
 func TestOAuthExpiredLogin(t *testing.T) {
 	f := newFakeOAuth(t)

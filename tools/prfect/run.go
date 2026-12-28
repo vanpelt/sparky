@@ -618,7 +618,7 @@ func (p *credProxy) reverse(scheme, host string, creds []*credential) *httputil.
 				switch {
 				case resp.StatusCode == http.StatusUnauthorized:
 					if creds[0].Sign == signOAuth {
-						p.forgetOAuth(creds[0]) // revoked early, perhaps: the next request refreshes
+						p.refusedOAuth(creds[0], resp.Request) // revoked early, perhaps: the next request refreshes
 					}
 					p.result(creds[0], fmt.Errorf("%s answered 401 %s", host, strings.TrimSpace(resp.Header.Get("WWW-Authenticate"))))
 				case resp.StatusCode < 300:
