@@ -19,7 +19,9 @@ const tmp = mkdtempSync(join(tmpdir(), "prfect-e2e-"));
 const cliConfig = (...f) => join(tmp, "home", ...(process.platform === "darwin" ? ["Library", "Application Support"] : [".config"]), "prfect", ...f);
 const procs = [
   spawn(BIN, ["serve", "-addr", `:${PORT}`, "-db", join(tmp, "e2e.db")], { stdio: "ignore" }),
-  spawn(CHROME, ["--headless=new", `--remote-debugging-port=${CDP}`, `--user-data-dir=${join(tmp, "chrome")}`, "--no-first-run", "about:blank"], { stdio: "ignore" }),
+  spawn(CHROME, ["--headless=new", `--remote-debugging-port=${CDP}`, `--user-data-dir=${join(tmp, "chrome")}`, "--no-first-run",
+    "--disable-background-networking", "--disable-component-update", // without these, Chrome reloads the page by itself a few seconds in
+    "about:blank"], { stdio: "ignore" }),
 ];
 const cleanup = () => { procs.forEach((p) => p.kill()); try { rmSync(tmp, { recursive: true, force: true }); } catch {} };
 process.on("exit", cleanup);
@@ -582,6 +584,120 @@ console.log("3b. trusted device: prfect login, then prfect download through this
       await daemon.exited;
       ok(!(await import("node:fs")).existsSync(dsock), "stopping prfectd ends every lease and removes its socket");
     }
+    console.log("3b4e. a broker for remote sandboxes: it proves who they are, and you're asked every time");
+    {
+      const { createServer: httpServer } = await import("node:http");
+      const { generateKeyPairSync: keyPair, sign: signWith, randomUUID } = await import("node:crypto");
+      const spawnIn = (args, extra) => {
+        const p = spawn(BIN, args, { env: { ...env, REX_BLOCK: "", PRFECT_BROKER: "", ...extra } });
+        const r = { stdout: "", stderr: "", proc: p };
+        p.stdout.on("data", (d) => (r.stdout += d));
+        p.stderr.on("data", (d) => (r.stderr += d));
+        r.exited = new Promise((res) => p.on("exit", res));
+        return r;
+      };
+      const until = async (f, what, r) => { for (let i = 0; !f(); i++) { if (i > 150) throw new Error(`timeout: ${what}: ${r?.stdout} ${r?.stderr}`); await sleep(100); } };
+      const bhome = { HOME: join(tmp, "home-broker"), XDG_CONFIG_HOME: "", PRFECT_BROKER_CONTROL: join(tmp, "sb.sock") };
+
+      // A server that passes the broker off as an ordinary device is caught: the terminal's link says what it made.
+      const login = async (edit) => {
+        const l = spawnIn(["login", "--broker", "--server", ORIGIN, "--browser=false"], bhome);
+        await until(() => /enroll-url: \S+/.test(l.stderr), "broker enroll link", l);
+        const hash = new URL(l.stderr.match(/enroll-url: (\S+)/)[1]).hash;
+        ok(hash.endsWith(".file-broker"), "`prfect login --broker` says in its link that it's a broker");
+        await js(`location.hash = ${JSON.stringify(edit(hash))}`);
+        return l;
+      };
+      const l0 = await login((h) => h.replace(/\.file-broker$/, ""));
+      await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes("your terminal didn't make one")`, "mismatched broker refused");
+      await click("Close");
+      ok((await l0.exited) !== 0, "an enrollment whose kind the server and the terminal disagree on is refused");
+      const l1 = await login((h) => h);
+      await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('A sandbox broker wants to join')`, "broker enrollment");
+      ok((await modalText()).includes("can't ask for your files"), "the dialog says what a broker may ask for");
+      await shot("broker-enroll", "#modal");
+      await click("Approve with passkey");
+      ok((await l1.exited) === 0, "the broker is enrolled: " + l1.stderr.trim().split("\n").pop());
+      await waitFor(`document.querySelector('#devices').textContent.includes('sandbox broker')`, "broker listed");
+
+      // The sandboxes' platform.
+      const key = keyPair("ec", { namedCurve: "P-256" });
+      const idp = httpServer((req, res) => {
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify(req.url === "/jwks" ? { keys: [{ ...key.publicKey.export({ format: "jwk" }), kid: "k" }] } : { issuer, jwks_uri: issuer + "/jwks" }));
+      });
+      await new Promise((r) => idp.listen(0, "127.0.0.1", r));
+      const issuer = `http://127.0.0.1:${idp.address().port}`;
+      const enc = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
+      const idToken = (claims) => {
+        const now = Math.floor(Date.now() / 1000);
+        const body = `${enc({ alg: "ES256", kid: "k" })}.${enc({ iss: issuer, aud: "https://broker.test", iat: now, exp: now + 600, jti: randomUUID(), sub: "user:alice", owner: "alice", ...claims })}`;
+        return `${body}.${signWith("sha256", Buffer.from(body), { key: key.privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url")}`;
+      };
+      const conf = join(tmp, "broker.json");
+      writeFileSync(conf, JSON.stringify({ audience: "https://broker.test", issuers: [{ issuer, id: "sandbox_id" }],
+        grants: [{ name: "e2e", issuer, match: { owner: "alice" }, credentials: ["GitHub (e2e)"], max_lease: "2h" }] }));
+
+      const plainServe = spawnSync(BIN, ["broker", "serve", "--server", ORIGIN, "--config", conf, "--addr", "127.0.0.1:0"], { encoding: "utf8", env });
+      ok(plainServe.status !== 0 && plainServe.stderr.includes("isn't enrolled as a broker"), "a machine enrolled as an ordinary device can't run the broker");
+      const sb = spawnIn(["broker", "serve", "--server", ORIGIN, "--config", conf, "--addr", "127.0.0.1:0"], bhome);
+      await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('Share your credential list with')`, "broker's catalog request", 15000);
+      ok((await modalText()).includes("broker for remote sandboxes"), "the broker asks for the credential list, named as what it is");
+      await click("Share the list");
+      const sbOut = () => sb.stdout + sb.stderr;
+      await until(() => /listening on \S+/.test(sbOut()) && /--pin sha256:[0-9a-f]{64}/.test(sbOut()), "broker up", sb);
+      const plain = sbOut().replace(/\x1b\[[0-9;]*m/g, "");
+      const url = "https://" + plain.match(/listening on ([\d.:]+\d)/)[1], pin2 = plain.match(/--pin (sha256:[0-9a-f]{64})/)[1];
+
+      // The sandbox: no prfect login, nothing of yours.
+      const shome = { HOME: join(tmp, "home-sandbox"), XDG_CONFIG_HOME: "", XDG_CACHE_HOME: "" };
+      const connect = (claims, ...cmd) => spawnIn(["connect", "--broker", url, "--pin", pin2, "--token-env", "ID_TOKEN", "--repo", "vanpelt/sparky", "--", ...cmd], { ...shome, ID_TOKEN: idToken(claims) });
+      const stranger = connect({ sandbox_id: "box-x", owner: "mallory" }, "true");
+      ok((await stranger.exited) !== 0 && stranger.stderr.includes("no grant in the broker's policy"), "a sandbox the policy doesn't name gets nothing");
+      const box = connect({ sandbox_id: "box-7" }, "sh", "-c", `env; "${BIN}" want github --why "fix the sandbox bug"`);
+      await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('Sandbox box-7 wants GitHub (e2e)')`, "sandbox's request", 15000);
+      const sm = await modalText();
+      await shot("sandbox-want", "#modal");
+      ok(sm.includes("fix the sandbox bug") && sm.includes("vouched for by " + issuer) && sm.includes("owner: alice") && sm.includes("vanpelt/sparky"), "the dialog names the sandbox, who vouches for it, its reason and the repository");
+      ok(sm.includes("2 hours") && !sm.includes("This session") && !sm.includes("Rex"), "and offers up to the policy's longest lease");
+      await click("2 hours");
+      ok((await box.exited) === 0 && box.stdout.includes("approved for vanpelt/sparky"), "`prfect want` in the sandbox returns once you approve");
+      ok(/GH_TOKEN=ghp_prfect_placeholder_[0-9a-f]{32}/.test(box.stdout) && !box.stdout.includes(SECRET) && !box.stderr.includes(SECRET), "the sandbox only ever held a placeholder");
+      const sbStatus = () => JSON.parse(execFileSync(BIN, ["broker", "status", "--json"], { encoding: "utf8", env: { ...env, ...bhome } }));
+      const st = sbStatus();
+      ok(st.ready && st.sandboxes.length === 1 && st.sandboxes[0].sandbox === "box-7" && st.sandboxes[0].status.leases.length === 1 && !JSON.stringify(st).includes(SECRET), "`prfect broker status` shows the lease, no secret");
+      execFileSync(BIN, ["broker", "revoke", "box-7"], { env: { ...env, ...bhome }, stdio: "ignore" });
+      ok(!sbStatus().sandboxes[0]?.status.leases?.length, "`prfect broker revoke` takes it back");
+      sb.proc.kill("SIGTERM");
+      await sb.exited;
+      ok(!sbOut().includes(SECRET), "the broker's log never had the secret");
+
+      // A broker someone broke into: it has the device key, and runs whatever it likes.
+      await js(`[...document.querySelectorAll('#preview button')].find(b => b.textContent === 'Stop asking')?.click()`);
+      await waitFor(`[...document.querySelectorAll('#preview button')].some(b => b.textContent === 'Require approval')`, "GitHub lent without asking");
+      const hsock = join(tmp, "hacked.sock");
+      const hacked = spawnIn(["rex", "serve", "--server", ORIGIN, "--browser=false", "--session", "hacked", "--socket", hsock], bhome);
+      await until(() => readdirSync(tmp).includes("hacked.sock"), "hacked broker", hacked);
+      const grab = spawnIn(["want", "github", "--repo", "vanpelt/sparky"], { ...bhome, PRFECT_BROKER: hsock });
+      await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants GitHub (e2e)')`, "asked anyway", 15000);
+      ok(true, "a broker that doesn't say to ask is asked about anyway, for a credential other devices get silently");
+      await click("Deny");
+      ok((await grab.exited) !== 0, "and a denial holds");
+      hacked.proc.kill("SIGTERM");
+      await hacked.exited;
+      const steal = spawnIn(["download", "--server", ORIGIN, "--browser=false", "--dir", tmp, "1"], bhome);
+      ok((await steal.exited) !== 0 && steal.stderr.includes("a sandbox broker can only ask for credentials"), "it can't have your files, and you aren't even asked");
+      await js(`[...document.querySelectorAll('#preview button')].find(b => b.textContent === 'Require approval').click()`);
+      await waitFor(`[...document.querySelectorAll('#preview button')].some(b => b.textContent === 'Stop asking')`, "GitHub asks again");
+
+      idp.close();
+      const trash = `[...document.querySelectorAll('#devices li')].find(l => l.textContent.includes('sandbox broker'))?.querySelector('button.del')`;
+      await js(`${trash}.click()`);
+      await js(`${trash}.click()`);
+      await waitFor(`!document.querySelector('#devices').textContent.includes('sandbox broker')`, "broker removed");
+      ok(true, "removing the broker under Trusted devices ends its access");
+    }
+
     console.log("3b5. a GitHub App: a token per repository, signed for by the tab, the App's key never leaving it");
     const { generateKeyPairSync, createVerify } = await import("node:crypto");
     const { createServer } = await import("node:http");
@@ -617,7 +733,7 @@ console.log("3b. trusted device: prfect login, then prfect download through this
     const genv = { ...benv, PRFECT_TEST_GITHUB_API: `http://127.0.0.1:${fake.address().port}` };
     const imp = execFileSync(BIN, ["github-app", "import", "--server", ORIGIN, "--app-id", "4242", "--key", pemFile, "--name", "e2e-app", "--slug", "e2e-app", "--owner", "vanpelt"], { encoding: "utf8", env: genv });
     ok(/sealed the GitHub App .*e2e-app.* as #\d+/.test(imp), "`prfect github-app import` seals an App's key into the vault: " + imp.trim().split("\n")[0]);
-    await waitFor(`[...document.querySelectorAll('#blobs .icon')].some(i => i.textContent === '🐙')`, "App in the vault", 15000);
+    await waitFor(`[...document.querySelectorAll('#blobs .icon')].some(i => i.textContent === '🐙')`, "App in the vault", 25000); // the page looks for new items every 20 seconds
     await openItem("GitHub App · e2e-app");
     await waitFor(`document.querySelector('#preview').textContent.includes('app id 4242')`, "App preview");
     ok(!(await js(`document.querySelector('#preview').textContent`)).includes("BEGIN"), "its preview shows the App, never its key");

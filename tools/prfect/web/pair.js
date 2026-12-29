@@ -51,7 +51,7 @@ export async function pqDecap(privateKey, pub, encap, info) {
  * server can't relabel one as a device key.
  */
 export function parseEnrollLink(hash) {
-  const m = /^#enroll=([A-Za-z0-9_-]{16,64})\.([0-9a-f]{20})(?:\.([A-Za-z0-9_-]{22})(?:\.(secure-enclave-remote))?)?$/.exec(hash);
+  const m = /^#enroll=([A-Za-z0-9_-]{16,64})\.([0-9a-f]{20})(?:\.([A-Za-z0-9_-]{22})(?:\.(secure-enclave-remote|file-broker))?)?$/.exec(hash);
   return m ? { id: m[1], fingerprint: m[2], secret: m[3] || null, storage: m[4] || null } : null;
 }
 

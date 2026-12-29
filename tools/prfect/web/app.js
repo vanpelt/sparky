@@ -2002,19 +2002,27 @@ function modal({ tone = "", title, body, actions, cancel = false, onOpen, skip }
 }
 
 const facts = (rows) => h("dl", { class: "facts" }, ...rows.filter(Boolean).flatMap(([k, v, note]) => [
-  h("dt", {}, k), h("dd", {}, v, note && h("span", { class: "note" }, ` ${note}`)),
+  h("dt", {}, k), h("dd", {}, v, note && h("span", { class: "note" }, " ", note)),
 ]));
 const chip = (good, text) => h("span", { class: "chip " + (good ? "good" : "warn") }, text);
 // A remote key (remotekey.go) is a Mac's second Secure Enclave key: it
 // signs while the screen is locked, and prfect uses it only while another
 // Mac's Touch ID is forwarded there and in control.
 const REMOTE_KEY = "secure-enclave-remote";
+// A sandbox broker (sandbox_broker.go) lends to other machines. It may only
+// ask for credentials, and every one asks you: the device's MAC covers this,
+// so neither the broker nor the server can turn it off.
+const BROKER_KEY = "file-broker";
+const isBroker = (d) => d.storage === BROKER_KEY;
+const alwaysAsks = (d) => d.storage === REMOTE_KEY || isBroker(d);
 const storageChip = (st) => st === "secure-enclave"
   ? chip(true, "Secure Enclave · can't be copied off the device")
   : st === REMOTE_KEY
     ? chip(true, "Secure Enclave remote key · can't be copied off the device; signs while its screen is locked, only while another Mac's Touch ID is in control")
-    : chip(false, "software key file · anyone who copies it can act as this device");
-const storageShort = (st) => st === "secure-enclave" ? "Secure Enclave" : st === REMOTE_KEY ? "Secure Enclave · remote key" : "software key ⚠";
+    : st === BROKER_KEY
+      ? chip(false, "sandbox broker · software key file; asks you about every credential")
+      : chip(false, "software key file · anyone who copies it can act as this device");
+const storageShort = (st) => st === "secure-enclave" ? "Secure Enclave" : st === REMOTE_KEY ? "Secure Enclave · remote key" : st === BROKER_KEY ? "sandbox broker" : "software key ⚠";
 const netChip = (same) => same ? chip(true, "same network as this browser") : chip(false, "different network from this browser");
 const spaced = (fp) => fp.match(/.{1,4}/g).join(" ");
 
@@ -2048,22 +2056,24 @@ async function reviewEnrollment() {
   // The terminal's link names a remote key's storage. Without this check a
   // server could report a remote key as "secure-enclave", and the record
   // MAC'd below would then let it auto-approve.
-  if ((link.storage === REMOTE_KEY) !== (r.storage === REMOTE_KEY)) {
+  if ((link.storage || "") !== (alwaysAsks(r) ? r.storage : "")) {
     trace("Enrollment REFUSED: the server reported a different key storage than the terminal created", "bad");
     await send("POST", `/api/enroll/${link.id}/deny`);
     return modal({ tone: "danger", title: "Don't trust this request",
       body: h("p", {}, link.storage
-        ? `Your terminal made a remote key, but the server says this one is "${storageShort(r.storage)}". Someone may be trying to get it auto-approved. It has been denied.`
-        : "The server says this is a remote key, but your terminal didn't make one. It has been denied."),
+        ? `Your terminal made a ${link.storage === BROKER_KEY ? "broker's key" : "remote key"}, but the server says this one is "${storageShort(r.storage)}". Someone may be trying to get it auto-approved. It has been denied.`
+        : `The server says this is a "${storageShort(r.storage)}", but your terminal didn't make one. It has been denied.`),
       actions: [{ label: "Close", value: false, kind: "" }] });
   }
   const host = r.info.host?.replace(/\.local$/, "") || "my device";
-  const name = h("input", { value: r.storage === REMOTE_KEY ? `${host} (remote key)` : host, maxlength: 60 });
+  const name = h("input", { value: r.storage === REMOTE_KEY ? `${host} (remote key)` : isBroker(r) ? `${host} (broker)` : host, maxlength: 60 });
   const ok = await modal({
     tone: "danger",
-    title: "⚠ A new device wants access to your vault",
+    title: isBroker(r) ? "⚠ A sandbox broker wants to join your vault" : "⚠ A new device wants access to your vault",
     body: [
-      h("p", {}, "If you approve, ", h("strong", {}, "programs on this device can ask this browser to decrypt your files"),
+      isBroker(r) ? h("p", {}, "If you approve, ", h("strong", {}, "this machine can ask you for credentials on behalf of remote sandboxes"),
+        ", and can add items to your vault. It can't ask for your files, and every credential needs your OK. Only approve it if you just ran ", h("code", {}, "prfect login --broker"), " yourself.")
+      : h("p", {}, "If you approve, ", h("strong", {}, "programs on this device can ask this browser to decrypt your files"),
         " and can upload to your vault without a token. Only approve a device where you just ran ", h("code", {}, "prfect login"), " yourself."),
       h("div", { class: "fp" }, h("div", { class: "muted" }, "Device key fingerprint — must match your terminal"), h("code", {}, spaced(fp))),
       facts([
@@ -2074,7 +2084,7 @@ async function reviewEnrollment() {
         ["Client", h("code", {}, r.userAgent || "?")],
         ["Requested", ago(r.createdAt)],
       ]),
-      h("p", { class: "muted" }, "Approving needs your passkey. Each file still needs your OK here unless you trust the device for a while."),
+      h("p", { class: "muted" }, isBroker(r) ? "Approving needs your passkey." : "Approving needs your passkey. Each file still needs your OK here unless you trust the device for a while."),
     ],
     actions: [
       { label: "Deny", value: false, focus: true },
@@ -2295,6 +2305,7 @@ async function accept(x) {
       if (m.type === "decide") pair.onDecide?.(m);
       else if (m.type === "bye") break;
       else if (m.type === "info") run(() => { pair.info = m; renderConnections(); });
+      else if (isBroker(pair.device) && !["open", "pin", "catalog", "sign"].includes(m.type)) run(() => pair.send({ type: "deny", id: m.id, reason: "a sandbox broker can only ask for credentials" }));
       else if (m.type === "open") run(() => pairOpen(pair, m.id, m.ttl, m.nonce, m.repos, m));
       else if (m.type === "pqkey") run(() => pairPQKey(pair));
       else if (m.type === "pin") run(() => pairPin(pair));
@@ -2334,6 +2345,7 @@ async function pairOpen(pair, id, ttl, nonce, repos, m = {}) {
   if (!state.priv) return deny("the tab is locked");
   const { box, meta, content, key, secret: shared, from, vault, error } = await openForRequest(id);
   if (error) return deny(error);
+  if (isBroker(pair.device) && meta.kind !== "credential") return deny("a sandbox broker can only ask for credentials");
   if (box[0] === 1) return deny("it's a legacy v1 item: open it in the browser and upload it again");
   const req = { id, name: meta.kind === "folder" ? `📁 ${meta.name} (folder, ${meta.files} files)` : meta.kind === "credential" ? `🔑 ${meta.name}` : meta.kind === CRED_SET_KIND ? `🗝️ ${meta.name}` : meta.name, size: meta.size, status: "asking", secret: shared, from };
   const isCred = meta.kind === "credential" || meta.kind === CRED_SET_KIND;
@@ -2374,7 +2386,7 @@ async function pairOpen(pair, id, ttl, nonce, repos, m = {}) {
   // that doesn't require approval; m.who and m.reasons say what it saw.
   req.who = m.who || "";
   req.reasons = Array.isArray(m.reasons) ? m.reasons.slice(0, 12) : [];
-  if (rex && !req.creds[0].require_approval && !m.ask && pair.device.storage !== REMOTE_KEY) {
+  if (rex && !req.creds[0].require_approval && !m.ask && !alwaysAsks(pair.device)) {
     ok = -1;
     trace(`Lent #${id} (${meta.name}${repo ? ` for ${repo}` : ""}) to ${req.who || rexWho(pair.info.rex) || pair.device.label} without asking: ${m.who ? "nothing about who asked looked off" : "it doesn't require approval"} (open it to change that)`, "key");
   } else if (rex) {
@@ -2383,7 +2395,7 @@ async function pairOpen(pair, id, ttl, nonce, repos, m = {}) {
   } else if (pair.approvedViaSet?.has(id) && meta.kind === "credential") {
     ok = true;
     trace(`Gave #${id} to “${pair.device.label}” as part of a set you approved`);
-  } else if (trustedUntil(pair.device.id) > Date.now() && pair.device.storage !== REMOTE_KEY) {
+  } else if (trustedUntil(pair.device.id) > Date.now() && !alwaysAsks(pair.device)) {
     ok = true;
     trace(`Auto-approved #${id} for “${pair.device.label}” (auto-approving until ${new Date(trustedUntil(pair.device.id)).toLocaleTimeString()})`);
   } else {
@@ -2438,7 +2450,7 @@ function askToOpen(pair, req, ttl) {
     actions: [
       { label: "Deny", value: false },
       // A remote key signs while its Mac is locked: each request gets your OK.
-      d.storage !== REMOTE_KEY && { label: "Allow & auto-approve for 15 min", value: "trust",
+      !alwaysAsks(d) && { label: "Allow & auto-approve for 15 min", value: "trust",
         title: `Allows this, and approves ${d.label}'s requests for the next 15 minutes without asking. It doesn't change how long this run lasts.` },
       { label: "Allow once", value: true, kind: "", focus: true },
     ],
@@ -2457,6 +2469,7 @@ const KEY_PREFIXES = ["sk-ant-", "sk-proj-", "sk-", "github_pat_", "ghp_", "gho_
 
 /** Who in Rex is asking, in a line: claude-code in “shell” · session “api-work” · on home-lab-m6. */
 function rexWho(rex) {
+  if (rex.sandbox) return `sandbox “${rex.session}”`;
   return [rex.app && `${rex.app}${rex.pane ? ` in “${rex.pane}”` : ""}`, rex.session && `session “${rex.session}”`, rex.host && `on ${rex.host.split(".")[0]}`].filter(Boolean).join(" · ");
 }
 
@@ -2545,9 +2558,11 @@ async function pairCatalog(pair) {
   const touch = vouched && h("input", { type: "checkbox", checked: known ? known === rex.approver : true });
   const again = h("input", { type: "checkbox", checked: true });
   const ok = await modal({
-    title: `Lend credentials to Rex session “${rex.session || "?"}”?`,
+    title: isBroker(pair.device) ? `Share your credential list with ${pair.device.label}?` : `Lend credentials to Rex session “${rex.session || "?"}”?`,
     body: [
-      h("p", {}, `${pair.device.label} started prfect in a Rex session. It wants the list of your credentials, so agents in the session can ask for one when they need it.`),
+      h("p", {}, isBroker(pair.device)
+        ? `${pair.device.label} is a broker for remote sandboxes. It wants the list of your credentials, so sandboxes can ask for the ones its policy allows them.`
+        : `${pair.device.label} started prfect in a Rex session. It wants the list of your credentials, so agents in the session can ask for one when they need it.`),
       h("ul", { class: "credlist" }, ...list.map((c) => h("li", {}, h("strong", {}, `${c.kind === GH_APP_KIND ? "🐙" : "🔑"} ${c.name}`), h("span", { class: "muted" }, c.kind === GH_APP_KIND ? " → a token per repository, minted when asked" : ` → ${c.hosts.join(", ")}${c.env ? ` · $${c.env}` : ""}`, c.from ? ` · ${c.from}` : "")))),
       facts([
         ["Session", h("strong", {}, rex.session || "?"), rex.host || ""],
@@ -2556,8 +2571,8 @@ async function pairCatalog(pair) {
       ]),
       touch && h("label", { class: "optin" }, touch, h("span", {}, "Let me approve from the session's prfect pane with ", h("strong", {}, `Touch ID on ${approverName(pair, vouched)}`),
         h("span", { class: "muted" }, ` (a Secure Enclave key, ${rex.approver.slice(0, 8)}…, vouched for by that device; a keypress alone never approves, so agents can't)`))),
-      h("p", { class: "muted" }, "Only names, hosts and variable names. A secret is lent only when an agent asks for it: one marked Require approval asks you each time, for as long as you choose; the rest are lent for the session while this tab is unlocked. Closing the session's prfect pane ends them all."),
-      h("label", { class: "optin" }, again, h("span", {}, `Share the list with ${pair.device.label}'s Rex sessions from now on without asking`,
+      h("p", { class: "muted" }, isBroker(pair.device) ? "Only names, hosts and variable names. You're asked before any sandbox gets the use of a secret, every time." : "Only names, hosts and variable names. A secret is lent only when an agent asks for it: one marked Require approval asks you each time, for as long as you choose; the rest are lent for the session while this tab is unlocked. Closing the session's prfect pane ends them all."),
+      h("label", { class: "optin" }, again, h("span", {}, isBroker(pair.device) ? `Share the list with ${pair.device.label} from now on without asking` : `Share the list with ${pair.device.label}'s Rex sessions from now on without asking`,
         h("span", { class: "muted" }, " (this browser remembers; Trusted devices undoes it)"))),
     ],
     actions: [{ label: "Don't share", value: false }, { label: "Share the list", value: true, kind: "", focus: true }],
@@ -2578,7 +2593,7 @@ function askForRex(pair, req, ttl, nonce, repo = "") {
   const rex = pair.info.rex, c = req.creds[0];
   return withPane(pair, req, req.id, repo, nonce, (paneRow) => modal({
     tone: "warn",
-    title: repo ? `${rex.app || "A program"} wants ${c.name} for ${repo}` : `${rex.app || "A program"} wants ${c.name}`,
+    title: `${rex.sandbox ? `Sandbox ${rex.session}` : rex.app || "A program"} wants ${c.name}${repo ? ` for ${repo}` : ""}`,
     body: [
       pair.info.purpose && h("blockquote", { class: "why" }, pair.info.purpose),
       req.reasons?.some((r) => /^[AC]:/.test(r)) && h("div", { class: "classified" },
@@ -2586,7 +2601,7 @@ function askForRex(pair, req, ttl, nonce, repo = "") {
         h("ul", {}, ...req.reasons.filter((r) => /^[AC]:/.test(r)).map((r) => h("li", { class: r[0] === "A" ? "bad" : "warn" }, r.slice(2))))),
       facts([
         ["Asking", h("strong", {}, rexWho(rex) || pair.device.label)],
-        req.who && ["Program", h("strong", {}, req.who), h("ul", { class: "clues" }, ...req.reasons.filter((r) => r.startsWith("I:")).map((r) => h("li", {}, r.slice(2))))],
+        req.who && [rex.sandbox ? "Identity" : "Program", h("strong", {}, req.who), h("ul", { class: "clues" }, ...req.reasons.filter((r) => r.startsWith("I:")).map((r) => h("li", {}, r.slice(2))))],
         ["Request", h("code", {}, pair.info.cmd || "")],
         ["Sent only to", h("strong", {}, c.hosts.join(", "))],
         repo && ["Repository", h("strong", {}, repo), "REST and git requests to other repositories ask again. GraphQL (which gh uses for PRs) and account-wide calls aren't pinned: they can reach anything your token can."],
@@ -2594,17 +2609,26 @@ function askForRex(pair, req, ttl, nonce, repo = "") {
         ["Device", h("span", {}, [pair.device.info.host, pair.device.info.os].filter(Boolean).join(" · "), " ", storageChip(pair.device.storage))],
         paneRow,
       ]),
-      h("p", { class: "muted" }, `The pane only has a placeholder. prfect on ${pair.device.label} adds the secret to HTTPS requests to these hosts until the time you pick, or until the session's prfect pane closes.`),
+      h("p", { class: "muted" }, rex.sandbox
+        ? `The sandbox only has a placeholder. The broker (${pair.device.label}) holds the secret in memory and adds it to HTTPS requests to these hosts, until the time you pick.`
+        : `The pane only has a placeholder. prfect on ${pair.device.label} adds the secret to HTTPS requests to these hosts until the time you pick, or until the session's prfect pane closes.`),
     ],
     actions: [
       { label: "Deny", value: false },
-      { label: "15 min", value: 900 },
-      { label: "1 hour", value: 3600 },
-      { label: "This session", value: -1, kind: "", focus: true, title: "Until the Rex session, or its prfect pane, ends" },
+      ...leaseChoices(rex, "Until the Rex session, or its prfect pane, ends"),
     ],
     onOpen: (dlg) => { req.dismiss = dlg.dismiss; },
     skip: () => pair.closed || pair.decided,
   }));
+}
+
+/** How long to lend: up to the session, or up to what a sandbox's grant allows. */
+function leaseChoices(rex, title) {
+  const max = rex.sandbox && Number.isInteger(rex.maxLease) && rex.maxLease > 0 ? Math.min(rex.maxLease, 86400) : 0;
+  const words = (s) => s % 3600 ? `${Math.round(s / 60)} min` : s === 3600 ? "1 hour" : `${s / 3600} hours`;
+  return [...[900, 3600].filter((v) => !max || v < max).map((v) => ({ label: words(v), value: v })),
+    max ? { label: words(max), value: max, kind: "", focus: true, title: "The longest the broker's policy allows" }
+      : { label: "This session", value: -1, kind: "", focus: true, title }];
 }
 
 // ---- GitHub Apps: a token per repository, signed for here (github.go, github.js) ----
@@ -2663,7 +2687,7 @@ function askForApp(pair, req, app, repo, perms, ttl, nonce) {
   const rex = pair.info?.rex || {};
   return withPane(pair, req, req.id, repo, nonce, (paneRow) => modal({
     tone: "warn",
-    title: `${rex.app || pair.device.label} wants GitHub for ${repo}`,
+    title: `${rex.sandbox ? `Sandbox ${rex.session}` : rex.app || pair.device.label} wants GitHub for ${repo}`,
     body: [
       pair.info?.purpose && h("blockquote", { class: "why" }, pair.info.purpose),
       facts([
@@ -2679,9 +2703,7 @@ function askForApp(pair, req, app, repo, perms, ttl, nonce) {
     ],
     actions: [
       { label: "Deny", value: false },
-      { label: "15 min", value: 900 },
-      { label: "1 hour", value: 3600 },
-      { label: "This session", value: -1, kind: "", focus: true, title: "Until the Rex session, or its prfect pane, ends (renewals stop if this tab closes)" },
+      ...leaseChoices(rex, "Until the Rex session, or its prfect pane, ends (renewals stop if this tab closes)"),
     ],
     onOpen: (dlg) => { req.dismiss = dlg.dismiss; },
     skip: () => pair.closed || pair.decided,
