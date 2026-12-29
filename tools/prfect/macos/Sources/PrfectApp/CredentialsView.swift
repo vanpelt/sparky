@@ -184,6 +184,11 @@ struct CredentialInspector: View {
             Section("Only sent to") {
                 ForEach(entry.hosts, id: \.self) { Text($0).font(.body.monospaced()) }
             }
+            if let limits = entry.allow, !limits.isEmpty {
+                Section("Limited to") {
+                    ForEach(limits, id: \.self) { Text($0).font(.body.monospaced()) }
+                }
+            }
             Section("Lent now") {
                 if holders.isEmpty { Text("To no one").foregroundStyle(.secondary) }
                 ForEach(holders, id: \.1.key) { s, l in

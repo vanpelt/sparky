@@ -99,6 +99,7 @@ Design notes and runbooks live in [`docs/`](docs/):
 - [DEPLOY.md](docs/DEPLOY.md): running it on Cloudflare (Container, Worker, R2)
 - [RELEASING.md](docs/RELEASING.md): signed, notarized CLI releases
 - [RUN.md](docs/RUN.md): `prfect run`, the credential proxy
+- [LIMITS.md](docs/LIMITS.md): what a credential may be used for: read-only, methods and paths, MCP tools
 - [REX.md](docs/REX.md): `prfect rex`, lending credentials to a Rex session, one approval at a time
 - [Cloudflare through Wrangler](docs/OAUTH.md#cloudflare-through-wrangler) covers transferring a login and using Wrangler without a proxy certificate.
 - [OAUTH.md](docs/OAUTH.md): `prfect add oauth`, signing in once to an MCP server (or any OAuth 2.1 service) and lending short-lived tokens

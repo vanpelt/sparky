@@ -272,6 +272,6 @@ Google Cloud fits the GitHub App's pattern: a key that signs short requests, tra
 
 - **The pane is a TUI** (`tui.go`, Bubble Tea, which speaks the Program Status Protocol itself). It lists what's waiting and what's lent, with details for the selected one. `f`, `h` and `s` approve with Touch ID, `d` denies, `x` revokes, and `q` asks before ending the session's credentials. When stdin isn't a terminal it falls back to plain output (`PRFECT_PLAIN=1` forces that).
 - **Approve from your phone.** The dialog is the vault's, so Rex for iPhone opening a "blocked: auth" pane could deep-link to the request.
-- **More scoped leases.** Repository-scoped GitHub is built (above). The same could hold other APIs to `GET` only, or to some paths, with the scope shown in the dialog and enforced by the gate.
+- **Narrower leases, picked in the dialog.** A credential's own limits are built ([LIMITS.md](LIMITS.md)). A lease could narrow them further: "read only, for an hour", from a credential that can do more.
 - **A sealed audit trail.** Every lease, with its pane, reason and request count, sealed to the account key in the vault (TAILSCALE.md, step 2).
 - **A Lua companion.** An `init.lua` action bound to a key that opens the broker pane, and a `rex.on("terminal.program_status_changed")` hook that focuses it when a pane blocks on `auth`.

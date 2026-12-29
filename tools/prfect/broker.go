@@ -79,6 +79,9 @@ type catalogEntry struct {
 	// dialog (web/app.js pairOpen); this only says whether to show the pane
 	// as waiting. The tab decides, from the credential it opens.
 	RequireApproval bool `json:"require_approval,omitempty"`
+	// Allow: credential.Allow, so a request its limits don't cover is
+	// refused before it asks you.
+	Allow []string `json:"allow,omitempty"`
 }
 
 // asks says whether a request for k may wait on you: it requires approval,
@@ -169,7 +172,7 @@ func validCatalog(entries []catalogEntry) ([]*known, error) {
 		default:
 			continue // a kind this prfect doesn't know
 		}
-		body, _ := json.Marshal(map[string]any{"v": 1, "secret": "catalog", "hosts": e.Hosts, "env": e.Env, "header": e.Header, "base_url": e.BaseURL, "base_url_env": e.BaseURLEnv, "intercept": e.Intercept, "sign": e.Sign, "google_project": e.Project, "jwt": e.JWT, "oauth": e.OAuth})
+		body, _ := json.Marshal(map[string]any{"v": credentialVersion(e.Allow), "allow": e.Allow, "secret": "catalog", "hosts": e.Hosts, "env": e.Env, "header": e.Header, "base_url": e.BaseURL, "base_url_env": e.BaseURLEnv, "intercept": e.Intercept, "sign": e.Sign, "google_project": e.Project, "jwt": e.JWT, "oauth": e.OAuth})
 		c, err := parseCredential(e.ID, SealMeta{Kind: credentialKind, Name: e.Name}, body)
 		if err != nil {
 			return nil, err
@@ -933,6 +936,14 @@ func (b *broker) gated(target, hostport, requester string, intercepted bool) htt
 			if !k.needs(r) {
 				continue
 			}
+			if err := k.shape.permits(r); err != nil {
+				var na *errNotAllowed
+				if errors.As(err, &na) {
+					b.logf(false, "refused %s: outside what %s is limited to", na.what, k.Name)
+					writeNotAllowed(w, na)
+				}
+				return
+			}
 			if pane == nil {
 				pane = rexPane(blockFromUser(requester))
 			}
@@ -1056,6 +1067,7 @@ type wantReply struct {
 	Already bool     `json:"already,omitempty"`
 	Repo    string   `json:"repo,omitempty"`
 	Perms   string   `json:"perms,omitempty"`
+	Allow   []string `json:"allow,omitempty"` // its limits (limits.go)
 }
 
 func (b *broker) control() http.Handler {
@@ -1151,7 +1163,7 @@ func (b *broker) control() http.Handler {
 			}
 		}
 		b.mu.Unlock()
-		reply(wantReply{OK: true, Name: k.Name, Hosts: k.Hosts, Env: k.Env, Until: until, Already: already, Repo: req.Repo, Perms: perms})
+		reply(wantReply{OK: true, Name: k.Name, Hosts: k.Hosts, Env: k.Env, Until: until, Already: already, Repo: req.Repo, Perms: perms, Allow: k.Allow})
 	})
 	mux.HandleFunc("POST /v1/revoke", func(w http.ResponseWriter, r *http.Request) {
 		var q struct{ Query string }
@@ -1258,6 +1270,7 @@ type leaseStatus struct {
 	Repo     string   `json:"repo,omitempty"`
 	Perms    string   `json:"perms,omitempty"`
 	Kind     string   `json:"kind,omitempty"`
+	Allow    []string `json:"allow,omitempty"`
 }
 
 func (b *broker) status() brokerStatus {
@@ -1276,7 +1289,7 @@ func (b *broker) status() brokerStatus {
 		if !l.live(now) {
 			continue
 		}
-		ls := leaseStatus{ID: l.known.ID, Name: l.known.label(l.repo), Hosts: l.known.Hosts, Env: l.known.Env, Repo: l.repo, Until: "session", For: l.for_}
+		ls := leaseStatus{ID: l.known.ID, Name: l.known.label(l.repo), Hosts: l.known.Hosts, Env: l.known.Env, Repo: l.repo, Until: "session", For: l.for_, Allow: l.cred.Allow}
 		if !l.until.IsZero() {
 			ls.Until = l.until.Format(time.RFC3339)
 		}
@@ -1297,7 +1310,7 @@ func (b *broker) status() brokerStatus {
 	}
 	for _, k := range b.catalog() {
 		if !busy[k.ID] || k.isApp() { // an App can always lend to another repository
-			st.Known = append(st.Known, leaseStatus{ID: k.ID, Name: k.Name, Hosts: k.Hosts, Env: k.Env, Kind: k.Kind})
+			st.Known = append(st.Known, leaseStatus{ID: k.ID, Name: k.Name, Hosts: k.Hosts, Env: k.Env, Kind: k.Kind, Allow: k.Allow})
 		}
 	}
 	return st
@@ -2480,6 +2493,9 @@ prfect want api.openai.com --why "run the eval suite" --for 1h`,
 		} else {
 			okf("%s is approved until %s: requests to %s get it", boldStyle.Render(r.Name), r.Until, strings.Join(r.Hosts, ", "))
 		}
+		if len(r.Allow) > 0 {
+			notef("  Limited to: %s. prfect refuses anything else.", strings.Join(r.Allow, "; "))
+		}
 		if r.Env != "" {
 			if os.Getenv(r.Env) != "" {
 				notef("  $%s already holds its placeholder here, so just run the tool.", r.Env)
@@ -2515,13 +2531,13 @@ func rexStatusCommand() *cobra.Command {
 			if t, err := time.Parse(time.RFC3339, l.Until); err == nil {
 				until = t.Format("15:04")
 			}
-			fmt.Fprintf(stdout, "%s %-16s %-34s until %s, %d requests\n", okStyle.Render("●"), l.Name, strings.Join(l.Hosts, ", "), until, l.Requests)
+			fmt.Fprintf(stdout, "%s %-16s %-34s until %s, %d requests%s\n", okStyle.Render("●"), l.Name, strings.Join(l.Hosts, ", "), until, l.Requests, limitsNote(l.Allow))
 		}
 		for _, l := range st.Waiting {
 			fmt.Fprintf(stdout, "%s %-16s waiting for approval (%s)\n", warnStyle.Render("◆"), l.Name, l.For)
 		}
 		for _, l := range st.Known {
-			fmt.Fprintf(stdout, "%s %-16s %s\n", dimStyle.Render("○"), l.Name, dimStyle.Render(strings.Join(l.Hosts, ", ")+"  (prfect want "+strings.ToLower(l.Name)+")"))
+			fmt.Fprintf(stdout, "%s %-16s %s\n", dimStyle.Render("○"), l.Name, dimStyle.Render(strings.Join(l.Hosts, ", ")+limitsNote(l.Allow)+"  (prfect want "+strings.ToLower(l.Name)+")"))
 		}
 	}
 	return c
@@ -2592,6 +2608,10 @@ secret, and you don't need to.
   ` + "`prfect want`" + ` exiting 1 means the user said no (or hasn't answered).
   Don't retry in a loop, don't look for the key elsewhere, and don't ask the
   user to paste it. Say what you were doing and why you need it.
+- **A credential may be limited**, to reading or to some paths or MCP tools:
+  ` + "`prfect rex status`" + ` says so. A 403 with ` + "`X-Prfect: not-allowed`" + ` means the
+  request is outside that, whoever approves it. Don't try another route: tell
+  the user what you need, and they can change the limits.
 - **Never print, log or commit placeholders as if they were keys**, and never
   try to read the secret: it isn't in this environment.
 - **New shell without the variables?** ` + "`eval \"$(prfect rex env)\"`" + `.

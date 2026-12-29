@@ -118,6 +118,7 @@ through prfect too, in a session with a broker.`,
 		Example: `  prfect add github --from-gh
   prfect add cloudflare --from-wrangler
   prfect add openai --from-env OPENAI_API_KEY
+  prfect add github --from-gh --allow read
   prfect add aws --profile work
   prfect add google --file ~/keys/deployer.json
   prfect add jwt --name "App Store Connect" --hosts api.appstoreconnect.apple.com --file AuthKey_ABC123.p8 \
@@ -172,8 +173,17 @@ through prfect too, in a session with a broker.`,
 	c.MarkFlagsMutuallyExclusive("from-wrangler", "from-keychain", "from-gh", "from-git", "from-env", "from-gcloud")
 	onlyHosts, keep := addNetrcFlags(c)
 	c.Flags().Int64Var(&addReplaces, "replaces", 0, "the #id of a credential this one takes the place of (prfect relogin): sessions get the new one, and the old one stays in your vault, hidden")
+	c.Flags().StringArrayVar(&addAllow, "allow", nil, `limit what it may be used for: "read", "GET /path/**", "MCP /mcp tool_a,tool_b" or "GRAPHQL /graphql" (repeat; default: any request to its hosts)`)
 	c.Run = func(_ *cobra.Command, args []string) {
 		kind := strings.ToLower(args[0])
+		for _, a := range addAllow { // before anything is moved or signed in to
+			if _, err := parseRule(a); err != nil {
+				log.Fatalf("--allow: %v", err)
+			}
+		}
+		if len(addAllow) > 0 && (kind == "google" || kind == "netrc" || kind == "git-credentials") {
+			log.Fatalf("--allow doesn't go with %s", kind)
+		}
 		p, ok := credPresets[kind]
 		if *requireApproval && !*fromGH && !*fromWrangler {
 			log.Fatal("--require-approval requires --from-gh or --from-wrangler")
@@ -360,6 +370,7 @@ func sealCredential(server, title string, cred map[string]any) (int64, error) {
 	if addReplaces > 0 {
 		cred["replaces"] = addReplaces
 	}
+	setAllow(cred, addAllow)
 	content, _ := json.Marshal(cred)
 	defer clear(content)
 	if _, err := parseCredential(0, SealMeta{Kind: credentialKind, Name: title}, content); err != nil {
@@ -376,6 +387,18 @@ func sealCredential(server, title string, cred map[string]any) (int64, error) {
 // Your tab leaves the old one out of the list it shares (web/app.js
 // pairCatalog), if both have the same name.
 var addReplaces int64
+
+// addAllow is --allow: the new credential's limits (limits.go).
+var addAllow []string
+
+// allowArgs passes limits on to a prfect add that replaces a credential.
+func allowArgs(allow []string) []string {
+	var args []string
+	for _, a := range allow {
+		args = append(args, "--allow", a)
+	}
+	return args
+}
 
 // refreshDaemonCatalog has prfectd fetch the list again, from your open
 // tab, so its sessions can ask for what was just added.

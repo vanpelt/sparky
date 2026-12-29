@@ -266,6 +266,9 @@ struct RequestCard: View {
                 } else {
                     fact("Sent to", request.hosts.joined(separator: ", "))
                 }
+                if let limits = request.allow, !limits.isEmpty {
+                    fact("Limited to", limits.joined(separator: "\n"), mono: true)
+                }
                 if let a = request.asked_for, a > 0 {
                     fact("Asked for", shortLeft(Date.now.addingTimeInterval(TimeInterval(a))))
                 }

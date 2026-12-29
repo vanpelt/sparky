@@ -315,7 +315,9 @@ func chainOAuthRotations(seal func(*credential, string) int64) func(*credential,
 	}
 }
 
-func sealOAuthRotation(server string, logf func(string, ...any), c *credential, rt string) int64 {
+// rotatedOAuth is c with a new refresh token, and everything else you set
+// on it kept.
+func rotatedOAuth(c *credential, rt string) map[string]any {
 	cred := map[string]any{"v": 1, "sign": signOAuth, "secret": rt, "hosts": c.Hosts, "header": c.Header, "oauth": c.OAuth, "rotated": true}
 	if c.id > 0 {
 		cred["replaces"] = c.id
@@ -332,7 +334,12 @@ func sealOAuthRotation(server string, logf func(string, ...any), c *credential, 
 	if c.RequireApproval {
 		cred["require_approval"] = true
 	}
-	body, _ := json.Marshal(cred)
+	setAllow(cred, c.Allow)
+	return cred
+}
+
+func sealOAuthRotation(server string, logf func(string, ...any), c *credential, rt string) int64 {
+	body, _ := json.Marshal(rotatedOAuth(c, rt))
 	defer clear(body)
 	self, err := os.Executable()
 	if err != nil {
@@ -1032,6 +1039,7 @@ func reloginOAuth(self string, e catalogEntry) {
 
 func oauthReloginArgs(e catalogEntry, target string) []string {
 	args := []string{"add", "oauth", target, "--name", e.Name, "--replaces", strconv.FormatInt(e.ID, 10)}
+	args = append(args, allowArgs(e.Allow)...)
 	if o := e.OAuth; o != nil {
 		if o.Scope != "" {
 			args = append(args, "--scope", o.Scope)
