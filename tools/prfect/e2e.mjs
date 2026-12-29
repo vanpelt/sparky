@@ -19,7 +19,9 @@ const tmp = mkdtempSync(join(tmpdir(), "prfect-e2e-"));
 const cliConfig = (...f) => join(tmp, "home", ...(process.platform === "darwin" ? ["Library", "Application Support"] : [".config"]), "prfect", ...f);
 const procs = [
   spawn(BIN, ["serve", "-addr", `:${PORT}`, "-db", join(tmp, "e2e.db")], { stdio: "ignore" }),
-  spawn(CHROME, ["--headless=new", `--remote-debugging-port=${CDP}`, `--user-data-dir=${join(tmp, "chrome")}`, "--no-first-run", "about:blank"], { stdio: "ignore" }),
+  spawn(CHROME, ["--headless=new", `--remote-debugging-port=${CDP}`, `--user-data-dir=${join(tmp, "chrome")}`, "--no-first-run",
+    "--disable-background-networking", "--disable-component-update", // without these, Chrome reloads the page by itself a few seconds in
+    "about:blank"], { stdio: "ignore" }),
 ];
 const cleanup = () => { procs.forEach((p) => p.kill()); try { rmSync(tmp, { recursive: true, force: true }); } catch {} };
 process.on("exit", cleanup);
@@ -290,6 +292,30 @@ console.log("3b. trusted device: prfect login, then prfect download through this
   await shot("credential", "#preview");
   const pv = await js(`document.querySelector('#preview').textContent`);
   ok(pv.includes("api.github.com") && pv.includes("GH_TOKEN") && !pv.includes(SECRET) && pv.includes(`--cred ${credId}`), "the preview shows hosts and the run command, and hides the secret");
+
+  // Limits (limits.go): set from the preview, shown in the request, held by the proxy.
+  const setLimits = async (text) => {
+    await js(`[...document.querySelectorAll('#preview button')].find(b => b.textContent === 'Limit' || b.textContent === 'Change').click()`);
+    await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal textarea')`, "limits form");
+    await js(`document.querySelector('#modal textarea').value = ${JSON.stringify(text)}`);
+    await click("Save");
+  };
+  await setLimits("GET repos");
+  await sleep(300);
+  ok(await js(`document.querySelector('#modal').open && document.querySelector('#toast').textContent.includes("isn't a limit")`), "the form rejects a limit it can't read");
+  await shot("credential-limits");
+  await js(`document.querySelector('#modal textarea').value = "read\\nPOST /markdown"`);
+  await click("Save");
+  await waitFor(`!document.querySelector('#modal').open && document.querySelector('#preview').textContent.includes('POST /markdown')`, "limits saved");
+  await js(`Object.keys(localStorage).filter(k => k.startsWith('prfect.trust.')).forEach(k => localStorage.removeItem(k))`); // ask again
+  const rl = run(["run", "--server", ORIGIN, "--browser=false", "--cred", credId, "--", "sh", "-c",
+    'curl -sS -o - -w "%{http_code}" -X DELETE -H "Authorization: token $GH_TOKEN" https://api.github.com/repos/e2e/none']);
+  await waitFor(`document.querySelector('#modal').open && document.querySelector('#modal').textContent.includes('wants to use a credential')`, "limited request");
+  ok((await modalText()).includes("POST /markdown"), "the request says what the credential is limited to");
+  await click("Allow once");
+  ok((await rl.exited) === 0 && rl.stdout.includes("isn't lent for DELETE /repos/e2e/none") && rl.stdout.trim().endsWith("403"), "a request outside its limits is refused here, not sent");
+  await setLimits("");
+  await waitFor(`!document.querySelector('#modal').open && document.querySelector('#preview').textContent.includes('any request to its hosts')`, "limits removed");
 
   await js(`Object.keys(localStorage).filter(k => k.startsWith('prfect.trust.')).forEach(k => localStorage.removeItem(k))`); // ask again
   const r1 = run(["run", "--server", ORIGIN, "--browser=false", "--cred", credId, "--", "sh", "-c",

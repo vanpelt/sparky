@@ -687,6 +687,35 @@ const CRED_PRESETS = {
   npm: { hosts: "registry.npmjs.org", env: "NPM_TOKEN", header: "Authorization: Bearer {secret}" },
 };
 
+// What a credential may be used for, one rule a line (limits.go: parseRule,
+// which has the last word). A credential with limits is version 2: a prfect
+// that doesn't know limits refuses it.
+const RULE_METHODS = /^(\*|[A-Z]+(,[A-Z]+)*)$/;
+const RULE_PATH = /^\/[A-Za-z0-9._~!$&'()+,;=:@/*-]*$/;
+const RULE_TOOLS = /^[A-Za-z0-9_./*-]+(,[A-Za-z0-9_./*-]+)*$/;
+function checkRule(s) {
+  const f = s.split(/\s+/);
+  if (f.length === 1 && f[0] === "read") return s;
+  const [method, path, tools] = f;
+  const ok = f.length === (method === "MCP" ? 3 : 2) && s.length <= 512 && RULE_METHODS.test(method) && RULE_PATH.test(path)
+    && !path.includes("//") && !path.split("/").some((p) => /^\.\.?(;|$)/.test(p))
+    && (method === "MCP" ? RULE_TOOLS.test(tools) : method === "GRAPHQL" || !method.split(",").some((m) => m === "MCP" || m === "GRAPHQL"));
+  if (!ok) throw new Error(`“${s}” isn't a limit: use “read”, “GET,HEAD /path/**”, “MCP /mcp tool_a,tool_b” or “GRAPHQL /graphql”`);
+  return s;
+}
+/** c with the limits in text, one a line (none: any request to its hosts). */
+function withLimits(c, text) {
+  const { allow: _, ...next } = c;
+  const allow = text.split("\n").map((l) => l.trim().replace(/\s+/g, " ")).filter(Boolean).map(checkRule);
+  if (allow.length > 64) throw new Error("At most 64 limits");
+  if (allow.length && c.sign === "google") throw new Error("A Google credential can't have limits: commands get its access tokens themselves");
+  return { ...next, v: allow.length ? 2 : 1, ...(allow.length && { allow }) };
+}
+const LIMITS_HINT = "“read” looks but doesn't change anything: GET requests, git fetches and GraphQL queries. Or one rule a line: “GET /repos/**”, “POST /repos/*/*/issues”, “MCP /mcp search_*,get_issue”.";
+const limitsInput = (value = "") => h("textarea", { rows: 3, spellcheck: "false", placeholder: "optional: any request to its hosts" }, value);
+/** The limits, for a dialog or a preview: nothing if there are none. */
+const limitsNode = (c) => c.allow?.length ? h("span", {}, ...c.allow.flatMap((a, i) => [i ? " " : "", h("code", {}, a)])) : null;
+
 /** The same checks as parseCredential in run.go, so mistakes show up here. */
 function checkCredential(c) {
   if (!c.secret) throw new Error("Paste the secret");
@@ -720,6 +749,7 @@ async function newCredential(team = null) {
   const baseURL = h("input", { placeholder: "optional, e.g. https://api.openai.com/v1", spellcheck: "false" });
   const baseURLEnv = h("input", { placeholder: "e.g. OPENAI_BASE_URL", spellcheck: "false" });
   const ask = h("input", { type: "checkbox" });
+  const limits = limitsInput();
   const presets = h("div", { class: "row wrap" }, h("span", { class: "muted" }, "Presets:"),
     ...Object.entries(CRED_PRESETS).map(([k, v]) => h("button", { type: "button", class: "small ghost", onclick: () => {
       hosts.value = v.hosts; env.value = v.env; header.value = v.header;
@@ -738,6 +768,7 @@ async function newCredential(team = null) {
       field("Header", header, "Optional. Added only when a request has no such header, so plain curl works too. Tools that read the env variable send their own."),
       field("Base URL", baseURL, "Tools that support this use prfect's local address. Cloudflare API tokens also enable HTTPS proxying for other clients."),
       field("Base URL variable", baseURLEnv, "Where those tools read the base URL from."),
+      field("Limit to", limits, LIMITS_HINT),
       h("label", { class: "row" }, ask, h("span", {}, "Require approval"), h("span", { class: "muted" }, REQUIRE_APPROVAL_HINT)),
     ],
     actions: [{ label: "Cancel", value: null }, { label: "Seal credential", kind: "", run: async () => {
@@ -750,7 +781,7 @@ async function newCredential(team = null) {
       if (c.base_url === CRED_PRESETS.Cloudflare.base_url && c.base_url_env === CRED_PRESETS.Cloudflare.base_url_env &&
           c.hosts.includes("api.cloudflare.com")) c.intercept = true;
       if (ask.checked) c.require_approval = true;
-      return { title: name.value.trim() || c.hosts[0] || "Credential", cred: checkCredential(c) };
+      return { title: name.value.trim() || c.hosts[0] || "Credential", cred: checkCredential(withLimits(c, limits.value)) };
     } }],
     onOpen: () => name.focus(),
     cancel: null,
@@ -766,13 +797,11 @@ const REQUIRE_APPROVAL_HINT = "Off: a Rex session gets it while this tab is unlo
 function openCredential(b, content, title, version) {
   let c;
   try { c = JSON.parse(dec.decode(content)); } catch { throw new Error(`“${title}” isn't a valid credential`); }
-  // Re-seals it with require_approval flipped: a new version, like a set's
+  // Re-seals it changed (require_approval, its limits): a new version, like a set's
   // edit. The label (its title) is left alone: it doesn't change, and a
   // rename in another tab doesn't bump the version, so writing the title
   // this preview opened with could undo it.
-  const toggleApproval = async () => {
-    const next = { ...c };
-    if (c.require_approval) delete next.require_approval; else next.require_approval = true;
+  const reseal = async (next, what, note) => {
     const it = await sealItem({ kind: "cred", title, cred: next });
     const suite = itemSuite(b);
     const box = await C.seal(pubFor(b, suite), it.meta, it.content, suite);
@@ -780,12 +809,34 @@ function openCredential(b, content, title, version) {
     const j = await r.json().catch(() => ({}));
     if (r.status === 409) throw new Error("This credential changed in another tab: close it and open it again");
     if (!r.ok) throw new Error(j.error || `save failed (${r.status})`);
-    trace(`Re-sealed credential “${title}”: ${next.require_approval ? "Rex sessions now ask you before using it" : "Rex sessions now get it without asking while this tab is unlocked"}`, "key");
+    trace(`Re-sealed credential “${title}”: ${what}`, "key");
     // A session that already borrowed it keeps its lease until it ends.
-    if (next.require_approval) toast(`Rex sessions ask from now on. One that already has “${title}” keeps it until its lease ends: revoke it from that session's prfect pane (prfect rex revoke)`);
+    if (note) toast(note);
     await renderVault();
     const fresh = await findItem(b.id, b.team);
     if (fresh) await openBlob(fresh);
+  };
+  const toggleApproval = () => {
+    const next = { ...c };
+    if (c.require_approval) delete next.require_approval; else next.require_approval = true;
+    return reseal(next, next.require_approval ? "Rex sessions now ask you before using it" : "Rex sessions now get it without asking while this tab is unlocked",
+      next.require_approval && `Rex sessions ask from now on. One that already has “${title}” keeps it until its lease ends: revoke it from that session's prfect pane (prfect rex revoke)`);
+  };
+  const editLimits = async () => {
+    const input = limitsInput((c.allow || []).join("\n"));
+    const next = await modal({
+      title: `What “${title}” may be used for`,
+      body: [
+        h("p", { class: "muted" }, "prfect refuses any request outside these, and doesn't send it. Leave it empty to allow any request to its hosts. A device with an older prfect can't use a credential with limits until it's upgraded."),
+        h("label", { class: "field" }, h("span", {}, "Limit to"), input, h("span", { class: "muted" }, LIMITS_HINT)),
+      ],
+      actions: [{ label: "Cancel", value: null }, { label: "Save", kind: "", run: async () => withLimits(c, input.value) }],
+      onOpen: () => input.focus(),
+      cancel: null,
+    });
+    if (!next) return;
+    await reseal(next, next.allow ? `limited to ${next.allow.join("; ")}` : "no limits: any request to its hosts",
+      `Saved. A session that already has “${title}” keeps the limits it was lent with until its lease ends: revoke it there to apply these now`);
   };
   const shown = h("code", {}, "•".repeat(Math.min(24, c.secret.length)));
   let revealed = false;
@@ -797,6 +848,8 @@ function openCredential(b, content, title, version) {
       ["Sent only to", c.hosts.join(", ")],
       c.env && ["Env variable", h("code", {}, c.env), "gets a placeholder"],
       c.header && ["Header", h("code", {}, c.header)],
+      c.sign !== "google" && ["Limited to", h("span", {}, limitsNode(c) || "nothing: any request to its hosts", " ",
+        !b.share && h("button", { class: "linkish", title: LIMITS_HINT, onclick: (e) => guard(e.target, editLimits) }, c.allow ? "Change" : "Limit"))],
       ["Rex sessions", h("span", {}, c.require_approval ? "ask you first" : "get it without asking while this tab is unlocked, unless something about the program asking looks off", " ",
         !b.share && h("button", { class: "linkish", title: REQUIRE_APPROVAL_HINT, onclick: (e) => guard(e.target, toggleApproval) }, c.require_approval ? "Stop asking" : "Require approval"))],
       ["Secret", h("span", {}, shown, " ", h("button", { class: "linkish", onclick: (e) => {
@@ -2425,7 +2478,8 @@ function askToOpen(pair, req, ttl) {
       facts([
         ["Command", h("code", {}, pair.info?.cmd || "prfect download")],
         creds && !req.set && ["Sent only to", h("strong", {}, creds[0].hosts.join(", "))],
-        req.set && ["Credentials", h("ul", { class: "credlist" }, ...creds.map((c) => h("li", {}, h("strong", {}, `🔑 ${c.name}`), h("span", { class: "muted" }, ` #${c.id} → `), c.hosts.join(", "))))],
+        creds && !req.set && creds[0].allow && ["Limited to", limitsNode(creds[0])],
+        req.set && ["Credentials", h("ul", { class: "credlist" }, ...creds.map((c) => h("li", {}, h("strong", {}, `🔑 ${c.name}`), h("span", { class: "muted" }, ` #${c.id} → `), c.hosts.join(", "), c.allow && [" · only ", limitsNode(c)])))],
         creds && ["This run", h("strong", {}, `can use ${creds.length > 1 ? "them" : "it"} ${usableFor(ttl)}`)],
         ["Device", [d.info.host, d.info.os].filter(Boolean).join(" · "), `trusted since ${new Date(d.createdAt * 1000).toLocaleDateString()}`],
         ["Key", storageChip(d.storage)],
@@ -2518,6 +2572,7 @@ async function pairCatalog(pair) {
       // A Google credential's default project (not secret): the session's panes get it before any token.
       ...(cred.sign === "google" && { project: cred.google_project || (() => { try { const k = JSON.parse(cred.secret); return k.project_id || k.quota_project_id || ""; } catch { return ""; } })() }),
       ...(cred.require_approval && { require_approval: true }),
+      ...(cred.allow && { allow: cred.allow }),
       ...(Number.isInteger(cred.replaces) && !c.from && { replaces: cred.replaces }),
       prefix: KEY_PREFIXES.find((p) => cred.secret?.startsWith(p)) || "", from: c.from ? `team “${c.from}”` : "" });
   }
@@ -2589,6 +2644,7 @@ function askForRex(pair, req, ttl, nonce, repo = "") {
         req.who && ["Program", h("strong", {}, req.who), h("ul", { class: "clues" }, ...req.reasons.filter((r) => r.startsWith("I:")).map((r) => h("li", {}, r.slice(2))))],
         ["Request", h("code", {}, pair.info.cmd || "")],
         ["Sent only to", h("strong", {}, c.hosts.join(", "))],
+        c.allow && ["Limited to", limitsNode(c)],
         repo && ["Repository", h("strong", {}, repo), "REST and git requests to other repositories ask again. GraphQL (which gh uses for PRs) and account-wide calls aren't pinned: they can reach anything your token can."],
         ttl > 0 && ["Asked for", usableFor(ttl)],
         ["Device", h("span", {}, [pair.device.info.host, pair.device.info.os].filter(Boolean).join(" · "), " ", storageChip(pair.device.storage))],

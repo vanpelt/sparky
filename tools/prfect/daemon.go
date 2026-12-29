@@ -824,6 +824,7 @@ type waitSnap struct {
 	Hosts    []string          `json:"hosts"`
 	Repo     string            `json:"repo,omitempty"`
 	Perms    map[string]string `json:"perms,omitempty"`
+	Allow    []string          `json:"allow,omitempty"` // its limits (limits.go)
 	Command  string            `json:"command"`
 	Why      string            `json:"why,omitempty"`
 	Who      string            `json:"who"`
@@ -848,6 +849,7 @@ type leaseSnap struct {
 	Hosts    []string          `json:"hosts"`
 	Repo     string            `json:"repo,omitempty"`
 	Perms    map[string]string `json:"perms,omitempty"`
+	Allow    []string          `json:"allow,omitempty"` // its limits (limits.go)
 	For      string            `json:"for"`
 	Granted  time.Time         `json:"granted"`
 	Until    *time.Time        `json:"until,omitempty"` // nil: until the session ends
@@ -886,7 +888,7 @@ func (b *broker) snap(key string, events int) sessionSnap {
 	for k, p := range b.pending {
 		w := waitSnap{Key: k, ID: p.k.ID, Name: p.k.Name, Label: p.k.label(p.req.Repo), Kind: p.k.Kind, Hosts: p.k.Hosts,
 			Repo: p.req.Repo, Perms: p.req.Perms, Command: p.req.Command, Why: p.req.Why, Who: describeRequester(p.req),
-			AskedFor: int64(p.req.TTL / time.Second), Since: p.since, Expires: p.since.Add(askTimeout), Touch: p.touch, Vault: p.vault, Verdict: p.req.Verdict}
+			AskedFor: int64(p.req.TTL / time.Second), Since: p.since, Expires: p.since.Add(askTimeout), Touch: p.touch, Vault: p.vault, Verdict: p.req.Verdict, Allow: p.k.Allow}
 		if p.req.Pane != nil {
 			pane := *p.req.Pane
 			pane.TTY = ""
@@ -906,7 +908,7 @@ func (b *broker) snap(key string, events int) sessionSnap {
 			continue
 		}
 		ls := leaseSnap{Key: k, ID: l.known.ID, Name: l.known.Name, Label: l.known.label(l.repo), Kind: l.known.Kind, Hosts: l.known.Hosts,
-			Repo: l.repo, Perms: l.perms, For: l.for_, Granted: l.grantedAt, Unpinned: l.unpinned}
+			Repo: l.repo, Perms: l.perms, For: l.for_, Granted: l.grantedAt, Unpinned: l.unpinned, Allow: l.cred.Allow}
 		if l.verdict != nil {
 			ls.Who = l.verdict.Summary
 		}
@@ -1038,7 +1040,7 @@ func (d *daemon) control() http.Handler {
 			d.mu.Lock()
 			st := brokerStatus{Session: key}
 			for _, k := range d.known {
-				st.Known = append(st.Known, leaseStatus{ID: k.ID, Name: k.Name, Hosts: k.Hosts, Env: k.Env, Kind: k.Kind})
+				st.Known = append(st.Known, leaseStatus{ID: k.ID, Name: k.Name, Hosts: k.Hosts, Env: k.Env, Kind: k.Kind, Allow: k.Allow})
 			}
 			d.mu.Unlock()
 			json.NewEncoder(w).Encode(st)

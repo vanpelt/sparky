@@ -14,9 +14,12 @@ import (
 func withRemoteKey(t *testing.T, srv string, remote bool, locked, control *bool) {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
-	d := &deviceConfig{ID: "dev", Label: "mini", Storage: "secure-enclave", KeyFile: "/dev/null"}
+	// Not /dev/null: a replaced key's file is deleted, which works as root.
+	key := filepath.Join(t.TempDir(), "key")
+	must(t, os.WriteFile(key, nil, 0o600))
+	d := &deviceConfig{ID: "dev", Label: "mini", Storage: "secure-enclave", KeyFile: key}
 	if remote {
-		d.Remote = &deviceConfig{ID: "rem", Label: "mini (remote key)", Storage: storageRemote, KeyFile: "/dev/null"}
+		d.Remote = &deviceConfig{ID: "rem", Label: "mini (remote key)", Storage: storageRemote, KeyFile: key}
 	}
 	must(t, saveDevices(map[string]*deviceConfig{srv: d}))
 	oldLocked, oldControl, oldPoll := screenLocked, remoteInControl, lockPoll

@@ -90,7 +90,11 @@ type credential struct {
 	// (15 minutes, an hour, the session). Off, the default: lent without
 	// asking while your tab is unlocked (web/app.js pairOpen).
 	RequireApproval bool `json:"require_approval,omitempty"`
+	// Allow: the requests that may carry the secret (limits.go). Left out:
+	// any request to its hosts. With it, V is 2.
+	Allow []string `json:"allow,omitempty"`
 
+	rules       []rule // Allow, parsed
 	id          int64
 	name        string
 	placeholder string
@@ -161,7 +165,7 @@ func parseCredential(id int64, meta SealMeta, content []byte) (*credential, erro
 	}
 	c.id, c.name = id, meta.Name
 	switch {
-	case c.V != 1:
+	case c.V != 1 && c.V != 2:
 		return nil, fmt.Errorf("#%d: unknown credential version %d", id, c.V)
 	case c.Secret == "":
 		return nil, fmt.Errorf("#%d: credential has no secret", id)
@@ -185,6 +189,9 @@ func parseCredential(id int64, meta SealMeta, content []byte) (*credential, erro
 		return nil, fmt.Errorf("#%d: a %s credential is signed, so it takes no header or base_url", id, c.Sign)
 	case c.Sign == "" && (c.AWSAccessKeyID != "" || c.AWSSessionToken != ""):
 		return nil, fmt.Errorf("#%d: aws_access_key_id goes with \"sign\": %q", id, signAWS)
+	}
+	if err := parseLimits(&c); err != nil {
+		return nil, fmt.Errorf("#%d: %v", id, err)
 	}
 	if c.Sign == signAWS {
 		switch {
@@ -629,16 +636,15 @@ func (p *credProxy) reverse(scheme, host string, creds []*credential) *httputil.
 					p.result(creds[0], nil)
 				}
 			}
-			for _, c := range creds { // an API that echoes the key back doesn't hand it to the command
-				for k, vs := range resp.Header {
-					for i, v := range vs {
-						resp.Header[k][i] = strings.ReplaceAll(v, c.Secret, c.placeholder)
-					}
-				}
-			}
+			scrubHeaders(resp, creds)
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			var na *errNotAllowed
+			if errors.As(err, &na) {
+				writeNotAllowed(w, na)
+				return
+			}
 			if errors.Is(err, errExpired) {
 				http.Error(w, "prfect run: "+err.Error(), http.StatusForbidden)
 				return
@@ -652,6 +658,44 @@ var errExpired = errors.New("this run's access to the credential has expired")
 
 type oauthUsedKey struct{}
 
+// sentKey holds what inject put in a request in place of placeholders: the
+// secret, or the token made from it.
+type sentKey struct{}
+
+type sentSecret struct{ value, placeholder string }
+
+func noteSent(r *http.Request, value, placeholder string) {
+	if value == "" {
+		return
+	}
+	sent, _ := r.Context().Value(sentKey{}).([]sentSecret)
+	*r = *r.WithContext(context.WithValue(r.Context(), sentKey{}, append(slices.Clone(sent), sentSecret{value, placeholder})))
+}
+
+// scrubHeaders: an API that echoes a key back in its headers doesn't hand it
+// to the command: neither the vault's secret nor the token sent for it (an
+// OAuth access token, a JWT, an AWS session token).
+func scrubHeaders(resp *http.Response, creds []*credential) {
+	sent, _ := resp.Request.Context().Value(sentKey{}).([]sentSecret)
+	sent = slices.Clone(sent)
+	for _, c := range creds {
+		sent = append(sent, sentSecret{c.Secret, c.placeholder})
+	}
+	var pairs []string
+	for _, s := range sent {
+		pairs = append(pairs, s.value, s.placeholder)
+		if q := url.QueryEscape(s.value); q != s.value { // a redirect that keeps the query
+			pairs = append(pairs, q, s.placeholder)
+		}
+	}
+	clean := strings.NewReplacer(pairs...)
+	for _, vs := range resp.Header {
+		for i, v := range vs {
+			vs[i] = clean.Replace(v)
+		}
+	}
+}
+
 // inject swaps each credential's placeholder for its secret in the request's
 // headers (Basic auth included) and query, and adds its header if missing.
 func (p *credProxy) inject(r *http.Request, creds []*credential) {
@@ -661,6 +705,12 @@ func (p *credProxy) inject(r *http.Request, creds []*credential) {
 		return
 	}
 	for _, c := range creds {
+		if len(c.rules) > 0 && needsCredential(r, c.placeholder, c.Header) {
+			if err := c.permits(r); err != nil {
+				*r = *r.WithContext(context.WithValue(r.Context(), failKey{}, err))
+				return
+			}
+		}
 		if c.Sign == signAWS {
 			// Signed with its placeholder: in the Authorization header, or
 			// a presigned URL's X-Amz-Credential (refused by resignAWS).
@@ -671,6 +721,7 @@ func (p *credProxy) inject(r *http.Request, creds []*credential) {
 				*r = *r.WithContext(context.WithValue(r.Context(), failKey{}, err))
 				return
 			}
+			noteSent(r, c.AWSSessionToken, c.placeholder)
 			p.count(c, r)
 			continue
 		}
@@ -719,6 +770,7 @@ func (p *credProxy) inject(r *http.Request, creds []*credential) {
 			}
 		}
 		if used {
+			noteSent(r, secret, c.placeholder)
 			p.count(c, r)
 		}
 	}

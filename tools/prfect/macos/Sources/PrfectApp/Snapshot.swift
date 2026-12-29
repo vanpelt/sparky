@@ -60,6 +60,7 @@ struct CatalogEntry: Decodable, Equatable, Identifiable {
     var intercept: Bool?
     var project: String?
     var require_approval: Bool?  // "always ask", set in your tab
+    var allow: [String]?         // what it may be used for (limits.go)
 }
 
 struct Session: Decodable, Equatable, Identifiable {
@@ -87,6 +88,8 @@ struct Request: Decodable, Equatable, Identifiable {
     var hosts: [String]
     var repo: String?
     var perms: [String: String]?
+    /// What prfect holds its use to (limits.go), if anything.
+    var allow: [String]?
     var command: String
     var why: String?
     var who: String

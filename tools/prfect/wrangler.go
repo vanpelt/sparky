@@ -140,5 +140,8 @@ func wranglerReloginCommand(e catalogEntry) string {
 	if e.RequireApproval {
 		cmd += " --require-approval"
 	}
+	for _, a := range e.Allow {
+		cmd += " --allow " + shellWord(a)
+	}
 	return cmd
 }

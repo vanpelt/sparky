@@ -227,6 +227,7 @@ func reloginGitHub(self string, e catalogEntry, expiring bool) {
 	if e.RequireApproval {
 		add.Args = append(add.Args, "--require-approval")
 	}
+	add.Args = append(add.Args, allowArgs(e.Allow)...)
 	if expiring {
 		add.Args = append(add.Args, "--expiring")
 	}
