@@ -304,6 +304,10 @@ type broker struct {
 	// refused, so a session's access to them goes through you.
 	strict bool
 
+	// repoHint is the repository a request is for when nothing else says: a
+	// sandbox's connector sends the one it runs in (sandbox_broker.go).
+	repoHint string
+
 	// daemon: this session lives in prfectd (daemon.go), which owns the
 	// proxy's listener, the CA files and the control socket.
 	daemon bool

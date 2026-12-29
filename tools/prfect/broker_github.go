@@ -148,5 +148,5 @@ func (b *broker) repoFor(k *known, hostport, path string, pane *paneInfo) string
 	if best != nil {
 		return best.repo
 	}
-	return ""
+	return b.repoHint
 }

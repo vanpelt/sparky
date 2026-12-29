@@ -42,9 +42,9 @@ prfect download 42`,
 		&cobra.Group{ID: "host", Title: "Hosting"},
 	)
 	root.AddCommand(
-		loginCommand(), uploadCommand(), downloadCommand(), runCommand(), runsCommand(), rexCommand(), daemonCommand(), wantTop(), githubAppCommand(), addCommand(), addSourcesCommand(), classifyCommand(), reloginCommand(), oauthResealCommand(), restoreCommand(), auditCommand(), sshCommand(), logoutCommand(),
+		loginCommand(), uploadCommand(), downloadCommand(), runCommand(), runsCommand(), connectCommand(), rexCommand(), daemonCommand(), wantTop(), githubAppCommand(), addCommand(), addSourcesCommand(), classifyCommand(), reloginCommand(), oauthResealCommand(), restoreCommand(), auditCommand(), sshCommand(), logoutCommand(),
 		upgradeCommand(), versionCommand(),
-		serveCommand(), selftestCommand(),
+		serveCommand(), brokerCommand(), selftestCommand(),
 	)
 	root.SetHelpCommandGroupID("maint")
 	root.SetCompletionCommandGroupID("maint")
@@ -100,7 +100,7 @@ func selftestCommand() *cobra.Command {
 // use, by rewriting them to --server. Single letters (-h) are left alone, and
 // so is everything after "--".
 func normalizeFlags(args []string) []string {
-	if len(args) > 0 && args[0] == "run" {
+	if len(args) > 0 && (args[0] == "run" || args[0] == "connect") {
 		return args // new, so no legacy flags; and the command it runs has flags of its own
 	}
 	out := make([]string, 0, len(args))

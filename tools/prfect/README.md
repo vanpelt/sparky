@@ -105,6 +105,7 @@ Design notes and runbooks live in [`docs/`](docs/):
 - [DATABASES.md](docs/DATABASES.md): the in-browser SQLite editor, and the sync design
 - [POST-QUANTUM.md](docs/POST-QUANTUM.md): the NSA's December 2026 advisory, post-quantum by default (X-Wing), what's still on P-256, and what's planned
 - [SHARING.md](docs/SHARING.md): sharing one item with another account, team vaults, how team keys rotate, and pinning other people's keys
+- [SANDBOXES.md](docs/SANDBOXES.md): `prfect broker` and `prfect connect`, lending credentials to remote Linux sandboxes that only hold placeholders, and the keyholder planned for unattended use
 - [TAILSCALE.md](docs/TAILSCALE.md): a design note: tailnet identity for sign-in and uploads, approval windows, a custodian agent, and the line Tailscale mustn't cross
 - [ROTATION.md](docs/ROTATION.md): what rotates and when (PRF salt, account key, re-sealing, tokens, synced settings), how pinned devices follow a new key, the enrollment pin, and why the master key isn't rotated (with every place it could leak)
 - [DEVICE-CACHE.md](docs/DEVICE-CACHE.md): the browser's key cache, sealed under a key split between the browser and the server, and why "non-extractable" keys aren't safe on disk

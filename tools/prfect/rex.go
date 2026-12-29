@@ -46,6 +46,11 @@ type rexInfo struct {
 	ApproverDevice string `json:"approverDevice,omitempty"` // the enrolled device it's on (approver.go)
 	ApproverLabel  string `json:"approverLabel,omitempty"`  // that machine's name
 	ApproverCert   string `json:"approverCert,omitempty"`   // its device key's signature over the approver key
+	// Sandbox says a remote sandbox is asking, through a sandbox broker
+	// (sandbox_broker.go), and MaxLease the longest it may be lent
+	// something, in seconds.
+	Sandbox  bool  `json:"sandbox,omitempty"`
+	MaxLease int64 `json:"maxLease,omitempty"`
 }
 
 func (r *rexInfo) setApprover(id approverIdentity) {

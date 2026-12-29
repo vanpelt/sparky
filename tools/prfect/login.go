@@ -48,7 +48,7 @@ type deviceConfig struct {
 	ID         string `json:"id"`
 	User       string `json:"user"`
 	Label      string `json:"label"`
-	Storage    string `json:"storage"` // secure-enclave | file
+	Storage    string `json:"storage"` // secure-enclave | file | file-broker
 	KeyFile    string `json:"keyFile"`
 	AccountPub string `json:"accountPub"` // pinned when the enrollment was approved
 	Suite      byte   `json:"suite"`
@@ -175,6 +175,16 @@ func (k *seKey) SignFor(msg []byte, reason string) ([]byte, error) {
 
 type fileKey struct{ k *ecdsa.PrivateKey }
 
+// storageBroker is a sandbox broker's device key (sandbox_broker.go), as its
+// device reports it. The device record's MAC covers it, so your tab knows
+// this device lends to other machines: it asks you about every credential,
+// never auto-approves, and gives it nothing but credentials.
+const storageBroker = "file-broker"
+
+type brokerKey struct{ *fileKey }
+
+func (brokerKey) Storage() string { return storageBroker }
+
 func (f *fileKey) Public() []byte  { b, _ := f.k.PublicKey.Bytes(); return b }
 func (f *fileKey) Storage() string { return "file" }
 func (f *fileKey) Sign(msg []byte) ([]byte, error) {
@@ -198,6 +208,14 @@ type keyFile struct {
 }
 
 func newDeviceKey(keystore string, touchID bool) (deviceKey, keyFile, error) {
+	if keystore == storageBroker {
+		k, kf, err := newDeviceKey("file", touchID)
+		if err != nil {
+			return nil, kf, err
+		}
+		kf.Storage = storageBroker
+		return brokerKey{k.(*fileKey)}, kf, nil
+	}
 	if keystore == "auto" || keystore == "secure-enclave" {
 		bin, err := seHelper()
 		if err == nil {
@@ -248,7 +266,7 @@ func loadDeviceKey(path string) (deviceKey, error) {
 			return nil, err
 		}
 		return &seKey{bin, kf.Pub, base64.StdEncoding.EncodeToString(kf.Key), kf.Storage == storageRemote}, nil
-	case "file":
+	case "file", storageBroker:
 		k, err := x509.ParsePKCS8PrivateKey(kf.Key)
 		if err != nil {
 			return nil, err
@@ -256,6 +274,9 @@ func loadDeviceKey(path string) (deviceKey, error) {
 		ek, ok := k.(*ecdsa.PrivateKey)
 		if !ok {
 			return nil, errors.New("device key file: not ECDSA")
+		}
+		if kf.Storage == storageBroker {
+			return brokerKey{&fileKey{ek}}, nil
 		}
 		return &fileKey{ek}, nil
 	}
@@ -342,7 +363,11 @@ Enclave key that signs while the screen is locked. prfect uses it only then,
 and only while another Mac's Touch ID is forwarded here and in control
 (prfect rex approve --host this-mac), so a Mac mini nobody sits at can ask
 your tab for things without someone unlocking it. Your tab labels the key,
-and never auto-approves for it.`,
+and never auto-approves for it.
+
+--broker enrolls a machine that will lend credentials to remote sandboxes
+(prfect broker serve). Your tab asks you about every credential it wants,
+and never gives it your files.`,
 		Example: `prfect login
 prfect login --touchid
 prfect login --remote`,
@@ -356,8 +381,15 @@ prfect login --remote`,
 	browser := f.Bool("browser", true, "open the approval page in your browser")
 	force := f.Bool("force", false, "enroll again, even if already enrolled")
 	remote := f.Bool("remote", false, "add a remote key: it signs while the screen is locked, only while another Mac is in control")
+	asBroker := f.Bool("broker", false, "enroll as a sandbox broker: your tab asks about every credential it wants")
 	c.Run = func(*cobra.Command, []string) {
 		srv := strings.TrimRight(*server, "/")
+		if *asBroker {
+			if *remote || *touchID {
+				log.Fatal("--broker doesn't go with --remote or --touchid: nobody sits at a broker")
+			}
+			*keystore = storageBroker
+		}
 
 		devs := loadDevices()
 		var key deviceKey
@@ -373,7 +405,9 @@ prfect login --remote`,
 			}
 			key, kf, err = newRemoteKey()
 		} else {
-			if d := devs[srv]; d != nil && !*force {
+			if d := devs[srv]; d != nil && *asBroker && d.Storage != storageBroker && !*force {
+				log.Fatalf("this machine is already a trusted device of %s, and not as a broker. Run the broker as its own user or on its own machine, or pass --force to replace this enrollment", d.User)
+			} else if d != nil && !*force {
 				okf("already enrolled with %s as %q (%s key, account %s)", srv, d.Label, d.Storage, d.User)
 				notef("%s", dimStyle.Render("To enroll again: "+cmdLine("login --force", srv)))
 				return
@@ -396,14 +430,14 @@ prfect login --remote`,
 		pinSecret := make([]byte, 16)
 		rand.Read(pinSecret)
 		link := fmt.Sprintf("%s/#enroll=%s.%s.%s", srv, started.ID, fp, b64u(pinSecret))
-		if key.Storage() == storageRemote {
+		if key.Storage() == storageRemote || key.Storage() == storageBroker {
 			// The tab checks the storage the server reports against this,
 			// so the server can't pass a remote key off as a device key,
-			// which the tab would auto-approve for. Only a remote key says
-			// so: a tab from before remote keys drops a link that does.
-			link += "." + storageRemote
+			// which the tab would auto-approve for. The same goes for a
+			// broker. A tab from before these drops a link that says so.
+			link += "." + key.Storage()
 		}
-		where := map[string]string{"secure-enclave": "in the Secure Enclave", storageRemote: "in the Secure Enclave (a remote key: it signs while the screen is locked)", "file": "in a software key file"}[key.Storage()]
+		where := map[string]string{"secure-enclave": "in the Secure Enclave", storageRemote: "in the Secure Enclave (a remote key: it signs while the screen is locked)", "file": "in a software key file", storageBroker: "in a software key file, as a sandbox broker"}[key.Storage()]
 		notef("Device key created %s.\n\n  fingerprint  %s\n\nApprove this device in your browser, and check it shows the same fingerprint.", where, boldStyle.Render(spaced(fp)))
 		if *browser && launchBrowser(link) == nil {
 			notef("If no tab opened, visit:\n  %s", link)
@@ -486,7 +520,9 @@ prfect login --remote`,
 		} else {
 			notef("%s", dimStyle.Render("no rotation hand-off key yet ("+err.Error()+"); the first `prfect download` fetches it"))
 		}
-		if !*remote {
+		if *asBroker {
+			notef("Next: %s", cmdStyle.Render("prfect broker serve --config broker.json"))
+		} else if !*remote {
 			notef("Next: %s or %s", cmdStyle.Render(cmdLine("upload <file>", srv)), cmdStyle.Render(cmdLine("download <id>", srv)))
 		}
 	}
