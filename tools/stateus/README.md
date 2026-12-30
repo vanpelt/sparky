@@ -29,6 +29,10 @@ reports days it cannot resolve instead of guessing at them.
   empty by design, but `My Activity/Maps` records the map centre of every
   Maps search. Treat this as weaker than a device fix (see below). Also reads
   `Records.json`, `semanticSegments` and Photos metadata where present.
+- **Your own statements** (`--attest CSV`) — `start,end,place,note` ranges
+  where `place` is `NYC`, `NYS` or `AWAY`. Past dates are labelled
+  `attested`, future ones `planned`, and both outrank everything inferred.
+  Keep the file under `data/`, which is gitignored.
 - **Timezone corroboration** — non-geotagged photos (screenshots included)
   and the user's own git commits both record a UTC offset, which pins the
   zone even when nothing records coordinates. Disable with `--no-tz`.
@@ -82,7 +86,10 @@ arrive by AirDrop, text and shared album carrying someone else's EXIF
 coordinates. Counting those invents days in places you never went. `stateus`
 picks the device with the broadest coverage as a reference, then keeps another
 device only if it never contradicts that reference on a day they both saw.
-The keep/drop decision is printed every run so it can be audited or overridden
+Passing that check is still not enough on its own: an iPad left at home
+keeps photographing home while its owner is across the country, so a
+secondary device's photo is dropped on any day the phone or Timeline puts
+the user more than ~1.5° away. The keep/drop decision is printed every run so it can be audited or overridden
 with `--device`.
 
 NYC is tested against real five-borough polygons, not a bounding box — a box
@@ -111,6 +118,10 @@ uv run stateus.py --year 2026
 
 # Add a Takeout dump, and write the day-by-day ledger
 uv run stateus.py --year 2026 --takeout ~/Downloads/Takeout -o ledger.csv
+
+# New York State residency: every day, weekends included, plus a year-end
+# projection against the 183-day line
+uv run stateus.py --region nys --timeline ~/Downloads/Timeline.json -o nys.csv
 ```
 
 ## Two different questions
@@ -123,7 +134,12 @@ These are not the same count, and mixing them up is the easy mistake:
   State*. Weekends count, any part of a day counts, and the whole state
   counts, not just the city. `load_ny_state()` unions the coarse state outline
   with the precise borough polygons, so border-adjacent points are still
-  decided by the accurate geometry.
+  decided by the accurate geometry. Run it with `--region nys`.
+
+  The state outline is coarse (68 vertices). It gets the NJ and CT borders
+  around the city right, but it stops short of Long Island's East End:
+  Montauk and Fishers Island come out as *away*. Check any East End days by
+  hand, or swap in a Census boundary file.
 
 Statutory residency is also a two-prong test: the day count only bites if a
 permanent place of abode in New York is maintained for substantially all of

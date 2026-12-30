@@ -112,7 +112,7 @@ def trusted_devices(rows, verbose=True):
     for day, lat, lng, model in rows:
         by_model.setdefault(model, []).append((day, lat, lng))
     if not by_model:
-        return set()
+        return set(), None
 
     # The reference device is the one carried most: most days covered.
     primary = max(by_model, key=lambda m: len({d for d, _, _ in by_model[m]}))
@@ -146,7 +146,7 @@ def trusted_devices(rows, verbose=True):
             mark = "keep" if model in trusted else "drop"
             extra = f", {conflicts} conflict(s)" if conflicts else ""
             print(f"    [{mark}] {model:<22} {n:>5} pts  ({why}{extra})")
-    return trusted
+    return trusted, primary
 
 
 def source_photos(db_path: Path, year: int, devices=None) -> list[Obs]:
@@ -154,9 +154,41 @@ def source_photos(db_path: Path, year: int, devices=None) -> list[Obs]:
     if not db_path.exists():
         return []
     rows = _photo_rows(db_path, year)
-    keep = set(devices) if devices else trusted_devices(rows)
-    return [Obs(day, lat, lng, "photo", model)
+    keep, primary = trusted_devices(rows)
+    if devices:
+        keep = set(devices)
+    # Only the phone that is carried everywhere speaks for the user on its own.
+    # A tablet or second camera can sit at home while the user travels, so it
+    # is tagged apart and may be overruled (see drop_stray_devices).
+    return [Obs(day, lat, lng, "photo" if model == primary else "photo-other", model)
             for day, lat, lng, model in rows if model in keep]
+
+
+def drop_stray_devices(obs: list[Obs], max_deg: float = 1.5) -> list[Obs]:
+    """Discard secondary-device photos that the user's own phone contradicts.
+
+    An iPad left at home keeps taking photos at home while its owner is on the
+    other coast. Passing the device-trust check only shows a device *usually*
+    travels with the user; on a day the phone or Timeline places the user
+    somewhere else entirely, the secondary device is the one that's wrong.
+    """
+    anchors: dict[date, list[Obs]] = {}
+    for o in obs:
+        if o.source in ("photo", "timeline", "flight"):
+            anchors.setdefault(o.day, []).append(o)
+    kept, dropped = [], Counter()
+    for o in obs:
+        near = anchors.get(o.day)
+        if (o.source == "photo-other" and near
+                and all(abs(o.lat - a.lat) > max_deg or abs(o.lng - a.lng) > max_deg for a in near)):
+            dropped[o.day] += 1
+            continue
+        kept.append(o)
+    if dropped:
+        days = ", ".join(str(d) for d in sorted(dropped))
+        print(f"  dropped {sum(dropped.values())} secondary-device photo(s) contradicted "
+              f"by phone/Timeline on: {days}")
+    return kept
 
 
 _LATLNG_RE = re.compile(r"(-?\d+\.\d+)\s*°?\s*,\s*(-?\d+\.\d+)\s*°?")
@@ -483,7 +515,7 @@ def source_git_tz(roots, year: int, emails=()) -> dict:
     return out
 
 
-def apply_tz_evidence(ledger: dict, tz_by_day: dict) -> dict:
+def apply_tz_evidence(ledger: dict, tz_by_day: dict, label: str = "NYC") -> dict:
     """Settle days using the clock the user's devices were set to.
 
     Weaker than a coordinate: an Eastern offset is consistent with New York but
@@ -504,7 +536,7 @@ def apply_tz_evidence(ledger: dict, tz_by_day: dict) -> dict:
             continue
         east = eastern_offset(day)
         if east in offsets and len(offsets) == 1:
-            ledger[day] = {"status": "NYC", "basis": "tz-corroborated",
+            ledger[day] = {"status": label, "basis": "tz-corroborated",
                            "evidence": "New York clock, nothing contradicting it",
                            "sources": "timezone", "points": entry["points"]}
         elif east not in offsets:
@@ -574,10 +606,10 @@ def source_flights(path: Path, year: int) -> list[Obs]:
 # coordinate lifted from a Maps search URL only says where the *map* was
 # centred, which defaults to the last place viewed — usually home. Treat the
 # two as different grades of evidence.
-DEVICE_LOCATED = ("flight", "photo", "timeline")
+DEVICE_LOCATED = ("flight", "photo", "photo-other", "timeline")
 
 
-def classify(obs: list[Obs], region) -> dict:
+def classify(obs: list[Obs], region, label: str = "NYC") -> dict:
     """Group observations into one verdict per day.
 
     Presence outranks absence: one coordinate inside the region settles the day,
@@ -601,11 +633,11 @@ def classify(obs: list[Obs], region) -> dict:
         sources = ",".join(sorted({o.source for o in items}))
 
         if dev_in:
-            days[day] = {"status": "NYC", "basis": "observed",
+            days[day] = {"status": label, "basis": "observed",
                          "evidence": f"{len(dev_in)} device fix(es) inside",
                          "sources": sources, "points": items}
         elif inside and not dev_out:
-            days[day] = {"status": "NYC", "basis": "viewport",
+            days[day] = {"status": label, "basis": "viewport",
                          "evidence": f"{len(inside)} map centre(s), uncontradicted",
                          "sources": sources, "points": items}
         else:
@@ -663,13 +695,65 @@ def fill_gaps(ledger: dict, start: date, end: date, max_gap: int) -> dict:
     return ledger
 
 
+def load_attested(path: Path, year: int) -> list:
+    """Date ranges the user states directly: `start,end,place,note`.
+
+    `place` is NYC, NYS (in the state, outside the city) or AWAY. Dates up to
+    today are the user's own account of where they were; later dates are a
+    plan. Either way they outrank everything the tool inferred, and they are
+    labelled as such in the ledger so nobody mistakes them for observed data.
+    """
+    import csv as _csv
+
+    out = []
+    with open(path) as f:
+        for row in _csv.DictReader(f):
+            a, b = date.fromisoformat(row["start"]), date.fromisoformat(row["end"] or row["start"])
+            place = row["place"].strip().upper()
+            if place not in ("NYC", "NYS", "AWAY"):
+                raise SystemExit(f"{path}: place must be NYC, NYS or AWAY, not {row['place']!r}")
+            for i in range((b - a).days + 1):
+                d = a + timedelta(days=i)
+                if d.year == year:
+                    out.append((d, place, (row.get("note") or "").strip()))
+    return out
+
+
+def apply_attested(ledger: dict, attested: list, label: str) -> dict:
+    """Overwrite days with the user's statements, mapped onto this region."""
+    today = date.today()
+    for d, place, note in attested:
+        if label == "NYC":
+            status = "NYC" if place == "NYC" else "AWAY"
+        else:  # the city is inside the state
+            status = "AWAY" if place == "AWAY" else label
+        ledger[d] = {"status": status,
+                     "basis": "attested" if d <= today else "planned",
+                     "evidence": note or f"stated: {place}", "sources": "user",
+                     "points": []}
+    return ledger
+
+
 # ---------------------------------------------------------------- report
+
+
+# The two day-count questions this tool answers. They differ in geometry *and*
+# in which days count, so they are kept together rather than as loose flags.
+REGIONS = {
+    "nyc": {"label": "NYC", "load": load_nyc, "weekdays_only": True,
+            "title": "NYC weekday count", "threshold": None},
+    "nys": {"label": "NYS", "load": load_ny_state, "weekdays_only": False,
+            "title": "New York State day count", "threshold": 183},
+}
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--year", "-y", type=int, default=datetime.now().year)
+    p.add_argument("--region", choices=sorted(REGIONS), default="nyc",
+                   help="nyc: weekdays in the five boroughs (income allocation). "
+                        "nys: every day in New York State (the 183-day residency test)")
     p.add_argument("--photos", type=Path, default=DEFAULT_PHOTOS_DB,
                    help="Apple Photos library sqlite (default: your local library)")
     p.add_argument("--takeout", type=Path, action="append", default=[],
@@ -688,6 +772,9 @@ def main():
                    help="Directory of git repos to read commit timezones from")
     p.add_argument("--device", action="append", default=[],
                    help="Only trust these camera models (default: auto-detect)")
+    p.add_argument("--attest", type=Path, action="append", default=[],
+                   help="CSV of start,end,place,note ranges you vouch for (or plan); "
+                        "place is NYC, NYS or AWAY")
     p.add_argument("--max-gap", type=int, default=3,
                    help="Longest run of unobserved days to infer across (default 3)")
     p.add_argument("--output", "-o", type=Path, help="Write the day-by-day ledger as CSV")
@@ -715,8 +802,10 @@ def main():
         print("\nNo observations found. Nothing to report.", file=sys.stderr)
         sys.exit(1)
 
-    in_nyc = load_nyc()
-    ledger = classify(obs, in_nyc)
+    obs = drop_stray_devices(obs)
+    region = REGIONS[args.region]
+    label = region["label"]
+    ledger = classify(obs, region["load"](), label)
 
     tz_by_day = {}
     if not args.no_tz:
@@ -727,50 +816,86 @@ def main():
         print(f"  timezone  {len(tz_by_day):>6} days with a clock reading")
 
     start = date(args.year, 1, 1)
-    end = min(date(args.year, 12, 31), date.today())
+    year_end = date(args.year, 12, 31)
+    end = min(year_end, date.today())
     for d in [start + timedelta(days=i) for i in range((end - start).days + 1)]:
         ledger.setdefault(d, {"status": "UNKNOWN", "basis": "no evidence",
                               "evidence": "", "sources": "", "points": []})
-    ledger = apply_tz_evidence(ledger, tz_by_day)
+    ledger = apply_tz_evidence(ledger, tz_by_day, label)
     ledger = fill_gaps(ledger, start, end, args.max_gap)
+    attested = [a for f in args.attest for a in load_attested(f, args.year)]
+    ledger = apply_attested(ledger, attested, label)
+    if attested:
+        print(f"  attested  {len(attested):>6} days stated by you")
 
     days = sorted(ledger)
-    weekdays = [d for d in days if d.weekday() < 5]
+    # NYC allocation counts working days; the residency test counts every day.
+    counted = [d for d in days if d.weekday() < 5] if region["weekdays_only"] else days
+    pool = [d for d in counted if d <= end]
+    unit = "weekdays" if region["weekdays_only"] else "days"
 
     def count(dd, status, basis=None):
         return sum(1 for d in dd if ledger[d]["status"] == status
                    and (basis is None or ledger[d]["basis"] == basis))
 
-    nyc_obs_wd = count(weekdays, "NYC", "observed")
-    nyc_vp_wd = count(weekdays, "NYC", "viewport")
-    nyc_tz_wd = count(weekdays, "NYC", "tz-corroborated")
-    nyc_inf_wd = count(weekdays, "NYC", "inferred")
-    unknown_wd = count(weekdays, "UNKNOWN")
+    obs_n = count(pool, label, "observed")
+    vp_n = count(pool, label, "viewport")
+    tz_n = count(pool, label, "tz-corroborated")
+    inf_n = count(pool, label, "inferred")
+    att_n = count(pool, label, "attested")
+    unknown_n = count(pool, "UNKNOWN")
+    best = obs_n + vp_n + tz_n + inf_n + att_n
 
     print(f"\n{'='*62}")
-    print(f"  NYC weekday count — {args.year} through {end}")
+    print(f"  {region['title']} — {args.year} through {end}")
     print(f"{'='*62}")
-    print(f"  Observed in NYC          {nyc_obs_wd:>4}   <- defensible floor")
-    print(f"  Map-centre only          {nyc_vp_wd:>4}   (uncontradicted viewport)")
-    print(f"  Timezone-corroborated    {nyc_tz_wd:>4}   (NY clock, ~93% precise)")
-    print(f"  Inferred in NYC          {nyc_inf_wd:>4}   (between two NYC days)")
+    print(f"  Observed in {label:<13}{obs_n:>4}   <- defensible floor")
+    print(f"  Map-centre only          {vp_n:>4}   (uncontradicted viewport)")
+    print(f"  Timezone-corroborated    {tz_n:>4}   (Eastern clock, ~93% precise)")
+    print(f"  Inferred in {label:<13}{inf_n:>4}   (between two {label} days)")
+    if attested:
+        print(f"  Stated by you            {att_n:>4}   (--attest)")
     print(f"  {'-'*46}")
-    print(f"  Best estimate            {nyc_obs_wd + nyc_vp_wd + nyc_tz_wd + nyc_inf_wd:>4}")
-    print(f"  Unresolved weekdays      {unknown_wd:>4}   <- review these")
+    print(f"  Best estimate            {best:>4}")
+    print(f"  Unresolved {unit:<14}{unknown_n:>4}   <- review these")
     print(f"{'='*62}")
-    print(f"  Weekdays elapsed         {len(weekdays):>4}")
-    print(f"  Observed away            {count(weekdays,'AWAY','observed'):>4}")
+    print(f"  {unit.capitalize()} elapsed{'':<{17 - len(unit)}}{len(pool):>4}")
+    print(f"  Observed away            {count(pool, 'AWAY', 'observed'):>4}")
+
+    # Days still to come this year, so the question "where will I land?" has
+    # an answer: a floor if you stay out, a ceiling if you stay in.
+    rest = [end + timedelta(days=i) for i in range(1, (year_end - end).days + 1)]
+    if region["weekdays_only"]:
+        rest = [d for d in rest if d.weekday() < 5]
+    planned_in = sum(1 for d in rest if d in ledger and ledger[d]["status"] == label)
+    open_days = [d for d in rest if d not in ledger]
+    projected = best + planned_in
+    if rest:
+        print(f"\n  {len(rest)} {unit} left in {args.year} ({rest[0]} – {rest[-1]})")
+        if len(open_days) < len(rest):
+            print(f"  Planned in {label:<4}              {planned_in:>4}   "
+                  f"({len(rest) - len(open_days) - planned_in} planned away)")
+        if open_days:
+            print(f"  Year-end if you stay away    {projected:>4}")
+            print(f"  Year-end if you stay in {label:<4} {projected + len(open_days):>4}")
+        else:
+            print(f"  Projected year-end           {projected:>4}")
+    if region.get("threshold"):
+        t = region["threshold"]
+        verdict = "over" if projected >= t else f"{t - projected} under"
+        print(f"  Threshold                    {t:>4}   (projection is {verdict})")
 
     # Month-by-month, so a suspicious stretch is easy to spot.
-    print(f"\n  {'month':<9}{'nyc':>5}{'tz':>5}{'inf':>5}{'away':>6}{'unk':>5}")
+    print(f"\n  {'month':<9}{'in':>5}{'tz':>5}{'inf':>5}{'away':>6}{'unk':>5}")
     for m in range(1, end.month + 1):
-        wd = [d for d in weekdays if d.month == m]
-        if not wd:
+        md = [d for d in pool if d.month == m]
+        if not md:
             continue
-        print(f"  {date(args.year,m,1):%b %Y:<4}"[:11].ljust(11)
-              + f"{count(wd,'NYC','observed'):>3}{count(wd,'NYC','tz-corroborated'):>5}"
-              + f"{count(wd,'NYC','inferred'):>5}"
-              + f"{count(wd,'AWAY','observed'):>6}{count(wd,'UNKNOWN'):>5}")
+        print(f"  {date(args.year, m, 1):%b %Y}".ljust(11)
+              + f"{sum(count(md, label, b) for b in ('observed', 'viewport', 'attested')):>5}"
+              + f"{count(md, label, 'tz-corroborated'):>5}"
+              + f"{count(md, label, 'inferred'):>5}"
+              + f"{count(md, 'AWAY'):>6}{count(md, 'UNKNOWN'):>5}")
 
     if args.output:
         import csv
